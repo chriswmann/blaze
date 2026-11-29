@@ -404,9 +404,19 @@ fn form_of(id: TypeId, name: &'static str) -> Form {
             Form::Enum { type_name: name, variants: variants_of(id, count, name) }
         }
         TypeKind::Enum => refuse_enum(id, name),
+        // A pattern type (`pattern_type!(u32 is 0..=999999999)`, std's `Duration` nanoseconds)
+        // is `Other` to reflection, which names no base; it has its base's layout, and its
+        // name is the only place the base is written.
+        TypeKind::Other if starts_with(name, PATTERN_TYPE_U) => Form::Unsigned(size),
+        TypeKind::Other if starts_with(name, PATTERN_TYPE_I) => Form::Signed(size),
         _ => refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for"),
     }
 }
+
+/// How `type_name` starts a pattern type over an unsigned integer (`u8` to `u128`, `usize`).
+const PATTERN_TYPE_U: &str = "pattern_type!(u";
+/// How `type_name` starts a pattern type over a signed integer (`i8` to `i128`, `isize`).
+const PATTERN_TYPE_I: &str = "pattern_type!(i";
 
 /// Whether the enum named `name` is one whose variant indexes are proved equal to its
 /// discriminants: `core`'s `Option` and `Result`, whose definitions in the pinned `core` set
