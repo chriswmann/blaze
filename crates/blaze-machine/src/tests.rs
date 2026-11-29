@@ -314,13 +314,12 @@ fn task_frame_moves_across_threads_without_pin() {
     // Move `TaskFrame` across an OS thread boundary: proves `Send` with zero `Pin`.
     let handle = thread::spawn(move || {
         let (arena, state) = frame.try_into_parts().expect("no DMA in flight");
-        with_brand(|id| {
-            let bump = BrandedBump::new(&arena, id);
-            let mut buf: FrameVec<'_, u8> = FrameVec::new();
-            buf.push(1, &bump);
-            buf.push(2, &bump);
-            assert_eq!(buf.as_slice(), &[1, 2]);
-        });
+        let erased = blaze_own::Erased::new(&arena);
+        let bump = BrandedBump::of_frame(&erased);
+        let mut buf: FrameVec<'_, u8> = FrameVec::new();
+        buf.push(&bump, 1);
+        buf.push(&bump, 2);
+        assert_eq!(buf.as_slice(), &[1, 2]);
         state + 1
     });
     assert_eq!(handle.join().expect("thread finished"), 42);

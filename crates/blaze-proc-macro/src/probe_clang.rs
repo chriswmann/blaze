@@ -1646,6 +1646,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use super::HermeticClangProbe;
+    #[cfg(target_os = "linux")]
+    use super::open_command_c_probes;
     use super::{
         CProbeSetting, CProbeStore as _, CacheAdapter, MemCProbeStore, c_probe_reply_now,
         open_command_c_probes_in, resolve_source_date_epoch,

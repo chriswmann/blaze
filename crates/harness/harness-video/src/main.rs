@@ -680,7 +680,8 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     Ok(())
 }
 
-#[cfg(test)]
+// The tests drive the macOS-only items above.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

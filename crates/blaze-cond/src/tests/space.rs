@@ -49,6 +49,8 @@ fn space(arena: Arena<'static>, reversed: bool) -> Space<'static> {
 }
 
 fn lower(arena: Arena<'static>, text: &str, space: &Space<'_>, bdd: &mut Bdd<'static>) -> Cond {
+    // `cfg::parse` keeps the text for the arena's lifetime, so it lives in the arena.
+    let text = arena.put_str(text);
     let expr = cfg::parse(arena, text).unwrap_or_else(|e| panic!("`{text}`: {e}"));
     let mut absent = FrameVec::new();
     cfg::lower(arena, &expr, space, "tokio", bdd, &mut absent).unwrap()
@@ -144,7 +146,7 @@ fn two_builders_in_two_orders_write_equal_bytes() {
 #[test]
 fn malformed_predicates_are_refused_by_place() {
     let arena = blaze_own::testing::arena();
-    let err = |text: &str| cfg::parse(arena, text).err();
+    let err = |text: &str| cfg::parse(arena, arena.put_str(text)).err();
     assert_eq!(err("all(unix"), Some(ParseError::End { at: 8 }));
     assert_eq!(err("foo(unix)"), Some(ParseError::UnknownFunction { at: 0 }));
     assert_eq!(err("not(a, b)"), Some(ParseError::NotArity { at: 0 }));

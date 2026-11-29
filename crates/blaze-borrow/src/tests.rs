@@ -3305,6 +3305,7 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
         fn is_future_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_FUT
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     // 1. `fn block_on<F: Future>(f: F) -> F::Output`:

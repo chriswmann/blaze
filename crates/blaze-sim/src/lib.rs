@@ -77,6 +77,8 @@ pub mod kind;
 pub mod limits;
 pub mod observe;
 pub mod scaling;
+// `macro_use`: the crate's own tests name `broke!` by textual scope, as for `control` above.
+#[macro_use]
 pub mod search;
 pub mod shape;
 pub mod shrink;
