@@ -105,6 +105,9 @@ pub enum ExportError {
     NativeUnwind { error: UnwindInfoError },
     /// `Platform::Wasm64` takes Wasm64 IR via [`crate::wasm64::export_wasm64`], not AArch64 machine code records.
     Wasm64RequiresWasmProgram,
+    /// A part of an x86-64 Linux export that is not built yet (docs/v2/plan/design/x86-64.md,
+    /// step 3): `what` names it, and `step` the spec's step that builds it.
+    X86_64NotBuilt { what: &'static str, step: u8 },
 }
 
 impl From<ImageError> for ExportError {
@@ -233,6 +236,9 @@ impl fmt::Display for ExportError {
             }
             ExportError::Wasm64RequiresWasmProgram => {
                 write!(f, "export: Platform::Wasm64 takes a Wasm64Program via blaze_export::export_wasm64, not AArch64 code records")
+            }
+            ExportError::X86_64NotBuilt { what, step } => {
+                write!(f, "export: an x86-64 Linux executable needs {what}, which is not built yet (docs/v2/plan/design/x86-64.md, step {step})")
             }
         }
     }

@@ -1993,7 +1993,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             Platform::LinuxArm64 => {
                 check::elf(&seq_out).expect("sequential ELF must validate");
             }
-            Platform::Wasm64 => unreachable!(),
+            Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("this test exports for the arm64 platforms only"),
         }
         for workers in [2usize, 4, 8] {
             let runner = ThreadExportRunner::new(workers);

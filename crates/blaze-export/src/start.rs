@@ -97,6 +97,182 @@ fn func(symbol: Symbol) -> Target {
     Target { space: Space::Func, symbol }
 }
 
+/// An x86-64 start record as it is written: its bytes, and each site at its 32-bit displacement
+/// (docs/v2/plan/design/x86-64.md, step 2), named as the bytes are appended so no offset is
+/// written by hand. Every target is reached through its word: `mov r64, [rip+w]` for an address,
+/// `call [rip+w]` for a call (System V AMD64).
+struct X64Stub<'a> {
+    record: CodeRecord<'a>,
+}
+
+impl<'a> X64Stub<'a> {
+    fn new(alloc: Alloc<'a>) -> X64Stub<'a> {
+        X64Stub { record: CodeRecord::new_in(blaze_code::Arch::X86_64, alloc) }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
+        self.record.code.extend_from_slice(bytes);
+        self
+    }
+
+    /// A site's displacement of four zero bytes at the end of the code, its target `index`.
+    fn site(&mut self, kind: SiteKind, index: u32) -> &mut Self {
+        let at = self.record.code.len() as u32;
+        self.record.code.extend_from_slice(&[0; 4]);
+        self.record.sites.push(Site { at, kind, target: index, addend: 0 });
+        self
+    }
+
+    /// `mov r64, [rip+w]`: `target`'s address in the register `modrm_reg` names (REX.W, `8B /r`,
+    /// ModRM `00 reg 101`). Registers 0..7 only (no REX.R).
+    fn load(&mut self, modrm_reg: u8, target: Target) -> &mut Self {
+        let index = self.record.target(target);
+        self.bytes(&[0x48, 0x8B, 0b0000_0101 | (modrm_reg << 3)]).site(SiteKind::Load, index)
+    }
+
+    /// `call [rip+w]` (`FF /2`): a call of `target` through its word.
+    fn call(&mut self, target: Target) -> &mut Self {
+        let index = self.record.target(target);
+        self.bytes(&[0xFF, 0x15]).site(SiteKind::Call, index)
+    }
+
+    /// `call [rip+w]` of the C name `name`, bound by the loader.
+    fn call_outside(&mut self, name: &str) -> &mut Self {
+        let index = self.record.outside(name);
+        self.bytes(&[0xFF, 0x15]).site(SiteKind::Call, index)
+    }
+
+    fn sealed(self, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+        let sealed = self.record.seal().map_err(ExportError::StartRecord)?;
+        let mut out = Vec::new_in(alloc);
+        sealed.encode(&mut out);
+        Ok(out)
+    }
+}
+
+/// x86-64 encodings the start records write (Intel SDM Vol. 2), one name each.
+mod x64 {
+    pub const PUSH_RBP: &[u8] = &[0x55];
+    pub const MOV_RBP_RSP: &[u8] = &[0x48, 0x89, 0xE5];
+    pub const POP_RBP: &[u8] = &[0x5D];
+    pub const RET: &[u8] = &[0xC3];
+    pub const PUSH_RDI: &[u8] = &[0x57];
+    pub const PUSH_RSI: &[u8] = &[0x56];
+    pub const PUSH_RDX: &[u8] = &[0x52];
+    pub const POP_RDI: &[u8] = &[0x5F];
+    pub const POP_RSI: &[u8] = &[0x5E];
+    pub const POP_RDX: &[u8] = &[0x5A];
+    pub const SUB_RSP_8: &[u8] = &[0x48, 0x83, 0xEC, 0x08];
+    pub const ADD_RSP_8: &[u8] = &[0x48, 0x83, 0xC4, 0x08];
+    pub const XOR_EAX_EAX: &[u8] = &[0x31, 0xC0];
+    pub const XOR_ECX_ECX: &[u8] = &[0x31, 0xC9];
+    /// `mov rdx, rsi`: argv to `lang_start`'s third argument.
+    pub const MOV_RDX_RSI: &[u8] = &[0x48, 0x89, 0xF2];
+    /// `movsxd rsi, edi`: C `int argc` to `isize`, `lang_start`'s second argument.
+    pub const MOVSXD_RSI_EDI: &[u8] = &[0x48, 0x63, 0xF7];
+    pub const TEST_EAX_EAX: &[u8] = &[0x85, 0xC0];
+    /// `jz` over the four bytes of a `ud2` and its trap code.
+    pub const JZ_OVER_TRAP: &[u8] = &[0x74, 0x04];
+    pub const UD2: &[u8] = &[0x0F, 0x0B];
+    // `_start` (glibc sysdeps/x86_64/start.S): `rdx` holds the loader's finalizer, `rsp` points
+    // at argc.
+    pub const XOR_EBP_EBP: &[u8] = &[0x31, 0xED];
+    /// `mov r9, rdx`: `rtld_fini`, the sixth argument.
+    pub const MOV_R9_RDX: &[u8] = &[0x49, 0x89, 0xD1];
+    /// `mov rdx, rsp`: argv, the third argument, after `pop rsi` took argc.
+    pub const MOV_RDX_RSP: &[u8] = &[0x48, 0x89, 0xE2];
+    pub const AND_RSP_NEG16: &[u8] = &[0x48, 0x83, 0xE4, 0xF0];
+    pub const PUSH_RAX: &[u8] = &[0x50];
+    /// `push rsp`: `stack_end`, the seventh argument, on the stack.
+    pub const PUSH_RSP: &[u8] = &[0x54];
+    /// `xor r8d, r8d`: `fini`, none.
+    pub const XOR_R8D_R8D: &[u8] = &[0x45, 0x31, 0xC0];
+    pub const HLT: &[u8] = &[0xF4];
+    /// ModRM `reg` of `rdi` and `rsi`.
+    pub const RDI: u8 = 7;
+    pub const RSI: u8 = 6;
+    /// The 16-bit trap code after a `ud2` (docs/v2/plan/design/x86-64.md, step 2), little-endian:
+    /// `KEY_CREATE_FAILED`, blaze-code trap.rs's one home of the codes.
+    pub const KEY_CREATE_FAILED_CODE: [u8; 2] = [0x04, 0xFE];
+    const _: () = assert!(blaze_code::trap::KEY_CREATE_FAILED == 0xFE04, "the bytes above are this code");
+}
+
+/// x86-64 Linux `_start`: `__libc_start_main(main, argc, argv, init = 0, fini = 0, rtld_fini,
+/// stack_end)`, glibc sysdeps/x86_64/start.S's order; `__libc_start_main` never returns (`hlt`).
+fn x64_start<'a>(c_main: Symbol, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+    let mut s = X64Stub::new(alloc);
+    s.bytes(x64::XOR_EBP_EBP)
+        .bytes(x64::MOV_R9_RDX)
+        .bytes(x64::POP_RSI)
+        .bytes(x64::MOV_RDX_RSP)
+        .bytes(x64::AND_RSP_NEG16)
+        .bytes(x64::PUSH_RAX)
+        .bytes(x64::PUSH_RSP)
+        .bytes(x64::XOR_R8D_R8D)
+        .bytes(x64::XOR_ECX_ECX)
+        .load(x64::RDI, func(c_main))
+        .call_outside("__libc_start_main")
+        .bytes(x64::HLT);
+    s.sealed(alloc)
+}
+
+/// x86-64 Linux's thread-local initializer: `pthread_key_create(&DESC.key, ender)`, trapping
+/// (`ud2`, then `KEY_CREATE_FAILED`) on failure. `DESC.root` is statically initialized, as on
+/// arm64 Linux.
+fn x64_tls_init<'a>(desc: Target, ender: Target, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+    let mut s = X64Stub::new(alloc);
+    s.bytes(x64::PUSH_RBP)
+        .bytes(x64::MOV_RBP_RSP)
+        .load(x64::RDI, desc)
+        .load(x64::RSI, ender)
+        .call_outside("pthread_key_create")
+        .bytes(x64::TEST_EAX_EAX)
+        .bytes(x64::JZ_OVER_TRAP)
+        .bytes(x64::UD2)
+        .bytes(&x64::KEY_CREATE_FAILED_CODE)
+        .bytes(x64::POP_RBP)
+        .bytes(x64::RET);
+    s.sealed(alloc)
+}
+
+/// The x86-64 wrapper with the C main signature, as [`wrapper`] is AArch64's. Every form begins
+/// `push rbp`, so each call is made with `rsp` 16-aligned (System V); the C arguments it keeps
+/// across `init` are pushed in pairs that keep that alignment.
+fn x64_wrapper<'a>(entry: Entry, init: Option<Symbol>, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ExportError> {
+    let mut s = X64Stub::new(alloc);
+    s.bytes(x64::PUSH_RBP).bytes(x64::MOV_RBP_RSP);
+    match (entry, init) {
+        (Entry::CMain { .. }, None) => return Ok(None),
+        (Entry::Hosted { start }, _) => return Err(ExportError::Hosted { start }),
+        (Entry::CMain { main }, Some(init)) => {
+            // argc, argv, envp kept across `init`: three pushes and 8 bytes keep the alignment.
+            s.bytes(x64::PUSH_RDI).bytes(x64::PUSH_RSI).bytes(x64::PUSH_RDX).bytes(x64::SUB_RSP_8);
+            s.call(func(init));
+            s.bytes(x64::ADD_RSP_8).bytes(x64::POP_RDX).bytes(x64::POP_RSI).bytes(x64::POP_RDI);
+            s.call(func(main));
+        }
+        (Entry::RustMain { main }, init) => {
+            if let Some(init) = init {
+                s.call(func(init));
+            }
+            s.call(func(main)).bytes(x64::XOR_EAX_EAX);
+        }
+        (Entry::LangStart { lang_start, main }, init) => {
+            if let Some(init) = init {
+                // argc and argv kept across `init`: two pushes keep the alignment.
+                s.bytes(x64::PUSH_RDI).bytes(x64::PUSH_RSI);
+                s.call(func(init));
+                s.bytes(x64::POP_RSI).bytes(x64::POP_RDI);
+            }
+            // lang_start(main, argc as isize, argv, sigpipe = 0)
+            s.bytes(x64::MOV_RDX_RSI).bytes(x64::MOVSXD_RSI_EDI).load(x64::RDI, func(main)).bytes(x64::XOR_ECX_ECX);
+            s.call(func(lang_start));
+        }
+    }
+    s.bytes(x64::POP_RBP).bytes(x64::RET);
+    s.sealed(alloc).map(Some)
+}
+
 /// Code of `insts` with sites `(at, kind, target)`, sealed and encoded.
 fn made<'a>(insts: &[u32], sites: &[(u32, SiteKind, Target)], outside: Option<(u32, &str)>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
     let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
@@ -171,6 +347,7 @@ fn tls_init_record<'a>(tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) ->
             let sites = [(8, SiteKind::Load, desc), (16, SiteKind::Load, ender)];
             made(&code, &sites, Some((24, "pthread_key_create")), alloc)
         }
+        Platform::LinuxX86_64 => x64_tls_init(desc, ender, alloc),
         Platform::Wasm64 => Err(ExportError::Wasm64RequiresWasmProgram),
     }
 }
@@ -272,12 +449,16 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
         records.push((init_sym, tls_init_record(tls, platform, alloc)?));
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
-            Platform::LinuxArm64 => wrapper_init = Some(init_sym),
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => wrapper_init = Some(init_sym),
             Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
         }
     }
     let wrapper_symbol = start_symbol("wrapper");
-    let c_main = match wrapper(entry, wrapper_init, alloc)? {
+    let wrapped = match platform {
+        Platform::LinuxX86_64 => x64_wrapper(entry, wrapper_init, alloc)?,
+        Platform::MacosArm64 | Platform::LinuxArm64 | Platform::Wasm64 => wrapper(entry, wrapper_init, alloc)?,
+    };
+    let c_main = match wrapped {
         Some(bytes) => {
             records.push((wrapper_symbol, bytes));
             wrapper_symbol
@@ -294,6 +475,11 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
             let bytes = made(&code, &[(24, SiteKind::Load, func(c_main))], Some((40, "__libc_start_main")), alloc)?;
             let symbol = start_symbol("_start");
             records.push((symbol, bytes));
+            symbol
+        }
+        Platform::LinuxX86_64 => {
+            let symbol = start_symbol("_start");
+            records.push((symbol, x64_start(c_main, alloc)?));
             symbol
         }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),

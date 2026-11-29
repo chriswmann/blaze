@@ -79,6 +79,7 @@ impl Exported {
         let form = match self.platform {
             Platform::MacosArm64 => "Mach-O for arm64 macOS, signed ad hoc",
             Platform::LinuxArm64 => "ELF for arm64 Linux",
+            Platform::LinuxX86_64 => "ELF for x86-64 Linux",
             Platform::Wasm64 => "WebAssembly memory64 for Wasmtime 64 (blaze_host_v1)",
         };
         writeln!(
@@ -163,6 +164,9 @@ pub fn export_par<'a, R: ExportRunner>(
             }
             Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
+        (Some(_), Platform::LinuxX86_64) => {
+            return Err(ExportError::X86_64NotBuilt { what: "a native image (the program's C objects and libraries)", step: 4 });
+        }
     };
     let (plan, initial_root, native_tail_len) = match platform {
         Platform::MacosArm64 => (macho::plan_for(natives.as_ref().map(|(_, libraries)| &libraries[..])), 0u64, 0u64),
@@ -175,6 +179,9 @@ pub fn export_par<'a, R: ExportRunner>(
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
             (elf::plan_for(libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len)
         }
+        // x86-64's thread pointer is TLS variant II (the block below `%fs:0`, offsets negative),
+        // not arm64's variant I: its root offset and the ELF plan are their own.
+        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the ELF plan and its thread-local root (TLS variant II)", step: 3 }),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
@@ -222,6 +229,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
             (eh, identity, bound)
         }
+        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the x86-64 ELF writer (EM_X86_64, R_X86_64_* relocations)", step: 3 }),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let panics = panics(program, eh.functions);

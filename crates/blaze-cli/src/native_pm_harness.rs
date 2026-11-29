@@ -927,7 +927,7 @@ mod tests {
                     assert_ne!(slot0, slot2);
                     assert_ne!(slot0, slot3);
                 }
-                Platform::Wasm64 => unreachable!(),
+                Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("this harness exports for the arm64 platforms only"),
             }
 
             // Missing bootstrap symbol MUST be refused cleanly.

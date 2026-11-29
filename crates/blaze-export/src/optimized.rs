@@ -334,6 +334,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let (plan, initial_root) = match platform {
         Platform::MacosArm64 => (macho::plan(), 0u64),
         Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
+        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the ELF plan and its thread-local root (TLS variant II)", step: 3 }),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
@@ -351,6 +352,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let identity = match platform {
         Platform::MacosArm64 => macho::write(&laid, &eh, program.name, &seed, out, alloc)?,
         Platform::LinuxArm64 => elf::write(&laid, &eh, &seed, out, alloc)?,
+        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the x86-64 ELF writer (EM_X86_64, R_X86_64_* relocations)", step: 3 }),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let (mut functions, mut folded, mut fast, mut optimized, mut made_count) = (0u32, 0u32, 0u32, 0u32, 0u32);
