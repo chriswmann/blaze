@@ -46,11 +46,41 @@ fn reads_its_row() -> Func<Global> {
 }
 
 fn record_of(func: &Func<Global>) -> blaze_code::record::CodeRecord<'static> {
+    made_of(func).0
+}
+
+fn made_of(func: &Func<Global>) -> (blaze_code::record::CodeRecord<'static>, u32) {
     let alloc = blaze_own::testing::heap().alloc();
     let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
-    let (record, _, _, _) = emit_sota_record_for_machine_with_abi(verified, &ByPlace, &RoutinePlaces::NONE, SotaRecordAbiOpts::for_machine(X86_64_LINUX), &[], alloc)
+    let (record, insts, _, _) = emit_sota_record_for_machine_with_abi(verified, &ByPlace, &RoutinePlaces::NONE, SotaRecordAbiOpts::for_machine(X86_64_LINUX), &[], alloc)
         .unwrap_or_else(|e| panic!("x86-64 emits a record: {e}"));
-    record
+    (record, insts)
+}
+
+/// The sealed, encoded record passes `no_address_word` with every site counted: each site is the
+/// displacement of the instruction its kind is. Control: a load site moved one byte off its
+/// displacement is refused, naming the form it expected.
+#[test]
+fn x64_sites_are_at_their_instruction_forms() {
+    for func in [caller_of(Ty::I32).0, reads_its_row()] {
+        let (record, insts) = made_of(&func);
+        let sites = record.sites.len();
+        let mut bytes = Vec::new();
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut encoded = blaze_own::Vec::new_in(alloc);
+        record.seal().expect("seals").encode(&mut encoded);
+        bytes.extend_from_slice(&encoded);
+        let view = blaze_code::record::CodeView::read(&bytes).expect("reads back");
+        assert_eq!(crate::no_address_word(&view, insts), Ok(sites));
+    }
+    let (mut record, insts) = made_of(&reads_its_row());
+    let row = record.sites.iter_mut().find(|s| s.kind == SiteKind::Relro).expect("a relro site");
+    row.at += 1;
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut encoded = blaze_own::Vec::new_in(alloc);
+    record.seal().expect("seals").encode(&mut encoded);
+    let view = blaze_code::record::CodeView::read(&encoded).expect("reads back");
+    assert!(matches!(crate::no_address_word(&view, insts), Err(crate::AddressWord::SiteForm { what: "lea r64, [rip+disp32]", .. })));
 }
 
 /// A call through the callee's word: one `Call` site whose `at` is the displacement of

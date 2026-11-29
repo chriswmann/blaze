@@ -95,6 +95,50 @@ pub(crate) fn adr_reaches(code: &[u8], end: usize, at: usize, word: u32) -> i64 
 /// (a call site), or `add xD, xN, #0` (a relro site, `Rn = xN`, zero offset, `Rd = xD`); and no
 /// site row is left over. The number of sites on success.
 pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
+    match view.arch() {
+        blaze_code::Arch::Arm64 => no_address_word_a64(view, insts),
+        blaze_code::Arch::X86_64 => no_address_word_x64(view, insts),
+    }
+}
+
+/// x86-64's check: `insts` bytes inside the code, and every site at the 32-bit displacement of
+/// the one instruction its kind is (`mov r64, [rip+d]` a load, `call [rip+d]` or `jmp [rip+d]` a
+/// call, `lea r64, [rip+d]` a relro site, each REX.W and ModRM `mod 00, rm 101`). The number of
+/// sites on success.
+///
+/// INTERIM (docs/v2/plan/design/x86-64.md, step 2): with no x86-64 instruction decoder, the
+/// bytes between sites are not scanned for an absolute address, as arm64's are for a literal
+/// load; the x86-64 selector writes none (its every outside reference is a site).
+fn no_address_word_x64(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
+    let code = view.code();
+    if insts as usize > code.len() {
+        return Err(AddressWord::Instructions { insts, code: code.len() as u32 });
+    }
+    let rip_modrm = |b: u8| b & 0b1100_0111 == 0b0000_0101;
+    let rex_w = |b: u8| b & 0b1111_1000 == 0b0100_1000;
+    for i in 0..view.sites() {
+        let site = view.site(i);
+        let at = site.at as usize;
+        let before = |n: usize| if at >= n { code.get(at - n).copied() } else { None };
+        let formed = match site.kind {
+            SiteKind::Load => matches!((before(3), before(2), before(1)), (Some(r), Some(0x8B), Some(m)) if rex_w(r) && rip_modrm(m)),
+            SiteKind::Relro => matches!((before(3), before(2), before(1)), (Some(r), Some(0x8D), Some(m)) if rex_w(r) && rip_modrm(m)),
+            SiteKind::Call => matches!((before(2), before(1)), (Some(0xFF), Some(0x15 | 0x25))),
+        };
+        if !formed || at + 4 > insts as usize {
+            let what = match site.kind {
+                SiteKind::Load => "mov r64, [rip+disp32]",
+                SiteKind::Relro => "lea r64, [rip+disp32]",
+                SiteKind::Call => "call or jmp [rip+disp32]",
+            };
+            return Err(AddressWord::SiteForm { at: site.at, what });
+        }
+    }
+    Ok(view.sites())
+}
+
+/// AArch64's check ([`no_address_word`]'s doc above).
+fn no_address_word_a64(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
     let code = view.code();
     let end = insts as usize;
     if end % 4 != 0 || end > code.len() {
