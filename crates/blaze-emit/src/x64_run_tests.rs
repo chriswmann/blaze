@@ -74,6 +74,51 @@ fn memcpy_copies_exactly_its_bytes() {
     }
 }
 
+/// `f(x: ty) -> i64 = match x { cases[i] => 10 * (i + 1), _ => 99 }`, one block per arm.
+fn switch_of(ty: Ty, cases: &[u128]) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let arms: Vec<_> = cases.iter().map(|_| b.create_block(BlockKind::Normal)).collect();
+    let default = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(ty);
+    let pairs: Vec<(u128, blaze_lir::builder::To<'_>)> = cases.iter().zip(&arms).map(|(&v, &blk)| (v, (blk, &[][..]))).collect();
+    b.switch(x, (default, &[]), &pairs);
+    for (i, &blk) in arms.iter().enumerate() {
+        b.begin(blk);
+        let r = b.iconst(Ty::I64, 10 * (i as u128 + 1));
+        b.ret(&[r]);
+    }
+    b.begin(default);
+    let r = b.iconst(Ty::I64, 99);
+    b.ret(&[r]);
+    b.finish_checked().expect("builds")
+}
+
+fn call1(exec: &Executable, a: u64) -> u64 {
+    call3(exec, a, 0, 0)
+}
+
+/// A 64-bit switch takes each case, a value past 32 bits and a negative one included, and the
+/// default otherwise; an 8-bit one compares only its byte, garbage above it ignored.
+#[test]
+fn switch_takes_its_case_or_the_default() {
+    let neg = u128::from((-3i64).cast_unsigned());
+    let exec = placed(&switch_of(Ty::I64, &[0, 5, 1 << 40, neg]));
+    assert_eq!(call1(&exec, 0), 10);
+    assert_eq!(call1(&exec, 5), 20);
+    assert_eq!(call1(&exec, 1 << 40), 30);
+    assert_eq!(call1(&exec, (-3i64).cast_unsigned()), 40);
+    assert_eq!(call1(&exec, 6), 99);
+    assert_eq!(call1(&exec, (1 << 40) + 1), 99);
+    let byte = placed(&switch_of(Ty::I8, &[1, 200]));
+    assert_eq!(call1(&byte, 0xDEAD_BE00 | 1), 10, "only the low byte is the value");
+    assert_eq!(call1(&byte, 0xFF00 | 200), 20);
+    assert_eq!(call1(&byte, 2), 99);
+}
+
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {

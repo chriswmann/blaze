@@ -466,6 +466,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::FuncAddr
                 | Op::Jump
                 | Op::Br
+                | Op::Switch
                 | Op::Return
                 | Op::Trap
                 | Op::Unreachable
@@ -4098,6 +4099,76 @@ pub(crate) fn emit_sota_x64<'a>(
                             let jmp_e = x64::jmp_rel32(&mut code);
                             patches.push(Rel32Patch { disp_at: jmp_e, target_block: else_b });
                         }
+                    }
+                }
+                Op::Switch => {
+                    // `switch` as a chain of compares (MIR's `SwitchInt`). The scrutinee in `r10`,
+                    // zero-extended from its width (bits above it are not the value's); each case
+                    // value masked to that width (its words low first, builder.rs `words_of`).
+                    // A case without block arguments is one `je`; one with them skips over its
+                    // edge's moves on `jne`, so `r10` still holds the scrutinee for the next case.
+                    let at = to_idx(at_u32(view.data, inst));
+                    let sv = at_u32(view.extra, at);
+                    let sty = ty_at(view.tys, to_idx(sv));
+                    let bits = sty.bits(64);
+                    if bits > 64 || bits == 0 {
+                        return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 switch on a scrutinee wider than 64 bits" });
+                    }
+                    let words = to_idx(sty.const_words());
+                    let rs = load_gpr(&mut code, sv, R10)?;
+                    if rs != R10 {
+                        x64::mov_rr(&mut code, true, R10, rs);
+                    }
+                    match bits {
+                        8 => x64::alu_ri(&mut code, false, 4, R10, 0xFF),
+                        16 => x64::alu_ri(&mut code, false, 4, R10, 0xFFFF),
+                        // A 32-bit op zero-extends into the full register.
+                        32 => x64::mov_rr(&mut code, false, R10, R10),
+                        _ => {}
+                    }
+                    let width_mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                    let default_b = at_u32(view.extra, at + 1);
+                    let default_argc = to_idx(at_u32(view.extra, at + 2));
+                    let mut k = at + 3 + default_argc;
+                    let cases = to_idx(at_u32(view.extra, k));
+                    k += 1;
+                    for _ in 0..cases {
+                        let mut value = 0u64;
+                        for w in 0..words.min(2) {
+                            value |= u64::from(at_u32(view.extra, k + w)) << (32 * w);
+                        }
+                        k += words;
+                        let target_b = at_u32(view.extra, k);
+                        let argc = to_idx(at_u32(view.extra, k + 1));
+                        let args_at = k + 2;
+                        k += 2 + argc;
+                        let value = value & width_mask;
+                        match i32::try_from(value.cast_signed()) {
+                            // A 64-bit compare sign-extends its imm32: exact for this value.
+                            Ok(imm) => x64::alu_ri(&mut code, true, 7, R10, imm),
+                            Err(_) => {
+                                x64::mov_imm64(&mut code, R11, value);
+                                x64::alu_rr(&mut code, true, 0x39, R10, R11);
+                            }
+                        }
+                        if argc == 0 {
+                            let d = x64::jcc_rel32(&mut code, Cc::E);
+                            patches.push(Rel32Patch { disp_at: d, target_block: target_b });
+                        } else {
+                            let skip = x64::jcc_rel32(&mut code, Cc::Ne);
+                            emit_edge_x64(&mut code, &mut gpr_moves, &mut xmm_moves, &mut const_writes, target_b, args_at, argc)?;
+                            let j = x64::jmp_rel32(&mut code);
+                            patches.push(Rel32Patch { disp_at: j, target_block: target_b });
+                            let here = code.len();
+                            patch_rel32(&mut code, skip, here);
+                        }
+                    }
+                    if default_argc > 0 {
+                        emit_edge_x64(&mut code, &mut gpr_moves, &mut xmm_moves, &mut const_writes, default_b, at + 3, default_argc)?;
+                    }
+                    if default_argc > 0 || next_block != Some(to_idx(default_b)) {
+                        let j = x64::jmp_rel32(&mut code);
+                        patches.push(Rel32Patch { disp_at: j, target_block: default_b });
                     }
                 }
                 Op::Return => {
