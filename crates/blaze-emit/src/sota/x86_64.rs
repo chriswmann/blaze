@@ -599,17 +599,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 extract lane/type" });
             }
         }
-        if op == Op::Memmove {
-            let at = to_idx(at_u32(view.data, inst));
-            let len_v = to_idx(at_u32(view.extra, at + 2));
-            if flags.contains(Flags::VOLATILE)
-                || !extract_const_u64(view, len_v).is_some_and(|n| n <= SOTA_X64_MEMMOVE_INLINE_MOST)
-            {
-                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-inline x86-64 memmove" });
-            }
-        }
-        if matches!(op, Op::Memcpy | Op::Memset) && flags.contains(Flags::VOLATILE) {
-            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "volatile x86-64 memcpy or memset" });
+        if matches!(op, Op::Memcpy | Op::Memset | Op::Memmove) && flags.contains(Flags::VOLATILE) {
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "volatile x86-64 memcpy, memmove or memset" });
         }
         if matches!(op, Op::AtomicRmw) {
             let at = to_idx(at_u32(view.data, inst));
@@ -2883,6 +2874,56 @@ pub(crate) fn emit_sota_x64<'a>(
                     }
                     x64::pop_r64(&mut code, RCX);
                     x64::pop_r64(&mut code, second);
+                    x64::pop_r64(&mut code, RDI);
+                }
+                Op::Memmove
+                    if !at_opt(&const_u64, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 2)))
+                        .is_some_and(|n| n <= SOTA_X64_MEMMOVE_INLINE_MOST) =>
+                {
+                    // `memmove` of any other length: `rep movsb` forward when `dst - src` (as an
+                    // unsigned number) is at least `len` (no byte is read after it is written),
+                    // else backward from the last byte (`std`, then `cld`: the flag is clear again
+                    // before any call, System V). Operands read first, as for `memcpy`.
+                    let at = to_idx(at_u32(view.data, inst));
+                    let dst_v = at_u32(view.extra, at);
+                    let src_v = at_u32(view.extra, at + 1);
+                    let len_v = at_u32(view.extra, at + 2);
+                    let rlen = load_gpr(&mut code, len_v, R11)?;
+                    x64::mov_gpr_to_xmm(&mut code, true, XMM14, rlen);
+                    let rsrc = load_gpr(&mut code, src_v, R11)?;
+                    if rsrc != R11 {
+                        x64::mov_rr(&mut code, true, R11, rsrc);
+                    }
+                    let rdst = load_gpr(&mut code, dst_v, R10)?;
+                    if rdst != R10 {
+                        x64::mov_rr(&mut code, true, R10, rdst);
+                    }
+                    x64::push_r64(&mut code, RDI);
+                    x64::push_r64(&mut code, RSI);
+                    x64::push_r64(&mut code, RCX);
+                    x64::mov_rr(&mut code, true, RDI, R10);
+                    x64::mov_rr(&mut code, true, RSI, R11);
+                    x64::mov_xmm_to_gpr(&mut code, true, RCX, XMM14);
+                    // r10 = dst - src; forward when r10 >= len (unsigned).
+                    x64::alu_rr(&mut code, true, 0x29, R10, RSI);
+                    x64::alu_rr(&mut code, true, 0x39, R10, RCX);
+                    let forward = x64::jcc_rel32(&mut code, Cc::Ae);
+                    // Backward: rsi, rdi to the last byte of each.
+                    x64::alu_rr(&mut code, true, 0x01, RSI, RCX);
+                    x64::alu_ri(&mut code, true, 5, RSI, 1);
+                    x64::alu_rr(&mut code, true, 0x01, RDI, RCX);
+                    x64::alu_ri(&mut code, true, 5, RDI, 1);
+                    x64::std_flag(&mut code);
+                    x64::rep_movsb(&mut code);
+                    x64::cld(&mut code);
+                    let done = x64::jmp_rel32(&mut code);
+                    let here = code.len();
+                    patch_rel32(&mut code, forward, here);
+                    x64::rep_movsb(&mut code);
+                    let here = code.len();
+                    patch_rel32(&mut code, done, here);
+                    x64::pop_r64(&mut code, RCX);
+                    x64::pop_r64(&mut code, RSI);
                     x64::pop_r64(&mut code, RDI);
                 }
                 Op::Memmove => {

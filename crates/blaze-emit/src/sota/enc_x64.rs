@@ -741,6 +741,16 @@ pub(crate) fn rep_movsb<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0xf3, 0xa4]);
 }
 
+/// `std` (`FD`): string instructions move downward until `cld`.
+pub(crate) fn std_flag<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.push(0xfd);
+}
+
+/// `cld` (`FC`): string instructions move upward again, as System V requires across calls.
+pub(crate) fn cld<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.push(0xfc);
+}
+
 /// `rep stosb` (`F3 AA`): stores `al` into `rcx` bytes from `[rdi]`, upward.
 pub(crate) fn rep_stosb<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0xf3, 0xaa]);
