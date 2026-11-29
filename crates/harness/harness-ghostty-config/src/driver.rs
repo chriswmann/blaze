@@ -335,6 +335,8 @@ fn watch_live(
 pub enum AppearanceError {
     /// CoreFoundation would not make the `AppleInterfaceStyle` key string.
     KeyString,
+    /// This platform has no system appearance reader; set `HARNESS_NATIVE_APPEARANCE`.
+    NoReader,
 }
 
 impl Show for AppearanceError {
@@ -342,6 +344,9 @@ impl Show for AppearanceError {
         match self {
             AppearanceError::KeyString => {
                 out.str("the system appearance: CoreFoundation would not make the AppleInterfaceStyle key string");
+            }
+            AppearanceError::NoReader => {
+                out.str("the system appearance: only macOS has a reader; set HARNESS_NATIVE_APPEARANCE=light or dark");
             }
         }
     }
@@ -389,7 +394,18 @@ impl Appearance {
     }
 }
 
+/// No system appearance outside macOS: [`Appearance::dark`] refuses by name (rule 3).
+#[cfg(not(target_os = "macos"))]
+mod mac {
+    use super::AppearanceError;
+
+    pub fn interface_style_dark() -> Result<bool, AppearanceError> {
+        Err(AppearanceError::NoReader)
+    }
+}
+
 /// Driver over CoreFoundation's preferences.
+#[cfg(target_os = "macos")]
 mod mac {
     use core::ffi::{CStr, c_char, c_void};
 
