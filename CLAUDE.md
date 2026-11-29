@@ -38,11 +38,25 @@ No blaze can build blaze on x86_64 yet: the Fast tier and the ELF writer emit on
 
 Known gaps, as found in the tree:
 
-- **Progress on hello-world (`blaze run`).** It checks on x86_64. It then stops at the native
-  image: blaze-native's `Platform` has only `MacosArm64` and `LinuxArm64`
-  (`crates/blaze-cli/src/native_image.rs` `platform()`). The next gaps are expected to be the Fast
-  tier and the ELF writer below. CI (`.github/workflows/blaze.yaml`) and the release matrix run
-  only on arm64 and have to be retargeted.
+- **Progress on hello-world.** `blaze check` passes on x86_64. The port's steps, in order:
+  1. Done (`0a48313ce`): the build path carries a `blaze_tier::Machine`, not the arm64 `Isa`.
+     This covers `code_records::Builder.machine`, `run_parent::machine()` (with the x86-64 Linux
+     base set), `export_machine` and `ExportLtoOpts::for_export`. The Reference emitter is
+     reached only through `reference_isa`, which refuses x86-64 by name.
+  2. Turn Sota's x86-64 `Emitted` into code records with x86-64 relocations. Today
+     `emit_sota_record_planted` and blaze-code's record, layout and patch words are AArch64
+     (`blaze-code/src/a64.rs`).
+  3. Add `Platform::LinuxX86_64` to blaze-export. It has 15 matches, in `start.rs` (the
+     `_start` stub), `export.rs`, `eh_out.rs` and `optimized.rs`, which today refuses
+     `Pc32`/`GotPc32` by name. The ELF writer (`elf.rs`, `EM_AARCH64` only) and `native_so.rs`
+     need x86-64 too.
+  4. The native image (blaze-native `Platform`) and `.eh_frame` for x86-64.
+  5. Whatever x86-64 std code the build reaches next.
+
+  `blaze build --release` now stops at step 3 (`engine_export.rs` `host_platform`). `blaze run`
+  and `blaze test` also need an x86-64 dev tier: Reference and Fast are arm64-only, and the
+  launcher's run mode refuses x86-64. CI (`.github/workflows/blaze.yaml`) and the release
+  matrix run only on arm64 and have to be retargeted.
 - **The dev tiers are arm64-only.** Code generation passes through one seam
   (`crates/blaze-tier/src/seam.rs`) with four tiers:
   - Reference (`crates/blaze-emit/src/tier.rs`) and Fast, the copy-and-patch JIT tier
