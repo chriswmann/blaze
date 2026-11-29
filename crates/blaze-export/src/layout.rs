@@ -2171,6 +2171,49 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
                 let site = m.record.site(s);
                 let pc = at_home + u64::from(site.at);
                 let x = (local_start as u64) + u64::from(site.at);
+                // x86-64: the site is one rel32 field at `pc` (blaze-code x64.rs), reaching the
+                // same thing arm64's reaches: the relro byte, a TLS index word, an import's GOT
+                // word, or a target's home.
+                if m.record.arch() == blaze_code::Arch::X86_64 {
+                    let (xu, at) = (x as usize, u64::from(site.at));
+                    if site.kind == SiteKind::Relro {
+                        let to = relro_slice[i as usize] + u64::from(site.addend);
+                        blaze_code::x64::relro(slice, xu, pc, to, symbol, at)?;
+                        continue;
+                    }
+                    let t = m.record.target(site.target as usize);
+                    match t.space {
+                        Space::Tls => {
+                            if site.kind == SiteKind::Call {
+                                return Err(ExportError::CallOfData { from: symbol, at: site.at });
+                            }
+                            let Some(index) = tls_targets_slice
+                                .binary_search_by_key(&t.symbol, |&(s, _)| s)
+                                .ok()
+                                .and_then(|idx| u32::try_from(idx).ok())
+                            else {
+                                return Err(ExportError::OutOfReach { from: symbol, target: t });
+                            };
+                            blaze_code::x64::through_word(slice, xu, pc, tls_indices_at + 8 * u64::from(index), symbol, at)?;
+                        }
+                        Space::Outside | Space::WeakOutside => {
+                            let Some(index) = indices_view.import_of(t.symbol) else {
+                                unreachable!("every outside target of a placed record was gathered above");
+                            };
+                            blaze_code::x64::through_word(slice, xu, pc, got_at + 8 * index as u64, symbol, at)?;
+                        }
+                        Space::Func | Space::Static | Space::Vtable => {
+                            let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                return Err(ExportError::OutOfReach { from: symbol, target: t });
+                            };
+                            if site.kind == SiteKind::Call && t.space != Space::Func {
+                                return Err(ExportError::CallOfData { from: symbol, at: site.at });
+                            }
+                            blaze_code::x64::to_home(slice, xu, pc, to, site.kind == SiteKind::Call, symbol, at)?;
+                        }
+                    }
+                    continue;
+                }
                 if site.kind == SiteKind::Relro {
                     let to = relro_slice[i as usize] + u64::from(site.addend);
                     let first = expect(slice, x, ADRP, symbol, "adrp")?;
