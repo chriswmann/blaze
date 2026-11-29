@@ -8,17 +8,28 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 are written by `scripts/src/bin/rules.rs`. Edit that file, then run its `write` command; never edit
 the generated text directly. `.claude/skills` is a symlink to `.agents/skills`.
 
-## Current goal: port to x86_64 Linux
+## Current goal: x86_64 Linux only
 
-The target is `x86_64-unknown-linux-gnu`, on the owner's laptop. v2 has so far been built and run
-only on arm64 (macOS on Apple silicon and Linux AArch64). `docs/platforms.md` and `docs/support.md`
-describe v1, where Linux x86-64 was the best-tested platform. Neither describes v2. Known gaps, as
-found in the tree:
+This fork supports one platform, `x86_64-unknown-linux-gnu`, on the owner's laptop. Upstream
+narrowed v2 to arm64 (macOS on Apple silicon and Linux AArch64).
 
-- **No stage-0 blaze for x86_64.** `.github/workflows/release.yaml` builds only
-  `aarch64-apple-darwin` and `aarch64-unknown-linux-gnu`. `site/install.sh` maps x86_64 Linux to a
-  target name, but no such release is published. CI (`.github/workflows/blaze.yaml`) runs only on
-  Linux arm64. How to get the first x86_64 blaze is an open decision.
+History that matters:
+
+- Until the v2 integration on 2026-10-30, v1 ran on Linux x86-64 under Cranelift and LLVM. That
+  code is in history before that date, and `docs/platforms.md` and `docs/support.md` describe it.
+  Neither describes v2.
+- `b0f2631d8` (2026-11-27) dropped `x86_64-unknown-linux-gnu` from
+  `.github/workflows/release.yaml`. Since then `site/install.sh` reports x86_64 Linux as
+  unsupported.
+- This clone is shallow. Run `git fetch --shallow-since=<date> origin main` to see earlier history.
+
+Known gaps, as found in the tree:
+
+- **Stage-0 blaze.** The last release with an x86_64 Linux build is `0.20261122.0`:
+  `sh site/install.sh --version 0.20261122.0`. Releases from 23 to 26 November do not exist, and
+  those of 27 November are arm64-only. Whether `0.20261122.0` can build this tree has not been
+  tried. CI (`.github/workflows/blaze.yaml`) and the release matrix run only on arm64 and have to be
+  retargeted.
 - **The dev tiers are arm64-only.** Code generation passes through one seam
   (`crates/blaze-tier/src/seam.rs`) with four tiers:
   - Reference (`crates/blaze-emit/src/tier.rs`) and Fast, the copy-and-patch JIT tier
@@ -46,7 +57,8 @@ Rule 34 (work-on-the-mac) is retired, so building and testing on this machine is
 
 Every command gets a timeout (rule 69), e.g. `timeout -k 30 1200 blaze check . --stats`.
 
-- Stage-0 blaze (arm64 hosts only, today): `sh site/install.sh --version "$(cat .github/blaze-cli-version)"`
+- Stage-0 blaze: `sh site/install.sh --version 0.20261122.0` on x86_64. The pinned
+  `.github/blaze-cli-version` has no x86_64 build.
 - Build the CLI: `blaze build --release -p blaze-cli`. For release artefacts, add
   `--bin blaze -o target/release/blaze`. The other binaries are `blaze-fact-shim` (in `blaze-cli`)
   and `blaze-launcher` (`-p blaze-launcher`).
