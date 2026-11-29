@@ -580,6 +580,23 @@ pub(crate) fn lock_xadd64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XR
     emit_mem_base_disp(buf, val, ptr, 0);
 }
 
+/// `lock cmpxchg [ptr], src` of `bytes` (1, 2, 4 or 8; `F0 [66] [REX] 0F B0/B1 /r`): if the
+/// memory equals `rax`'s low `bytes`, stores `src` and sets ZF; else loads it into `rax` and
+/// clears ZF. A byte `src` of `spl`..`dil` needs the REX prefix to name it.
+pub(crate) fn lock_cmpxchg<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, src: XReg) {
+    buf.push(0xf0); // LOCK
+    if bytes == 2 {
+        buf.push(0x66);
+    }
+    let r = rex(bytes == 8, src, 0, ptr);
+    if r != 0x40 || (bytes == 1 && src >= 4) {
+        buf.push(r);
+    }
+    buf.push(0x0f);
+    buf.push(if bytes == 1 { 0xb0 } else { 0xb1 });
+    emit_mem_base_disp(buf, src, ptr, 0);
+}
+
 /// `xchg [ptr], val` (implicit LOCK on x86-64; returns old value in `val`).
 pub(crate) fn xchg64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
     buf.push(rex(true, val, 0, ptr));

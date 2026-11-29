@@ -141,6 +141,147 @@ fn switch_takes_its_case_or_the_default() {
     assert_eq!(call1(&byte, 2), 99);
 }
 
+/// Two integer words, returned in `rax` and `rdx` (System V's two-eightbyte aggregate).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Pair {
+    a: u64,
+    b: u64,
+}
+
+fn call3_pair(exec: &Executable, a: u64, b: u64, c: u64) -> Pair {
+    // SAFETY: the code is an emitted System V function of three integer parameters and two
+    // integer results (`rax`, `rdx`), mapped executable for as long as `exec` lives.
+    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> Pair>(exec.code_address() as usize) };
+    f(a, b, c)
+}
+
+/// `f(a: ty, b: ty) -> (ty, i1)`: overflow operation `op`, both members returned.
+fn overflow_of(op: Op, ty: Ty) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(ty), Param::of(Ty::I1)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y) = (b.param(ty), b.param(ty));
+    let both = b.overflow(op, x, y);
+    let (r, o) = (b.project(both, 0), b.project(both, 1));
+    b.ret(&[r, o]);
+    b.finish_checked().expect("builds")
+}
+
+/// Every overflow operation at 8, 16, 32 and 64 bits gives `overflowing_*`'s result and flag,
+/// for edge values and a spread of others, with garbage above a narrow operand ignored.
+#[test]
+fn overflow_ops_match_overflowing() {
+    let ops = [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow];
+    let mut values: Vec<u64> = vec![0, 1, 2, 3, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    values.extend([i64::MAX as u64, i64::MIN as u64, u64::MAX, u64::MAX - 1, 1 << 32, (1 << 32) + 1]);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..40 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        values.push(seed);
+        values.push(seed >> (seed % 61));
+    }
+    for (ty, w) in [(Ty::I8, 8u32), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let sext = |v: u64| ((v << (64 - w)) as i64) >> (64 - w);
+        for op in ops {
+            let exec = placed(&overflow_of(op, ty));
+            for &x in &values {
+                for &y in &values {
+                    let (a, b) = (x & mask, y & mask);
+                    let want = match op {
+                        Op::UaddOverflow => {
+                            let (r, o) = a.overflowing_add(b);
+                            (r & mask, o || (w < 64 && a + b > mask))
+                        }
+                        Op::UsubOverflow => (a.wrapping_sub(b) & mask, a < b),
+                        Op::UmulOverflow => {
+                            let p = u128::from(a) * u128::from(b);
+                            (p as u64 & mask, p > u128::from(mask))
+                        }
+                        _ => {
+                            let (sa, sb) = (i128::from(sext(a)), i128::from(sext(b)));
+                            let exact = match op {
+                                Op::SaddOverflow => sa + sb,
+                                Op::SsubOverflow => sa - sb,
+                                _ => sa * sb,
+                            };
+                            let (lo, hi) = (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1);
+                            (exact as u64 & mask, exact < lo || exact > hi)
+                        }
+                    };
+                    // Garbage above a narrow operand's bits: the parameter's own width is the value.
+                    let got = call3_pair(&exec, x | !mask & 0xA5A5_0000_0000_0000, y, 0);
+                    assert_eq!((got.a, got.b), (want.0, u64::from(want.1)), "{} i{w} {a:#x}, {b:#x}", op.name());
+                }
+            }
+        }
+    }
+}
+
+/// `f(ptr, expected: ty, new: ty) -> (ty, i1)`: `cmpxchg`, both members returned.
+fn cmpxchg_of(ty: Ty) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(ty), Param::of(ty)], &[Param::of(ty), Param::of(Ty::I1)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (p, e, n) = (b.param(Ty::PTR), b.param(ty), b.param(ty));
+    let both = b.cmpxchg(Flags::NONE, p, e, n, MemAttrs::default());
+    let (old, ok) = (b.project(both, 0), b.project(both, 1));
+    b.ret(&[old, ok]);
+    b.finish_checked().expect("builds")
+}
+
+/// `cmpxchg` at 8, 16, 32 and 64 bits swaps exactly when the memory equals the expected value,
+/// gives the old value and the flag either way, and touches no byte past its own.
+#[test]
+fn cmpxchg_swaps_only_on_equal() {
+    for (ty, bytes) in [(Ty::I8, 1usize), (Ty::I16, 2), (Ty::I32, 4), (Ty::I64, 8)] {
+        let exec = placed(&cmpxchg_of(ty));
+        let mask = if bytes == 8 { u64::MAX } else { (1u64 << (8 * bytes)) - 1 };
+        let held = 0x1122_3344_5566_7788u64 & mask;
+        for (expected, swaps) in [(held, true), (held ^ 1, false), (0, false)] {
+            let mut mem = [0xEEu8; 24];
+            mem[8..8 + bytes].copy_from_slice(&held.to_le_bytes()[..bytes]);
+            let new = 0xCAFE_F00D_DEAD_BEEFu64 & mask;
+            let got = call3_pair(&exec, mem[8..].as_mut_ptr() as u64, expected, new);
+            assert_eq!(got, Pair { a: held, b: u64::from(swaps) }, "i{} expected {expected:#x}", 8 * bytes);
+            let want = if swaps { new } else { held };
+            assert_eq!(&mem[8..8 + bytes], &want.to_le_bytes()[..bytes], "i{} memory", 8 * bytes);
+            assert!(mem[..8].iter().chain(&mem[8 + bytes..]).all(|&b| b == 0xEE), "i{}: no byte outside written", 8 * bytes);
+        }
+    }
+}
+
+extern "C" fn pair_of(a: u64, b: u64) -> Pair {
+    Pair { a: a.wrapping_mul(3), b: b ^ 0xFF }
+}
+
+/// `f(callee, a, b) = { let r = callee(a, b); (r.1 + a, r.0) }`: a call's two results read
+/// from `rax`/`rdx` into their members, swapped on return (a parallel move), with `a` held
+/// across the call.
+#[test]
+fn a_call_gives_two_results() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let two = [Param::of(Ty::I64), Param::of(Ty::I64)];
+    let callee_sig = b.sig(Conv::C, Variadic::No, &two, &two);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &two);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (f, x, y) = (b.param(Ty::PTR), b.param(Ty::I64), b.param(Ty::I64));
+    let both = b.call_indirect(Flags::NONE, f, callee_sig, &[x, y]);
+    let (r0, r1) = (b.project(both, 0), b.project(both, 1));
+    let sum = b.binary(Op::Add, Flags::NONE, r1, x);
+    b.ret(&[sum, r0]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    let got = call3_pair(&exec, pair_of as usize as u64, 7, 0x1234);
+    assert_eq!(got, Pair { a: (0x1234 ^ 0xFF) + 7, b: 21 });
+}
+
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {
