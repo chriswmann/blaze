@@ -29,7 +29,7 @@ use blaze_tier::{
 use super::CallMode;
 use super::regalloc::{self, AllocLoc, ScratchOrder, is_fp_ty, is_gpr_pair_ty, is_vec128_ty, is_vec_mask_ty};
 use super::release_opts::{
-    MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls,
+    ArgRegs, MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls,
 };
 use crate::enc::{
     self, Barrier, Cond, FP, Ftype, LR, Lse, Reg, SP, Size, X0, X1, X2, X8, X9, X10, X11, X12, X13, X14, X16, ZR,
@@ -3941,7 +3941,7 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
         }
         tc
     } else {
-        detect_tail_calls(&view, call_mode == CallMode::DirectBl, os, alloc)
+        detect_tail_calls(&view, call_mode == CallMode::DirectBl, ArgRegs::Arm64(os), alloc)
     };
     let hot_layout = if fast_mode {
         super::layout::compute_fast_block_layout(&view, alloc)

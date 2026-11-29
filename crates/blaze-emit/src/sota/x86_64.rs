@@ -31,7 +31,7 @@ use super::enc_x64::{
 };
 use super::layout::compute_block_layout;
 use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
-use super::release_opts::{MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
+use super::release_opts::{ArgRegs, MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
 
 const TIER: TierName = TierName::Sota;
 
@@ -74,6 +74,11 @@ where
     i32: TryFrom<T>,
 {
     i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+#[inline]
+fn u64_of_usize(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 #[inline]
@@ -335,12 +340,33 @@ fn extract_const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     }
 }
 
-fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<(), TierError> {
+/// Where a signature [`check_x64_sig`] checks is used: a C-variadic one is taken only by a
+/// call (System V passes `...` as further arguments, `al` the vector registers used).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum X64SigSite {
+    Definition,
+    /// A `call` / `call_indirect` of these argument values.
+    Call { args_at: usize, argc: usize },
+    TailCall,
+}
+
+fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, site: X64SigSite) -> Result<(), TierError> {
     let Some(rec) = view.sigs.get(sig_id.index()) else {
         return Err(TierError::Refused { tier: TIER, inst, what: "missing signature" });
     };
-    if Conv::from_byte(rec.conv) != Some(Conv::C) || (rec.bits & blaze_lir::func::SigRec::VARIADIC != 0) {
-        return Err(TierError::Refused { tier: TIER, inst, what: "non-C/variadic x86-64 signature" });
+    if Conv::from_byte(rec.conv) != Some(Conv::C) {
+        return Err(TierError::Refused { tier: TIER, inst, what: "a non-C x86-64 calling convention" });
+    }
+    if rec.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
+        let X64SigSite::Call { args_at, argc } = site else {
+            return Err(TierError::Refused { tier: TIER, inst, what: "a variadic x86-64 definition or tail call" });
+        };
+        for k in 0..argc {
+            let ty = ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)));
+            if !is_supported_x64_scalar(ty) || ty == Ty::NONE {
+                return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 variadic argument type" });
+            }
+        }
     }
     let sig = view.sig(sig_id);
     let (mut gpr_n, mut fp_n) = (0usize, 0usize);
@@ -358,8 +384,11 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<()
             gpr_n += 1;
         }
     }
-    if gpr_n > SYSV_ARG_GPR.len() || fp_n > SYSV_ARG_FP.len() {
-        return Err(TierError::Refused { tier: TIER, inst, what: "stacked x86-64 params (>6 GPR or >8 XMM)" });
+    // Past six integer or eight vector registers, arguments are on the stack: a call writes
+    // them in its outgoing area, a definition reads them above its return address; a tail call
+    // would have to write into its caller's, which it does not own.
+    if site == X64SigSite::TailCall && (gpr_n > SYSV_ARG_GPR.len() || fp_n > SYSV_ARG_FP.len()) {
+        return Err(TierError::Refused { tier: TIER, inst, what: "an x86-64 tail call of stacked arguments" });
     }
     if sig.rets.len() > 2 {
         return Err(TierError::Refused { tier: TIER, inst, what: "x86-64 return > 2 values" });
@@ -400,7 +429,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 unwind landing block" });
         }
     }
-    check_x64_sig(view, SigId(view.head.sig), None)?;
+    check_x64_sig(view, SigId(view.head.sig), None, X64SigSite::Definition)?;
     for inst in 0..view.len() {
         let ty = ty_at(view.tys, inst);
         let vec_ty = is_x64_vec_ty(ty, has_avx2, has_avx512);
@@ -652,7 +681,11 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         if matches!(op, Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect) {
             let at = to_idx(at_u32(view.data, inst));
             let sig_id = SigId(at_u32(view.extra, at + 1));
-            check_x64_sig(view, sig_id, Some(u32_of(inst)))?;
+            let site = match op {
+                Op::Call | Op::CallIndirect => X64SigSite::Call { args_at: at + 3, argc: to_idx(at_u32(view.extra, at + 2)) },
+                _ => X64SigSite::TailCall,
+            };
+            check_x64_sig(view, sig_id, Some(u32_of(inst)), site)?;
             if matches!(op, Op::TailCall | Op::TailCallIndirect) {
                 let sig = view.sig(sig_id);
                 let func_sig = view.sig(SigId(view.head.sig));
@@ -959,11 +992,22 @@ pub(crate) fn emit_sota_x64<'a>(
         || (has_avx512 && (0..len).any(|i| is_vec512_ty(ty_at(view.tys, i)).is_some()))
         || uses_sdot_ymm;
     let blocks = view.blocks();
-    let tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, crate::Os::Linux, alloc);
+    let tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, ArgRegs::X86_64SysV, alloc);
     let block_order = compute_block_layout(&view, alloc).order;
 
-    // 0. Layout local stack slots at `[rsp + 0..spill_base]`.
-    let mut slot_cursor = 0u64;
+    // 0. The outgoing area at `[rsp + 0..]`, for the most stacked arguments of any call (System V:
+    // a word each, in order, rsp 16-aligned at the call), then local stack slots above it up to
+    // `spill_base`.
+    let mut out_words = 0usize;
+    for inst in 0..len {
+        if matches!(view.op(inst), Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst) {
+            let at = to_idx(at_u32(view.data, inst));
+            let argc = to_idx(at_u32(view.extra, at + 2));
+            let fps = (0..argc).filter(|&k| is_fp_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 3 + k)))).is_some()).count();
+            out_words = out_words.max((argc - fps).saturating_sub(SYSV_ARG_GPR.len()) + fps.saturating_sub(SYSV_ARG_FP.len()));
+        }
+    }
+    let mut slot_cursor = u64_of_usize(out_words * 8).next_multiple_of(16);
     let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
     for slot in view.slots {
         let align = 1u64 << slot.align.min(12);
@@ -1680,7 +1724,11 @@ pub(crate) fn emit_sota_x64<'a>(
     }
     let raw_frame = u64::try_from(spill_base).unwrap_or(0) + u64::from(num_spills) * 8;
     let has_calls = !call_pos.is_empty();
-    let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0;
+    let stacked_params = {
+        let fps = (entry_params.start..entry_params.end).filter(|&p| is_fp_ty(ty_at(view.tys, p)).is_some()).count();
+        entry_params.len() - fps > SYSV_ARG_GPR.len() || fps > SYSV_ARG_FP.len()
+    };
+    let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0 || stacked_params;
     // SysV ABI: on entry `rsp % 16 == 8`; `push rbp` makes `rsp % 16 == 0`; ensure total pushes + frame_bytes % 16 == 0!
     let cs_odd = saved_cs.len() % 2 == 1;
     let frame_bytes: i32 = if raw_frame == 0 && !cs_odd {
@@ -1852,6 +1900,46 @@ pub(crate) fn emit_sota_x64<'a>(
         }
         emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
         emit_parallel_x64_xmm(&mut code, &mut xmm_moves, spill_base, has_ymm);
+        // Stacked parameters, a word each above the return address: `[rbp + 16 + 8j]` (the
+        // frame is kept for them, `needs_frame`). After the register moves, which read the
+        // argument registers a stacked parameter's location may be.
+        let (mut sg, mut sf, mut j) = (0usize, 0usize, 0i32);
+        for p in entry_params.start..entry_params.end {
+            let ty = ty_at(view.tys, p);
+            let fp = is_fp_ty(ty);
+            let past = match fp {
+                Some(_) => {
+                    sf += 1;
+                    sf > SYSV_ARG_FP.len()
+                }
+                None => {
+                    sg += 1;
+                    sg > SYSV_ARG_GPR.len()
+                }
+            };
+            if !past {
+                continue;
+            }
+            let off = 16 + 8 * j;
+            j += 1;
+            match (fp, at_loc(&loc_of, p)) {
+                (_, X64Loc::None) => {}
+                (Some(double), X64Loc::Xmm(r)) => x64::load_fp_disp(&mut code, double, r, RBP, off),
+                (Some(double), X64Loc::XmmSpill(s)) => {
+                    x64::load_fp_disp(&mut code, double, XMM14, RBP, off);
+                    x64::store_fp_disp(&mut code, double, XMM14, RSP, spill_off(spill_base, s));
+                }
+                (None, X64Loc::Gpr(r)) => x64::load_disp(&mut code, 8, r, RBP, off),
+                (None, X64Loc::GprSpill(s)) => {
+                    x64::load_disp(&mut code, 8, R10, RBP, off);
+                    if ty.bits(64) < 64 {
+                        narrow_x64(&mut code, R10, ty.bits(64));
+                    }
+                    x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
+                }
+                _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(p)), what: "an x86-64 stacked parameter's location" }),
+            }
+        }
         for p in entry_params {
             if let X64Loc::Gpr(r) = at_loc(&loc_of, p) {
                 let ty = ty_at(view.tys, p);
@@ -4338,23 +4426,55 @@ pub(crate) fn emit_sota_x64<'a>(
                         gpr_moves.push((X64Loc::Gpr(R11), at_loc(&loc_of, to_idx(cv))));
                     }
                     let (mut gk, mut fk) = (0usize, 0usize);
+                    // Stacked arguments are written first, through r10 / xmm14, into the
+                    // outgoing area (0.): the register moves after them may use either.
+                    let mut stacked = 0i32;
+                    let (mut sg, mut sf) = (0usize, 0usize);
+                    for k in 0..argc {
+                        let av = at_u32(view.extra, at + 3 + k);
+                        let avi = to_idx(av);
+                        let fp = is_fp_ty(ty_at(view.tys, avi));
+                        let past = match fp {
+                            Some(_) => {
+                                sf += 1;
+                                sf > SYSV_ARG_FP.len()
+                            }
+                            None => {
+                                sg += 1;
+                                sg > SYSV_ARG_GPR.len()
+                            }
+                        };
+                        if !past {
+                            continue;
+                        }
+                        if is_tail {
+                            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 tail call of stacked arguments" });
+                        }
+                        match fp {
+                            Some(double) => {
+                                let r = load_xmm(&mut code, av, double, XMM14)?;
+                                x64::store_fp_disp(&mut code, double, r, RSP, stacked * 8);
+                            }
+                            None => {
+                                let r = load_gpr(&mut code, av, R10)?;
+                                x64::store_disp(&mut code, 8, r, RSP, stacked * 8);
+                            }
+                        }
+                        stacked += 1;
+                    }
                     for k in 0..argc {
                         let av = at_u32(view.extra, at + 3 + k);
                         let avi = to_idx(av);
                         if is_fp_ty(ty_at(view.tys, avi)).is_some() {
-                            let &reg = SYSV_ARG_FP.get(fk).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "x64 FP call arg overflow",
-                            })?;
+                            let Some(&reg) = SYSV_ARG_FP.get(fk) else {
+                                continue;
+                            };
                             xmm_moves.push((X64Loc::Xmm(reg), at_loc(&loc_of, avi)));
                             fk += 1;
                         } else {
-                            let &reg = SYSV_ARG_GPR.get(gk).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "x64 GPR call arg overflow",
-                            })?;
+                            let Some(&reg) = SYSV_ARG_GPR.get(gk) else {
+                                continue;
+                            };
                             let dst = X64Loc::Gpr(reg);
                             gk += 1;
                             let src = at_loc(&loc_of, avi);
@@ -4371,6 +4491,11 @@ pub(crate) fn emit_sota_x64<'a>(
                         if let X64Loc::Gpr(r) = dst {
                             x64::mov_imm64(&mut code, r, val);
                         }
+                    }
+                    // A C-variadic callee reads in `al` how many vector registers hold
+                    // arguments (System V 3.5.7); rax holds no argument.
+                    if view.sigs.get(sig_id.index()).is_some_and(|r| r.bits & blaze_lir::func::SigRec::VARIADIC != 0) {
+                        x64::mov_imm64(&mut code, RAX, u64::from(u8_of(fk)));
                     }
                     if is_tail {
                         emit_epilogue(&mut code);

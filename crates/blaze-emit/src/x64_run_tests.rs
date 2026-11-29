@@ -282,6 +282,125 @@ fn a_call_gives_two_results() {
     assert_eq!(got, Pair { a: (0x1234 ^ 0xFF) + 7, b: 21 });
 }
 
+/// `r = p0; r = r * 31 + p_k` over the parameters in order: a value that tells their order.
+fn fold_params(b: &mut Builder<Global, Full>, ps: &[blaze_lir::Value]) -> blaze_lir::Value {
+    let k31 = b.iconst(Ty::I64, 31);
+    let mut r = ps[0];
+    for &p in &ps[1..] {
+        let m = b.binary(Op::Mul, Flags::NONE, r, k31);
+        r = b.binary(Op::Add, Flags::NONE, m, p);
+    }
+    r
+}
+
+fn fold_u64(ps: &[u64]) -> u64 {
+    ps[1..].iter().fold(ps[0], |r, &p| r.wrapping_mul(31).wrapping_add(p))
+}
+
+/// A definition of eight integer parameters reads the last two from above its return address,
+/// in order, and a narrow stacked one by its own width.
+#[test]
+fn a_definition_reads_stacked_parameters() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut tys = [Param::of(Ty::I64); 8];
+    tys[7] = Param::of(Ty::I32);
+    let sig = b.sig(Conv::C, Variadic::No, &tys, &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let mut ps: Vec<_> = (0..7).map(|_| b.param(Ty::I64)).collect();
+    let last = b.param(Ty::I32);
+    ps.push(b.convert(Op::Zext, Flags::NONE, Ty::I64, last));
+    let r = fold_params(&mut b, &ps);
+    b.ret(&[r]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    // SAFETY: an emitted System V function of eight integer parameters (the last `u32`) and one
+    // integer result, mapped executable while `exec` lives.
+    let f = unsafe {
+        std::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u32) -> u64>(exec.code_address() as usize)
+    };
+    let args = [3u64, 1, 4, 1, 5, 9, 2, 6];
+    assert_eq!(f(3, 1, 4, 1, 5, 9, 2, 6), fold_u64(&args));
+    assert_eq!(f(1 << 40, 0, 0, 0, 0, 0, 7, 0xFFFF_FFFF), fold_u64(&[1 << 40, 0, 0, 0, 0, 0, 7, 0xFFFF_FFFF]));
+}
+
+extern "C" fn eight(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
+    fold_u64(&[a, b, c, d, e, f, g, h])
+}
+
+extern "C" fn ten_doubles(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64, j: f64) -> f64 {
+    [b, c, d, e, f, g, h, i, j].iter().fold(a, |r, &p| r * 3.0 + p)
+}
+
+/// A call of eight integer arguments writes the last two in its outgoing area, in order, and a
+/// value held across it survives; ten doubles put two in the area the same way.
+#[test]
+fn a_call_writes_stacked_arguments() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 8], &[Param::of(Ty::I64)]);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (f, x, y) = (b.param(Ty::PTR), b.param(Ty::I64), b.param(Ty::I64));
+    let args: Vec<_> = (0..8u128)
+        .map(|k| {
+            let c = b.iconst(Ty::I64, k * 1000);
+            b.binary(Op::Add, Flags::NONE, x, c)
+        })
+        .collect();
+    let r = b.call_indirect(Flags::NONE, f, callee_sig, &args);
+    let sum = b.binary(Op::Add, Flags::NONE, r, y);
+    b.ret(&[sum]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    let got = call3(&exec, eight as usize as u64, 5, 1 << 50);
+    let want: Vec<u64> = (0..8).map(|k| 5 + k * 1000).collect();
+    assert_eq!(got, fold_u64(&want).wrapping_add(1 << 50));
+
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64); 10], &[Param::of(Ty::F64)]);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::F64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let f = b.param(Ty::PTR);
+    let args: Vec<_> = (0..10u32).map(|k| b.fconst(Ty::F64, u128::from((f64::from(k) + 0.5).to_bits()))).collect();
+    let r = b.call_indirect(Flags::NONE, f, callee_sig, &args);
+    b.ret(&[r]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    // SAFETY: an emitted System V function of one pointer parameter and an `f64` result.
+    let g = unsafe { std::mem::transmute::<usize, extern "C" fn(usize) -> f64>(exec.code_address() as usize) };
+    let want = ten_doubles(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
+    assert_eq!(g(ten_doubles as usize), want);
+}
+
+unsafe extern "C" {
+    fn snprintf(buf: *mut u8, len: usize, fmt: *const u8, ...) -> i32;
+}
+
+/// A C-variadic call passes its `...` values as further arguments and the count of vector
+/// registers in `al`: glibc's `snprintf` formats a double and an integer from them.
+#[test]
+fn a_variadic_call_formats() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let fixed = [Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)];
+    let callee_sig = b.sig(Conv::C, Variadic::Yes, &fixed, &[Param::of(Ty::I32)]);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (f, buf, fmt) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::PTR));
+    let len = b.iconst(Ty::I64, 32);
+    let d = b.fconst(Ty::F64, u128::from(1.5f64.to_bits()));
+    let n = b.iconst(Ty::I64, 42);
+    let r = b.call_indirect(Flags::NONE, f, callee_sig, &[buf, len, fmt, d, n]);
+    b.ret(&[r]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    let mut out = [0u8; 32];
+    let wrote = call3(&exec, snprintf as usize as u64, out.as_mut_ptr() as u64, c"%.1f %ld".as_ptr() as u64);
+    assert_eq!(&out[..wrote as usize], b"1.5 42");
+}
+
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {

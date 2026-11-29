@@ -79,6 +79,16 @@ pub(crate) fn compute_magic_udiv64(d: u64) -> Option<MagicUdiv64> {
     None
 }
 
+/// Which argument registers a signature's parameters take, so [`detect_tail_calls`] knows
+/// which have stacked ones (a tail call tears down the caller's outgoing area).
+#[derive(Clone, Copy)]
+pub(crate) enum ArgRegs {
+    /// AAPCS64, or Apple's variant of it.
+    Arm64(crate::Os),
+    /// System V AMD64.
+    X86_64SysV,
+}
+
 /// Marks direct/indirect call instructions eligible for Tail-Call Optimization (`b` / `br` after
 /// epilogue instead of `bl`/`blr` + epilogue + `ret`).
 ///
@@ -92,7 +102,7 @@ pub(crate) fn compute_magic_udiv64(d: u64) -> Option<MagicUdiv64> {
 pub(crate) fn detect_tail_calls<'a>(
     view: &View<'_>,
     allow_direct_tco: bool,
-    os: crate::Os,
+    regs_of: ArgRegs,
     alloc: Alloc<'a>,
 ) -> Vec<bool, Alloc<'a>> {
     let len = view.len();
@@ -112,16 +122,25 @@ pub(crate) fn detect_tail_calls<'a>(
         return is_tail;
     }
     let has_stacked = |sig: blaze_lir::func::Sig<'_>| -> bool {
-        let mut regs = crate::pass::Regs::new(os);
-        for p in sig.params {
-            if ParamKind::from_byte(p.kind) == Some(ParamKind::Sret) {
-                continue;
+        match regs_of {
+            ArgRegs::Arm64(os) => {
+                let mut regs = crate::pass::Regs::new(os);
+                for p in sig.params {
+                    if ParamKind::from_byte(p.kind) == Some(ParamKind::Sret) {
+                        continue;
+                    }
+                    if regs.next(Ty(p.ty)).is_none() {
+                        return true;
+                    }
+                }
+                false
             }
-            if regs.next(Ty(p.ty)).is_none() {
-                return true;
+            ArgRegs::X86_64SysV => {
+                // Six integer registers (an `sret` pointer takes the first) and eight XMM.
+                let fps = sig.params.iter().filter(|p| Ty(p.ty).is_float()).count();
+                sig.params.len() - fps > 6 || fps > 8
             }
         }
-        false
     };
     if func_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value)) || has_stacked(func_sig) {
         return is_tail;
