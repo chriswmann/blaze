@@ -126,9 +126,6 @@ impl CodeRecordError {
     pub fn scope(&self) -> Scope {
         match self {
             CodeRecordError::Store(_) | CodeRecordError::Seal(_) | CodeRecordError::Entry(_) => Scope::Suite,
-            // The builder's machine is one the Reference emitter makes no code for: every
-            // entry of the run is refused the same way.
-            CodeRecordError::NotArm64(_) => Scope::Suite,
             // Each was `matches!`'s `false`.
             CodeRecordError::Emit(_)
             | CodeRecordError::Symbol(_)

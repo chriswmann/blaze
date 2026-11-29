@@ -162,7 +162,8 @@ pub const EMITTING: TierName = TierName::Reference;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Builder {
     /// The machine the code is for: its architecture, system and feature bits, all in the key.
-    /// The Reference emitter that makes dev entries takes it through [`reference_isa`].
+    /// Every entry is made for it ([`make_entry_with_vtables`]: Sota's record path, x86-64's own
+    /// on an x86-64 machine).
     pub machine: Machine,
     /// The tier whose emitter makes the code: the byte the key holds is the emitter that ran,
     /// never the tier the command asked for ([`EMITTING`]).
@@ -206,12 +207,6 @@ pub fn triple(machine: Machine) -> &'static str {
         (Arch::X86_64, TierOs::MacOs) => "x86_64-apple-darwin",
         (Arch::X86_64, TierOs::Linux) => "x86_64-unknown-linux-gnu",
     }
-}
-
-/// The Reference emitter's `Isa` for `machine`, which makes every dev entry ([`EMITTING`]): it
-/// makes AArch64 code only, so another machine is refused here, naming it.
-pub fn reference_isa(machine: Machine) -> Result<Isa, CodeRecordError> {
-    Isa::of_machine(machine).map_err(CodeRecordError::NotArm64)
 }
 
 /// The instance's own parts of its key.
@@ -482,8 +477,6 @@ pub enum CodeRecordError {
     Reads(reads::ReadsError),
     /// The run's builder names a tier whose emitter does not make entries.
     NotEmitting(NotEmitting),
-    /// The builder's machine is one the Reference emitter makes no code for ([`reference_isa`]).
-    NotArm64(blaze_emit::NotArm64),
     /// A vtable the record names did not make a datum (blaze-code datum.rs names the rule).
     VtableDatum(blaze_code::datum::DatumError),
 }
@@ -504,7 +497,6 @@ impl fmt::Display for CodeRecordError {
             CodeRecordError::Routine(why) => why.fmt(f),
             CodeRecordError::Reads(why) => why.fmt(f),
             CodeRecordError::NotEmitting(why) => why.fmt(f),
-            CodeRecordError::NotArm64(why) => why.fmt(f),
             CodeRecordError::VtableDatum(why) => write!(f, "a vtable the record names did not make its datum (code_records.rs `VtableDatum`): {why}"),
         }
     }
@@ -533,10 +525,10 @@ pub fn make_entry<'a, 'd>(
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
     declared: &mut AVec<'_, Declared<'d>>,
-    isa: Isa,
+    machine: Machine,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
-    make_entry_reading(func, names, routines, declared, &ReadList::empty(alloc), isa, alloc)
+    make_entry_reading(func, names, routines, declared, &ReadList::empty(alloc), machine, alloc)
 }
 
 /// [`make_entry`] with the build's read list `reads` ([`reads::ReadLog::seal`]).
@@ -546,10 +538,10 @@ pub fn make_entry_reading<'a, 'd>(
     routines: crate::front2::builtins_shim::Routines<'d>,
     declared: &mut AVec<'_, Declared<'d>>,
     reads: &ReadList<'_>,
-    isa: Isa,
+    machine: Machine,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
-    make_entry_with_vtables(func, names, &mut Vec::new_in(alloc), routines, declared, reads, &[], isa, alloc)
+    make_entry_with_vtables(func, names, &mut Vec::new_in(alloc), routines, declared, reads, &[], machine, alloc)
 }
 
 /// [`make_entry_reading`] carrying `vtables`, the datum of each vtable the record names (form 6:
@@ -567,11 +559,11 @@ pub fn make_entry_with_vtables<'a, 'd>(
     declared: &mut AVec<'_, Declared<'d>>,
     reads: &ReadList<'_>,
     traps: &[TrapSource],
-    isa: Isa,
+    machine: Machine,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
     let (record, insts, called) =
-        emit_sota_record_measured(func, names, routines.places(), isa, traps, alloc).map_err(|why| routines.refusal(why))?;
+        emit_sota_record_measured(func, names, routines.places(), machine, traps, alloc).map_err(|why| routines.refusal(why))?;
     // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
     // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
     for r in called.iter() {
@@ -749,12 +741,12 @@ pub fn getter_parts() -> KeyParts {
 
 /// The thread-local getter's entry: its LIR emitted with its calls named as the C functions
 /// they are, declaring no instance.
-pub fn make_getter_entry<'a>(isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+pub fn make_getter_entry<'a>(machine: Machine, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
     let func = tls::index::getter(alloc).map_err(CodeRecordError::Getter)?;
     let funcs = tls::index::GETTER_IMPORTS.map(Callee::C);
     let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
     let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
-    make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, isa, alloc)
+    make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, machine, alloc)
 }
 
 /// Why an entry's bytes do not read.

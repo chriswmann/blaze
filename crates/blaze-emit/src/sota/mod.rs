@@ -1880,11 +1880,11 @@ pub fn emit_sota_record_measured<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
-    isa: Isa,
+    machine: Machine,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
-    let made = emit_sota_record_measured_routed(func, names, routines, isa, traps, alloc)?;
+    let made = emit_sota_record_measured_routed(func, names, routines, machine, traps, alloc)?;
     Ok((made.record, made.insts, made.called))
 }
 
@@ -1894,16 +1894,17 @@ pub fn emit_sota_record_measured_routed<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
-    isa: Isa,
+    machine: Machine,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<SotaRecordMade<'a>, RecordEmitError> {
-    let features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
-    let os = match isa.os {
-        crate::Os::MacOs => blaze_tier::Os::MacOs,
-        crate::Os::Linux => blaze_tier::Os::Linux,
-    };
-    let machine = Machine { arch: Arch::Arm64, os, features };
-    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(machine), traps, alloc)
+    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(measured_machine(machine)), traps, alloc)
+}
+
+/// The machine a measured (dev) record is made for: `machine`'s own features, plus on arm64
+/// macOS the `DOTPROD | CRC32` every Apple M-series core has. One home of that rule.
+pub const fn measured_machine(machine: Machine) -> Machine {
+    let apple_arm64 = matches!(machine.arch, Arch::Arm64) && matches!(machine.os, blaze_tier::Os::MacOs);
+    let extra = if apple_arm64 { Machine::DOTPROD | Machine::CRC32 } else { 0 };
+    Machine { arch: machine.arch, os: machine.os, features: machine.features | extra }
 }

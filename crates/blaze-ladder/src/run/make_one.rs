@@ -552,8 +552,7 @@ struct Tables {
 /// What lives across instances besides the checked bodies.
 struct Work {
     alloc: Alloc<'static>,
-    /// The machine the code is for; the Reference emitter takes it through `reference_isa`
-    /// where it emits, so building LIR for another machine (an export's) is not refused.
+    /// The machine the code is for: every entry is made for it.
     machine: Machine,
     overflow: OverflowChecks,
     /// What `ub_checks()` is: the records' key's debug assertions (`Maker::new`).
@@ -3292,8 +3291,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             }
             let read_list = work.reads.seal(&mut work.ground, fn_alloc).map_err(|error| RunError::CodeRecord { function: name(), error: CodeRecordError::Reads(error) })?;
             let emitted_from = work.clock.map(|c| c.now());
-            let isa = crate::code_records::reference_isa(work.machine).map_err(|error| RunError::CodeRecord { function: name(), error })?;
-            let made = make_entry_with_vtables(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, isa, fn_alloc)
+            let made = make_entry_with_vtables(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.machine, fn_alloc)
                 .map_err(|error| RunError::CodeRecord { function: name(), error })?;
             if let (Some(c), Some(from)) = (work.clock, emitted_from) {
                 work.times.emit += c.now().saturating_sub(from);

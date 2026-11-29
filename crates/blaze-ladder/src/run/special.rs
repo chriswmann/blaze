@@ -40,7 +40,7 @@
 use core::fmt;
 
 use blaze_code::record::Symbol;
-use blaze_emit::Isa;
+use blaze_emit::Machine;
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::RefKind;
 use blaze_own::{AVec, Alloc, Vec};
@@ -474,12 +474,12 @@ impl Special<'_> {
         }
     }
 
-    /// Its entry, made for `isa` in `alloc`.
-    fn make<'a>(&self, isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+    /// Its entry, made for `machine` in `alloc`.
+    fn make<'a>(&self, machine: Machine, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
         match self {
-            Special::Shim(shim) => make_shim_entry(shim, isa, alloc),
-            Special::Getter => make_getter_entry(isa, alloc),
-            Special::Ender => make_ender_entry(isa, alloc),
+            Special::Shim(shim) => make_shim_entry(shim, machine, alloc),
+            Special::Getter => make_getter_entry(machine, alloc),
+            Special::Ender => make_ender_entry(machine, alloc),
         }
     }
 }
@@ -518,7 +518,7 @@ pub fn make_special(which: Special<'_>, builder: &Builder, store: &mut dyn CodeS
     let key = code_key(&parts, builder);
     let found = store.get(key).map_err(CodeRecordError::Store)?.is_some();
     if !found {
-        let entry = which.make(crate::code_records::reference_isa(builder.machine)?, alloc)?;
+        let entry = which.make(builder.machine, alloc)?;
         // Made from no text, for the builder alone: the toolchain's, whichever program asked.
         store.put(CodeClass::Toolchain, key, &entry).map_err(CodeRecordError::Store)?;
     }
@@ -543,7 +543,7 @@ fn shim_parts(shim: &Shim<'_>) -> KeyParts {
 
 /// The shim's entry: blaze-build's `start::c_main_shim` built at [`PTR_BITS`], its two calls
 /// named by the callees' symbols, declaring both callees (so the walk reaches them from it).
-fn make_shim_entry<'a>(shim: &Shim<'_>, isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+fn make_shim_entry<'a>(shim: &Shim<'_>, machine: Machine, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
     let mut b = blaze_lir::Builder::<Alloc<'a>, blaze_lir::Full>::new_in(PTR_BITS, alloc);
     let lang_start = b.reference(RefKind::Func, LANG_START_PLACE);
     let main = b.reference(RefKind::Func, MAIN_PLACE);
@@ -555,5 +555,5 @@ fn make_shim_entry<'a>(shim: &Shim<'_>, isa: Isa, alloc: Alloc<'a>) -> Result<AV
     let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
     declared.push(Declared { tabled: shim.lang_start.tabled, name: shim.lang_start.name });
     declared.push(Declared { tabled: shim.main.tabled, name: shim.main.name });
-    make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, isa, alloc)
+    make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, machine, alloc)
 }

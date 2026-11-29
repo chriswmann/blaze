@@ -160,7 +160,7 @@ fn a_second_walk_over_the_home_store_emits_nothing() {
     let lent = process(back(lent), 2);
     let second = walk(&mut HomeCodeStore::new(&lent));
     let kept = HomeCodeStore::new(&lent);
-    let made = make_getter_entry(Isa::of_machine(builder().machine).expect("the test builder is arm64"), heap.alloc()).expect("the getter emits");
+    let made = make_getter_entry(builder().machine, heap.alloc()).expect("the getter emits");
     assert_eq!(kept.get(code_key(&getter_parts(), &builder())).expect("a get"), Some(&made[..]), "the kept getter entry is not the bytes a fresh emission writes");
     let control_first = walk(&mut MemoryStore::new_in(heap.alloc()));
     let control = walk(&mut MemoryStore::new_in(heap.alloc()));

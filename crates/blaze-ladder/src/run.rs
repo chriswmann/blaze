@@ -3384,8 +3384,7 @@ fn finish_code_record<'d>(
         declared.push(Declared { tabled: *tabled, name: &bytes[..] });
     }
     let reads = run.reads.seal(ground, alloc).map_err(|e| fail(CodeRecordError::Reads(e)))?;
-    let isa = crate::code_records::reference_isa(run.builder.machine).map_err(fail)?;
-    let entry = crate::code_records::make_entry_reading(func, names, routines, &mut declared, &reads, isa, alloc).map_err(fail)?;
+    let entry = crate::code_records::make_entry_reading(func, names, routines, &mut declared, &reads, run.builder.machine, alloc).map_err(fail)?;
     // Put under its content key, and its code key pointed at it: an entry built again
     // after a stale one replaces the pointer, never the bytes under a key.
     let content = crate::code_records::content_key(&entry);
