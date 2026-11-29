@@ -735,6 +735,17 @@ pub(crate) fn ud2<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0x0b]);
 }
 
+/// `rep movsb` (`F3 A4`): copies `rcx` bytes from `[rsi]` to `[rdi]`, upward (the direction flag
+/// is clear across calls, System V AMD64 3.2.1), leaving `rsi`, `rdi` past them and `rcx` 0.
+pub(crate) fn rep_movsb<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0xa4]);
+}
+
+/// `rep stosb` (`F3 AA`): stores `al` into `rcx` bytes from `[rdi]`, upward.
+pub(crate) fn rep_stosb<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0xaa]);
+}
+
 /// Emits optimal multi-byte Intel/AMD NOP padding up to `n` bytes (for 16-byte loop header alignment).
 pub(crate) fn emit_nops<A: Allocator>(buf: &mut Vec<u8, A>, mut n: usize) {
     const NOPS: [&[u8]; 9] = [

@@ -456,6 +456,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Load
                 | Op::Store
                 | Op::Memmove
+                | Op::Memcpy
+                | Op::Memset
                 | Op::AtomicLoad
                 | Op::AtomicStore
                 | Op::AtomicRmw
@@ -604,6 +606,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-inline x86-64 memmove" });
             }
+        }
+        if matches!(op, Op::Memcpy | Op::Memset) && flags.contains(Flags::VOLATILE) {
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "volatile x86-64 memcpy or memset" });
         }
         if matches!(op, Op::AtomicRmw) {
             let at = to_idx(at_u32(view.data, inst));
@@ -1823,6 +1828,8 @@ pub(crate) fn emit_sota_x64<'a>(
                         | Op::Load
                         | Op::Store
                         | Op::Memmove
+                        | Op::Memcpy
+                        | Op::Memset
                         | Op::AtomicLoad
                         | Op::AtomicStore
                         | Op::AtomicRmw
@@ -2839,6 +2846,43 @@ pub(crate) fn emit_sota_x64<'a>(
                             }
                         }
                     }
+                }
+                Op::Memcpy | Op::Memset => {
+                    // `rep movsb` / `rep stosb` for any length. Every operand is read first, while
+                    // `rsp` still addresses the spill slots: the length into `xmm14`, the source
+                    // (or the fill byte) into `r11`, the destination into `r10`. Then `rdi`, `rsi`
+                    // (`rax` for a fill) and `rcx` are saved below `rsp` (free: a function with
+                    // spills has a frame, a frameless leaf has no spills), loaded from the
+                    // scratches, the string instruction runs, and they are restored.
+                    let at = to_idx(at_u32(view.data, inst));
+                    let dst_v = at_u32(view.extra, at);
+                    let src_v = at_u32(view.extra, at + 1);
+                    let len_v = at_u32(view.extra, at + 2);
+                    let rlen = load_gpr(&mut code, len_v, R11)?;
+                    x64::mov_gpr_to_xmm(&mut code, true, XMM14, rlen);
+                    let rsrc = load_gpr(&mut code, src_v, R11)?;
+                    if rsrc != R11 {
+                        x64::mov_rr(&mut code, true, R11, rsrc);
+                    }
+                    let rdst = load_gpr(&mut code, dst_v, R10)?;
+                    if rdst != R10 {
+                        x64::mov_rr(&mut code, true, R10, rdst);
+                    }
+                    let second = if op == Op::Memcpy { RSI } else { RAX };
+                    x64::push_r64(&mut code, RDI);
+                    x64::push_r64(&mut code, second);
+                    x64::push_r64(&mut code, RCX);
+                    x64::mov_rr(&mut code, true, RDI, R10);
+                    x64::mov_rr(&mut code, true, second, R11);
+                    x64::mov_xmm_to_gpr(&mut code, true, RCX, XMM14);
+                    if op == Op::Memcpy {
+                        x64::rep_movsb(&mut code);
+                    } else {
+                        x64::rep_stosb(&mut code);
+                    }
+                    x64::pop_r64(&mut code, RCX);
+                    x64::pop_r64(&mut code, second);
+                    x64::pop_r64(&mut code, RDI);
                 }
                 Op::Memmove => {
                     // Overlap-safe inline `memmove` for constant `len <= 32 B`: load ALL source bytes
