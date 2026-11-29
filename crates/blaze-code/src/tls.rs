@@ -27,6 +27,24 @@ pub const DESC_BYTES: usize = 40;
 /// thread-local and the getter stores the table's address there itself.
 pub const ROOT_OWN: u64 = 1 << 63;
 
+/// The descriptor's `root` word of the Linux form for a root at byte `offset` from the thread
+/// pointer: [`ROOT_OWN`] and `offset` as a 63-bit two's-complement number, so a negative offset
+/// (x86-64's TLS variant II, the block below `%fs:0`) and a positive one (AArch64's variant I,
+/// above `tpidr_el0`) both fit. A positive offset's word is `offset | ROOT_OWN`, as before.
+/// `None` for an offset outside 63 bits. [`root_offset`] reads it back.
+pub const fn root_word(offset: i64) -> Option<u64> {
+    if offset < -(1 << 62) || offset >= (1 << 62) {
+        return None;
+    }
+    Some((offset as u64 & !ROOT_OWN) | ROOT_OWN)
+}
+
+/// The byte offset from the thread pointer a Linux-form `root` word names: its low 63 bits,
+/// sign-extended from bit 62 ([`root_word`]'s inverse).
+pub const fn root_offset(word: u64) -> i64 {
+    ((word << 1) as i64) >> 1
+}
+
 /// A `VarRow`'s fields: byte offsets, and its size.
 pub const ROW_SIZE: i32 = 0;
 pub const ROW_ALIGN: i32 = 8;
@@ -64,4 +82,23 @@ pub fn descriptor(key: u64, root: u64, count: u64, cap: u64, vars: u64) -> [u8; 
         desc[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
     desc
+}
+
+#[cfg(test)]
+mod root_word_tests {
+    use super::{ROOT_OWN, root_offset, root_word};
+
+    /// x86-64's root below the thread pointer and arm64's above it both round-trip, and an arm64
+    /// offset's word is the `offset | ROOT_OWN` it always was. Past 63 bits is refused.
+    #[test]
+    fn root_words_round_trip_both_signs() {
+        for offset in [-16i64, -4096, 0, 16, 4096, (1 << 62) - 1, -(1 << 62)] {
+            let word = root_word(offset).expect("fits 63 bits");
+            assert_ne!(word & ROOT_OWN, 0, "the Linux form's bit is set");
+            assert_eq!(root_offset(word), offset);
+        }
+        assert_eq!(root_word(16), Some(16 | ROOT_OWN), "arm64's word is unchanged");
+        assert_eq!(root_word(1 << 62), None);
+        assert_eq!(root_word(-(1 << 62) - 1), None);
+    }
 }

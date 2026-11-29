@@ -182,9 +182,16 @@ pub fn export_par<'a, R: ExportRunner>(
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
             (elf::plan_for(libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len)
         }
-        // x86-64's thread pointer is TLS variant II (the block below `%fs:0`, offsets negative),
-        // not arm64's variant I: its root offset and the ELF plan are their own.
-        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the ELF plan and its thread-local root (TLS variant II)", step: 3 }),
+        // The same ELF plan; the root is x86-64's (TLS variant II, below `%fs:0`).
+        Platform::LinuxX86_64 => {
+            let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
+            let has_rust_inits = program.bootstrap_init.is_some() || !program.inits.is_empty();
+            let has_inits = has_rust_inits || native_inits_len > 0;
+            let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
+            let root = elf::tls_root_word_x64(natives.as_ref().map(|(image, _)| *image))?;
+            (elf::plan_for(libs, has_inits), root, native_tail_len)
+        }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
@@ -216,7 +223,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
             (eh, identity, bound)
         }
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let merged = match natives {
                 None => None,
                 Some((image, libraries)) => Some(native_merge::merge_elf(&laid, image, program.exports, libraries, alloc).map_err(ExportError::Native)?),
@@ -232,7 +239,6 @@ pub fn export_par<'a, R: ExportRunner>(
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
             (eh, identity, bound)
         }
-        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the x86-64 ELF writer (EM_X86_64, R_X86_64_* relocations)", step: 3 }),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let panics = panics(program, eh.functions);

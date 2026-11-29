@@ -204,6 +204,22 @@ pub(crate) fn tls_root_offset(natives: Option<&Image<'_>>) -> Result<u64, MergeE
     Ok(align + up(c_memsz, 8))
 }
 
+/// x86-64's descriptor `root` word (TLS variant II, System V AMD64 psABI and Drepper's "ELF
+/// Handling For Thread-Local Storage" 3.4.6): the executable's `PT_TLS` block ends at `%fs:0`, at
+/// `-up(p_memsz, p_align)`. With only Rust's 8-byte `ROOT` (`p_align` [`TLS_ROOT_ALIGN`]), `ROOT`
+/// is at `%fs:0 - 16`. C thread-locals in the native image are refused by name: their templates'
+/// offsets in a variant II block are not laid yet.
+pub(crate) fn tls_root_word_x64(natives: Option<&Image<'_>>) -> Result<u64, ExportError> {
+    if let Some(image) = natives {
+        let held = |r: Region| image.region(r).is_some_and(|it| it.len > 0);
+        if held(Region::ThreadData) || held(Region::ThreadZero) {
+            return Err(ExportError::X86_64NotBuilt { what: "C thread-locals in the native image (TLS variant II)", step: 4 });
+        }
+    }
+    let offset = -i64::try_from(up(TLS_ROOT_MEMSZ, TLS_ROOT_ALIGN)).map_err(|_| ExportError::TooLarge { what: "the TLS block", len: TLS_ROOT_MEMSZ })?;
+    blaze_code::tls::root_word(offset).ok_or(ExportError::TooLarge { what: "the TLS root offset", len: TLS_ROOT_MEMSZ })
+}
+
 fn up(n: u64, to: u64) -> u64 {
     (n + to - 1) & !(to - 1)
 }

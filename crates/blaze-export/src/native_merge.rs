@@ -534,7 +534,10 @@ pub fn merge_elf<'a, 'i>(
     libraries: AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<MergedElf<'a, 'i>, MergeError> {
-    if image.platform != NativePlatform::LinuxArm64 {
+    // Both Linux images merge alike: the relocations are kinds (`ElfRelaKind`) the writer types
+    // by architecture (elf.rs `ElfArch`). An x86-64 image holds no C object code (blaze-native
+    // refuses an x86-64 object) and no C thread-local (elf.rs `tls_root_word_x64` refuses one).
+    if !matches!(image.platform, NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64) {
         return Err(MergeError::Platform);
     }
     check_exports(exports)?;
