@@ -987,12 +987,43 @@ fn make_unbuilt_stub_record<'a>(
         msg_len -= 1;
     }
     let slice = message.get(..msg_len).unwrap_or("");
-    let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
+    // The export's platform is this host's (`host_platform`): the stub is its code.
+    let arch = host_platform().and_then(Platform::arch).unwrap_or(blaze_code::Arch::Arm64);
+    let mut rec = CodeRecord::new_in(arch, alloc);
     rec.relro.extend_from_slice(slice.as_bytes());
     if !slice.ends_with('\n') {
         rec.relro.push(b'\n');
     }
     let len_u32 = u32::try_from(rec.relro.len()).unwrap_or(0);
+    if arch == blaze_code::Arch::X86_64 {
+        // System V: write(2, msg, len); _exit(125). Each site is its rel32 (blaze-code x64.rs).
+        let mut code: [u8; 40] = [
+            0x55, // 0: push rbp
+            0x48, 0x89, 0xE5, // 1: mov rbp, rsp
+            0xBF, 2, 0, 0, 0, // 4: mov edi, 2 (stderr)
+            0x48, 0x8D, 0x35, 0, 0, 0, 0, // 9: lea rsi, [rip+msg] (relro site at 12)
+            0xBA, 0, 0, 0, 0, // 16: mov edx, len
+            0xFF, 0x15, 0, 0, 0, 0, // 21: call [rip+write] (site at 23)
+            0xBF, 0, 0, 0, 0, // 27: mov edi, 125 (NOT_RUN)
+            0xFF, 0x15, 0, 0, 0, 0, // 32: call [rip+_exit] (site at 34)
+            0x0F, 0x0B, // 38: ud2: `_exit` does not return
+        ];
+        code[17..21].copy_from_slice(&len_u32.to_le_bytes());
+        code[28..32].copy_from_slice(&u32::from(program::NOT_RUN).to_le_bytes());
+        rec.code.extend_from_slice(&code);
+        let write_idx = rec.outside("write");
+        let exit_idx = rec.outside("_exit");
+        rec.sites.push(Site { at: 12, kind: SiteKind::Relro, target: NO_TARGET, addend: 0 });
+        rec.sites.push(Site { at: 23, kind: SiteKind::Call, target: write_idx, addend: 0 });
+        rec.sites.push(Site { at: 34, kind: SiteKind::Call, target: exit_idx, addend: 0 });
+        let sealed = rec.seal().map_err(|why| ExportCliError::Materialize {
+            symbol: symbol.0,
+            shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), frame, heap.alloc()),
+        })?;
+        let mut out = Vec::new_in(alloc);
+        sealed.encode(&mut out);
+        return Ok(out);
+    }
     let mov_w2_len = 0x5280_0002u32 | ((len_u32 & 0xffff) << 5);
     let exit_imm = u32::from(program::NOT_RUN);
     let mov_w0_exit = 0x5280_0000u32 | ((exit_imm & 0xffff) << 5);
@@ -1104,7 +1135,8 @@ fn materialize_positionless<'a>(
         return Ok(view);
     }
     let alloc = bump.alloc();
-    let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
+    // The copy is the same code: the same architecture.
+    let mut rec = CodeRecord::new_in(view.arch(), alloc);
     rec.code.extend_from_slice(view.code());
     rec.relro.extend_from_slice(view.relro());
     rec.frame = view.frame();
