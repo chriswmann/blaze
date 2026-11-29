@@ -71,6 +71,7 @@ fn refused(error: RecordEmitError) -> TierError {
             what: match selector {
                 Selector::Misel => "misel's machine code does not convert into a code record (a bug of misel)",
                 Selector::Isel => "isel's machine code does not convert into a code record (a bug of isel)",
+                Selector::X64 => "x64's machine code does not convert into an x86-64 code record (a bug of x64, or a relocation the record has no site for)",
             },
         },
         RecordEmitError::NoSymbol { of } => TierError::NoName { tier: TIER, of },

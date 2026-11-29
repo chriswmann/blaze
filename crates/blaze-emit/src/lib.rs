@@ -238,6 +238,8 @@ mod tests;
 mod record_tests;
 #[cfg(test)]
 mod unwind_tests;
+#[cfg(test)]
+mod x64_record_tests;
 
 #[cfg(test)]
 mod reloc_tests;
