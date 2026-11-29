@@ -78,6 +78,13 @@ Every command gets a timeout (rule 69), e.g. `timeout -k 30 1200 blaze check . -
      `cargo +"$(cat pins/toolchain)" build --locked -p scripts --bin toolchain_cut`
   4. Then `target/debug/toolchain_cut '{"tree": ".", "targets": ["x86_64-unknown-linux-gnu", "wasm64-blaze-wasip1"], "registry": "<cache dir>", "shelf": "'"$HOME"'/.blaze/v2/toolchain", "write_pin": true, "macro_side": true, "fetch": true}'`.
      It writes `crates/blaze-toolchain/PINNED`, so rebuild blaze after it.
+- **The whole workspace compiles with cargo on x86_64.** As of 2026-11-29,
+  `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo +"$(cat pins/toolchain)" build --locked --workspace --all-targets`
+  exits 0 in 93 min on 4 cores and leaves about 14 GB in `target/debug`.
+  - With the default `debug = 1`, the same build passed 45 GB and filled a cloud session's disk.
+  - `cargo check` misses one class of error: blaze-text's `{:?}` refuses, at monomorphisation,
+    any enum it has no form for. The fix is `blaze_text::debug_from_fmt!` (with
+    `#[derive(Debug)]`), `debug_variants!` (fieldless) or a hand-written `DebugForm`.
 - The `0.20261122.0` release has an x86_64 build, but it cannot run without a toolchain shelf.
   Use the bootstrap above instead.
 - Build the CLI: `blaze build --release -p blaze-cli`. For release artefacts, add
