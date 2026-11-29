@@ -401,6 +401,59 @@ fn a_variadic_call_formats() {
     assert_eq!(&out[..wrote as usize], b"1.5 42");
 }
 
+/// `f(ptr, v: ty) -> ty`: `atomic_rmw kind`, the old value returned.
+fn rmw_of(kind: blaze_lir::AtomicRmw, ty: Ty) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(ty)], &[Param::of(ty)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (p, v) = (b.param(Ty::PTR), b.param(ty));
+    let old = b.atomic_rmw(kind, Flags::NONE, p, v, MemAttrs::default());
+    b.ret(&[old]);
+    b.finish_checked().expect("builds")
+}
+
+/// Every `atomic_rmw` kind at 8, 16, 32 and 64 bits returns the old value and leaves what Rust's
+/// own operation would, signed bounds compared signed, no byte past its own touched.
+#[test]
+fn atomic_rmw_matches_rust() {
+    use blaze_lir::AtomicRmw as K;
+    let values = [0u64, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, i64::MAX as u64, i64::MIN as u64, u64::MAX, 0x0123_4567_89ab_cdef];
+    for (ty, w) in [(Ty::I8, 8u32), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
+        let bytes = (w / 8) as usize;
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let sext = |v: u64| ((v << (64 - w)) as i64) >> (64 - w);
+        for kind in K::ALL {
+            let exec = placed(&rmw_of(kind, ty));
+            for &x in &values {
+                for &y in &values {
+                    let (held, v) = (x & mask, y & mask);
+                    let want = match kind {
+                        K::Xchg => v,
+                        K::Add => held.wrapping_add(v),
+                        K::Sub => held.wrapping_sub(v),
+                        K::And => held & v,
+                        K::Nand => !(held & v),
+                        K::Or => held | v,
+                        K::Xor => held ^ v,
+                        K::Max => if sext(held) >= sext(v) { held } else { v },
+                        K::Min => if sext(held) <= sext(v) { held } else { v },
+                        K::Umax => held.max(v),
+                        K::Umin => held.min(v),
+                    } & mask;
+                    let mut mem = [0xEEu8; 24];
+                    mem[8..8 + bytes].copy_from_slice(&held.to_le_bytes()[..bytes]);
+                    let got = call3(&exec, mem[8..].as_mut_ptr() as u64, v, 0);
+                    assert_eq!(got, held, "{kind:?} i{w} {held:#x} {v:#x}: the old value");
+                    assert_eq!(&mem[8..8 + bytes], &want.to_le_bytes()[..bytes], "{kind:?} i{w} {held:#x} {v:#x}: memory");
+                    assert!(mem[..8].iter().chain(&mem[8 + bytes..]).all(|&b| b == 0xEE), "{kind:?} i{w}: no byte outside");
+                }
+            }
+        }
+    }
+}
+
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {

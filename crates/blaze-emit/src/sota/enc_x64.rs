@@ -571,12 +571,31 @@ pub(crate) fn mfence<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0xae, 0xf0]);
 }
 
-/// `lock xadd [ptr], val` (returns old value in `val`).
-pub(crate) fn lock_xadd64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(0xf0); // LOCK
-    buf.push(rex(true, val, 0, ptr));
+/// The operand-size prefix and REX of a `bytes`-wide (1, 2, 4 or 8) operation of register
+/// `reg` on memory at `[base]`: a byte `reg` of `spl`..`dil` needs the REX prefix to name it.
+fn sized_prefix<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, reg: XReg, base: XReg) {
+    if bytes == 2 {
+        buf.push(0x66);
+    }
+    let r = rex(bytes == 8, reg, 0, base);
+    if r != 0x40 || (bytes == 1 && reg >= 4) {
+        buf.push(r);
+    }
+}
+
+/// `lock xadd [ptr], val` of `bytes` (`F0 [66] [REX] 0F C0/C1 /r`): the old value in `val`.
+pub(crate) fn lock_xadd<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
+    buf.push(0xf0);
+    sized_prefix(buf, bytes, val, ptr);
     buf.push(0x0f);
-    buf.push(0xc1);
+    buf.push(if bytes == 1 { 0xc0 } else { 0xc1 });
+    emit_mem_base_disp(buf, val, ptr, 0);
+}
+
+/// `xchg [ptr], val` of `bytes` (`[66] [REX] 86/87 /r`, locked by itself): the old value in `val`.
+pub(crate) fn xchg_mem<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
+    sized_prefix(buf, bytes, val, ptr);
+    buf.push(if bytes == 1 { 0x86 } else { 0x87 });
     emit_mem_base_disp(buf, val, ptr, 0);
 }
 
@@ -585,23 +604,10 @@ pub(crate) fn lock_xadd64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XR
 /// clears ZF. A byte `src` of `spl`..`dil` needs the REX prefix to name it.
 pub(crate) fn lock_cmpxchg<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, src: XReg) {
     buf.push(0xf0); // LOCK
-    if bytes == 2 {
-        buf.push(0x66);
-    }
-    let r = rex(bytes == 8, src, 0, ptr);
-    if r != 0x40 || (bytes == 1 && src >= 4) {
-        buf.push(r);
-    }
+    sized_prefix(buf, bytes, src, ptr);
     buf.push(0x0f);
     buf.push(if bytes == 1 { 0xb0 } else { 0xb1 });
     emit_mem_base_disp(buf, src, ptr, 0);
-}
-
-/// `xchg [ptr], val` (implicit LOCK on x86-64; returns old value in `val`).
-pub(crate) fn xchg64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(rex(true, val, 0, ptr));
-    buf.push(0x87);
-    emit_mem_base_disp(buf, val, ptr, 0);
 }
 
 // --- Scalar SSE2 Floating-Point (`f32`/`f64`) ---

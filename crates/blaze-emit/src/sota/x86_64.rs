@@ -674,7 +674,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         if matches!(op, Op::AtomicRmw) {
             let at = to_idx(at_u32(view.data, inst));
             let kind = AtomicRmw::from_word(at_u32(view.extra, at));
-            if ty.bits(64) != 64 || !matches!(kind, Some(AtomicRmw::Add | AtomicRmw::Sub | AtomicRmw::Xchg)) {
+            if !matches!(ty.bits(64), 8 | 16 | 32 | 64) || kind.is_none() {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 atomic_rmw" });
             }
         }
@@ -3316,30 +3316,80 @@ pub(crate) fn emit_sota_x64<'a>(
                         inst: Some(u32_of(inst)),
                         what: "invalid x86-64 atomic_rmw kind",
                     })?;
+                    // Every operation at its own width (x86-64's locked forms are sequentially
+                    // consistent, so any ordering is met); the old value zero-extended into r10,
+                    // then written to the result.
+                    let w = ty.bits(64);
+                    let bytes = u8_of(w / 8);
                     let rp = load_gpr(&mut code, at_u32(view.extra, at + 1), R11)?;
+                    if rp != R11 {
+                        x64::mov_rr(&mut code, true, R11, rp);
+                    }
                     let rv = load_gpr(&mut code, at_u32(view.extra, at + 2), R10)?;
-                    let (rd, sp) = dst_gpr(inst)?;
-                    if rd != rv {
-                        x64::mov_rr(&mut code, true, rd, rv);
+                    if rv != R10 {
+                        x64::mov_rr(&mut code, true, R10, rv);
                     }
                     match kind {
-                        AtomicRmw::Add => x64::lock_xadd64(&mut code, rp, rd),
+                        AtomicRmw::Xchg => x64::xchg_mem(&mut code, bytes, R11, R10),
+                        AtomicRmw::Add => x64::lock_xadd(&mut code, bytes, R11, R10),
                         AtomicRmw::Sub => {
-                            x64::neg_r(&mut code, true, rd);
-                            x64::lock_xadd64(&mut code, rp, rd);
+                            x64::neg_r(&mut code, true, R10);
+                            x64::lock_xadd(&mut code, bytes, R11, R10);
                         }
-                        AtomicRmw::Xchg => x64::xchg64(&mut code, rp, rd),
-                        _ => {
-                            return Err(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "unsupported x86-64 atomic_rmw",
-                            });
+                        AtomicRmw::And | AtomicRmw::Nand | AtomicRmw::Or | AtomicRmw::Xor | AtomicRmw::Max | AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Umin => {
+                            // A `lock cmpxchg` loop: rax the value seen, rcx the operand, r10 the
+                            // value to store; both saved across it (operands loaded first: the
+                            // pushes move rsp).
+                            x64::push_r64(&mut code, RAX);
+                            x64::push_r64(&mut code, RCX);
+                            x64::mov_rr(&mut code, true, RCX, R10);
+                            let signed = matches!(kind, AtomicRmw::Max | AtomicRmw::Min);
+                            // A narrow signed bound compares sign-extended (held zero-extended).
+                            let sext = |code: &mut Vec<u8, Alloc<'a>>, d: XReg, s: XReg| match w {
+                                8 => x64::movsx_b(code, d, s),
+                                16 => x64::movsx_w(code, d, s),
+                                _ => x64::mov_rr(code, true, d, s),
+                            };
+                            if signed && w < 32 {
+                                sext(&mut code, RCX, RCX);
+                            }
+                            x64::load_disp(&mut code, bytes, RAX, R11, 0);
+                            let top = code.len();
+                            match (signed && w < 32, kind) {
+                                (true, _) => sext(&mut code, R10, RAX),
+                                _ => x64::mov_rr(&mut code, true, R10, RAX),
+                            }
+                            let cmp_w64 = w != 32;
+                            match kind {
+                                AtomicRmw::And => x64::alu_rr(&mut code, true, 0x21, R10, RCX),
+                                AtomicRmw::Nand => {
+                                    x64::alu_rr(&mut code, true, 0x21, R10, RCX);
+                                    x64::not_r(&mut code, true, R10);
+                                }
+                                AtomicRmw::Or => x64::alu_rr(&mut code, true, 0x09, R10, RCX),
+                                AtomicRmw::Xor => x64::alu_rr(&mut code, true, 0x31, R10, RCX),
+                                // `new = old OP v ? old : v`: cmp old, v, then take v unless kept.
+                                _ => {
+                                    x64::alu_rr(&mut code, cmp_w64, 0x39, R10, RCX);
+                                    let take_v = match kind {
+                                        AtomicRmw::Max => Cc::L,
+                                        AtomicRmw::Min => Cc::G,
+                                        AtomicRmw::Umax => Cc::B,
+                                        _ => Cc::A,
+                                    };
+                                    x64::cmovcc(&mut code, true, take_v, R10, RCX);
+                                }
+                            }
+                            x64::lock_cmpxchg(&mut code, bytes, R11, R10);
+                            let back = x64::jcc_rel32(&mut code, Cc::Ne);
+                            patch_rel32(&mut code, back, top);
+                            x64::mov_rr(&mut code, true, R10, RAX);
+                            x64::pop_r64(&mut code, RCX);
+                            x64::pop_r64(&mut code, RAX);
                         }
                     }
-                    if let Some(s) = sp {
-                        x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
-                    }
+                    narrow_x64(&mut code, R10, w);
+                    put_gpr(&mut code, u32_of(inst), R10)?;
                 }
                 Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow => {
                     // The result in r10 (zero-extended, as every narrow value is held), the flag
