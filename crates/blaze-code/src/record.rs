@@ -162,12 +162,23 @@ impl SiteKind {
         SiteKind::ALL.get(usize::from(byte)).copied()
     }
 
-    /// The bytes of code the site covers.
-    pub fn len(self) -> u32 {
-        match self {
-            SiteKind::Load | SiteKind::Relro => 8,
-            SiteKind::Call => 12,
+    /// The bytes of code the site covers on `arch`: on arm64 its instructions (`adrp` and `ldr` or
+    /// `add`, and a call's `blr`); on x86-64 its one 32-bit displacement (the site's `at`).
+    pub fn len(self, arch: crate::Arch) -> u32 {
+        match (arch, self) {
+            (crate::Arch::Arm64, SiteKind::Load | SiteKind::Relro) => 8,
+            (crate::Arch::Arm64, SiteKind::Call) => 12,
+            (crate::Arch::X86_64, _) => 4,
         }
+    }
+}
+
+/// Whether a site may start at `at` on `arch`: on an instruction on arm64 (4-aligned); at any
+/// byte on x86-64, whose instructions have no alignment.
+const fn site_aligned(arch: crate::Arch, at: u32) -> bool {
+    match arch {
+        crate::Arch::Arm64 => at % 4 == 0,
+        crate::Arch::X86_64 => true,
     }
 }
 
@@ -640,15 +651,15 @@ impl<'a> CodeRecord<'a> {
         sites.sort_unstable_by_key(|s| s.at);
         let mut end = 0u64;
         for site in sites.iter() {
-            if site.at % 4 != 0 {
+            if !site_aligned(arch, site.at) {
                 return Err(RecordError::SiteMisaligned { at: site.at });
             }
             if u64::from(site.at) < end {
                 return Err(RecordError::SitesOverlap { at: site.at });
             }
-            end = u64::from(site.at) + u64::from(site.kind.len());
+            end = u64::from(site.at) + u64::from(site.kind.len(arch));
             if end > u64::from(code_len) {
-                return Err(RecordError::SiteOutside { at: site.at, len: site.kind.len(), code: code_len });
+                return Err(RecordError::SiteOutside { at: site.at, len: site.kind.len(arch), code: code_len });
             }
         }
         for word in words.iter_mut() {
@@ -682,7 +693,7 @@ impl<'a> CodeRecord<'a> {
             row.check_slot(&code, &relro, previous)?;
             previous = Some(row.slot());
         }
-        check_position_references(&positions, |row| (row.part as u8, row.at), sites.iter().copied(), words.iter().copied())?;
+        check_position_references(arch, &positions, |row| (row.part as u8, row.at), sites.iter().copied(), words.iter().copied())?;
         pads.sort_unstable_by_key(|p| (p.start, p.len, p.landing, p.action));
         for pad in pads.iter() {
             let past = u64::from(pad.start) + u64::from(pad.len);
@@ -776,12 +787,12 @@ fn fits(len: usize, what: &'static str) -> Result<(), RecordError> {
 /// A position and an address patch must never own the same bytes. Search only when the
 /// record has position rows, using the already checked slot order, in memory or on disk.
 fn check_position_references<T>(
-    positions: &[T], slot: impl Fn(&T) -> (u8, u32), sites: impl Iterator<Item = Site>, words: impl Iterator<Item = Word>,
+    arch: crate::Arch, positions: &[T], slot: impl Fn(&T) -> (u8, u32), sites: impl Iterator<Item = Site>, words: impl Iterator<Item = Word>,
 ) -> Result<(), RecordError> {
     if positions.is_empty() {
         return Ok(());
     }
-    let code = sites.map(|s| (PositionPart::Code, s.at, s.kind.len()));
+    let code = sites.map(|s| (PositionPart::Code, s.at, s.kind.len(arch)));
     let relro = words.map(|w| (PositionPart::Relro, w.at, 8));
     for (part, at, len) in code.chain(relro) {
         // A malformed reference could start within a position slot, so include the slot
@@ -1154,6 +1165,7 @@ impl<'b> CodeView<'b> {
         }
         let view = CodeView { bytes, arch, frame, code_align, relro_align, code, relro, targets, sites, words, pads, traps, subjects, positions, names, text };
         check_position_references(
+            arch,
             positions,
             |row| (row[24], get32(row, 20)),
             (0..view.sites()).map(|i| view.site(i)),

@@ -145,7 +145,7 @@ pub fn at(view: &CodeView<'_>, offset: u64) -> Option<TrapAt> {
     let mut after_call = None;
     for i in 0..view.sites() {
         let site = view.site(i);
-        if site.kind == SiteKind::Call && u64::from(site.at) + u64::from(SiteKind::Call.len()) == offset {
+        if site.kind == SiteKind::Call && u64::from(site.at) + u64::from(SiteKind::Call.len(view.arch())) == offset {
             let target = view.target(site.target as usize);
             if target.space == Space::Func || target.space.is_outside() {
                 after_call = Some(target.symbol);

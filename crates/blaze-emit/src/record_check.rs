@@ -125,7 +125,7 @@ pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, Address
         if word != 0x9000_0000 | rd {
             return Err(AddressWord::SiteForm { at: here, what: "adrp xN, 0" });
         }
-        if at + row.kind.len() as usize > end {
+        if at + row.kind.len(view.arch()) as usize > end {
             return Err(AddressWord::SiteForm { at: here, what: "a whole site inside the instructions" });
         }
         let second = inst(code, at + 4);
@@ -145,7 +145,7 @@ pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, Address
             return Err(AddressWord::SiteForm { at: here, what: "a load into x16, then blr x16" });
         }
         site += 1;
-        at += row.kind.len() as usize;
+        at += row.kind.len(view.arch()) as usize;
     }
     if site != view.sites() {
         let at = if site < view.sites() { view.site(site).at } else { insts };
