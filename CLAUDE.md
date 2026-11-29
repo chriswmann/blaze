@@ -38,11 +38,11 @@ No blaze can build blaze on x86_64 yet: the Fast tier and the ELF writer emit on
 
 Known gaps, as found in the tree:
 
-- **Stage-0 blaze.** The last release with an x86_64 Linux build is `0.20261122.0`:
-  `sh site/install.sh --version 0.20261122.0`. Releases from 23 to 26 November do not exist, and
-  those of 27 November are arm64-only. Whether `0.20261122.0` can build this tree has not been
-  tried. CI (`.github/workflows/blaze.yaml`) and the release matrix run only on arm64 and have to be
-  retargeted.
+- **Progress on hello-world (`blaze run`).** It checks on x86_64. It then stops at the native
+  image: blaze-native's `Platform` has only `MacosArm64` and `LinuxArm64`
+  (`crates/blaze-cli/src/native_image.rs` `platform()`). The next gaps are expected to be the Fast
+  tier and the ELF writer below. CI (`.github/workflows/blaze.yaml`) and the release matrix run
+  only on arm64 and have to be retargeted.
 - **The dev tiers are arm64-only.** Code generation passes through one seam
   (`crates/blaze-tier/src/seam.rs`) with four tiers:
   - Reference (`crates/blaze-emit/src/tier.rs`) and Fast, the copy-and-patch JIT tier
@@ -70,8 +70,16 @@ Rule 34 (work-on-the-mac) is retired, so building and testing on this machine is
 
 Every command gets a timeout (rule 69), e.g. `timeout -k 30 1200 blaze check . --stats`.
 
-- Stage-0 blaze: `sh site/install.sh --version 0.20261122.0` on x86_64. The pinned
-  `.github/blaze-cli-version` has no x86_64 build.
+- **Bootstrap on x86_64 (interim, cargo).** This works as of 2026-11-29: 663 s cold on 4 cores,
+  about 60 s after a small edit.
+  1. `rustup toolchain install "$(cat pins/toolchain)" --profile minimal`
+  2. `cargo +"$(cat pins/toolchain)" build --locked --release -p blaze-cli --bin blaze`
+  3. Once per home, and again whenever `library/` or bstd's crates change:
+     `cargo +"$(cat pins/toolchain)" build --locked -p scripts --bin toolchain_cut`
+  4. Then `target/debug/toolchain_cut '{"tree": ".", "targets": ["x86_64-unknown-linux-gnu", "wasm64-blaze-wasip1"], "registry": "<cache dir>", "shelf": "'"$HOME"'/.blaze/v2/toolchain", "write_pin": true, "macro_side": true, "fetch": true}'`.
+     It writes `crates/blaze-toolchain/PINNED`, so rebuild blaze after it.
+- The `0.20261122.0` release has an x86_64 build, but it cannot run without a toolchain shelf.
+  Use the bootstrap above instead.
 - Build the CLI: `blaze build --release -p blaze-cli`. For release artefacts, add
   `--bin blaze -o target/release/blaze`. The other binaries are `blaze-fact-shim` (in `blaze-cli`)
   and `blaze-launcher` (`-p blaze-launcher`).
