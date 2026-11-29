@@ -27,6 +27,15 @@ Decision (2026-11-29): arm64 and macOS code stays in the tree as the reference i
 is no longer built, tested or released. Each x86_64 piece is written beside its arm64 counterpart.
 The arm64 piece is deleted once the x86_64 one works (a whole port, rule 24).
 
+**Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
+scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).
+No blaze can build blaze on x86_64 yet: the Fast tier and the ELF writer emit only arm64.
+
+- The exception covers building and testing blaze's own crates on x86_64, and nothing else.
+- No code in blaze may run rustc or cargo because of it.
+- It ends when a blaze built this way builds, checks and tests blaze on x86_64. Delete this
+  paragraph then.
+
 Known gaps, as found in the tree:
 
 - **Stage-0 blaze.** The last release with an x86_64 Linux build is `0.20261122.0`:
