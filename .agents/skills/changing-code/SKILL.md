@@ -121,31 +121,31 @@ literature, the profile) and write the end state before more code: one short spe
 what the thing must do, states the invariant, covers the whole path the symptom runs through and not
 only the component the last bug was in, and says how the best existing systems solve it (name the
 file); someone outside the work reviews it and its cost table before the build. Then build that end
-state directly: split it into its independent pieces and run them at once in parallel lanes
-(`agents-are-a-cost`), merge them into one tree, verify, measure. An intermediate version is built
-only where the end state cannot be reached without it or where it is itself the measurement that
-decides the design; it is never the plan. Delete what the end state replaces in the same piece of
-work: a new mechanism beside the old ones (a fourth validity check, a third store for one thing, a
-second way a crate is loaded), or an open `tools/switches.txt` row (old path beside new) kept longer
-than the build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct
-local fixes can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not
-by cause: the second fix in one week to one mechanism (the memory gate, admission, a validity check,
-a loader) or for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a
-cache that misses) stops all work on it, yours and every lane's, before that second fix lands. The
-stop ends only with an outside verdict: someone outside the work (a fresh agent given the code and
-the best competing system's source but not your reasoning, or a person) says whether the mechanism
-should exist at all; one that should not is deleted with what made it needed, not fixed. Other signs
-to stop on: a fast path that is an exception to a slower default and must survive a list of
-conditions; a list of special cases that keeps growing; a second mechanism added to cover the first
-one's gap; a fix whose explanation was a guess; work described as written and not compiled for more
-than one round. The speed of the next fix is never a reason to keep the design. (4) Prove the result
-where it counts, judged by end-to-end measurements on a quiet machine before and after: the real
-target projects build and pass their own tests under blaze (tempoxyz/tempo and paradigmxyz/reth
-first, `verify-on-real-projects`), blaze's own invariants are tested and simulated (`testing`
-skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best competitor on the
-same machine is won on every row (`incremental-first` says which rows come first). A change is not
-finished at "the micro-benchmark improved"; it is finished when the real targets work and the
-comparison is won, or when what still blocks that is written down with its evidence.
+state directly: split it into its independent pieces and run them at once in parallel lanes, merge
+them into one tree, verify, measure. An intermediate version is built only where the end state
+cannot be reached without it or where it is itself the measurement that decides the design; it is
+never the plan. Delete what the end state replaces in the same piece of work: a new mechanism beside
+the old ones (a fourth validity check, a third store for one thing, a second way a crate is loaded),
+or an open `tools/switches.txt` row (old path beside new) kept longer than the build of the new one,
+fails this rule. (3) Stop on the second fix. A sequence of correct local fixes can stay inside a
+wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the second fix in one
+week to one mechanism (the memory gate, admission, a validity check, a loader) or for one symptom (a
+no-op that walks, memory that grows, a restart that recomputes, a cache that misses) stops all work
+on it, yours and every lane's, before that second fix lands. The stop ends only with an outside
+verdict: someone outside the work (a fresh agent given the code and the best competing system's
+source but not your reasoning, or a person) says whether the mechanism should exist at all; one that
+should not is deleted with what made it needed, not fixed. Other signs to stop on: a fast path that
+is an exception to a slower default and must survive a list of conditions; a list of special cases
+that keeps growing; a second mechanism added to cover the first one's gap; a fix whose explanation
+was a guess; work described as written and not compiled for more than one round. The speed of the
+next fix is never a reason to keep the design. (4) Prove the result where it counts, judged by
+end-to-end measurements on a quiet machine before and after: the real target projects build and pass
+their own tests under blaze (tempoxyz/tempo and paradigmxyz/reth first, `verify-on-real-projects`),
+blaze's own invariants are tested and simulated (`testing` skill), parsers of hostile bytes are
+fuzzed, and the head-to-head against the best competitor on the same machine is won on every row
+(`incremental-first` says which rows come first). A change is not finished at "the micro-benchmark
+improved"; it is finished when the real targets work and the comparison is won, or when what still
+blocks that is written down with its evidence.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -258,11 +258,11 @@ not for an implementation, and put the equality test beside it.
 A rewrite of a part, or a new subsystem, starts with its interface: one small crate of the types,
 traits and sans-IO state machines the rest is written against (`blaze-keyed` for the target design),
 compiling, with a simulation that drives it and an oracle. Other builders then write against it,
-each in new crates beside the old code (`agents-are-a-cost`, `fan-out-write-only`), never by editing
-the old code in place; the old code is switched off and deleted as soon as its replacement passes
-(`sota-first`), in the same piece of work. The interface crate changes only by whole ports
-(`whole-ports`). How: before splitting work across lanes, land the interface crate on the green
-head; every brief names it and the crate the lane owns.
+each in new crates beside the old code (`fan-out-write-only`), never by editing the old code in
+place; the old code is switched off and deleted as soon as its replacement passes (`sota-first`), in
+the same piece of work. The interface crate changes only by whole ports (`whole-ports`). How: before
+splitting work across lanes, land the interface crate on the green head; every brief names it and
+the crate the lane owns.
 
 ## options-struct (rule 83)
 

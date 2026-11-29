@@ -365,7 +365,7 @@ main with all the others, so:
   never a heredoc, `sed` or a script (rule `edit-rust-by-syntax`), and commits its own piece;
   it builds nothing. A rewrite gets a fresh core in new crates beside the old code. The main
   agent builds once and admits each piece alone onto the last green head; no new wave of lanes starts while the tree does not compile (rules
-  `fan-out-write-only`, `one-directory-for-lanes`, `agents-are-a-cost`). There is no worktree
+  `fan-out-write-only`, `one-directory-for-lanes`). There is no worktree
   per lane and no cap on the number of lanes.
 - **Never `git stash`.** It takes every lane's uncommitted changes in the directory, so a pop
   can take another lane's changes.

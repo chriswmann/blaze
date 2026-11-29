@@ -101,13 +101,13 @@ worktree per lane. Every lane edits there, within the paths its brief gives it, 
 piece; the coordinator builds and tests once and admits each piece (`fan-out-write-only`). A lane's
 paths are new files, or the files of one area (one crate, one module) that no other lane touches; a
 brief that would have two lanes edit one area's old code in place is split differently, or the
-rewrite gets a fresh core beside the old code (`agents-are-a-cost`). A lane says when its piece is
-ready to be built and what test shows it; until then its half-written files must not break the build
-for the others (add new code beside the old and switch over last, or keep it behind a module that is
-not yet referenced). Two lanes never write the same file: the brief's paths say who owns what, and a
-lane that needs a line in another's file asks the coordinator; two pieces that must rewrite one file
-are one lane's, or run one after the other. Never `git stash`: it takes every lane's uncommitted
-changes in the directory, and its one stack is shared by the whole repository.
+rewrite gets a fresh core beside the old code. A lane says when its piece is ready to be built and
+what test shows it; until then its half-written files must not break the build for the others (add
+new code beside the old and switch over last, or keep it behind a module that is not yet
+referenced). Two lanes never write the same file: the brief's paths say who owns what, and a lane
+that needs a line in another's file asks the coordinator; two pieces that must rewrite one file are
+one lane's, or run one after the other. Never `git stash`: it takes every lane's uncommitted changes
+in the directory, and its one stack is shared by the whole repository.
 
 ## clean-up-lane (rule 39)
 
@@ -136,23 +136,7 @@ See [docs/v2/plan/design/tasks.md](../../../docs/v2/plan/design/tasks.md).
 
 ## agents-are-a-cost (rule 48)
 
-An agent costs its whole context, and its report loses detail both ways, so the coordinator does
-tiny reads/deletions itself and never starts a fleet just to summarise. But work that splits into
-independent, large pieces is done in parallel (`sota-first`): one lane per piece, with a brief that
-states its outcome, its check and its paths (`one-directory-for-lanes` says how lanes share one
-directory; `fan-out-write-only` how their pieces are built and admitted). There is no cap on the
-number of lanes: what limits them is disjoint files and a tree that compiles. A lane that finds
-itself appending to a list every other lane appends to has found a duplicated fact: say so, and the
-list becomes one declaration. A rewrite of a part is not split across lanes editing the old code in
-place (`interfaces-first`). Do not give one lane a numbered list of pieces that do not depend on
-each other: it will do the first and the rest wait unstarted for hours. When you write such a list,
-ask of each item whether it needs another item's result; each one that does not is its own lane,
-started in the same message or in the next free slot, with its own files and its own check. The same
-holds for you: when you say a piece is "queued", "next" or "when a lane frees up", and nothing it
-needs is missing and a slot is free, start it instead; when you hold something back, say which limit
-holds it (a file that would collide, a tree that does not compile). Review the lanes' lists when
-they report: a "not started" item that could have run beside the others is moved to a lane of its
-own.
+Retired on 2026-11-29 by the repository owner; nothing replaces it.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 

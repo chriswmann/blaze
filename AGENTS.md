@@ -45,9 +45,9 @@ execution at the hardware's floor.
 
 ## Core Rules
 
-The 35 rules below apply to every task. All 75 rules, in full, are in the skill each heading names
+The 34 rules below apply to every task. All 74 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 92, each of the 13
-merged numbers points at the rule that absorbed it, and 4 numbers are retired. To change a rule,
+merged numbers points at the rule that absorbed it, and 5 numbers are retired. To change a rule,
 edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
@@ -95,7 +95,6 @@ edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds, checks and tests blaze and every demo; never cargo or rustc; fix what blaze lacks.
-- **48. agents-are-a-cost**: Fan out independent large pieces in parallel on disjoint files without asking; clean up when done.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)
