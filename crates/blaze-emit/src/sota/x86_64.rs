@@ -464,6 +464,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Fence
                 | Op::DataAddr
                 | Op::FuncAddr
+                | Op::TlsAddr
                 | Op::Jump
                 | Op::Br
                 | Op::Switch
@@ -3133,6 +3134,82 @@ pub(crate) fn emit_sota_x64<'a>(
                         }
                         _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x64 data_addr" }),
                     }
+                    if let Some(s) = sp {
+                        x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                    }
+                }
+                Op::TlsAddr => {
+                    // A thread-local's address by index (blaze-code tls.rs; isel's AArch64 form is
+                    // the model): `root_at = %fs:0 + root_offset(DESC.root)`, the thread's table
+                    // `*root_at`; its slot `index` when the table is there, long enough and the
+                    // slot set, else the getter `(desc, index, root_at)`. rdi, rsi, rdx hold desc,
+                    // index and root_at (saved and restored); the answer is built in r11.
+                    let (rd, sp) = dst_gpr(inst)?;
+                    let rec = view.reference(RefId(at_u32(view.data, inst)));
+                    let desc_t = resolve_x64_outside(names, Outside::TlsDesc, Space::Static, false, &mut out, inst)?;
+                    let idx_t = resolve_x64_outside(names, Outside::Tls(rec.place), Space::Tls, false, &mut out, inst)?;
+                    let getter_t = resolve_x64_outside(names, Outside::TlsGetter, Space::Func, false, &mut out, inst)?;
+                    x64::push_r64(&mut code, RDI);
+                    x64::push_r64(&mut code, RSI);
+                    x64::push_r64(&mut code, RDX);
+                    let d = u32_of(x64::mov_rip_got(&mut code, RDI));
+                    out.relocs.push(Reloc { at: d, in_relro: false, kind: RelocKind::GotPc32, target: desc_t, addend: -4 });
+                    x64::load_disp(&mut code, 8, RDX, RDI, blaze_code::tls::DESC_ROOT);
+                    // root_offset: the low 63 bits, sign-extended from bit 62.
+                    x64::shift_ri(&mut code, true, 4, RDX, 1);
+                    x64::shift_ri(&mut code, true, 7, RDX, 1);
+                    x64::mov_fs0(&mut code, R10);
+                    x64::alu_rr(&mut code, true, 0x01, RDX, R10);
+                    let d = u32_of(x64::mov_rip_got(&mut code, RSI));
+                    out.relocs.push(Reloc { at: d, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 });
+                    x64::load_disp(&mut code, 8, R10, RDX, 0);
+                    x64::test_rr(&mut code, true, R10, R10);
+                    let no_table = x64::jcc_rel32(&mut code, Cc::E);
+                    x64::load_disp(&mut code, 8, R11, R10, blaze_code::tls::TABLE_LEN);
+                    x64::alu_rr(&mut code, true, 0x39, RSI, R11);
+                    let too_short = x64::jcc_rel32(&mut code, Cc::Ae);
+                    x64::lea_sib(&mut code, true, R11, R10, RSI, 3, blaze_code::tls::TABLE_SLOTS);
+                    x64::load_disp(&mut code, 8, R11, R11, 0);
+                    x64::test_rr(&mut code, true, R11, R11);
+                    let found = x64::jcc_rel32(&mut code, Cc::Ne);
+                    let slow = code.len();
+                    patch_rel32(&mut code, no_table, slow);
+                    patch_rel32(&mut code, too_short, slow);
+                    // The getter is a call the allocator does not see: every other caller-saved
+                    // register is kept across it (rax, rcx, r8, r9, every vector register), and
+                    // rsp is 16-aligned for the call whatever it was (a frameless leaf's is not).
+                    for r in [RAX, RCX, R8, R9] {
+                        x64::push_r64(&mut code, r);
+                    }
+                    x64::mov_rr(&mut code, true, R10, RSP);
+                    x64::alu_ri(&mut code, true, 4, RSP, -16);
+                    let lane = if has_ymm { 32 } else { 16 };
+                    x64::alu_ri(&mut code, true, 5, RSP, 16 * lane);
+                    for v in 0..16u8 {
+                        let at = i32::from(v) * lane;
+                        if has_ymm { x64::vmovdqu_store(&mut code, true, v, RSP, at) } else { x64::movdqu_store(&mut code, v, RSP, at) }
+                    }
+                    x64::push_r64(&mut code, R10);
+                    x64::alu_ri(&mut code, true, 5, RSP, 8);
+                    let g = u32_of(x64::call_rip_got(&mut code));
+                    out.relocs.push(Reloc { at: g, in_relro: false, kind: RelocKind::GotPc32, target: getter_t, addend: -4 });
+                    x64::mov_rr(&mut code, true, R11, RAX);
+                    x64::alu_ri(&mut code, true, 0, RSP, 8);
+                    x64::pop_r64(&mut code, R10);
+                    for v in 0..16u8 {
+                        let at = i32::from(v) * lane;
+                        if has_ymm { x64::vmovdqu_load(&mut code, true, v, RSP, at) } else { x64::movdqu_load(&mut code, v, RSP, at) }
+                    }
+                    x64::mov_rr(&mut code, true, RSP, R10);
+                    for r in [R9, R8, RCX, RAX] {
+                        x64::pop_r64(&mut code, r);
+                    }
+                    let here = code.len();
+                    patch_rel32(&mut code, found, here);
+                    x64::pop_r64(&mut code, RDX);
+                    x64::pop_r64(&mut code, RSI);
+                    x64::pop_r64(&mut code, RDI);
+                    x64::mov_rr(&mut code, true, rd, R11);
                     if let Some(s) = sp {
                         x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                     }

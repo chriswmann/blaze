@@ -741,6 +741,17 @@ pub(crate) fn rep_movsb<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0xf3, 0xa4]);
 }
 
+/// `mov dst, fs:[0]` (`64 REX.W 8B /r`, ModRM `00 dst 100`, SIB `25`, disp32 0): the thread
+/// pointer on x86-64 Linux, whose TCB's first word is its own address (glibc `tcbhead_t.tcb`).
+pub(crate) fn mov_fs0<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg) {
+    buf.push(0x64);
+    buf.push(rex(true, dst, 0, 0));
+    buf.push(0x8b);
+    buf.push(modrm(0, dst, 4));
+    buf.push(0x25);
+    buf.extend_from_slice(&0i32.to_le_bytes());
+}
+
 /// `std` (`FD`): string instructions move downward until `cld`.
 pub(crate) fn std_flag<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.push(0xfd);
