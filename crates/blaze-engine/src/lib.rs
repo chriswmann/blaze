@@ -38,6 +38,8 @@ extern crate std;
 pub mod cell_table;
 pub mod code_pool;
 pub mod engine;
+// blaze-text's `{:?}` of a fieldless enum its reflection walk cannot read (debug.rs `refuse_enum`).
+blaze_text::debug_variants!(engine::Stage { Units, Scripts, Outlines, Names, Heads, Bodies, Lints });
 pub mod kinds;
 pub mod last;
 mod last_mem;

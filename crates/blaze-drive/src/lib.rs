@@ -52,6 +52,31 @@ pub mod profile;
 pub mod record;
 pub mod table;
 pub mod task;
+// blaze-text's `{:?}` of enums its reflection walk cannot read (debug.rs `refuse_enum`).
+blaze_text::debug_from_fmt!(task::Why);
+blaze_text::debug_variants!(key::Kind {
+    Units,
+    UnitGraph,
+    Fetch,
+    FileItems,
+    ModuleScope,
+    Group,
+    Expansion,
+    Signature,
+    ImplBucket,
+    BodyCheck,
+    Code,
+    Test,
+    CrateScope,
+    MacroModule,
+    Surface,
+    Owners,
+    Script,
+    Links,
+    Native,
+    Given,
+    Lint,
+});
 pub mod unit_graph_task;
 pub mod verified;
 pub mod view;

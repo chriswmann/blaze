@@ -456,7 +456,19 @@ fn refuse_enum(id: TypeId, name: &'static str) -> ! {
     let why = "blaze-text: no debug form for the enum `";
     let cannot = "`: reflection names no variant's discriminant, so which variant a value is cannot be read from it (blaze-text's debug module says why); give it its own form: ";
     if !fieldless || count == 0 {
-        panic!("{}", join(&[why, name, cannot, "`impl blaze_text::DebugForm for ", short_name(name), " { .. }`"]));
+        panic!(
+            "{}",
+            join(&[
+                why,
+                name,
+                cannot,
+                "`blaze_text::debug_from_fmt!(",
+                short_name(name),
+                ");` (its `#[derive(Debug)]`), or `impl blaze_text::DebugForm for ",
+                short_name(name),
+                " { .. }`",
+            ])
+        );
     }
     // `blaze_text::debug_variants!(Name { A, B, C });`
     let room = 2 * count + 6;
@@ -1082,6 +1094,22 @@ macro_rules! debug_variants {
 }
 
 debug_variants!(core::cmp::Ordering { Less, Equal, Greater });
+
+/// The debug form of a type with a `core::fmt::Debug` (a `#[derive(Debug)]`), for an enum with
+/// fields, whose variant the walk cannot read: `blaze_text::debug_from_fmt!(Error, Other<'_>);`.
+/// It writes through `core::fmt` ([`PutFmtDebug`](crate::PutFmtDebug)), so it costs what `{:?}`
+/// costs; a type that `{:?}`s on a hot path writes its own [`DebugForm`]. The build's refusal of
+/// an enum with fields prints this line for it.
+#[macro_export]
+macro_rules! debug_from_fmt {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl $crate::DebugForm for $ty {
+            fn debug_form(&self, out: &mut dyn $crate::Put) {
+                $crate::PutFmtDebug::put_fmt_debug(out, self);
+            }
+        })+
+    };
+}
 
 /// `3..7`, as `{:?}` writes a range.
 impl<T> DebugForm for Range<T> {

@@ -406,6 +406,42 @@ impl fmt::Display for CliError {
 
 impl core::error::Error for CliError {}
 
+// The debug forms blaze-text's `{:?}` takes for this crate's enums its reflection walk cannot
+// read (blaze-text debug.rs `refuse_enum`): with fields, their `#[derive(Debug)]`; fieldless,
+// their variants by name.
+blaze_text::debug_from_fmt!(
+    CliError,
+    engine_answer::Unreadable,
+    engine_script_reads::NoCoverage,
+    engine_script_reads::NotKept,
+    journal_sweep::JournalUse,
+    own_process::OwnError,
+    run_ids::RunIdsError<'_>,
+    run_ids::TableError,
+    run_ids::Unread,
+    run_loop::LoopError,
+    store::plain_place::PlaceError,
+    store::published::PublishedError,
+    store::take::How,
+    store::take::PeerUse,
+    test_drive::DriveError,
+    test_drive::OneError,
+    test_run::RunError,
+);
+blaze_text::debug_variants!(engine_answer::WhyWhole { NoLast, Paging, NoRoot, NotLast, Planted });
+blaze_text::debug_variants!(engine_scope_reads::CellKind {
+    WholeRecord,
+    Surface,
+    HeadsDigest,
+    CellTable,
+    Exports,
+    NamesCell,
+    HeadCell,
+    BucketCell,
+    GraphCrate,
+    Other,
+});
+
 macro_rules! from {
     ($($variant:ident($ty:ty)),+) => {
         $(impl From<$ty> for CliError {

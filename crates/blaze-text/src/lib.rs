@@ -195,7 +195,7 @@ mod plant;
 #[cfg(test)]
 mod tests;
 
-pub use adapt::{PutDisplay, Shown};
+pub use adapt::{PutDisplay, PutFmtDebug, Shown};
 pub use plant::TextPlant;
 pub use debug::{DebugForm, DebugList, DebugMap, DebugStruct, DebugTuple};
 pub use float::Float;

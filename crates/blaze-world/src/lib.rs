@@ -40,6 +40,8 @@ extern crate std;
 mod checkout;
 pub mod check_scope;
 pub mod crate_list;
+// blaze-text's `{:?}` of an enum with fields its reflection walk cannot read (debug.rs `refuse_enum`).
+blaze_text::debug_from_fmt!(crate_list::ListError);
 pub mod fixture;
 pub mod lib_features_record;
 #[cfg(feature = "std")]
