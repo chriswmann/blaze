@@ -38,7 +38,17 @@ No blaze can build blaze on x86_64 yet: the Fast tier and the ELF writer emit on
 
 Known gaps, as found in the tree:
 
-- **Progress on hello-world.** `blaze check` passes on x86_64. The port's steps, in order:
+- **hello-world compiles on x86_64 (2026-11-29, `ff21a6fe3`).** `blaze build --release` writes
+  a valid x86-64 PIE (`/lib64/ld-linux-x86-64.so.2`): 262,608 bytes, 69 functions, 11 unbuilt
+  stubs. It segfaults when run, cause not yet traced. Known gaps on the way to running it:
+  - the 11 stubs (functions the x86-64 selector refused, notably `Op::TlsAddr`, with no x86-64
+    thread-local access);
+  - x86-64 records carry no frame word or unwind rows (no `.eh_frame` FDEs);
+  - no x86-64 decoder, so `no_address_word` checks only the site forms.
+
+  The steps below were the plan and are mostly done; see `docs/v2/plan/design/x86-64.md`.
+- **Progress on hello-world (before it compiled).** `blaze check` passes on x86_64. The port's
+  steps, in order:
   1. Done (`0a48313ce`): the build path carries a `blaze_tier::Machine`, not the arm64 `Isa`.
      This covers `code_records::Builder.machine`, `run_parent::machine()` (with the x86-64 Linux
      base set), `export_machine` and `ExportLtoOpts::for_export`. The Reference emitter is
