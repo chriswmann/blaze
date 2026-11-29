@@ -23,6 +23,10 @@ History that matters:
   unsupported.
 - This clone is shallow. Run `git fetch --shallow-since=<date> origin main` to see earlier history.
 
+Decision (2026-11-29): arm64 and macOS code stays in the tree as the reference implementation, but
+is no longer built, tested or released. Each x86_64 piece is written beside its arm64 counterpart.
+The arm64 piece is deleted once the x86_64 one works (a whole port, rule 24).
+
 Known gaps, as found in the tree:
 
 - **Stage-0 blaze.** The last release with an x86_64 Linux build is `0.20261122.0`:
