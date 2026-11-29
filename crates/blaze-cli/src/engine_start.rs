@@ -1076,6 +1076,7 @@ fn native_empty_memo_key(
     let platform_byte: u8 = match platform {
         blaze_ladder::native_links::Platform::MacosArm64 => 0,
         blaze_ladder::native_links::Platform::LinuxArm64 => 1,
+        blaze_ladder::native_links::Platform::LinuxX86_64 => 2,
     };
     h.update(&[platform_byte]).id(producer.id());
     match sdk {
@@ -1181,7 +1182,7 @@ pub(crate) fn native_image_for_cached<'r>(
         let platform = crate::native_image::platform()?;
         let sdk = match platform {
             blaze_ladder::native_links::Platform::MacosArm64 => Some(standing.resolve_sdk(cx).ok()?.identity()),
-            blaze_ladder::native_links::Platform::LinuxArm64 => None,
+            blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX86_64 => None,
         };
         let first = closure.first()?;
         let root = (0..list.len()).find(|&r| list.key(r) == first.key)?;

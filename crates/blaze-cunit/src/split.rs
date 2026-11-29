@@ -369,7 +369,7 @@ fn c_name<'a>(platform: Platform, name: &'a [u8]) -> Result<&'a [u8], SplitError
             Some((b'_', rest)) => Ok(rest),
             _ => Err(SplitError::NoCName { symbol: Shown(name) }),
         },
-        Platform::LinuxArm64 => Ok(name),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => Ok(name),
     }
 }
 

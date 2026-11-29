@@ -580,14 +580,14 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
     let described = descriptor.words > 0 || descriptor.inits > 0 || descriptor.pointers > 0;
     let holds = match platform {
         Platform::MacosArm64 => described || macho_holds_native(payload).map_err(refused)?,
-        Platform::LinuxArm64 => described || elf_holds_native(payload).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => described || elf_holds_native(payload).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?,
     };
     if !holds {
         return Ok(None);
     }
     let shadows_pure = match platform {
         Platform::MacosArm64 => macho_exports_pure_symbol(payload),
-        Platform::LinuxArm64 => elf_exports_pure_symbol(payload),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => elf_exports_pure_symbol(payload),
     };
     let load_mode = if descriptor.inits > 0 || shadows_pure {
         NativeLoadMode::Eager
@@ -649,7 +649,7 @@ impl fmt::Display for NativeError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NativeError::Store(error) => write!(f, "the program's native image: {error} ({RULE})"),
-            NativeError::Platform { triple } => write!(f, "no native image is made for the target `{triple}`: only arm64 macOS and arm64 Linux (blaze-native `Platform`, {RULE})"),
+            NativeError::Platform { triple } => write!(f, "no native image is made for the target `{triple}`: only arm64 macOS, arm64 Linux and x86-64 Linux (blaze-native `Platform`, {RULE})"),
             NativeError::Frame => write!(f, "the native image's frame of {NATIVE_FRAME} bytes could not be reserved ({RULE} `NATIVE_FRAME`)"),
             NativeError::NoProgram => write!(f, "the native image was asked for no crate: the closure handed in is empty ({RULE} `image_for`)"),
             NativeError::Graph { name, why } => write!(f, "the unit graph {name}, read for the program's crates: {why} ({RULE})"),
@@ -714,6 +714,7 @@ fn platform_code(platform: Platform) -> u8 {
     match platform {
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
+        Platform::LinuxX86_64 => 2,
     }
 }
 
@@ -813,7 +814,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
                 return Err(NativeError::Sdk { words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) });
             }
         },
-        Platform::LinuxArm64 => (None, crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver())),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => (None, crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver())),
     };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);
@@ -1026,7 +1027,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     for table in tables.iter() {
         for init in table.inits.iter() {
             let matches_platform = match prepared.platform {
-                Platform::LinuxArm64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
+                Platform::LinuxArm64 | Platform::LinuxX86_64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
                 Platform::MacosArm64 => {
                     init.section == "__DATA,__mod_init_func"
                         || init.section == "__DATA_CONST,__mod_init_func"
@@ -1137,7 +1138,7 @@ pub(crate) fn image_in<'w>(
     let sdk = match (platform, sdk) {
         (Platform::MacosArm64, Some(sdk)) => Some(sdk),
         (Platform::MacosArm64, None) => return Err(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" }),
-        (Platform::LinuxArm64, _) => None,
+        (Platform::LinuxArm64 | Platform::LinuxX86_64, _) => None,
     };
     let key = image_key(platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()));
     let record_name = Name::new(Kind::Native, key.0);
@@ -1434,7 +1435,7 @@ mod tests {
     fn sdk_key(f: &Fixture) -> Option<blaze_apple_sdk::SdkId> {
         match f.platform {
             Platform::MacosArm64 => Some(f.sdk.identity()),
-            Platform::LinuxArm64 => None,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
         }
     }
 

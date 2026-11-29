@@ -45,4 +45,6 @@ pub mod unwind;
 pub enum Platform {
     MacosArm64,
     LinuxArm64,
+    /// ELF x86-64 (System V AMD64), glibc (docs/v2/plan/design/x86-64.md, step 4).
+    LinuxX86_64,
 }
