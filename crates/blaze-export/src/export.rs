@@ -164,8 +164,11 @@ pub fn export_par<'a, R: ExportRunner>(
             }
             Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
-        (Some(_), Platform::LinuxX86_64) => {
-            return Err(ExportError::X86_64NotBuilt { what: "a native image (the program's C objects and libraries)", step: 4 });
+        (Some(image), Platform::LinuxX86_64) => {
+            if image.platform != NativePlatform::LinuxX86_64 {
+                return Err(ExportError::Native(MergeError::Platform));
+            }
+            Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
     };
     let (plan, initial_root, native_tail_len) = match platform {
