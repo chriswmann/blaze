@@ -357,9 +357,6 @@ main with all the others, so:
 - **Work comes from decisions and designs.** A lane is one task: a named piece of a row of
   [v2/plan/decisions.json](v2/plan/decisions.json) or of a design, done when its check passes. How a session
   picks, briefs, integrates and lands is [the plan's loop](v2/plan.md#how-the-work-is-run).
-- **Work runs on the Mac**: builds, tests, smokes and benches, at most three heavy builds at
-  once; no VM and no AWS host. Linux-only work runs in CI. Where neither can do something, stop
-  and say what is missing (rule `work-on-the-mac`).
 - **Every command has a timeout** sized to its expected time, and on expiry the status or
   stall line (`--status-every`, SIGINFO or SIGUSR1) is taken and quoted; a hang is a bug to
   report, never waited out (rule `every-command-has-a-timeout`).

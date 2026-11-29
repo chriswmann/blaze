@@ -78,12 +78,11 @@ zero checks reports success` is a property). Then name the class (every instance
 allows, not the one you met), and choose the strongest prevention you can build, in the order
 `type-then-lint-then-rule` gives. Then solve it: build the prevention in the same change or the
 next, run it over the whole tree, and land it; do not stop at the write-up. The size of the right
-fix is not a reason to prefer the wrong one: if it is large, say so
-(`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
-`agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
-`dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
-anecdote. When several entries share a class, that class is the work: one architectural change, not
-one patch per entry.
+fix is not a reason to prefer the wrong one: if it is large, say so and start it. Record the root
+cause and class in `agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored
+gotchas/facts or `dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the
+class, not the anecdote. When several entries share a class, that class is the work: one
+architectural change, not one patch per entry.
 
 See [docs/contributing.md#what-a-change-needs](../../../docs/contributing.md#what-a-change-needs).
 
@@ -297,14 +296,7 @@ Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
 
 ## flag-jank-or-monumentous-in-all-caps (rule 89)
 
-Never quietly slip in a hacky workaround or partial stopgap, or silently sink into a monumental
-multi-day undertaking. If you cannot solve something the proper way (you are considering a jank
-workaround just to get it working) OR you find the proper fix is a monumental task whose scope the
-user may not yet realize, WRITE IT IN ALL CAPS: (1) WHAT IS JANK OR MONUMENTAL, (2) WHY THE PROPER
-WAY IS HUGE OR BLOCKED, and (3) THE OPTIONS. Then carry on with the long-term design (`sota-first`,
-`own-the-language`) without waiting for an answer; an interim form is marked and listed as
-`own-the-language` says. Stop and wait only when the next step cannot be undone (deleting data, a
-published interface, a change of direction).
+Retired on 2026-11-29 by the repository owner; nothing replaces it.
 
 ## narrow-collection-views (rule 91)
 

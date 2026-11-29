@@ -26,18 +26,18 @@ execution at the hardware's floor.
   comparing options, show each one's relative effort as a unitless bar (`[████████░░]`).
 - **Before work:** Before any Rust or Cargo work, read `.agents/skills/must_read_blaze/SKILL.md`.
   Append to `agents/feature-requests.md` each missing feature and each mistake a stricter check
-  would have caught. Run tasks in subagents by default, so the coordinator stays free to take new
-  ones. If a sandbox blocks a command or tool, stop, ask the user for full permissions, and wait.
+  would have caught. If a sandbox blocks a command or tool, stop, ask the user for full permissions,
+  and wait.
 - **Docs & skills:** [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md)
   and `.agents/skills/`. Load the matching skill before work in its domain, and `authoring-prompts`
   before editing a rule, skill or brief.
-- ✨ **Core gap (build scripts & proc macros):** `MacroModule` (`macros.rs`/`script_modules.rs`)
+- **Core gap (build scripts & proc macros):** `MacroModule` (`macros.rs`/`script_modules.rs`)
   compiles proc-macro crates and pure-Rust `build.rs` itself on a cache miss (`blaze-lir → wasm64`,
   `wasm64_compile.rs`); a Tier-2 (native) build script still fails `CrateScope` and blocks every
-  crate that depends on it. ✨
-- 🚀 **Endgame (blaze compiles all user code):** no `toolrun.sh`, no `rustc`. (1) Tier 0:
-  `#[comptime]` reflection for blaze/bstd code, which then needs no proc macros. (2) Tier 1, built:
-  proc macros and pure-Rust `build.rs` as `wasm64` (`memory64`) modules from `blaze-lir` +
+  crate that depends on it.
+- **Endgame (blaze compiles all user code):** no `toolrun.sh`, no `rustc`. (1) Tier 0: `#[comptime]`
+  reflection for blaze/bstd code, which then needs no proc macros. (2) Tier 1, built: proc macros
+  and pure-Rust `build.rs` as `wasm64` (`memory64`) modules from `blaze-lir` +
   `blaze-export/src/wasm64.rs`, run in-process, sandboxed in Wasmtime (target: exact
   `blaze-comptime` read-tracing and a `.wasm` identical across OSes). (3) Tier 2: build scripts that
   spawn host processes or link C through native tools (`clang`/`cc`/`cmake`) run inside blaze's own
@@ -45,10 +45,10 @@ execution at the hardware's floor.
 
 ## Core Rules
 
-The 39 rules below apply to every task. All 79 rules, in full, are in the skill each heading names
-(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 92, and each of the 13
-merged numbers points at the rule that absorbed it. To change a rule, edit
-`scripts/src/bin/rules.rs` and run `write`.
+The 35 rules below apply to every task. All 75 rules, in full, are in the skill each heading names
+(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 92, each of the 13
+merged numbers points at the rule that absorbed it, and 4 numbers are retired. To change a rule,
+edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Use `bstd`/`blaze-own`/`blaze-text`; name the `Alloc`; never `std`/`alloc`/`core::fmt`/`.leak()`.
@@ -62,7 +62,6 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **21. keys-cover-every-input**: Item-grained, item-relative, deterministic keys cover every input; `TwoValues` is a key bug.
 - **55. own-the-language**: Never work around a missing piece (language, std, bstd, tool):build it and delete the workaround.
 - **74. verify-once**: A check happens once and returns a proof type that later code takes; nothing is verified twice.
-- **90. alarm-on-any-compile-failure**: 🚨🚨🚨 If ANY repo fails to compile or leaves items unchecked, plaster 🚨🚨🚨 over your reply.
 
 ### Runtime code (skill `runtime-code`)
 - **3. no-fallback**: No fallback, no retry, nothing quietly ignored: stop with an error naming what and where.
@@ -91,18 +90,15 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **62. sota-first**: Build the end design first, within 10% of the oracle floor; stop at a 2nd fix to one mechanism.
 - **72. edit-rust-by-syntax**: Only the edit tools, astlog rules or `ast-grep`; never a heredoc, `sed` or a script.
 - **73. type-then-lint-then-rule**: Prevent mistakes by newtype/proof types first, then lints with fixes; a prompt rule comes last.
-- **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
 - **91. narrow-collection-views**: Wrap `&mut Vec<T>` in narrow drain-only/push-only views at API boundaries; never leak raw storage.
 - **92. rename-surprising-methods**: If a method's name led you to mispredict its behavior, rename it at once to say what it does.
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds, checks and tests blaze and every demo; never cargo or rustc; fix what blaze lacks.
-- **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
 - **48. agents-are-a-cost**: Fan out independent large pieces in parallel on disjoint files without asking; clean up when done.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)
-- **37. land-through-pr**: Land finished work at once by PR (`land.py` + smoke) and fast-forward the base; never push to main.
 - **68. proof-before-merge**: The PR quotes a release blaze running, checking and testing hello-world on the exact tree.
 
 ### Docs and scripts (skill `docs-and-scripts`)
