@@ -382,7 +382,20 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         let vec_ty = is_x64_vec_ty(ty, has_avx2, has_avx512);
         let mask_ty = is_vec_mask_ty(ty);
         if !is_supported_x64_scalar(ty) && vec_ty.is_none() && mask_ty.is_none() {
-            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-scalar x86-64 type" });
+            // Which instruction holds it, named: the selector's gap is by kind (x86-64.md).
+            let compound = matches!(ty.form(), blaze_lir::ty::Form::Compound);
+            let what = match (compound, view.op(inst)) {
+                (true, Op::Param) => "a compound x86-64 parameter",
+                (true, Op::Call | Op::CallIndirect | Op::Invoke) => "a compound x86-64 call result",
+                (true, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow) => {
+                    "a compound x86-64 overflow result"
+                }
+                (true, Op::Cmpxchg) => "a compound x86-64 cmpxchg result",
+                (true, _) => "a compound x86-64 value",
+                (false, _) if ty.is_scalar() && ty.is_int() => "an x86-64 integer past 64 bits",
+                (false, _) => "a non-scalar x86-64 type",
+            };
+            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what });
         }
         let op = view.op(inst);
         let flags = Flags(at_u8(view.flags, inst));
