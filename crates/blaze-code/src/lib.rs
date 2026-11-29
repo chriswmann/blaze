@@ -27,6 +27,14 @@
 
 pub mod a64;
 pub mod datum;
+
+/// A target's instruction set: what a code record's bytes are, and so how a layout completes its
+/// sites and a reader reads its traps. Its one home; blaze-tier re-exports it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Arch {
+    Arm64,
+    X86_64,
+}
 pub mod image;
 pub mod place;
 pub mod record;

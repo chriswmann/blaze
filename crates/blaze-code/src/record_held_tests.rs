@@ -11,7 +11,7 @@ const BRK_UNREACHABLE: u32 = 0xD420_0000 | (0xff02 << 5);
 const RET: u32 = 0xD65F_03C0;
 
 fn sealed<'a>(rows: &[TrapRow], alloc: Alloc<'a>) -> Result<AVec<'a, u8>, RecordError> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for inst in [RET, BRK_UNREACHABLE, RET, BRK_UNREACHABLE, BRK_UNREACHABLE] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -44,7 +44,7 @@ fn held_values_and_subjects_read_back_in_one_form() {
     let one = sealed(&[arm, small, copy], alloc).unwrap();
     let other = sealed(&[copy, arm, small], alloc).unwrap();
     assert_eq!(one[..], other[..], "the order rows were added in leaves no trace (rule 25)");
-    assert_eq!(&one[..8], b"bzcode09");
+    assert_eq!(&one[..8], b"bzcode11");
     let view = CodeView::read(&one).unwrap();
     assert_eq!(view.traps(), 3);
     assert_eq!(view.trap_at(4), Some(copy));

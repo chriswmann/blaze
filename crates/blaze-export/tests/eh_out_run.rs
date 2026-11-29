@@ -45,7 +45,7 @@ fn sym(name: &str) -> Symbol {
 
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -209,7 +209,7 @@ fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'sta
         0xA8C1_7BFD,  // 100: ldp x29, x30, [sp], #16
         RET,          // 104: ret
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -289,7 +289,7 @@ fn tls_getter_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
     let mut fixed = code;
     // Patch cbnz x21 at byte 48 to target byte 108 (+60 = +15 words -> 15 << 5 = 0x1E0).
     fixed[12] = 0xB500_01F5;
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in fixed {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -332,7 +332,7 @@ fn tls_ender_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
         0xA8C2_7BFD, // 68: ldp x29, x30, [sp], #32
         RET,         // 72: ret
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -369,7 +369,7 @@ fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -
         0xA8C2_7BFD, // 68: ldp x29, x30, [sp], #32
         RET,         // 72: ret
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -449,7 +449,7 @@ fn tls_main_rec(addr_init: Symbol, addr_zero: Symbol, worker: Symbol, alloc: All
         LDR_X16,     // 200
         BLR_X16,     // 204
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }

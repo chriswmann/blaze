@@ -17,7 +17,7 @@ const CODE_AT: u64 = 0x1_0000_4000;
 const PERSONALITY: u64 = 0x1_0000_0100;
 
 fn encoded(insts: u32, frame: Frame, rows: &[Row], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for _ in 0..insts {
         r.code.extend_from_slice(&NOP.to_le_bytes());
     }
@@ -29,7 +29,7 @@ fn encoded(insts: u32, frame: Frame, rows: &[Row], alloc: Alloc<'static>) -> AVe
 
 /// A record's bytes with its rows written as raw pads, unchecked (to plant broken rows).
 fn raw(insts: u32, word: u32, pads: &[Pad], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for _ in 0..insts {
         r.code.extend_from_slice(&NOP.to_le_bytes());
     }

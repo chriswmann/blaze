@@ -2712,7 +2712,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let build_record = |code: &[u8], outside: Option<&str>| {
-            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            let mut rec = blaze_code::record::CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
             rec.code.extend_from_slice(code);
             if let Some(name) = outside {
                 let _ = rec.outside(name);
@@ -2887,7 +2887,7 @@ mod tests {
         // Pure `ret` (0xd65f03c0).
         let pure_code = 0xD65F_03C0u32.to_le_bytes();
         let build_record = |name: &str, weak: bool| {
-            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            let mut rec = blaze_code::record::CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
             rec.code.extend_from_slice(&pure_code);
             if weak {
                 let _ = rec.weak_outside(name);

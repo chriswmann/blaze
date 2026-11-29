@@ -22,7 +22,7 @@ const RET: u32 = 0xD65F_03C0;
 /// its relro part a 64-aligned row of one word naming its own relro byte 8. `code_align` and
 /// `relro_align` as given.
 fn aligned<'a>(code_align: u8, relro_align: u8, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, RecordError> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     r.code.extend_from_slice(&RET.to_le_bytes());
     r.code.resize(64, 0);
     for b in 0..64u8 {
@@ -41,7 +41,7 @@ fn aligned<'a>(code_align: u8, relro_align: u8, alloc: Alloc<'a>) -> Result<AVec
 /// A function of one `ret`, at the least alignments: 4 bytes of code, so the next member's
 /// code would start at 16 with nothing asking more.
 fn filler<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     r.code.extend_from_slice(&RET.to_le_bytes());
     r.relro.resize(8, 0);
     r.words.push(Word { at: 0, target: OWN_RELRO, addend: 0 });
@@ -55,7 +55,7 @@ fn sym(n: u8) -> Symbol {
     Symbol([n; 32])
 }
 
-/// `Space::WeakOutside` seals into `bzcode09`, reads back with its name, coexists with a strong
+/// `Space::WeakOutside` seals into `bzcode11`, reads back with its name, coexists with a strong
 /// `Space::Outside` target of the same symbol, and refuses a bare `Space::WeakOutside` with no name.
 #[test]
 fn weak_outside_round_trips_and_refuses_missing_name() {
@@ -64,7 +64,7 @@ fn weak_outside_round_trips_and_refuses_missing_name() {
     let erased = Erased::new(&inline);
     let alloc = erased.handle();
 
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for inst in [0x9000_0000u32, 0xF940_0000, 0x9000_0001, 0xF940_0021, 0x9000_0002, 0xF940_0042, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -77,9 +77,9 @@ fn weak_outside_round_trips_and_refuses_missing_name() {
     let mut encoded = Vec::new_in(alloc);
     let Ok(sealed) = r.seal() else { panic!("weak_outside record must seal") };
     sealed.encode(&mut encoded);
-    assert_eq!(&encoded[..8], b"bzcode09");
+    assert_eq!(&encoded[..8], b"bzcode11");
 
-    let Ok(view) = CodeView::read(&encoded) else { panic!("bzcode09 record must decode") };
+    let Ok(view) = CodeView::read(&encoded) else { panic!("bzcode11 record must decode") };
     assert_eq!(view.targets(), 3, "strong + weak of shared_sym + weak_only");
     let weak_only_sym = Symbol::of_name("posix_spawn_file_actions_addchdir");
     let shared_sym = Symbol::of_name("shared_sym");
@@ -101,7 +101,7 @@ fn weak_outside_round_trips_and_refuses_missing_name() {
     assert!(saw_weak_only && saw_weak_shared && saw_strong_shared);
 
     // Control: bare `Space::WeakOutside` target with no name is refused at seal.
-    let mut missing = CodeRecord::new_in(alloc);
+    let mut missing = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     missing.code.extend_from_slice(&RET.to_le_bytes());
     missing.target(Target { space: Space::WeakOutside, symbol: weak_only_sym });
     assert_eq!(missing.seal().err(), Some(RecordError::NameMissing { symbol: weak_only_sym }));
@@ -115,7 +115,7 @@ fn alignments_round_trip_and_older_forms_are_refused() {
     let alloc = erased.handle();
     let bytes = aligned(6, 6, alloc).expect("seals");
     assert_eq!(&bytes[..8], &MAGIC);
-    assert_eq!(&MAGIC, b"bzcode09");
+    assert_eq!(&MAGIC, b"bzcode11");
     assert_eq!(&bytes[12..16], &[6, 6, 0, 0], "the two alignments where `bzcode05` held a zero `flags`");
     let view = CodeView::read(&bytes).expect("reads back");
     assert_eq!((view.code_align(), view.relro_align()), (6, 6));
@@ -158,11 +158,43 @@ fn alignments_round_trip_and_older_forms_are_refused() {
     assert_eq!(CodeView::read(&bad).err(), Some(DecodeError::Align { part: "relro part", align: 2 }));
     bad[13] = 6;
     bad[15] = 1;
-    assert_eq!(CodeView::read(&bad).err(), Some(DecodeError::Align { part: "head's zero bytes", align: 1 }));
+    assert_eq!(CodeView::read(&bad).err(), Some(DecodeError::Align { part: "head's zero byte", align: 1 }));
+    bad[15] = 0;
+
+    // The architecture, head byte 14: arm64 is 0 and reads back so; a byte naming none is refused.
+    assert_eq!(bytes[14], 0, "an arm64 record's architecture byte");
+    assert_eq!(view_arch(&bytes), crate::Arch::Arm64);
+    bad[14] = 2;
+    assert_eq!(CodeView::read(&bad).err(), Some(DecodeError::Arch { byte: 2 }));
+    // The older form `bzcode09` held a zero there and no architecture: refused by name.
+    older[..8].copy_from_slice(b"bzcode09");
+    assert_eq!(CodeView::read(&older).err(), Some(DecodeError::Older { form: *b"bzcode09" }));
+}
+
+fn view_arch(bytes: &[u8]) -> crate::Arch {
+    CodeView::read(bytes).expect("reads back").arch()
+}
+
+/// An x86-64 record writes architecture byte 1 and reads back as x86-64: the record names what
+/// its bytes are, so a layout never completes an x86-64 site as an AArch64 one.
+#[test]
+fn the_architecture_round_trips() {
+    let inline = Inline::<65536>::new();
+    let erased = Erased::new(&inline);
+    let alloc = erased.handle();
+    let mut r = CodeRecord::new_in(crate::Arch::X86_64, alloc);
+    // `ret`, then padding to the least code alignment.
+    r.code.push(0xC3);
+    r.code.resize(16, 0xCC);
+    let mut bytes = Vec::new_in(alloc);
+    r.seal().expect("seals").encode(&mut bytes);
+    assert_eq!(&bytes[..8], &MAGIC);
+    assert_eq!(bytes[14], 1, "x86-64's architecture byte");
+    assert_eq!(view_arch(&bytes), crate::Arch::X86_64);
 }
 
 fn positioned<'a>(code: &[u8], relro: &[u8], rows: &[PositionRow], alloc: Alloc<'a>) -> Result<AVec<'a, u8>, RecordError> {
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     record.code.extend_from_slice(code);
     record.relro.extend_from_slice(relro);
     record.positions.extend_from_slice(rows);
@@ -237,7 +269,7 @@ fn a_source_position_cannot_share_a_reference_word() {
     let alloc = erased.handle();
     let row = PositionRow { at: 4, ..LINE };
     let make = |position| {
-        let mut record = CodeRecord::new_in(alloc);
+        let mut record = CodeRecord::new_in(crate::Arch::Arm64, alloc);
         record.relro.resize(16, 0);
         record.words.push(Word { at: 0, target: OWN_RELRO, addend: 8 });
         record.positions.push(position);

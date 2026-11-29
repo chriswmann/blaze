@@ -985,7 +985,7 @@ fn make_unbuilt_stub_record<'a>(
         msg_len -= 1;
     }
     let slice = message.get(..msg_len).unwrap_or("");
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     rec.relro.extend_from_slice(slice.as_bytes());
     if !slice.ends_with('\n') {
         rec.relro.push(b'\n');
@@ -1102,7 +1102,7 @@ fn materialize_positionless<'a>(
         return Ok(view);
     }
     let alloc = bump.alloc();
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     rec.code.extend_from_slice(view.code());
     rec.relro.extend_from_slice(view.relro());
     rec.frame = view.frame();
@@ -5185,7 +5185,7 @@ mod tests {
         let alloc = bump.alloc();
         let heap = blaze_own::testing::heap();
 
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
         rec.relro.extend_from_slice(&[0u8; 8]);
         rec.positions.push(PositionRow {
@@ -5268,14 +5268,14 @@ mod tests {
         let getter = CodeSymbol::of_name("tls_getter");
         let desc = CodeSymbol::of_name("tls_desc");
 
-        let mut plain = CodeRecord::new_in(alloc);
+        let mut plain = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         plain.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         let mut plain_bytes = Vec::new_in(alloc);
         plain.seal().expect("seal").encode(&mut plain_bytes);
         let plain_view = CodeView::read(plain_bytes.as_slice()).expect("read");
         assert!(!code_touches_tls(&plain_view, getter, desc));
 
-        let mut with_tls = CodeRecord::new_in(alloc);
+        let mut with_tls = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         with_tls.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         with_tls.target(Target { space: Space::Tls, symbol: CodeSymbol::of_name("var") });
         let mut tls_bytes = Vec::new_in(alloc);
@@ -6425,7 +6425,7 @@ mod tests {
             .collect();
         let mut encoded: std::vec::Vec<AVec<'static, u8>> = std::vec::Vec::with_capacity(num_fns);
         for i in 0..num_fns {
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
             r.code.extend_from_slice(&stp.to_le_bytes());
             r.code.extend_from_slice(&mov_fp.to_le_bytes());
             let call_at = u32::try_from(r.code.len()).unwrap();

@@ -99,7 +99,7 @@ fn func(symbol: Symbol) -> Target {
 
 /// Code of `insts` with sites `(at, kind, target)`, sealed and encoded.
 fn made<'a>(insts: &[u32], sites: &[(u32, SiteKind, Target)], outside: Option<(u32, &str)>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for &inst in insts {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }

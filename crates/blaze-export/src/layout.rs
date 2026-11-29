@@ -2331,7 +2331,7 @@ mod bolt_tests {
         target_bytes: usize,
         alloc: Alloc<'a>,
     ) -> AVec<'a, u8> {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         let push_inst = |code: &mut AVec<'a, u8>, inst: u32| {
             code.extend_from_slice(&inst.to_le_bytes());
         };

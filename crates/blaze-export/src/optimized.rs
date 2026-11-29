@@ -215,7 +215,7 @@ impl LayoutMember for Member02<'_> {
 /// targets. Its in-program targets are declared by `by` (bzcode03, D106).
 pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<(), FormError> {
     view.require_positionless("optimized export").map_err(FormError::V1Record)?;
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     r.code.extend_from_slice(view.code());
     r.relro.extend_from_slice(view.relro());
     r.frame = view.frame();

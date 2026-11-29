@@ -866,7 +866,7 @@ fn emitted_to_code_record<'a>(
 ) -> Result<(CodeRecord<'a>, u32), RecordFault> {
     blaze_code::unwind::Frame::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
 
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     let insts = u32::try_from(emitted.code.len()).map_err(|_| RecordFault::Length { what: "code" })?;
     rec.code = emitted.code;
     rec.relro = emitted.relro;

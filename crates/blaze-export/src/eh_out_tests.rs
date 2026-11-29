@@ -61,7 +61,7 @@ fn sym(name: &str) -> Symbol {
 /// (when `frame` is given) its unwind rows.
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }

@@ -42,7 +42,7 @@ fn func(name: &str) -> Target {
 /// A sealed, encoded `bzcode01` record (as tests.rs builds them).
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -254,7 +254,7 @@ fn optimized_equals_export_with_rust_tls() {
     let tls_init = Target { space: Space::Tls, symbol: sym("TLS_INIT") };
     let tls_zero = Target { space: Space::Tls, symbol: sym("TLS_ZERO") };
     let main_v1 = {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         for inst in [ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, MOV_W0_42, RET] {
             r.code.extend_from_slice(&inst.to_le_bytes());
         }

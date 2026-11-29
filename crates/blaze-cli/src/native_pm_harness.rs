@@ -700,7 +700,7 @@ mod tests {
         let ret_insn: u32 = 0xD65F_03C0;
         // Distinct `movz x0, #imm; ret` bodies so ICF never folds any of the initializer functions.
         let make_fn = |sym: CodeSymbol, imm: u32| {
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
             let movz_x0: u32 = 0xD280_0000 | ((imm & 0xffff) << 5);
             r.code.extend_from_slice(&movz_x0.to_le_bytes());
             r.code.extend_from_slice(&ret_insn.to_le_bytes());

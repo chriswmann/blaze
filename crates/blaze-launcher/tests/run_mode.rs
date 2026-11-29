@@ -165,7 +165,7 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     let free_sym = CodeSymbol::of_name("free");
 
     // `work`: `mov w0, #42; ret`
-    let mut work_rec = CodeRecord::new_in(alloc);
+    let mut work_rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [MOVZ_W0_42, RET] {
         work_rec.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -175,7 +175,7 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     let work_id = blaze_blake3::hash(&work_bytes);
 
     // `main`: calls `work()` twice, then `malloc(256)` and `free(ptr)`
-    let mut main_rec = CodeRecord::new_in(alloc);
+    let mut main_rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     let insts: [u32; 17] = [
         STP_FP_LR_PRE32, // 0
         MOV_FP_SP,       // 4
@@ -429,7 +429,7 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
 
     let alloc = blaze_own::SharedAlloc::global().local();
     let main_sym = CodeSymbol([0x44; 32]);
-    let mut main_rec = CodeRecord::new_in(alloc);
+    let mut main_rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     emit(&mut main_rec, STP_FP_LR_PRE16);
     emit(&mut main_rec, MOV_FP_SP);
 

@@ -2994,7 +2994,7 @@ mod position_tests {
     #[test]
     fn coalesced_positioned_publications_follow_their_placements() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut code = CodeRecord::new_in(alloc);
+        let mut code = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         code.code.extend_from_slice(&0xd65f03c0u32.to_le_bytes());
         code.relro.extend_from_slice(&[0; 4]);
         code.positions.push(PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line });
@@ -3338,7 +3338,7 @@ mod weak_outside_tests {
         );
 
         // 5. Through `Binder` (Words::word and Words::value) over a sealed `CodeView`.
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         rec.weak_outside("missing_weak_sym");
         rec.weak_outside("present_sym");

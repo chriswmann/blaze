@@ -60,7 +60,7 @@ impl Words for Table {
 
 /// `call f; x0 = &relro[8]; ret`, with relro words `&g + 4` (g's thunk) and its own code.
 fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, ADRP_X0, ADD_X0, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -127,7 +127,7 @@ fn positions_are_filled_only_in_the_placed_parts() {
     let symbol = Symbol::of_name("caller");
     let line = PositionRow { part: PositionPart::Code, at: 4, item: 0x1234, site: 15, field: PositionField::Line };
     let col = PositionRow { part: PositionPart::Relro, at: 0, field: PositionField::Col, ..line };
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     record.code.extend_from_slice(&RET.to_le_bytes());
     record.code.extend_from_slice(&[0; 4]);
     record.relro.extend_from_slice(&[0; 8]);

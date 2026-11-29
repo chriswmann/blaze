@@ -29,7 +29,7 @@ const G: Symbol = Symbol([2; 32]);
 
 /// `f`: `call g; ret`, with a standard frame, so it has an unwind entry to register.
 fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }

@@ -43,7 +43,7 @@ const HELLO: &[u8; 16] = b"Hello, world!\n\0\0";
 
 /// `f`: `adrp x0, S@PAGE; ldr x0, [x0, S@PAGEOFF]; ret`: `S`'s address in `x0`.
 fn code(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [ADRP_X0, LDR_X0, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -434,7 +434,7 @@ const U: Symbol = Symbol([0x55; 32]);
 /// `h`: `adrp x0, V@PAGE; ldr x0, [x0, V@PAGEOFF]; ret`: `V`'s address in `x0`, as a `&dyn`'s
 /// metadata is made.
 fn vtable_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [ADRP_X0, LDR_X0, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -496,7 +496,7 @@ const LDR_X1: u32 = 0xF940_0021;
 /// `g`: the access sequence's two loads, `adrp x0, DESC; ldr x0, [x0, DESC]` (the descriptor's
 /// address) and `adrp x1, N; ldr x1, [x1, N]` (`N`'s index), then `ret`.
 fn tls_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [ADRP_X0, LDR_X0, ADRP_X1, LDR_X1, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }

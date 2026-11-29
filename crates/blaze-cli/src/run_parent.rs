@@ -2867,7 +2867,7 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let frame = bstd::mem::Frame::with_reserve(1 << 17, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     record.relro.resize(8, 0);
     let line = PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line };
     record.positions.push(line);

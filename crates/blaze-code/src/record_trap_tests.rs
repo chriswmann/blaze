@@ -10,7 +10,7 @@ const BRK_UNREACHABLE: u32 = 0xD420_0000 | (0xff02 << 5);
 const RET: u32 = 0xD65F_03C0;
 
 fn sealed(rows: &[TrapRow], alloc: Alloc<'static>) -> Result<AVec<'static, u8>, RecordError> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for inst in [RET, BRK_UNREACHABLE, RET, BRK_UNREACHABLE] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -38,7 +38,7 @@ fn traps_seal_by_offset_and_read_back() {
     assert_eq!(view.trap_at(8), None, "a `ret` has no row");
     assert_eq!(view.trap_at(0), None);
     assert_eq!(view.trap_at(16), None);
-    assert_eq!(&one[..8], b"bzcode09");
+    assert_eq!(&one[..8], b"bzcode11");
 }
 
 #[test]
