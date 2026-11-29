@@ -518,7 +518,7 @@ pub fn make_special(which: Special<'_>, builder: &Builder, store: &mut dyn CodeS
     let key = code_key(&parts, builder);
     let found = store.get(key).map_err(CodeRecordError::Store)?.is_some();
     if !found {
-        let entry = which.make(builder.isa, alloc)?;
+        let entry = which.make(crate::code_records::reference_isa(builder.machine)?, alloc)?;
         // Made from no text, for the builder alone: the toolchain's, whichever program asked.
         store.put(CodeClass::Toolchain, key, &entry).map_err(CodeRecordError::Store)?;
     }

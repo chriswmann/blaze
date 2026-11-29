@@ -3169,7 +3169,7 @@ mod tests {
                 node_scc[n as usize] = scc_idx as u32;
             }
         }
-        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs }.into());
         base_opts.machine = arm64_machine();
         let prod = Some([0x77; 32]);
 
@@ -3392,7 +3392,7 @@ mod tests {
             store: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None })),
             shared,
         };
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs }.into());
         opts.machine = arm64_machine();
 
         // 1. Cold run: all 4 rows optimize; non-workspace `lib_outer` inlines `lib_leaf`!

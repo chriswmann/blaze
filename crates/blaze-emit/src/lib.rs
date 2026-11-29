@@ -364,6 +364,45 @@ pub enum Os {
     Linux,
 }
 
+/// The arm64 machine an [`Isa`] describes: this tier's emitter makes AArch64 code only, so an
+/// `Isa` is never another architecture's. The way back, from a machine to an `Isa`, is
+/// [`Isa::of_machine`], which refuses any machine but arm64.
+impl From<Isa> for Machine {
+    fn from(isa: Isa) -> Machine {
+        let os = match isa.os {
+            Os::MacOs => blaze_tier::Os::MacOs,
+            Os::Linux => blaze_tier::Os::Linux,
+        };
+        Machine { arch: blaze_tier::Arch::Arm64, os, features: if isa.lse { Machine::LSE } else { 0 } }
+    }
+}
+
+/// A machine this tier's emitter makes no code for: it makes AArch64 code only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotArm64 {
+    pub machine: Machine,
+}
+
+impl core::fmt::Display for NotArm64 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the Reference emitter makes AArch64 code only, and the machine is {:?} on {:?} (blaze-emit `Isa::of_machine`)", self.machine.arch, self.machine.os)
+    }
+}
+
+impl Isa {
+    /// The `Isa` of `machine`, for this tier's emitter: refused for any machine but arm64.
+    pub fn of_machine(machine: Machine) -> Result<Isa, NotArm64> {
+        if machine.arch != blaze_tier::Arch::Arm64 {
+            return Err(NotArm64 { machine });
+        }
+        let os = match machine.os {
+            blaze_tier::Os::MacOs => Os::MacOs,
+            blaze_tier::Os::Linux => Os::Linux,
+        };
+        Ok(Isa { lse: machine.features & Machine::LSE != 0, os })
+    }
+}
+
 /// A routine of the system's C library or its compiler runtime the code calls (C convention,
 /// AAPCS64: a 128-bit integer in an `x` register pair, low word first, starting at `x0` or
 /// `x2` here, so Apple's and Linux's pair rules agree; a float in `d0`/`s0`, `d1`/`s1`).

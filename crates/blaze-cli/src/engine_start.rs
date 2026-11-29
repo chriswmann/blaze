@@ -1686,7 +1686,7 @@ pub(crate) fn run_tests_status(
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);
         // Boxed in the process heap: the error outlives this frame to `main`'s print.
         let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
-        let isa = crate::run_parent::isa().map_err(parent)?;
+        let machine = crate::run_parent::machine().map_err(parent)?;
         let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
         let certificate = crate::start_list::Certificate::of_answer(&standing);
         let tools_digest = crate::test_cache::tools_digest(&standing.tools);
@@ -1697,7 +1697,7 @@ pub(crate) fn run_tests_status(
         let digest_ctx = crate::test_cache::SuiteDigestContext::new(curr_root.as_ref(), standing.errors, alloc);
         let mut specs = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
         for (_, unit) in &inventory.suites {
-            let builder = crate::run_parent::builder_for(unit.edition.name(), overflow, panic, producer, isa).map_err(parent)?;
+            let builder = crate::run_parent::builder_for(unit.edition.name(), overflow, panic, producer, machine).map_err(parent)?;
             let digests = crate::test_cache::compute_suite_digests_with_ctx(
                 *unit,
                 &builder,
@@ -1820,7 +1820,7 @@ pub(crate) fn run_tests_status(
                     }
                     .map_err(CliError::RunNames)?;
                     let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(|why| CliError::RunNames(why.into()))?;
-                    let builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;
+                    let builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, machine).map_err(parent)?;
                     bin_suites.push(crate::test_bins::BinSuite {
                         package: bin_unit.package,
                         bin_name: bin_unit.bin_name,

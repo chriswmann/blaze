@@ -70,7 +70,7 @@ fn producer() -> ProducerId<CodeBuilder> {
 
 fn builder() -> Builder {
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        machine: Isa { lse: true, os: Os::MacOs }.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Unwind),
         toolchain: ToolchainId([9; 32]),

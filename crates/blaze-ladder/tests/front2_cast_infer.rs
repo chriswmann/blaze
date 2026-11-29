@@ -589,7 +589,7 @@ fn f() -> i32 {
 
 fn builder() -> Builder {
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        machine: Isa { lse: true, os: Os::MacOs }.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),

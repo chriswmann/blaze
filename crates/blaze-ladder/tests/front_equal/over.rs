@@ -8,7 +8,7 @@
 //! taken is logged as the question `static_value <key>` (front_equal/asked.rs `note`).
 
 use blaze_build::{OverflowChecks, Panic, UbChecks};
-use blaze_emit::Isa;
+use blaze_emit::Machine;
 use blaze_ladder::body_ids::{Fixture, Make};
 use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::RunError;
@@ -26,7 +26,7 @@ pub struct Over<'a, P> {
     state: Option<MakerState>,
     checks: CheckCount,
     /// The builder's settings as make_one.rs `Maker::new` reads them.
-    isa: Isa,
+    machine: Machine,
     overflow: OverflowChecks,
     ub: UbChecks,
     panic: Panic,
@@ -39,7 +39,7 @@ impl<'a, P: FrontEnd> Over<'a, P> {
             program,
             state: None,
             checks: CheckCount::default(),
-            isa: builder.isa,
+            machine: builder.machine,
             overflow: builder.settings.overflow_checks,
             ub: UbChecks::of_debug_assertions(builder.settings.debug_assertions),
             panic: blaze_ladder::panic_strategy::of_strategy(builder.settings.panic),
@@ -51,7 +51,7 @@ impl<'a, P: FrontEnd> Over<'a, P> {
     /// `Maker::construct`).
     fn ensure(&mut self, first: ItemKey) -> Result<(), RunError> {
         if self.state.is_none() {
-            let state = MakerState::new(&self.program, first, self.isa, self.overflow, self.ub, self.panic, self.alloc)?;
+            let state = MakerState::new(&self.program, first, self.machine,self.overflow, self.ub, self.panic, self.alloc)?;
             self.state = Some(state);
         }
         Ok(())

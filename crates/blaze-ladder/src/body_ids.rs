@@ -132,8 +132,8 @@ pub fn record_key(symbol: Symbol, body: &BodyId<'_>, facts: &[Read], builder: &B
             h.update(&read.digest);
         }
     }
-    h.part(triple(builder.isa).as_bytes());
-    h.part(&[u8::from(builder.isa.lse)]);
+    h.part(triple(builder.machine).as_bytes());
+    h.part(&builder.machine.features.to_le_bytes());
     h.part(&[builder.tier as u8]);
     let s = builder.settings;
     let panic: u8 = match s.panic {
@@ -1831,7 +1831,7 @@ mod tests {
 
     fn builder() -> Builder {
         Builder {
-            isa: Isa { os: Os::MacOs, lse: true },
+            machine: Isa { os: Os::MacOs, lse: true }.into(),
             tier: crate::code_records::TierName::Reference,
             settings: Settings::baseline(blaze_build::OverflowChecks::On, blaze_build::Panic::Unwind),
             toolchain: ToolchainId([7; 32]),

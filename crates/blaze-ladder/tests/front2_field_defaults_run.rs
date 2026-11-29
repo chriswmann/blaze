@@ -2073,7 +2073,7 @@ pub extern \"C\" fn main() -> i32 {
         typing: T,
         state: Option<MakerState>,
         checks: CheckCount,
-        isa: Isa,
+        machine: blaze_emit::Machine,
         overflow: OverflowChecks,
         ub: UbChecks,
         panic: Panic,
@@ -2084,7 +2084,7 @@ pub extern \"C\" fn main() -> i32 {
         type Grant = Fixture;
         fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
             if self.state.is_none() {
-                self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
+                self.state = Some(MakerState::new(self.program, tabled, self.machine, self.overflow, self.ub,self.panic, self.alloc)?);
             }
             let Some(state) = self.state.as_mut() else {
                 return Err(RunError::OneBody { key: tabled, why: "maker state missing" });
@@ -2104,7 +2104,7 @@ pub extern \"C\" fn main() -> i32 {
     let producer = Producers::for_tests(b"inline-for lazy").get::<CodeBuilder>();
     let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
-        isa,
+        machine: isa.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, Panic::Abort),
         toolchain: ToolchainId([7; 32]),
@@ -2122,7 +2122,7 @@ pub extern \"C\" fn main() -> i32 {
                 typing: FromRecord(MapTyped { records: encoded_records.clone(), alloc }),
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,
@@ -2137,7 +2137,7 @@ pub extern \"C\" fn main() -> i32 {
                 typing: SecondCheck,
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,
@@ -2530,7 +2530,7 @@ pub extern \"C\" fn main() -> i32 {
         typing: T,
         state: Option<MakerState>,
         checks: CheckCount,
-        isa: Isa,
+        machine: blaze_emit::Machine,
         overflow: OverflowChecks,
         ub: UbChecks,
         panic: Panic,
@@ -2541,7 +2541,7 @@ pub extern \"C\" fn main() -> i32 {
         type Grant = Fixture;
         fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
             if self.state.is_none() {
-                self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
+                self.state = Some(MakerState::new(self.program, tabled, self.machine, self.overflow, self.ub,self.panic, self.alloc)?);
             }
             let Some(state) = self.state.as_mut() else {
                 return Err(RunError::OneBody { key: tabled, why: "maker state missing" });
@@ -2572,7 +2572,7 @@ pub extern \"C\" fn main() -> i32 {
         return;
     };
     let builder = Builder {
-        isa,
+        machine: isa.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, Panic::Abort),
         toolchain: ToolchainId([8; 32]),
@@ -2596,7 +2596,7 @@ pub extern \"C\" fn main() -> i32 {
                 typing: FromRecord(RefTyped { records: encoded_records.as_slice(), alloc }),
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,
@@ -2609,7 +2609,7 @@ pub extern \"C\" fn main() -> i32 {
                 typing: SecondCheck,
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,
@@ -3045,7 +3045,7 @@ pub extern \"C\" fn main() -> i32 {
         typing: T,
         state: Option<MakerState>,
         checks: CheckCount,
-        isa: Isa,
+        machine: blaze_emit::Machine,
         overflow: OverflowChecks,
         ub: UbChecks,
         panic: Panic,
@@ -3056,7 +3056,7 @@ pub extern \"C\" fn main() -> i32 {
         type Grant = Fixture;
         fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
             if self.state.is_none() {
-                self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
+                self.state = Some(MakerState::new(self.program, tabled, self.machine, self.overflow, self.ub,self.panic, self.alloc)?);
             }
             let Some(state) = self.state.as_mut() else {
                 return Err(RunError::OneBody { key: tabled, why: "maker state missing" });
@@ -3076,7 +3076,7 @@ pub extern \"C\" fn main() -> i32 {
     let producer = Producers::for_tests(b"enum-reflect lazy").get::<CodeBuilder>();
     let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
-        isa,
+        machine: isa.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, Panic::Abort),
         toolchain: ToolchainId([7; 32]),
@@ -3094,7 +3094,7 @@ pub extern \"C\" fn main() -> i32 {
                 typing: FromRecord(MapTyped { records: encoded_records.clone(), alloc }),
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,
@@ -3109,7 +3109,7 @@ pub extern \"C\" fn main() -> i32 {
                 typing: SecondCheck,
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,
@@ -3668,7 +3668,7 @@ pub extern "C" fn main() -> i32 {
         typing: T,
         state: Option<MakerState>,
         checks: CheckCount,
-        isa: Isa,
+        machine: blaze_emit::Machine,
         overflow: OverflowChecks,
         ub: UbChecks,
         panic: Panic,
@@ -3679,7 +3679,7 @@ pub extern "C" fn main() -> i32 {
         type Grant = Fixture;
         fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
             if self.state.is_none() {
-                self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
+                self.state = Some(MakerState::new(self.program, tabled, self.machine, self.overflow, self.ub,self.panic, self.alloc)?);
             }
             let Some(state) = self.state.as_mut() else {
                 return Err(RunError::OneBody { key: tabled, why: "maker state missing" });
@@ -3699,7 +3699,7 @@ pub extern "C" fn main() -> i32 {
     let producer = Producers::for_tests(b"enum-traits lazy").get::<CodeBuilder>();
     let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
-        isa,
+        machine: isa.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, Panic::Abort),
         toolchain: ToolchainId([8; 32]),
@@ -3717,7 +3717,7 @@ pub extern "C" fn main() -> i32 {
                 typing: FromRecord(MapTyped { records: encoded_records.clone(), alloc }),
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,
@@ -3732,7 +3732,7 @@ pub extern "C" fn main() -> i32 {
                 typing: SecondCheck,
                 state: None,
                 checks: CheckCount::default(),
-                isa,
+                machine: isa.into(),
                 overflow: OverflowChecks::Off,
                 ub: UbChecks::Off,
                 panic: Panic::Abort,

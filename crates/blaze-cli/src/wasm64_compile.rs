@@ -1098,7 +1098,7 @@ fn tc_edition(written: &str) -> Result<Edition, std::string::String> {
 fn wasm64_builder(id: ToolchainId, producers: &Producers) -> Builder {
     let producer: ProducerId<CodeBuilder> = producers.get::<CodeBuilder>();
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        machine: Isa { lse: true, os: Os::MacOs }.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Abort),
         toolchain: id,

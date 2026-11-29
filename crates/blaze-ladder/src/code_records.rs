@@ -51,7 +51,8 @@ use std::boxed::Box;
 
 use blaze_build::tls;
 use blaze_code::record::{CodeView, DecodeError, MAGIC, RecordError, Symbol, TrapSource};
-use blaze_emit::{AddressWord, Isa, Named, Names, Os, Outside, RecordEmitError, emit_sota_record_measured, no_address_word};
+use blaze_emit::{AddressWord, Isa, Machine, Named, Names, Os, Outside, RecordEmitError, emit_sota_record_measured, no_address_word};
+use blaze_tier::{Arch, Os as TierOs};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Verified;
@@ -160,7 +161,9 @@ pub const EMITTING: TierName = TierName::Reference;
 /// What every record of one run is built for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Builder {
-    pub isa: Isa,
+    /// The machine the code is for: its architecture, system and feature bits, all in the key.
+    /// The Reference emitter that makes dev entries takes it through [`reference_isa`].
+    pub machine: Machine,
     /// The tier whose emitter makes the code: the byte the key holds is the emitter that ran,
     /// never the tier the command asked for ([`EMITTING`]).
     pub tier: TierName,
@@ -195,12 +198,20 @@ impl Builder {
     }
 }
 
-/// The target triple of the code `isa` describes (the emitter makes AArch64 code only).
-pub fn triple(isa: Isa) -> &'static str {
-    match isa.os {
-        Os::MacOs => "aarch64-apple-darwin",
-        Os::Linux => "aarch64-unknown-linux-gnu",
+/// The target triple of the code `machine` describes.
+pub fn triple(machine: Machine) -> &'static str {
+    match (machine.arch, machine.os) {
+        (Arch::Arm64, TierOs::MacOs) => "aarch64-apple-darwin",
+        (Arch::Arm64, TierOs::Linux) => "aarch64-unknown-linux-gnu",
+        (Arch::X86_64, TierOs::MacOs) => "x86_64-apple-darwin",
+        (Arch::X86_64, TierOs::Linux) => "x86_64-unknown-linux-gnu",
     }
+}
+
+/// The Reference emitter's `Isa` for `machine`, which makes every dev entry ([`EMITTING`]): it
+/// makes AArch64 code only, so another machine is refused here, naming it.
+pub fn reference_isa(machine: Machine) -> Result<Isa, CodeRecordError> {
+    Isa::of_machine(machine).map_err(CodeRecordError::NotArm64)
 }
 
 /// The instance's own parts of its key.
@@ -243,8 +254,8 @@ pub fn code_key_planted(parts: &KeyParts, builder: &Builder, plant: KeyPlant) ->
     h.part(&parts.symbol.0);
     h.id(&parts.body);
     h.id(&parts.ground);
-    h.part(triple(builder.isa).as_bytes());
-    h.part(&[u8::from(builder.isa.lse)]);
+    h.part(triple(builder.machine).as_bytes());
+    h.part(&builder.machine.features.to_le_bytes());
     if plant != KeyPlant::WithoutTier {
         h.part(&[builder.tier as u8]);
     }
@@ -471,6 +482,8 @@ pub enum CodeRecordError {
     Reads(reads::ReadsError),
     /// The run's builder names a tier whose emitter does not make entries.
     NotEmitting(NotEmitting),
+    /// The builder's machine is one the Reference emitter makes no code for ([`reference_isa`]).
+    NotArm64(blaze_emit::NotArm64),
     /// A vtable the record names did not make a datum (blaze-code datum.rs names the rule).
     VtableDatum(blaze_code::datum::DatumError),
 }
@@ -491,6 +504,7 @@ impl fmt::Display for CodeRecordError {
             CodeRecordError::Routine(why) => why.fmt(f),
             CodeRecordError::Reads(why) => why.fmt(f),
             CodeRecordError::NotEmitting(why) => why.fmt(f),
+            CodeRecordError::NotArm64(why) => why.fmt(f),
             CodeRecordError::VtableDatum(why) => write!(f, "a vtable the record names did not make its datum (code_records.rs `VtableDatum`): {why}"),
         }
     }
@@ -608,20 +622,17 @@ pub fn make_entry_with_vtables<'a, 'd>(
     Ok(out)
 }
 
-/// Target [`blaze_tier::Machine`] for `blaze export` on `isa`: starts from `isa`'s baseline
-/// features (`LSE`, plus `DOTPROD | CRC32` on `Os::MacOs`), and on macOS arm64 probes `sysctlbyname`
-/// (via safe `blaze_sys::macos::sysctl_u32`) for `FEAT_SME`, `FEAT_SME2`, `FEAT_CSSC`, and
-/// `FEAT_SHA3` so exported binaries use the host CPU's full native ISA.
-pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
-    use blaze_tier::{Arch, Machine, Os as TierOs};
-    let os = match isa.os {
-        Os::MacOs => TierOs::MacOs,
-        Os::Linux => TierOs::Linux,
-    };
-    let mut features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+/// Target [`blaze_tier::Machine`] for `blaze export` on `machine`: its own features, plus
+/// `DOTPROD | CRC32` on arm64 macOS, where it also probes `sysctlbyname` (via safe
+/// `blaze_sys::macos::sysctl_u32`) for `FEAT_SME`, `FEAT_SME2`, `FEAT_CSSC`, and `FEAT_SHA3` so
+/// exported binaries use the host CPU's full native ISA. An x86-64 machine keeps the features it
+/// is given (its base set).
+pub fn export_machine(machine: Machine) -> Machine {
+    let apple_arm64 = machine.arch == Arch::Arm64 && machine.os == TierOs::MacOs;
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), expect(unused_mut, reason = "the probes below set more bits on arm64 macOS only"))]
+    let mut features = machine.features | (if apple_arm64 { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if isa.os == Os::MacOs {
+    if apple_arm64 {
         const PROBES: [(&core::ffi::CStr, u64); 4] = [
             (c"hw.optional.arm.FEAT_SME", Machine::SME),
             (c"hw.optional.arm.FEAT_SME2", Machine::SME2),
@@ -634,7 +645,7 @@ pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
             }
         }
     }
-    Machine { arch: Arch::Arm64, os, features }
+    Machine { features, ..machine }
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` targeting explicit host `machine` features

@@ -552,7 +552,9 @@ struct Tables {
 /// What lives across instances besides the checked bodies.
 struct Work {
     alloc: Alloc<'static>,
-    isa: Isa,
+    /// The machine the code is for; the Reference emitter takes it through `reference_isa`
+    /// where it emits, so building LIR for another machine (an export's) is not refused.
+    machine: Machine,
     overflow: OverflowChecks,
     /// What `ub_checks()` is: the records' key's debug assertions (`Maker::new`).
     ub: blaze_build::UbChecks,
@@ -804,7 +806,7 @@ impl MakerState {
 
     /// The state for `program`, before its first instance. Refuses a front end that evaluates
     /// constants for the whole program only (`evaluates_at_args` false), naming `first`.
-    pub fn new<P: FrontEnd>(program: &P, first: ItemKey, isa: Isa, overflow: OverflowChecks, ub: blaze_build::UbChecks, panic: blaze_build::Panic, alloc: Alloc<'static>) -> Result<MakerState, RunError> {
+    pub fn new<P: FrontEnd>(program: &P, first: ItemKey, machine: Machine, overflow: OverflowChecks, ub: blaze_build::UbChecks, panic: blaze_build::Panic, alloc: Alloc<'static>) -> Result<MakerState, RunError> {
         if !program.evaluates_at_args() {
             return Err(RunError::OneBody {
                 key: first,
@@ -825,7 +827,7 @@ impl MakerState {
         let ground = PortableTys::new_in(alloc);
         let work = Work {
             alloc,
-            isa,
+            machine,
             overflow,
             ub,
             panic,
@@ -3290,7 +3292,8 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             }
             let read_list = work.reads.seal(&mut work.ground, fn_alloc).map_err(|error| RunError::CodeRecord { function: name(), error: CodeRecordError::Reads(error) })?;
             let emitted_from = work.clock.map(|c| c.now());
-            let made = make_entry_with_vtables(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
+            let isa = crate::code_records::reference_isa(work.machine).map_err(|error| RunError::CodeRecord { function: name(), error })?;
+            let made = make_entry_with_vtables(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, isa, fn_alloc)
                 .map_err(|error| RunError::CodeRecord { function: name(), error })?;
             if let (Some(c), Some(from)) = (work.clock, emitted_from) {
                 work.times.emit += c.now().saturating_sub(from);
@@ -4372,7 +4375,7 @@ pub struct Maker<'n, G: Grant = Fixture, T: Typing<RecordsProgram<'n>> = SecondC
     /// Where its program starts: the front's roots' say (run/special.rs `MakerStart`).
     start: crate::run::special::MakerStart,
     made: Option<(RecordsProgram<'n>, MakerState)>,
-    isa: Isa,
+    machine: Machine,
     overflow: OverflowChecks,
     ub: blaze_build::UbChecks,
     panic: blaze_build::Panic,
@@ -4520,7 +4523,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             entry,
             start,
             made: None,
-            isa: builder.isa,
+            machine: builder.machine,
             overflow: builder.settings.overflow_checks,
             // `ub_checks()` follows the key's debug assertions, as rustc's `ub_checks` cfg
             // follows `-C debug-assertions`: in the key, so never stale (rule 21).
@@ -5060,7 +5063,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             self.checks.constructed += 1;
             // A lazy program holds no checked body when made: 0, counted as the claim reads it.
             self.checks.by_construction += (0..program.fn_count()).filter(|&c| program.function(c).body.is_some()).count();
-            let mut state = MakerState::new(&program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?;
+            let mut state = MakerState::new(&program, tabled, self.machine, self.overflow, self.ub, self.panic, self.alloc)?;
             if let Some(watch) = self.watch {
                 state.time_on(watch.clock);
             }
@@ -5503,7 +5506,7 @@ fn main() -> i32 {
         let mut state = MakerState::new(
             &lazy,
             main_key,
-            Isa { lse: true, os: Os::MacOs },
+            Isa { lse: true, os: Os::MacOs }.into(),
             OverflowChecks::Off,
             blaze_build::UbChecks::Off,
             blaze_build::Panic::Unwind,

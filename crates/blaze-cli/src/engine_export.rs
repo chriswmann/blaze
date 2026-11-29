@@ -3759,9 +3759,9 @@ fn export_program<'f>(
         blaze_manifest::layout::panic::ProfilePanic::Unwind => Panic::Unwind,
         blaze_manifest::layout::panic::ProfilePanic::Abort => Panic::Abort,
     };
-    let isa = crate::run_parent::isa().map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
+    let machine = crate::run_parent::machine().map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-    let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, isa)
+    let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, machine)
         .map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
 
     let lent = standing.lent;
@@ -3860,7 +3860,7 @@ fn export_program<'f>(
         .unwrap_or(0)
         .min(MAX_EXPORT_WORKERS);
 
-    let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
+    let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(machine);
     let lto_producer_digest = blaze_ladder::code_records::code_key(
         &blaze_ladder::code_records::KeyParts {
             symbol: CodeSymbol([0u8; 32]),

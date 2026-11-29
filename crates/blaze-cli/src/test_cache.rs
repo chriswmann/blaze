@@ -974,8 +974,9 @@ fn hash_builder(h: &mut Hasher, builder: &Builder) {
         TierName::Optimized => 2,
         TierName::Sota => 3,
     };
-    h.part(triple(builder.isa).as_bytes())
-        .part(&[u8::from(builder.isa.lse), tier, u8::from(builder.settings.overflow_checks.on()), u8::from(builder.settings.debug_assertions), panic])
+    h.part(triple(builder.machine).as_bytes())
+        .part(&builder.machine.features.to_le_bytes())
+        .part(&[tier, u8::from(builder.settings.overflow_checks.on()), u8::from(builder.settings.debug_assertions), panic])
         .part(&builder.toolchain.0)
         .id(builder.producer.id());
 }

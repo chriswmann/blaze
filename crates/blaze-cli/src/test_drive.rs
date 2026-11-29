@@ -6388,7 +6388,7 @@ mod zero_spawn_tests {
     fn test_builder() -> Result<Builder, crate::run_parent::ParentError> {
         let producer = blaze_ids::producer::Producers::for_tests(b"test_drive zero spawn").get::<blaze_ids::producer::CodeBuilder>();
         let isa = Isa { os: Os::MacOs, lse: true };
-        crate::run_parent::builder_for("2024", OverflowChecks::On, blaze_ladder::run::Panic::Unwind, producer, isa)
+        crate::run_parent::builder_for("2024", OverflowChecks::On, blaze_ladder::run::Panic::Unwind, producer, isa.into())
     }
 
     fn open_sim_lent(sim: Sim, nonce: u64, alloc: Alloc<'static>) -> Option<Lent<Sim, StoreAlloc>> {

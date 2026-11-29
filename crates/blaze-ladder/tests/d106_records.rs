@@ -104,7 +104,7 @@ fn builder() -> Builder {
 /// As [`builder`], under the panic strategy `panic` (the fixture's crates are made with it too).
 fn builder_with(panic: blaze_build::Panic) -> Builder {
     Builder {
-        isa: isa(),
+        machine: isa().into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OVERFLOW, panic),
         toolchain: ToolchainId([7; 32]),

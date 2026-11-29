@@ -104,7 +104,7 @@ fn alloc() -> Alloc<'static> {
 
 fn builder(panic: blaze_build::Panic) -> Builder {
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        machine: Isa { lse: true, os: Os::MacOs }.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, panic),
         toolchain: ToolchainId([7; 32]),
