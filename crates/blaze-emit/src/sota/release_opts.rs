@@ -136,9 +136,11 @@ pub(crate) fn detect_tail_calls<'a>(
                 false
             }
             ArgRegs::X86_64SysV => {
-                // Six integer registers (an `sret` pointer takes the first) and eight XMM.
+                // Six integer registers (an `sret` pointer takes the first, a 128-bit integer
+                // two) and eight XMM.
                 let fps = sig.params.iter().filter(|p| Ty(p.ty).is_float()).count();
-                sig.params.len() - fps > 6 || fps > 8
+                let wides = sig.params.iter().filter(|p| Ty(p.ty).is_scalar() && Ty(p.ty).is_int() && Ty(p.ty).bits(64) == 128).count();
+                sig.params.len() + wides - fps > 6 || fps > 8
             }
         }
     };

@@ -258,6 +258,9 @@ fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
                         | Op::Urem
                         | Op::Sdiv
                         | Op::Srem
+                        | Op::Neg
+                        | Op::Not
+                        | Op::Bswap
                 );
                 if !made {
                     return refuse(inst, "an x86-64 i128 made by an operation the selector holds no form for");
@@ -276,7 +279,7 @@ fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
                     Op::Icmp | Op::Jump | Op::Br | Op::Trunc | Op::Call | Op::Invoke => false,
                     Op::CallIndirect | Op::InvokeIndirect => at_u32(view.extra, at) == v,
                     Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Mul => false,
-                    Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem => false,
+                    Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem | Op::Neg | Op::Not | Op::Bswap => false,
                     _ => true,
                 };
             });
@@ -323,6 +326,64 @@ struct ActiveX64 {
 struct Rel32Patch {
     disp_at: usize,
     target_block: u32,
+}
+
+/// Where System V puts one argument (psABI 3.2.3), the one home of the rule: an integer or
+/// pointer in the next of six integer registers, an `f32`/`f64` in the next of eight vector
+/// registers, a 128-bit integer in the next two integer registers; past them, on the stack in
+/// order, a word each, a 128-bit integer whole and 16-aligned (and the register it did not take
+/// still free for a later argument). `Stack` offsets count from the first stacked byte: the
+/// caller's `[rsp]` at the call, the callee's `[rbp + 16]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArgAt {
+    Gpr(XReg),
+    Pair(XReg, XReg),
+    Xmm(XReg),
+    Stack(i32),
+    StackPair(i32),
+}
+
+/// The places of arguments of types `tys` in order, and the stack bytes they take (a multiple
+/// of 16, the outgoing area's room).
+fn sysv_places<'a>(tys: impl Iterator<Item = Ty>, alloc: Alloc<'a>) -> (Vec<ArgAt, Alloc<'a>>, i32) {
+    let mut places: Vec<ArgAt, Alloc<'a>> = Vec::new_in(alloc);
+    let (mut g, mut f, mut off) = (0usize, 0usize, 0i32);
+    for ty in tys {
+        let at = if is_wide(ty) {
+            if g + 2 <= SYSV_ARG_GPR.len() {
+                g += 2;
+                ArgAt::Pair(SYSV_ARG_GPR[g - 2], SYSV_ARG_GPR[g - 1])
+            } else {
+                off = (off + 15) & !15;
+                off += 16;
+                ArgAt::StackPair(off - 16)
+            }
+        } else if is_fp_ty(ty).is_some() {
+            match SYSV_ARG_FP.get(f) {
+                Some(&r) => {
+                    f += 1;
+                    ArgAt::Xmm(r)
+                }
+                None => {
+                    off += 8;
+                    ArgAt::Stack(off - 8)
+                }
+            }
+        } else {
+            match SYSV_ARG_GPR.get(g) {
+                Some(&r) => {
+                    g += 1;
+                    ArgAt::Gpr(r)
+                }
+                None => {
+                    off += 8;
+                    ArgAt::Stack(off - 8)
+                }
+            }
+        };
+        places.push(at);
+    }
+    (places, (off + 15) & !15)
 }
 
 /// System V's return registers, taken in order by class: `rax` then `rdx` for an integer or
@@ -453,12 +514,8 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, site: X64Sig
         }
         let ty = Ty(p.ty);
         if is_wide(ty) {
-            // A 128-bit integer takes two integer registers in order (psABI 3.2.3); one that
-            // does not fit them would go on the stack whole, which is not built.
+            // Two integer registers, or the stack whole (`sysv_places`).
             gpr_n += 2;
-            if gpr_n > SYSV_ARG_GPR.len() {
-                return Err(TierError::Refused { tier: TIER, inst, what: "an x86-64 i128 argument past the registers" });
-            }
             continue;
         }
         if !is_supported_x64_scalar(ty) || ty == Ty::NONE {
@@ -1087,10 +1144,10 @@ pub(crate) fn emit_sota_x64<'a>(
     let tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, ArgRegs::X86_64SysV, alloc);
     let block_order = compute_block_layout(&view, alloc).order;
 
-    // 0. The outgoing area at `[rsp + 0..]`, for the most stacked arguments of any call (System V:
-    // a word each, in order, rsp 16-aligned at the call), then local stack slots above it up to
+    // 0. The outgoing area at `[rsp + 0..]`, for the most stacked arguments of any call
+    // (`sysv_places`; rsp 16-aligned at the call), then local stack slots above it up to
     // `spill_base`.
-    let mut out_words = 0usize;
+    let mut out_bytes = 0i32;
     for inst in 0..len {
         let args_at = match view.op(inst) {
             Op::Call | Op::CallIndirect if !at_bool(&tail_calls, inst) => Some(to_idx(at_u32(view.data, inst)) + 3),
@@ -1099,12 +1156,11 @@ pub(crate) fn emit_sota_x64<'a>(
         };
         if let Some(args_at) = args_at {
             let argc = to_idx(at_u32(view.extra, args_at - 1));
-            let fps = (0..argc).filter(|&k| is_fp_ty(ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)))).is_some()).count();
-            let wides = (0..argc).filter(|&k| is_wide(ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k))))).count();
-            out_words = out_words.max((argc + wides - fps).saturating_sub(SYSV_ARG_GPR.len()) + fps.saturating_sub(SYSV_ARG_FP.len()));
+            let (_, stack) = sysv_places((0..argc).map(|k| ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)))), alloc);
+            out_bytes = out_bytes.max(stack);
         }
     }
-    let mut slot_cursor = u64_of_usize(out_words * 8).next_multiple_of(16);
+    let mut slot_cursor = u64::try_from(out_bytes).unwrap_or(0);
     let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
     for slot in view.slots {
         let align = 1u64 << slot.align.min(12);
@@ -1577,19 +1633,10 @@ pub(crate) fn emit_sota_x64<'a>(
     }
 
     let entry_params = view.params(Block(0));
-    let (mut g_arg, mut f_arg) = (0usize, 0usize);
-    for p in entry_params.start..entry_params.end {
-        if is_wide(ty_at(view.tys, p)) {
-            // Its home is memory; its two registers are taken (check_x64_sig).
-            g_arg += 2;
-        } else if is_fp_ty(ty_at(view.tys, p)).is_some() {
-            if let Some(&reg) = SYSV_ARG_FP.get(f_arg) {
-                set_at(&mut hint, p, reg);
-                f_arg += 1;
-            }
-        } else if let Some(&reg) = SYSV_ARG_GPR.get(g_arg) {
-            set_at(&mut hint, p, reg);
-            g_arg += 1;
+    let (entry_places, entry_stack) = sysv_places((entry_params.start..entry_params.end).map(|p| ty_at(view.tys, p)), alloc);
+    for (k, &place) in entry_places.iter().enumerate() {
+        if let ArgAt::Gpr(reg) | ArgAt::Xmm(reg) = place {
+            set_at(&mut hint, entry_params.start + k, reg);
         }
     }
     for inst in 0..len {
@@ -1900,11 +1947,7 @@ pub(crate) fn emit_sota_x64<'a>(
     }
     let raw_frame = u64::try_from(spill_base).unwrap_or(0) + u64::from(num_spills) * 8;
     let has_calls = !call_pos.is_empty();
-    let stacked_params = {
-        let fps = (entry_params.start..entry_params.end).filter(|&p| is_fp_ty(ty_at(view.tys, p)).is_some()).count();
-        let wides = (entry_params.start..entry_params.end).filter(|&p| is_wide(ty_at(view.tys, p))).count();
-        entry_params.len() + wides - fps > SYSV_ARG_GPR.len() || fps > SYSV_ARG_FP.len()
-    };
+    let stacked_params = entry_stack > 0;
     let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0 || stacked_params;
     // SysV ABI: on entry `rsp % 16 == 8`; `push rbp` makes `rsp % 16 == 0`; ensure total pushes + frame_bytes % 16 == 0!
     let cs_odd = saved_cs.len() % 2 == 1;
@@ -2055,67 +2098,49 @@ pub(crate) fn emit_sota_x64<'a>(
     let mut xmm_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     let mut const_writes: Vec<(X64Loc, u64), Alloc<'a>> = Vec::with_capacity_in(8, alloc);
     {
-        let (mut gi, mut fi) = (0usize, 0usize);
-        for p in entry_params.start..entry_params.end {
-            let ty = ty_at(view.tys, p);
+        let (places, _) = sysv_places((entry_params.start..entry_params.end).map(|p| ty_at(view.tys, p)), alloc);
+        // Registers first, as one parallel move each class.
+        for (k, &place) in places.iter().enumerate() {
+            let p = entry_params.start + k;
             let dst = at_loc(&loc_of, p);
-            if is_wide(ty) {
-                // A 128-bit parameter: its two registers into its home's two words.
-                if let (X64Loc::WideSpill(s), Some(&lo), Some(&hi)) = (dst, SYSV_ARG_GPR.get(gi), SYSV_ARG_GPR.get(gi + 1)) {
+            match (place, dst) {
+                (_, X64Loc::None) | (ArgAt::Stack(_) | ArgAt::StackPair(_), _) => {}
+                (ArgAt::Pair(lo, hi), X64Loc::WideSpill(s)) => {
                     gpr_moves.push((X64Loc::GprSpill(s), X64Loc::Gpr(lo)));
                     gpr_moves.push((X64Loc::GprSpill(s + 1), X64Loc::Gpr(hi)));
                 }
-                gi += 2;
-            } else if is_fp_ty(ty).is_some() {
-                if let Some(&reg) = SYSV_ARG_FP.get(fi) {
-                    let src = X64Loc::Xmm(reg);
-                    fi += 1;
-                    if dst != X64Loc::None {
-                        xmm_moves.push((dst, src));
-                    }
-                }
-            } else if let Some(&reg) = SYSV_ARG_GPR.get(gi) {
-                let src = X64Loc::Gpr(reg);
-                gi += 1;
-                if dst != X64Loc::None {
-                    gpr_moves.push((dst, src));
-                }
+                (ArgAt::Xmm(r), _) => xmm_moves.push((dst, X64Loc::Xmm(r))),
+                (ArgAt::Gpr(r), _) => gpr_moves.push((dst, X64Loc::Gpr(r))),
+                (ArgAt::Pair(..), _) => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(p)), what: "an x86-64 i128 parameter without its home" }),
             }
         }
         emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
         emit_parallel_x64_xmm(&mut code, &mut xmm_moves, spill_base, has_ymm);
-        // Stacked parameters, a word each above the return address: `[rbp + 16 + 8j]` (the
-        // frame is kept for them, `needs_frame`). After the register moves, which read the
-        // argument registers a stacked parameter's location may be.
-        let (mut sg, mut sf, mut j) = (0usize, 0usize, 0i32);
-        for p in entry_params.start..entry_params.end {
+        // Stacked parameters, above the return address at `[rbp + 16 + off]` (the frame is kept
+        // for them, `needs_frame`). After the register moves, which read the argument registers
+        // a stacked parameter's location may be.
+        for (k, &place) in places.iter().enumerate() {
+            let p = entry_params.start + k;
             let ty = ty_at(view.tys, p);
-            let fp = is_fp_ty(ty);
-            let past = match fp {
-                Some(_) => {
-                    sf += 1;
-                    sf > SYSV_ARG_FP.len()
-                }
-                // A 128-bit integer takes two (it fits them: check_x64_sig).
-                None => {
-                    sg += if is_wide(ty) { 2 } else { 1 };
-                    sg > SYSV_ARG_GPR.len()
-                }
-            };
-            if !past {
+            let (ArgAt::Stack(off) | ArgAt::StackPair(off)) = place else {
                 continue;
-            }
-            let off = 16 + 8 * j;
-            j += 1;
-            match (fp, at_loc(&loc_of, p)) {
-                (_, X64Loc::None) => {}
-                (Some(double), X64Loc::Xmm(r)) => x64::load_fp_disp(&mut code, double, r, RBP, off),
-                (Some(double), X64Loc::XmmSpill(s)) => {
+            };
+            let off = 16 + off;
+            match (place, is_fp_ty(ty), at_loc(&loc_of, p)) {
+                (_, _, X64Loc::None) => {}
+                (ArgAt::StackPair(_), _, X64Loc::WideSpill(s)) => {
+                    for w in [0, 8] {
+                        x64::load_disp(&mut code, 8, R10, RBP, off + w);
+                        x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s) + w);
+                    }
+                }
+                (_, Some(double), X64Loc::Xmm(r)) => x64::load_fp_disp(&mut code, double, r, RBP, off),
+                (_, Some(double), X64Loc::XmmSpill(s)) => {
                     x64::load_fp_disp(&mut code, double, XMM14, RBP, off);
                     x64::store_fp_disp(&mut code, double, XMM14, RSP, spill_off(spill_base, s));
                 }
-                (None, X64Loc::Gpr(r)) => x64::load_disp(&mut code, 8, r, RBP, off),
-                (None, X64Loc::GprSpill(s)) => {
+                (_, None, X64Loc::Gpr(r)) => x64::load_disp(&mut code, 8, r, RBP, off),
+                (_, None, X64Loc::GprSpill(s)) => {
                     x64::load_disp(&mut code, 8, R10, RBP, off);
                     if ty.bits(64) < 64 {
                         narrow_x64(&mut code, R10, ty.bits(64));
@@ -3321,6 +3346,35 @@ pub(crate) fn emit_sota_x64<'a>(
                         let here = code.len();
                         patch_rel32(&mut code, small, here);
                         x64::pop_r64(&mut code, RCX);
+                        x64::store_disp(&mut code, 8, R10, RSP, home);
+                        x64::store_disp(&mut code, 8, R11, RSP, home + 8);
+                    }
+                    Op::Neg | Op::Not | Op::Bswap => {
+                        // neg: the low word negated (CF: it was not zero), the borrow into the
+                        // high (`adc 0`, then negated); not: both words; bswap: each word's bytes
+                        // reversed and the words swapped.
+                        let (ha, home) = (wide_home(at_u32(view.data, inst))?, wide_home(u32_of(inst))?);
+                        x64::load_disp(&mut code, 8, R10, RSP, ha);
+                        x64::load_disp(&mut code, 8, R11, RSP, ha + 8);
+                        match op {
+                            Op::Neg => {
+                                x64::neg_r(&mut code, true, R10);
+                                x64::alu_ri(&mut code, true, 2, R11, 0);
+                                x64::neg_r(&mut code, true, R11);
+                            }
+                            Op::Not => {
+                                x64::not_r(&mut code, true, R10);
+                                x64::not_r(&mut code, true, R11);
+                            }
+                            _ => {
+                                x64::bswap(&mut code, true, R10);
+                                x64::bswap(&mut code, true, R11);
+                                x64::store_disp(&mut code, 8, R11, RSP, home);
+                                x64::store_disp(&mut code, 8, R10, RSP, home + 8);
+                                inst += 1;
+                                continue;
+                            }
+                        }
                         x64::store_disp(&mut code, 8, R10, RSP, home);
                         x64::store_disp(&mut code, 8, R11, RSP, home + 8);
                     }
@@ -5161,74 +5215,61 @@ pub(crate) fn emit_sota_x64<'a>(
                         let cv = at_u32(view.extra, at);
                         gpr_moves.push((X64Loc::Gpr(R11), at_loc(&loc_of, to_idx(cv))));
                     }
-                    let (mut gk, mut fk) = (0usize, 0usize);
+                    let (places, _) = sysv_places((0..argc).map(|k| ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)))), alloc);
+                    let fk = places.iter().filter(|p| matches!(p, ArgAt::Xmm(_))).count();
                     // Stacked arguments are written first, through r10 / xmm14, into the
                     // outgoing area (0.): the register moves after them may use either.
-                    let mut stacked = 0i32;
-                    let (mut sg, mut sf) = (0usize, 0usize);
-                    for k in 0..argc {
+                    for (k, &place) in places.iter().enumerate() {
                         let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
-                        let fp = is_fp_ty(ty_at(view.tys, avi));
-                        let past = match fp {
-                            Some(_) => {
-                                sf += 1;
-                                sf > SYSV_ARG_FP.len()
-                            }
-                            None => {
-                                sg += if is_wide(ty_at(view.tys, avi)) { 2 } else { 1 };
-                                sg > SYSV_ARG_GPR.len()
-                            }
-                        };
-                        if !past {
+                        let (ArgAt::Stack(off) | ArgAt::StackPair(off)) = place else {
                             continue;
-                        }
+                        };
                         if is_tail {
                             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 tail call of stacked arguments" });
                         }
-                        match fp {
-                            Some(double) => {
-                                let r = load_xmm(&mut code, av, double, XMM14)?;
-                                x64::store_fp_disp(&mut code, double, r, RSP, stacked * 8);
+                        match (place, is_fp_ty(ty_at(view.tys, avi)), at_loc(&loc_of, avi)) {
+                            (ArgAt::StackPair(_), _, X64Loc::WideSpill(s)) => {
+                                for w in [0, 8] {
+                                    x64::load_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s) + w);
+                                    x64::store_disp(&mut code, 8, R10, RSP, off + w);
+                                }
                             }
-                            None => {
+                            (ArgAt::StackPair(_), _, _) => {
+                                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 i128 argument without its home" });
+                            }
+                            (_, Some(double), _) => {
+                                let r = load_xmm(&mut code, av, double, XMM14)?;
+                                x64::store_fp_disp(&mut code, double, r, RSP, off);
+                            }
+                            (_, None, _) => {
                                 let r = load_gpr(&mut code, av, R10)?;
-                                x64::store_disp(&mut code, 8, r, RSP, stacked * 8);
+                                x64::store_disp(&mut code, 8, r, RSP, off);
                             }
                         }
-                        stacked += 1;
                     }
-                    for k in 0..argc {
+                    for (k, &place) in places.iter().enumerate() {
                         let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
-                        if is_wide(ty_at(view.tys, avi)) {
-                            // Its home's two words into the next two registers (they fit:
-                            // check_x64_sig), in the one parallel move.
-                            let (X64Loc::WideSpill(s), Some(&lo), Some(&hi)) = (at_loc(&loc_of, avi), SYSV_ARG_GPR.get(gk), SYSV_ARG_GPR.get(gk + 1)) else {
-                                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 i128 argument without its home or registers" });
-                            };
-                            gpr_moves.push((X64Loc::Gpr(lo), X64Loc::GprSpill(s)));
-                            gpr_moves.push((X64Loc::Gpr(hi), X64Loc::GprSpill(s + 1)));
-                            gk += 2;
-                            continue;
-                        }
-                        if is_fp_ty(ty_at(view.tys, avi)).is_some() {
-                            let Some(&reg) = SYSV_ARG_FP.get(fk) else {
-                                continue;
-                            };
-                            xmm_moves.push((X64Loc::Xmm(reg), at_loc(&loc_of, avi)));
-                            fk += 1;
-                        } else {
-                            let Some(&reg) = SYSV_ARG_GPR.get(gk) else {
-                                continue;
-                            };
-                            let dst = X64Loc::Gpr(reg);
-                            gk += 1;
-                            let src = at_loc(&loc_of, avi);
-                            if src == X64Loc::None {
-                                const_writes.push((dst, at_opt(&const_u64, avi).unwrap_or(0)));
-                            } else {
-                                gpr_moves.push((dst, src));
+                        let src = at_loc(&loc_of, avi);
+                        match place {
+                            ArgAt::Stack(_) | ArgAt::StackPair(_) => {}
+                            // A 128-bit argument: its home's two words, in the one parallel move.
+                            ArgAt::Pair(lo, hi) => {
+                                let X64Loc::WideSpill(s) = src else {
+                                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 i128 argument without its home" });
+                                };
+                                gpr_moves.push((X64Loc::Gpr(lo), X64Loc::GprSpill(s)));
+                                gpr_moves.push((X64Loc::Gpr(hi), X64Loc::GprSpill(s + 1)));
+                            }
+                            ArgAt::Xmm(reg) => xmm_moves.push((X64Loc::Xmm(reg), src)),
+                            ArgAt::Gpr(reg) => {
+                                let dst = X64Loc::Gpr(reg);
+                                if src == X64Loc::None {
+                                    const_writes.push((dst, at_opt(&const_u64, avi).unwrap_or(0)));
+                                } else {
+                                    gpr_moves.push((dst, src));
+                                }
                             }
                         }
                     }

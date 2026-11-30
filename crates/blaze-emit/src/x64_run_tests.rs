@@ -755,6 +755,70 @@ fn i128_calls_extensions_and_truncation() {
     }
 }
 
+/// `f(p: ptr, a: i128, b: i128, c: i128, out: ptr)`: `out[0..3] = [-a, !b, bswap c]`, so `c`
+/// is the stacked one (ptr, a and b take five registers) and `out` the sixth register.
+fn wide_unary_stacked() -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let w = Param::of(Ty::I128);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), w, w, w, Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let _p = b.param(Ty::PTR);
+    let (x, y, z) = (b.param(Ty::I128), b.param(Ty::I128), b.param(Ty::I128));
+    let out = b.param(Ty::PTR);
+    for (k, (op, v)) in [(Op::Neg, x), (Op::Not, y), (Op::Bswap, z)].into_iter().enumerate() {
+        let r = b.unary(op, Flags::NONE, v);
+        b.store(Flags::NONE, r, out, 16 * k as i32, MemAttrs::default());
+    }
+    b.ret(&[]);
+    b.finish_checked().expect("builds")
+}
+
+/// System V's places as Rust's own `extern "C"` uses them: with a pointer and two i128s in five
+/// registers, a third i128 goes on the stack whole and the next pointer takes the sixth
+/// register. Its `neg`, `not` and `bswap` match Rust's.
+#[test]
+fn i128_stacked_parameter_and_unary_ops() {
+    let exec = placed(&wide_unary_stacked());
+    // SAFETY: an emitted System V function of that signature and no result.
+    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(usize, u128, u128, u128, *mut u128)>(exec.code_address() as usize) };
+    for &(a, b, c) in &[(1u128, 0u128, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128), (0, u128::MAX, 1 << 64), (1 << 64, 1 << 127, u128::MAX - 7)] {
+        let mut out = [0u128; 3];
+        f(0, a, b, c, out.as_mut_ptr());
+        assert_eq!(out, [a.wrapping_neg(), !b, c.swap_bytes()], "{a:#x} {b:#x} {c:#x}");
+    }
+}
+
+extern "C" fn three_wide(_p: usize, a: u128, b: u128, c: u128, out: *mut u128) {
+    // SAFETY: the test passes room for three.
+    unsafe { core::ptr::copy_nonoverlapping([a, b, c].as_ptr(), out, 3) };
+}
+
+/// A call whose third i128 argument goes on the stack (16-aligned in the outgoing area) and
+/// whose last pointer still takes a register, received by Rust's own `extern "C"` function.
+#[test]
+fn i128_stacked_argument() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let w = Param::of(Ty::I128);
+    let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), w, w, w, Param::of(Ty::PTR)], &[]);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (f, n, out) = (b.param(Ty::PTR), b.param(Ty::I64), b.param(Ty::PTR));
+    let a = b.convert(Op::Zext, Flags::NONE, Ty::I128, n);
+    let k = b.iconst(Ty::I128, 0x1111_2222_3333_4444_5555_6666_7777_8888);
+    let c = b.binary(Op::Shl, Flags::NONE, k, a);
+    b.call_indirect(Flags::NONE, f, callee_sig, &[f, a, k, c, out]);
+    b.ret(&[]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    let mut out = [0u128; 3];
+    call3(&exec, three_wide as usize as u64, 4, out.as_mut_ptr() as u64);
+    let k = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+    assert_eq!(out, [4, k, k << 4]);
+}
+
 /// `f(x: ty) -> fty`: one conversion or `fneg`.
 fn to_float(op: Op, from: Ty, to: Ty) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
