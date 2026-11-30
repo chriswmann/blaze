@@ -62,8 +62,16 @@ Known gaps, as found in the tree:
   build skips it). A test project's plain, `#[should_panic]` and failing tests are reported
   as such. `blaze test crates/blaze-hex`: 3 pass, 7 not built (a vector `shr` of `u8` lanes,
   an i128 parameter). With `RUST_BACKTRACE=1` a failing test takes about 20 s and its backtrace
-  prints no frames (not traced yet). CI (`.github/workflows/blaze.yaml`) and the release
-  matrix run only on arm64 and have to be retargeted.
+  prints no frames (not traced yet).
+- **CI and the release run on GitHub's x86_64 Linux runners (2026-11-30).** `.github/actions/blaze`
+  builds blaze, blaze-launcher and blaze-fact-shim from the checkout with cargo (the interim
+  exception) and cuts the toolchain shelf, refusing a `PINNED` the cut does not reproduce (re-cut
+  it after `library/` or bstd's crates change, then commit it). The merge gate
+  (`.github/workflows/blaze.yaml`) runs `blaze check .`, the hello-world smoke and the x86-64
+  port's cargo tests; not `blaze test .`, which the selector's gaps keep red. `release.yaml` builds
+  `x86_64-unknown-linux-gnu` only and publishes to this repository's GitHub Releases (upstream's
+  R2 bucket is not written); `site/install.sh` installs from there. `llvm.yaml` runs by hand
+  only (its publish writes upstream's R2).
 - **Reference and Fast are arm64-only.** Code generation passes through one seam
   (`crates/blaze-tier/src/seam.rs`) with four tiers:
   - Reference (`crates/blaze-emit/src/tier.rs`) and Fast, the copy-and-patch JIT tier

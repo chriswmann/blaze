@@ -42,7 +42,7 @@ env:
 
 jobs:
   site:
-    runs-on: [ix, arm64, ix-mode-cold]
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: site
@@ -59,16 +59,14 @@ jobs:
       # (and -p site-snapshot) in site/renderer, whose crates are members of the root workspace since D223, so
       # that cargo loads the root manifest and its Cargo.lock and takes the root's `[profile.wasm]`. Unverified.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      # The release build for the runner's architecture (the ix runners are AArch64; an x86-64
-      # wasm-opt there fails with "Exec format error"), checked by its sha256 (the release's own
-      # .sha256 files).
+      # The release build for the runner's architecture (GitHub's x86_64 Linux runners), checked by
+      # its sha256 (the release's own .sha256 files).
       - name: wasm-opt (binaryen version_133)
         env:
           BINARYEN: version_133
         run: |
           case "$RUNNER_ARCH" in
             X64) arch=x86_64 sum=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489 ;;
-            ARM64) arch=aarch64 sum=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8 ;;
             *) echo "::error::no pinned binaryen $BINARYEN for $RUNNER_ARCH"; exit 1 ;;
           esac
           tgz="$RUNNER_TEMP/binaryen.tar.gz"
@@ -109,7 +107,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           if [ -n "$CLOUDFLARE_API_TOKEN" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          echo "::warning::site not deployed: the secret CLOUDFLARE_API_TOKEN is not set in indexable-inc/blaze's Actions secrets"
+          echo "::warning::site not deployed: the secret CLOUDFLARE_API_TOKEN is not set in $GITHUB_REPOSITORY's Actions secrets"
       - name: Deploy
         if: steps.credentials.outputs.present == 'true'
         uses: cloudflare/wrangler-action@v4
