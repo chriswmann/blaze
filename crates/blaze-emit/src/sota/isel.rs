@@ -3640,7 +3640,7 @@ pub(super) fn resolve_outside<'a>(
 }
 
 /// Resolves a C runtime routine (e.g. `"memcpy"`, `"_Unwind_Resume"`, `"__udivti3"`) into `out.targets`.
-fn resolve_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
+pub(super) fn resolve_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
     let sym = Symbol::of_name(name);
     for (idx, t) in out.targets.iter().enumerate() {
         if t.space == Space::Outside && t.symbol == sym {
@@ -9372,7 +9372,7 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
                 words.push(enc::stp_pre_d(hi, lo, SP, -16));
             }
         }
-        let unwind_frame = blaze_code::unwind::Frame { x_pairs, d_pairs };
+        let unwind_frame = blaze_code::unwind::Frame::Arm64 { x_pairs, d_pairs };
         out.frame = unwind_frame.word().unwrap_or(0);
         out.unwind_frame = Some(unwind_frame);
 
@@ -20654,7 +20654,7 @@ mod tests {
 
         assert_eq!(
             emitted.unwind_frame,
-            Some(blaze_code::unwind::Frame { x_pairs: 0x1f, d_pairs: 0 }),
+            Some(blaze_code::unwind::Frame::Arm64 { x_pairs: 0x1f, d_pairs: 0 }),
             "27-GPR leaf must save x19..=x28 (x_pairs = 0x1f) alongside FP/LR frame"
         );
         assert!(
@@ -20759,7 +20759,7 @@ mod tests {
 
         assert_eq!(
             emitted.unwind_frame,
-            Some(blaze_code::unwind::Frame { x_pairs: 0x1f, d_pairs: 0 }),
+            Some(blaze_code::unwind::Frame::Arm64 { x_pairs: 0x1f, d_pairs: 0 }),
             "28-GPR leaf must save x19..=x28 (x_pairs = 0x1f) alongside FP/LR frame"
         );
         assert!(

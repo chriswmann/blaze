@@ -116,6 +116,12 @@ fn finish(out: &mut AVec<'_, u8>, start: usize) -> Result<(), EhError> {
     Ok(())
 }
 
+/// x86-64's `rbp`, `rsp` and return-address column as DWARF registers (System V AMD64 psABI,
+/// figure 3.36).
+const X64_RBP: u16 = 6;
+const X64_RSP: u64 = 7;
+const X64_RA: u64 = 16;
+
 /// `DW_CFA_offset` of `reg` at `CFA - 8 * words` (the data factor is -8).
 fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
     match reg < 64 {
@@ -132,7 +138,25 @@ fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
 /// frame address is `sp + 16` with `x29`, `x30` saved below it; after instruction 1 it is
 /// `x29 + 16`; after the `k`th pair's `stp`, its registers are saved at `CFA - 32 - 16k` (the
 /// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19.
+///
+/// An x86-64 frame ([`Frame::X86_64`], with the CIE's code factor 1): after `push rbp` (byte 1)
+/// the frame address is `rsp + 16` with `rbp` at `CFA - 16`; after `mov rbp, rsp` (byte 4) it is
+/// `rbp + 16`; after the `k`th saved register's `push`, it is at `CFA - 24 - 8k`.
 pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
+    if let Frame::X86_64 { .. } = frame {
+        out.push(CFA_ADVANCE_LOC | 1);
+        out.push(CFA_DEF_CFA_OFFSET);
+        blaze_leb128::write_u64_in(out, 16);
+        offset(out, X64_RBP, 2);
+        out.push(CFA_ADVANCE_LOC | 3);
+        out.push(CFA_DEF_CFA_REGISTER);
+        blaze_leb128::write_u64_in(out, u64::from(X64_RBP));
+        for (k, (reg, len)) in frame.x64_saved().enumerate() {
+            out.push(CFA_ADVANCE_LOC | len as u8);
+            offset(out, reg, 3 + k as u64);
+        }
+        return;
+    }
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
     blaze_leb128::write_u64_in(out, 16);
@@ -164,9 +188,11 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
-    blaze_leb128::write_u64_in(out, CODE_ALIGN);
+    // x86-64: code factor 1, the return address column 16 (System V AMD64 psABI 3.7).
+    let x64 = matches!(frame, Frame::X86_64 { .. });
+    blaze_leb128::write_u64_in(out, if x64 { 1 } else { CODE_ALIGN });
     blaze_leb128::write_i64_in(out, DATA_ALIGN);
-    blaze_leb128::write_u64_in(out, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(out, if x64 { X64_RA } else { u64::from(reg::LR) });
     match personality {
         Some(routine) => {
             blaze_leb128::write_u64_in(out, 1 + 8 + 1 + 1);
@@ -181,8 +207,18 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
         }
     }
     out.push(CFA_DEF_CFA);
-    blaze_leb128::write_u64_in(out, u64::from(reg::SP));
-    blaze_leb128::write_u64_in(out, 0);
+    match x64 {
+        // At entry `call` has pushed the return address: CFA = rsp + 8, it at CFA - 8.
+        true => {
+            blaze_leb128::write_u64_in(out, X64_RSP);
+            blaze_leb128::write_u64_in(out, 8);
+            offset(out, X64_RA as u16, 1);
+        }
+        false => {
+            blaze_leb128::write_u64_in(out, u64::from(reg::SP));
+            blaze_leb128::write_u64_in(out, 0);
+        }
+    }
     finish(out, 0)?;
     // The FDE: its length, then how far back its CIE begins, counted from this field.
     let fde = out.len();

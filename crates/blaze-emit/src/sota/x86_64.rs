@@ -20,7 +20,7 @@ use crate::Allocator;
 use blaze_code::record::{OWN_RELRO, Space};
 use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
-    func::{Conv, IntrinsicId, ParamKind, RefId, RefKind, SigId},
+    func::{BlockKind, Conv, IntrinsicId, ParamKind, RefId, RefKind, SigId},
 };
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError, TierName};
@@ -29,7 +29,7 @@ use super::CallMode;
 use super::enc_x64::{
     self as x64, Cc, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg,
 };
-use super::isel::{place_data_row, resolve_outside};
+use super::isel::{place_data_row, resolve_c_routine, resolve_outside};
 use super::layout::compute_block_layout;
 use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{ArgRegs, MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
@@ -427,7 +427,10 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
     }
     for b in 0..view.blocks() {
         if view.block_kind(Block(u32_of(b))).is_landing() {
-            return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 unwind landing block" });
+            let params = view.params(Block(u32_of(b)));
+            if params.len() != 1 || ty_at(view.tys, params.start) != Ty::PTR {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "an x86-64 landing block not of one pointer parameter" });
+            }
         }
     }
     check_x64_sig(view, SigId(view.head.sig), None, X64SigSite::Definition)?;
@@ -554,6 +557,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::ReduceFadd
                 | Op::Call
                 | Op::CallIndirect
+                | Op::Invoke
+                | Op::InvokeIndirect
+                | Op::Resume
                 | Op::TailCall
                 | Op::TailCallIndirect
                 | Op::TargetIntrinsic
@@ -683,11 +689,12 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 atomic_rmw" });
             }
         }
-        if matches!(op, Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect) {
+        if matches!(op, Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect | Op::Invoke | Op::InvokeIndirect) {
             let at = to_idx(at_u32(view.data, inst));
             let sig_id = SigId(at_u32(view.extra, at + 1));
             let site = match op {
                 Op::Call | Op::CallIndirect => X64SigSite::Call { args_at: at + 3, argc: to_idx(at_u32(view.extra, at + 2)) },
+                Op::Invoke | Op::InvokeIndirect => X64SigSite::Call { args_at: at + 5, argc: to_idx(at_u32(view.extra, at + 4)) },
                 _ => X64SigSite::TailCall,
             };
             check_x64_sig(view, sig_id, Some(u32_of(inst)), site)?;
@@ -703,8 +710,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         }
     }
     // A compound is never in a register itself: each member is the `project` that reads it,
-    // allocated from the compound's definition, so every use is a `project` in its block (a
-    // member read in another block would need its register held across the blocks between).
+    // allocated from the compound's definition, so every use is a `project` in its block, or
+    // for an invoke's in the block it returns to (its one predecessor, blaze-lir op.rs): a
+    // member read in another block would need its register held across the blocks between.
     for b in 0..view.blocks() {
         let range = view.block(Block(u32_of(b)));
         for inst in range.clone() {
@@ -712,7 +720,11 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             regalloc::for_each_use(view, inst, |v| {
                 let vi = to_idx(v);
                 if vi < view.len() && matches!(ty_at(view.tys, vi).form(), blaze_lir::ty::Form::Compound) {
-                    whole |= view.op(inst) != Op::Project || !range.contains(&vi);
+                    let home = match view.op(vi) {
+                        Op::Invoke | Op::InvokeIndirect => at_u32(view.extra, to_idx(at_u32(view.data, vi)) + 2) == u32_of(b),
+                        _ => range.contains(&vi),
+                    };
+                    whole |= view.op(inst) != Op::Project || !home;
                 }
             });
             if whole {
@@ -737,7 +749,7 @@ fn check_x64_compound(view: &View<'_>, inst: usize) -> Result<(), TierError> {
     let word = |t: Ty| t.is_ptr() || (t.is_scalar() && t.is_int() && matches!(t.bits(64), 8 | 16 | 32 | 64));
     match view.op(inst) {
         Op::Param => refuse("a compound x86-64 parameter"),
-        Op::Call | Op::CallIndirect => {
+        Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => {
             let (mut gprs, mut fps) = (0usize, 0usize);
             for &m in members {
                 let m = Ty(m);
@@ -757,7 +769,6 @@ fn check_x64_compound(view: &View<'_>, inst: usize) -> Result<(), TierError> {
             true => Ok(()),
             false => refuse("a compound x86-64 overflow or cmpxchg result past a word"),
         },
-        Op::Invoke => refuse("a compound x86-64 call result (invoke)"),
         _ => refuse("a compound x86-64 value"),
     }
 }
@@ -964,10 +975,14 @@ pub(crate) fn emit_sota_x64<'a>(
     // `spill_base`.
     let mut out_words = 0usize;
     for inst in 0..len {
-        if matches!(view.op(inst), Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst) {
-            let at = to_idx(at_u32(view.data, inst));
-            let argc = to_idx(at_u32(view.extra, at + 2));
-            let fps = (0..argc).filter(|&k| is_fp_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 3 + k)))).is_some()).count();
+        let args_at = match view.op(inst) {
+            Op::Call | Op::CallIndirect if !at_bool(&tail_calls, inst) => Some(to_idx(at_u32(view.data, inst)) + 3),
+            Op::Invoke | Op::InvokeIndirect => Some(to_idx(at_u32(view.data, inst)) + 5),
+            _ => None,
+        };
+        if let Some(args_at) = args_at {
+            let argc = to_idx(at_u32(view.extra, args_at - 1));
+            let fps = (0..argc).filter(|&k| is_fp_ty(ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)))).is_some()).count();
             out_words = out_words.max((argc - fps).saturating_sub(SYSV_ARG_GPR.len()) + fps.saturating_sub(SYSV_ARG_FP.len()));
         }
     }
@@ -1358,7 +1373,7 @@ pub(crate) fn emit_sota_x64<'a>(
         let bw = 1u32 << (at_u32(&block_depth, b).min(4) * 3);
         for inst in view.block(Block(u32_of(b))) {
             let op = view.op(inst);
-            if matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst) {
+            if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst)) || matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume) {
                 call_pos.push(inst);
             }
             if let Some(slot) = use_weight.get_mut(inst) {
@@ -1445,7 +1460,7 @@ pub(crate) fn emit_sota_x64<'a>(
         }
     }
     for inst in 0..len {
-        if matches!(view.op(inst), Op::Call | Op::CallIndirect) && parts.get(inst).is_some_and(|&p| p != [u32::MAX; 2]) {
+        if matches!(view.op(inst), Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect) && parts.get(inst).is_some_and(|&p| p != [u32::MAX; 2]) {
             let mut regs = X64RetRegs::default();
             for (k, &m) in view.members(ty_at(view.tys, inst)).iter().enumerate() {
                 let reg = regs.next(Ty(m));
@@ -1679,6 +1694,38 @@ pub(crate) fn emit_sota_x64<'a>(
         block_byte_off.push(0);
     }
     let mut out = Emitted::new_in(alloc);
+    // Cleanup code: blocks reached from a `Cleanup` or `Terminate` landing block by ordinary
+    // edges (an invoke's normal edge, not its unwind edge), whose calls get no unwind row. And
+    // each call's `(start, length, its landing block if an invoke)`, made rows once every
+    // block's offset is known (isel.rs's rule).
+    let mut is_cleanup_block: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    let mut cleanup_todo: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+    for b in 0..blocks {
+        let is_c = matches!(view.block_kind(Block(u32_of(b))), BlockKind::Cleanup | BlockKind::Terminate);
+        is_cleanup_block.push(is_c);
+        if is_c {
+            cleanup_todo.push(b);
+        }
+    }
+    while let Some(cb) = cleanup_todo.pop() {
+        let term = view.terminator(Block(u32_of(cb)));
+        if matches!(view.op(term), Op::Invoke | Op::InvokeIndirect) {
+            let normal = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, term)) + 2));
+            if !at_bool(&is_cleanup_block, normal) {
+                set_at(&mut is_cleanup_block, normal, true);
+                cleanup_todo.push(normal);
+            }
+        } else {
+            regalloc::for_each_edge(&view, term, |target, _, _| {
+                let tb = to_idx(target);
+                if !at_bool(&is_cleanup_block, tb) {
+                    set_at(&mut is_cleanup_block, tb, true);
+                    cleanup_todo.push(tb);
+                }
+            });
+        }
+    }
+    let mut pending_unwind: Vec<(u32, u32, Option<u32>), Alloc<'a>> = Vec::new_in(alloc);
     let mut data_relro_off: Vec<Option<u32>, Alloc<'a>> = Vec::with_capacity_in(view.datas.len(), alloc);
     for _ in 0..view.datas.len() {
         data_relro_off.push(None);
@@ -2014,6 +2061,18 @@ pub(crate) fn emit_sota_x64<'a>(
         }
         set_at(&mut block_byte_off, b, code.len());
         let range = view.block(Block(u32_of(b)));
+        if view.block_kind(Block(u32_of(b))).is_landing() {
+            // The unwinder enters a landing block with the exception in rax (the personality's
+            // `__builtin_eh_return_data_regno(0)` on x86-64) and rsp, rbp and the callee-saved
+            // registers as they were at the call.
+            let exc = view.params(Block(u32_of(b))).start;
+            match at_loc(&loc_of, exc) {
+                X64Loc::Gpr(r) if r != RAX => x64::mov_rr(&mut code, true, r, RAX),
+                X64Loc::Gpr(_) | X64Loc::None => {}
+                X64Loc::GprSpill(s) => x64::store_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s)),
+                _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(exc)), what: "an x86-64 landing block's exception location" }),
+            }
+        }
         let mut inst = range.start;
         while inst < range.end {
             // A compound's member was written by the compound's definition (1b).
@@ -4501,11 +4560,17 @@ pub(crate) fn emit_sota_x64<'a>(
                         }
                     }
                 }
-                Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect => {
+                Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect | Op::Invoke | Op::InvokeIndirect => {
                     let at = to_idx(at_u32(view.data, inst));
                     let sig_id = SigId(at_u32(view.extra, at + 1));
-                    let argc = to_idx(at_u32(view.extra, at + 2));
-                    let is_direct = matches!(op, Op::Call | Op::TailCall);
+                    // An invoke's operands: the callee, the signature, where it returns to, where
+                    // it unwinds to, then the arguments (blaze-lir op.rs).
+                    let (args_at, invoke_blocks) = match op {
+                        Op::Invoke | Op::InvokeIndirect => (at + 5, Some((at_u32(view.extra, at + 2), at_u32(view.extra, at + 3)))),
+                        _ => (at + 3, None),
+                    };
+                    let argc = to_idx(at_u32(view.extra, args_at - 1));
+                    let is_direct = matches!(op, Op::Call | Op::TailCall | Op::Invoke);
                     let is_explicit_tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
                     let is_tail = is_explicit_tail || at_bool(&tail_calls, inst);
                     let direct_target = if is_direct {
@@ -4527,7 +4592,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     let mut stacked = 0i32;
                     let (mut sg, mut sf) = (0usize, 0usize);
                     for k in 0..argc {
-                        let av = at_u32(view.extra, at + 3 + k);
+                        let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
                         let fp = is_fp_ty(ty_at(view.tys, avi));
                         let past = match fp {
@@ -4559,7 +4624,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         stacked += 1;
                     }
                     for k in 0..argc {
-                        let av = at_u32(view.extra, at + 3 + k);
+                        let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
                         if is_fp_ty(ty_at(view.tys, avi)).is_some() {
                             let Some(&reg) = SYSV_ARG_FP.get(fk) else {
@@ -4612,6 +4677,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         inst += if is_explicit_tail { 1 } else { 2 };
                         continue;
                     }
+                    let call_start = code.len();
                     if let Some(target) = direct_target {
                         match call_mode {
                             CallMode::DirectBl => {
@@ -4625,6 +4691,15 @@ pub(crate) fn emit_sota_x64<'a>(
                         }
                     } else {
                         x64::call_r64(&mut code, R11);
+                    }
+                    // Its unwind row: an invoke's lands in its landing block; a plain call's goes
+                    // on unwinding, except inside cleanup code, where a call has no row (an
+                    // unwind out of a drop ends the program, as Rust asks).
+                    let call_row = (u32_of(call_start), u32_of(code.len() - call_start));
+                    match invoke_blocks {
+                        Some((_, unwind_b)) => pending_unwind.push((call_row.0, call_row.1, Some(unwind_b))),
+                        None if !at_bool(&is_cleanup_block, b) => pending_unwind.push((call_row.0, call_row.1, None)),
+                        None => {}
                     }
                     if loc != X64Loc::None && ty != Ty::NONE {
                         if let Some(double) = fp_ty {
@@ -4679,7 +4754,29 @@ pub(crate) fn emit_sota_x64<'a>(
                         emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
                         emit_parallel_x64_xmm(&mut code, &mut xmm_moves, spill_base, has_ymm);
                     }
+                    // An invoke returns to its normal block (its one predecessor: no arguments).
+                    if let Some((normal_b, _)) = invoke_blocks {
+                        if next_block != Some(to_idx(normal_b)) {
+                            let j = x64::jmp_rel32(&mut code);
+                            patches.push(Rel32Patch { disp_at: j, target_block: normal_b });
+                        }
+                    }
                     let _ = sig_id;
+                }
+                Op::Resume => {
+                    // `_Unwind_Resume(exception)`, which does not return; its row goes on
+                    // unwinding, inside cleanup code too (the unwinder's phase 2 reads it).
+                    let exc = at_u32(view.data, inst);
+                    let r = load_gpr(&mut code, exc, R10)?;
+                    if r != RDI {
+                        x64::mov_rr(&mut code, true, RDI, r);
+                    }
+                    let target = resolve_c_routine("_Unwind_Resume", &mut out);
+                    let call_start = code.len();
+                    let disp_at = u32_of(x64::call_rip_got(&mut code));
+                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
+                    pending_unwind.push((u32_of(call_start), u32_of(code.len() - call_start), None));
+                    x64::ud2(&mut code);
                 }
                 Op::Jump => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -4896,6 +4993,42 @@ pub(crate) fn emit_sota_x64<'a>(
     for p in &patches {
         let target_off = at_usize(&block_byte_off, to_idx(p.target_block));
         patch_rel32(&mut code, p.disp_at, target_off);
+    }
+
+    // 5b. The frame description and the unwind rows (blaze-code unwind.rs): a function with a
+    // frame is described (`push rbp; mov rbp, rsp` and its pushes), its calls' rows sorted by
+    // offset, each invoke's landing at its block's offset.
+    if needs_frame {
+        let mut saved = 0u8;
+        for (k, r) in CALLEE_SAVED_X64.iter().enumerate() {
+            if saved_cs.contains(r) {
+                saved |= 1 << k;
+            }
+        }
+        let frame = blaze_code::unwind::Frame::X86_64 { saved };
+        out.frame = frame.word().map_err(|_| TierError::Refused { tier: TIER, inst: None, what: "an x86-64 frame word" })?;
+        out.unwind_frame = Some(frame);
+        pending_unwind.sort_unstable_by_key(|&(start, _, _)| start);
+        for &(start, len, landing) in pending_unwind.iter() {
+            let row = match landing {
+                None => blaze_code::unwind::Row { start, len, landing: 0, action: blaze_code::unwind::Action::Continue },
+                Some(lb) => {
+                    let action = match view.block_kind(Block(lb)) {
+                        BlockKind::Cleanup => blaze_code::unwind::Action::Cleanup,
+                        BlockKind::Catch => blaze_code::unwind::Action::Catch,
+                        BlockKind::Terminate => blaze_code::unwind::Action::Terminate,
+                        BlockKind::Normal | BlockKind::Cold => {
+                            return Err(TierError::Refused { tier: TIER, inst: None, what: "an x86-64 invoke unwinding to a block that does not land" });
+                        }
+                    };
+                    blaze_code::unwind::Row { start, len, landing: u32_of(at_usize(&block_byte_off, to_idx(lb))), action }
+                }
+            };
+            out.unwind.push(row);
+            out.pads.push(row.pad());
+        }
+    } else if !pending_unwind.is_empty() {
+        return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 calls without a frame" });
     }
 
     out.code = code;
