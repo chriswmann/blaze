@@ -385,3 +385,19 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-11-30 — checking one huge function holds 13.6 GB and never finishes (P0, rule 16)
 - **Observed**: on x86_64 (4 cores, 15 GB), `blaze check crates/blaze-code` (its closure takes in blaze-emit) and `blaze check .` are killed by the OOM killer, with `BLAZE_CORES=1` as with all cores. `--status-every 15`: Heads done in 60 s; Bodies 0 of 267,543 tasks done after 240 s, its 4 running tasks the bodies of `emit_sota_x64` (about 5,800 lines, one function) and `emit_sota_a64_with_abi_profile`, each over 220 s; footprint 14.2 GB, `Api` live 9.4 GB. Upstream's 64-core runners hid it; GitHub's 16 GB runners cannot run the check, so CI (`.github/workflows/blaze.yaml`) leaves it out.
 - **Request**: trace which phase of a body's check holds memory per statement (the profile's `Api` tag) and bound it by the function's size; and split the selector functions (rule 62's second fix to one mechanism: a 5,800-line function is the mechanism).
+
+## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
+- **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with
+  "Scripts and Names have pending readers with no runnable producer (engine_check.rs)" when the
+  home was warmed by `blaze warm-toolchain` first (268 records put). The cold build, no-op and
+  both edits pass. Removing the cause: the same fresh HOME (the toolchain shelf only), not
+  warmed, gives `verdict ok`. It was first seen in CI (`blaze.yaml`, run 46490448897) and
+  reproduced locally at `586f7772c`. The `blaze` job no longer warms before the smoke.
+- **Observed too**: the smoke's "fresh `BLAZE_HOME`" isolates nothing. blaze ignores
+  `BLAZE_HOME` (blaze-core home.rs: the home is `HOME`), so every smoke run shares
+  `~/.blaze/v2/store`. A second run then finds `test`'s result kept ("1 reused from kept
+  results") and fails its "one executed and passing test".
+- **Request**: (1) a test that warms a home and then checks a workspace, reduced from the
+  smoke, and the fix in the Scripts/Names admission (`one_phase`); (2) the smoke gives each
+  project a fresh `HOME` holding only the toolchain shelf, or blaze has one named variable for
+  the home, which the smoke sets.
