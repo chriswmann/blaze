@@ -1900,7 +1900,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     // A fn item cast to a fn pointer (`id::<T> as fn(T) -> T`) where the checker
                     // left the operand a fn item: reified as the adjustment is. Its value is
                     // zero-sized, so `src` holds nothing to read.
-                    (PNode::FnDef(..), PNode::FnPtr(..)) => {
+                    // A fn item straight to a raw pointer (`detect as *mut ()`, memchr's ifunc
+                    // static): the Reference's fn-item-to-pointer cast is the reification then
+                    // the fn pointer's own address, so the same word.
+                    (PNode::FnDef(..), PNode::FnPtr(..) | PNode::Ptr(..)) => {
                         let dst = self.reify(code, cc, from)?;
                         cc.rs.push(dst);
                         return Ok(());
