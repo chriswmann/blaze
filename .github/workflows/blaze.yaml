@@ -1,13 +1,15 @@
 # blaze: the merge gate, on GitHub's x86_64 Linux runners (this fork's one platform, CLAUDE.md).
 #
 #   every change: gate checks (`scripts`), workflow validation (`workflows`), Lean proofs (`lean`);
-#   code changes: the workspace check, the hello-world smoke and the x86-64 port's tests (`blaze`).
+#   code changes: the hello-world smoke and the x86-64 port's tests (`blaze`).
 #
 # STILL CARGO, the interim exception (CLAUDE.md, "Current goal: x86_64 Linux only"): blaze and the
 # scripts are built with cargo and the nightly in pins/toolchain (.github/actions/blaze and
 # .github/actions/script), and the x86-64 port's unit tests run under cargo. `blaze test .` of the
 # whole workspace is not run: most of blaze's own crates reach code the x86-64 selector does not
-# build yet (CLAUDE.md's known gaps), so it would be red on every change.
+# build yet (CLAUDE.md's known gaps), so it would be red on every change. Nor is `blaze check .`:
+# on a 16 GB hosted runner it is killed for memory (checking blaze-emit's selector functions held
+# 13.6 GB, 2026-11-30; agents/feature-requests.md), so the smoke's `check` step is the check.
 #
 # `ci` is the single required status check for branch protection and the merge queue.
 name: blaze
@@ -141,10 +143,10 @@ jobs:
           tar -xzf "$tgz" -C "$RUNNER_TEMP" actionlint
       - run: '"$RUNNER_TEMP/actionlint" -color -shellcheck='
 
-  # The workspace check, the hello-world smoke (scripts/src/bin/smoke.rs: cold build, no-op,
-  # edits, check and test, each in a fresh home) and the x86-64 port's unit tests.
+  # The hello-world smoke (scripts/src/bin/smoke.rs: cold build, no-op, edits, check and test,
+  # each in a fresh home) and the x86-64 port's unit tests.
   blaze:
-    name: check, smoke and x86-64 tests, linux x86_64
+    name: smoke and x86-64 tests, linux x86_64
     needs: changes
     if: needs.changes.outputs.tier != 'none'
     runs-on: ubuntu-24.04
@@ -152,8 +154,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/blaze
-      - name: blaze check
-        run: timeout -k 30 2400 blaze check . --stats
       - name: the hello-world smoke
         run: |
           set -euo pipefail

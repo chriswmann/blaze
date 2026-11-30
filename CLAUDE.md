@@ -67,8 +67,11 @@ Known gaps, as found in the tree:
   builds blaze, blaze-launcher and blaze-fact-shim from the checkout with cargo (the interim
   exception) and cuts the toolchain shelf, refusing a `PINNED` the cut does not reproduce (re-cut
   it after `library/` or bstd's crates change, then commit it). The merge gate
-  (`.github/workflows/blaze.yaml`) runs `blaze check .`, the hello-world smoke and the x86-64
-  port's cargo tests; not `blaze test .`, which the selector's gaps keep red. `release.yaml` builds
+  (`.github/workflows/blaze.yaml`) runs the hello-world smoke and the x86-64 port's cargo tests;
+  not `blaze test .`, which the selector's gaps keep red, nor `blaze check .`, which the OOM killer
+  stops on a 16 GB machine (checking `emit_sota_x64`'s and `emit_sota_a64_with_abi_profile`'s
+  bodies holds 13.6 GB; `agents/feature-requests.md`). GitHub Actions must be enabled on the
+  repository (Settings, Actions) for any of it to run. `release.yaml` builds
   `x86_64-unknown-linux-gnu` only and publishes to this repository's GitHub Releases (upstream's
   R2 bucket is not written); `site/install.sh` installs from there. `llvm.yaml` runs by hand
   only (its publish writes upstream's R2).
