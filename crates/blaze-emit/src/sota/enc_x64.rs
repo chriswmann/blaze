@@ -794,6 +794,27 @@ pub(crate) fn cld<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.push(0xfc);
 }
 
+/// `cvtsi2sd` / `cvtsi2ss xmm, r64` (`F2`/`F3 REX.W 0F 2A /r`): the signed 64-bit integer in
+/// `src` converted to a double / single in `dst`'s low lane, rounded by MXCSR (to nearest).
+pub(crate) fn cvtsi2s<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst: XReg, src: XReg) {
+    buf.push(if double { 0xf2 } else { 0xf3 });
+    buf.push(rex(true, dst, 0, src));
+    buf.extend_from_slice(&[0x0f, 0x2a, modrm(3, dst, src)]);
+}
+
+/// `shld dst, src, cl` (`REX.W 0F A5 /r`) or `shrd` (`0F AD`): `dst` shifted by `cl` (mod 64),
+/// the bits shifted in from `src`.
+pub(crate) fn shxd_cl<A: Allocator>(buf: &mut Vec<u8, A>, left: bool, dst: XReg, src: XReg) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, if left { 0xa5 } else { 0xad }, modrm(3, src, dst)]);
+}
+
+/// `btc dst, imm8` (`REX.W 0F BA /7 ib`): bit `imm` of `dst` complemented.
+pub(crate) fn btc_ri<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, imm: u8) {
+    buf.push(rex(true, 0, 0, dst));
+    buf.extend_from_slice(&[0x0f, 0xba, modrm(3, 7, dst), imm]);
+}
+
 /// A lane-sign mask of `src` into the low bits of `dst32`: `pmovmskb` (`66 0F D7 /r`, a bit a
 /// byte) for 1-byte lanes, `movmskps` (`0F 50 /r`) for 4-byte, `movmskpd` (`66 0F 50 /r`) for
 /// 8-byte. The upper bits of `dst` are zero.

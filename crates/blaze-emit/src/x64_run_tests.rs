@@ -679,6 +679,154 @@ fn bitmask_gives_one_bit_a_lane() {
     }
 }
 
+/// `f(a: i128, b: i128, out)`: `out[k]` the `k`th of `ops` over `a` and `b`, passed in
+/// rdi:rsi and rdx:rcx, the out pointer in r8.
+fn wide_ops(ops: &[Op]) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I128), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y, out) = (b.param(Ty::I128), b.param(Ty::I128), b.param(Ty::PTR));
+    for (k, &op) in ops.iter().enumerate() {
+        let r = b.binary(op, Flags::NONE, x, y);
+        b.store(Flags::NONE, r, out, 16 * k as i32, MemAttrs::default());
+    }
+    b.ret(&[]);
+    b.finish_checked().expect("builds")
+}
+
+/// 128-bit add, sub, and, or, xor and mul, and shifts by amounts across the word boundary,
+/// match Rust's wrapping operations; the operands arrive in two register pairs.
+#[test]
+fn i128_arithmetic_matches_rust() {
+    let ops = [Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor, Op::Mul];
+    let exec = placed(&wide_ops(&ops));
+    let shifts = placed(&wide_ops(&[Op::Shl, Op::Lshr, Op::Ashr]));
+    // SAFETY: emitted System V functions of two 128-bit integers and a pointer, no result.
+    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let g = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(shifts.code_address() as usize) };
+    let values: [u128; 8] = [0, 1, u128::MAX, 1 << 64, (1 << 64) - 1, 1 << 127, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 3];
+    for &a in &values {
+        for &bv in &values {
+            let mut out = [0u128; 6];
+            f(a, bv, out.as_mut_ptr());
+            assert_eq!(out, [a.wrapping_add(bv), a.wrapping_sub(bv), a & bv, a | bv, a ^ bv, a.wrapping_mul(bv)], "{a:#x} {bv:#x}");
+        }
+        for n in [0u32, 1, 31, 63, 64, 65, 100, 127] {
+            let mut out = [0u128; 3];
+            g(a, u128::from(n), out.as_mut_ptr());
+            assert_eq!(out, [a << n, a >> n, ((a as i128) >> n) as u128], "{a:#x} by {n}");
+        }
+    }
+}
+
+extern "C" fn wide_mix(a: u128, b: u128) -> u128 {
+    a.wrapping_mul(3) ^ b
+}
+
+/// A call passing two 128-bit arguments in register pairs and taking a 128-bit result, then
+/// the result truncated, and a narrow value sign- and zero-extended to 128 bits.
+#[test]
+fn i128_calls_extensions_and_truncation() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I128)], &[Param::of(Ty::I128)]);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (f, n, out) = (b.param(Ty::PTR), b.param(Ty::I32), b.param(Ty::PTR));
+    let s = b.convert(Op::Sext, Flags::NONE, Ty::I128, n);
+    let z = b.convert(Op::Zext, Flags::NONE, Ty::I128, n);
+    b.store(Flags::NONE, s, out, 0, MemAttrs::default());
+    b.store(Flags::NONE, z, out, 16, MemAttrs::default());
+    let r = b.call_indirect(Flags::NONE, f, callee_sig, &[s, z]);
+    b.store(Flags::NONE, r, out, 32, MemAttrs::default());
+    let t = b.convert(Op::Trunc, Flags::NONE, Ty::I64, r);
+    b.ret(&[t]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    for n in [5i32, -5, i32::MIN, i32::MAX] {
+        let mut out = [0u128; 3];
+        let got = call3(&exec, wide_mix as usize as u64, u64::from(n.cast_unsigned()), out.as_mut_ptr() as u64);
+        let (s, z) = ((n as i128) as u128, u128::from(n.cast_unsigned()));
+        let r = wide_mix(s, z);
+        assert_eq!(out, [s, z, r], "{n}");
+        assert_eq!(got, r as u64, "{n}: the low word");
+    }
+}
+
+/// `f(x: ty) -> fty`: one conversion or `fneg`.
+fn to_float(op: Op, from: Ty, to: Ty) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from)], &[Param::of(to)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(from);
+    let r = match op {
+        Op::Fneg => b.unary(Op::Fneg, Flags::NONE, x),
+        _ => b.convert(op, Flags::NONE, to, x),
+    };
+    b.ret(&[r]);
+    b.finish_checked().expect("builds")
+}
+
+/// `uitofp` and `sitofp` to f64 and f32 give Rust's `as` (one rounding, to nearest) for every
+/// width, an unsigned 64-bit value with its top bit set included; `fneg` flips the sign only.
+#[test]
+fn int_to_float_and_fneg_match_rust() {
+    let values = [0u64, 1, 2, 3, 0x7f, 0xff, 0xffff, 0x7fff_ffff, 0xffff_ffff, 1 << 53, (1 << 53) + 1, 1 << 63, (1 << 63) + 1, u64::MAX, u64::MAX - 1024, 0x8000_0000_0000_0401];
+    for (ty, w) in [(Ty::I8, 8u32), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let sext = |v: u64| ((v << (64 - w)) as i64) >> (64 - w);
+        let uf = placed(&to_float(Op::UitoFp, ty, Ty::F64));
+        let sf = placed(&to_float(Op::SitoFp, ty, Ty::F64));
+        let us = placed(&to_float(Op::UitoFp, ty, Ty::F32));
+        // SAFETY: emitted System V functions of one integer and one float result.
+        let (uf, sf, us) = unsafe {
+            (
+                std::mem::transmute::<usize, extern "C" fn(u64) -> f64>(uf.code_address() as usize),
+                std::mem::transmute::<usize, extern "C" fn(u64) -> f64>(sf.code_address() as usize),
+                std::mem::transmute::<usize, extern "C" fn(u64) -> f32>(us.code_address() as usize),
+            )
+        };
+        for &v in &values {
+            let v = v & mask;
+            assert_eq!(uf(v).to_bits(), (v as f64).to_bits(), "uitofp i{w} {v:#x} -> f64");
+            assert_eq!(us(v).to_bits(), (v as f32).to_bits(), "uitofp i{w} {v:#x} -> f32");
+            assert_eq!(sf(v).to_bits(), (sext(v) as f64).to_bits(), "sitofp i{w} {v:#x}");
+        }
+    }
+    let neg = placed(&to_float(Op::Fneg, Ty::F64, Ty::F64));
+    // SAFETY: an emitted System V function of one f64 and an f64 result.
+    let neg = unsafe { std::mem::transmute::<usize, extern "C" fn(f64) -> f64>(neg.code_address() as usize) };
+    for x in [0.0f64, -0.0, 1.5, -2.25, f64::INFINITY, f64::MIN_POSITIVE] {
+        assert_eq!(neg(x).to_bits(), (-x).to_bits(), "fneg {x}");
+    }
+}
+
+/// `sadd_sat` and `ssub_sat` at 8, 16, 32 and 64 bits match Rust's `saturating_*`.
+#[test]
+fn signed_saturation_matches_rust() {
+    let values = [0u64, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0x7fff_ffff, 0x8000_0000, i64::MAX as u64, i64::MIN as u64, u64::MAX, 0x0123_4567_89ab_cdef];
+    for (ty, w) in [(Ty::I8, 8u32), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let sext = |v: u64| i128::from(((v << (64 - w)) as i64) >> (64 - w));
+        let (lo, hi) = (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1);
+        for op in [Op::SaddSat, Op::SsubSat] {
+            let exec = placed(&binary_of(op, ty));
+            for &x in &values {
+                for &y in &values {
+                    let (a, b) = (x & mask, y & mask);
+                    let exact = if op == Op::SaddSat { sext(a) + sext(b) } else { sext(a) - sext(b) };
+                    let want = (exact.clamp(lo, hi) as u64) & mask;
+                    assert_eq!(call3(&exec, a, b, 0), want, "{} i{w} {a:#x} {b:#x}", op.name());
+                }
+            }
+        }
+    }
+}
+
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {
