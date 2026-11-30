@@ -5,7 +5,7 @@ use std::alloc::Global;
 
 use blaze_inproc::exec::Executable;
 use blaze_lir::{
-    Builder, Flags, Full, Op, Ty,
+    Builder, Flags, Full, IntCond, Op, Ty,
     builder::{MemAttrs, Param, Variadic},
     func::{BlockKind, Conv, Func},
 };
@@ -523,6 +523,86 @@ fn memcmp_orders_as_slices() {
             }
         }
     }
+}
+
+/// `f(a: *const i128, b: *const i128) -> i8 = (*a cond *b) as i8`, through a block edge that
+/// swaps the two loaded values (each into the other's parameter) before comparing them the
+/// other way round, so a swap that overwrote a home before reading it shows.
+fn wide_icmp_of(cond: IntCond) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I8)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let next = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (pa, pb) = (b.param(Ty::PTR), b.param(Ty::PTR));
+    let (x, y) = (b.load(Ty::I128, Flags::NONE, pa, 0, MemAttrs::default()), b.load(Ty::I128, Flags::NONE, pb, 0, MemAttrs::default()));
+    b.jump((next, &[y, x]));
+    b.begin(next);
+    let (q, p) = (b.param(Ty::I128), b.param(Ty::I128));
+    let c = b.icmp(cond, p, q);
+    let r = b.convert(Op::Zext, Flags::NONE, Ty::I8, c);
+    b.ret(&[r]);
+    b.finish_checked().expect("builds")
+}
+
+/// Every `icmp` of two 128-bit integers, loaded from memory and passed over an edge that swaps
+/// them, gives Rust's answer for words differing in either half and the sign.
+#[test]
+fn i128_compares_match_rust() {
+    let values: [i128; 9] = [0, 1, -1, i128::MAX, i128::MIN, 1 << 64, (1 << 64) - 1, -(1 << 64), 0x1234_5678_9abc_def0_1122_3344_5566_7788];
+    for cond in IntCond::ALL {
+        let exec = placed(&wide_icmp_of(cond));
+        for &a in &values {
+            for &bv in &values {
+                let want = match cond {
+                    IntCond::Eq => a == bv,
+                    IntCond::Ne => a != bv,
+                    IntCond::Slt => a < bv,
+                    IntCond::Sle => a <= bv,
+                    IntCond::Sgt => a > bv,
+                    IntCond::Sge => a >= bv,
+                    IntCond::Ult => (a as u128) < (bv as u128),
+                    IntCond::Ule => (a as u128) <= (bv as u128),
+                    IntCond::Ugt => (a as u128) > (bv as u128),
+                    IntCond::Uge => (a as u128) >= (bv as u128),
+                };
+                let got = call3(&exec, &a as *const i128 as u64, &bv as *const i128 as u64, 0);
+                assert_eq!(got, u64::from(want), "{cond:?} {a:#x} {bv:#x}");
+            }
+        }
+    }
+}
+
+extern "C" fn wide_of(p: *const u64) -> u128 {
+    // SAFETY: the test passes two readable words.
+    let (lo, hi) = unsafe { (*p, *p.add(1)) };
+    (u128::from(hi) << 64 | u128::from(lo)).wrapping_add(1)
+}
+
+/// A call returning a 128-bit integer (rax:rdx) into its home, stored to memory whole, and a
+/// constant of both halves stored beside it.
+#[test]
+fn i128_call_result_and_constant_are_stored() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I128)]);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (f, src, dst) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::PTR));
+    let r = b.call_indirect(Flags::NONE, f, callee_sig, &[src]);
+    b.store(Flags::NONE, r, dst, 0, MemAttrs::default());
+    let k = b.iconst(Ty::I128, 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef);
+    b.store(Flags::NONE, k, dst, 16, MemAttrs::default());
+    let small = b.iconst(Ty::I128, (-5i128).cast_unsigned());
+    b.store(Flags::NONE, small, dst, 32, MemAttrs::default());
+    b.ret(&[]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    let src = [u64::MAX, 7u64];
+    let mut out = [0u128; 3];
+    call3(&exec, wide_of as usize as u64, src.as_ptr() as u64, out.as_mut_ptr() as u64);
+    assert_eq!(out, [(8u128 << 64), 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef, (-5i128).cast_unsigned()]);
 }
 
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.

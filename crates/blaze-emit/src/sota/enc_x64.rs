@@ -233,6 +233,15 @@ pub(crate) fn alu_rr<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, op: u8, dst:
     buf.push(modrm(3, src, dst));
 }
 
+/// 64-bit binary ALU of a register and memory, `dst op= [base + disp]` (`REX.W op /r`, the
+/// `r, r/m` form): `op` is `0x03` add, `0x13` adc, `0x2B` sub, `0x1B` sbb, `0x0B` or, `0x23` and,
+/// `0x33` xor, `0x3B` cmp.
+pub(crate) fn alu_rm<A: Allocator>(buf: &mut Vec<u8, A>, op: u8, dst: XReg, base: XReg, disp: i32) {
+    buf.push(rex(true, dst, 0, base));
+    buf.push(op);
+    emit_mem_base_disp(buf, dst, base, disp);
+}
+
 /// Binary ALU reg-imm (`dst op= imm32`): `ext`: `add=0, or=1, and=4, sub=5, xor=6, cmp=7`.
 pub(crate) fn alu_ri<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, dst: XReg, imm: i32) {
     emit_rex(buf, w64, 0, 0, dst);

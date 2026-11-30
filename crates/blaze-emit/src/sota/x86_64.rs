@@ -210,6 +210,56 @@ enum X64Loc {
     VecSpill(u32),
     Vec256Spill(u32),
     Vec512Spill(u32),
+    /// A 128-bit integer, always in two consecutive spill slots: the low word at the first.
+    WideSpill(u32),
+}
+
+/// Whether `ty` is a 128-bit integer: held in memory ([`X64Loc::WideSpill`]) and only moved and
+/// compared ([`check_x64_wide`]).
+#[inline]
+fn is_wide(ty: Ty) -> bool {
+    ty.is_scalar() && ty.is_int() && ty.bits(64) == 128
+}
+
+/// The 128-bit integers the x86-64 selector takes, each in its spill home: made by a load, a
+/// constant, `uninit` or `freeze`, a block parameter, or a call's or invoke's one result; used by
+/// a store (as its value), an `icmp`, an edge or a `return` (as the one value). Anything else is
+/// refused by name.
+fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
+    let refuse = |inst: usize, what| Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what });
+    for b in 0..view.blocks() {
+        let range = view.block(Block(u32_of(b)));
+        for inst in range.clone() {
+            let op = view.op(inst);
+            if is_wide(ty_at(view.tys, inst)) {
+                let made = match op {
+                    Op::Param => b != 0,
+                    Op::Load | Op::Iconst | Op::IconstWide | Op::Uninit | Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => true,
+                    _ => false,
+                };
+                if !made {
+                    return refuse(inst, "an x86-64 i128 made by an operation the selector holds no form for");
+                }
+            }
+            let mut bad = false;
+            let at = to_idx(at_u32(view.data, inst));
+            regalloc::for_each_use(view, inst, |v| {
+                if !is_wide(ty_at(view.tys, to_idx(v))) {
+                    return;
+                }
+                bad |= match op {
+                    Op::Store => at_u32(view.extra, at) != v || at_u32(view.extra, at + 1) == v,
+                    Op::Icmp | Op::Jump | Op::Br => false,
+                    Op::Return => at_u32(view.extra, at) != 1,
+                    _ => true,
+                };
+            });
+            if bad {
+                return refuse(inst, "an x86-64 i128 used by an operation the selector holds no form for");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -396,7 +446,9 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, site: X64Sig
     }
     for r in sig.rets {
         let ty = Ty(r.ty);
-        if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !is_supported_x64_scalar(ty) || ty == Ty::NONE {
+        // A 128-bit integer is returned alone, in rax:rdx.
+        let wide_alone = is_wide(ty) && sig.rets.len() == 1;
+        if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !(is_supported_x64_scalar(ty) || wide_alone) || ty == Ty::NONE {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 return type" });
         }
     }
@@ -440,7 +492,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         let mask_ty = is_vec_mask_ty(ty);
         if matches!(ty.form(), blaze_lir::ty::Form::Compound) {
             check_x64_compound(view, inst)?;
-        } else if !is_supported_x64_scalar(ty) && vec_ty.is_none() && mask_ty.is_none() {
+        } else if !is_supported_x64_scalar(ty) && !is_wide(ty) && vec_ty.is_none() && mask_ty.is_none() {
             // Which kind it is, named: the selector's gap is by kind (x86-64.md).
             let what = match ty.is_scalar() && ty.is_int() {
                 true => "an x86-64 integer past 64 bits",
@@ -709,6 +761,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             }
         }
     }
+    check_x64_wide(view)?;
     // A compound is never in a register itself: each member is the `project` that reads it,
     // allocated from the compound's definition, so every use is a `project` in its block, or
     // for an invoke's in the block it returns to (its one predecessor, blaze-lir op.rs): a
@@ -1067,6 +1120,9 @@ pub(crate) fn emit_sota_x64<'a>(
         set_at(&mut is_part, inst, true);
     }
 
+    // An `icmp` of 128-bit integers, which no fusion takes (its compare is two words).
+    let wide_icmp = |cv: usize| is_wide(ty_at(view.tys, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, cv)) + 1))));
+
     // 2. ISLE-style x86-64 pattern fusion (`lea [a + b*scale]`, SIB `[base + idx*scale]`, `cmp+jcc`, `cmp+cmovcc`).
     let mut fusion: Vec<X64Fusion, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     let mut skip_emit: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
@@ -1121,6 +1177,10 @@ pub(crate) fn emit_sota_x64<'a>(
                     let v = at_u32(view.extra, at);
                     (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed(), ty_at(view.tys, to_idx(v)))
                 };
+                // A 128-bit access is two words through its home: no addressing form is fused.
+                if is_wide(access_ty) {
+                    continue;
+                }
                 let bytes = if let Some((_, _, vw)) = is_x64_vec_ty(access_ty, has_avx2, has_avx512) {
                     match vw {
                         VecW::W128 => 16u8,
@@ -1180,7 +1240,7 @@ pub(crate) fn emit_sota_x64<'a>(
             Op::Br => {
                 let at = to_idx(at_u32(view.data, inst));
                 let cv = to_idx(at_u32(view.extra, at));
-                if at_u32(&use_count, cv) == 1 && at_u32(&inst_block, cv) == b && view.op(cv) == Op::Icmp && !at_bool(&skip_emit, cv) {
+                if at_u32(&use_count, cv) == 1 && at_u32(&inst_block, cv) == b && view.op(cv) == Op::Icmp && !at_bool(&skip_emit, cv) && !wide_icmp(cv) {
                     let cat = to_idx(at_u32(view.data, cv));
                     if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
                         let (a, bv) = (at_u32(view.extra, cat + 1), at_u32(view.extra, cat + 2));
@@ -1253,7 +1313,7 @@ pub(crate) fn emit_sota_x64<'a>(
             Op::Select if is_x64_vec_ty(ty, has_avx2, has_avx512).is_none() => {
                 let at = to_idx(at_u32(view.data, inst));
                 let cv = to_idx(at_u32(view.extra, at));
-                if is_fp_ty(ty).is_none() && at_u32(&use_count, cv) == 1 && at_u32(&inst_block, cv) == b && view.op(cv) == Op::Icmp && !at_bool(&skip_emit, cv) {
+                if is_fp_ty(ty).is_none() && at_u32(&use_count, cv) == 1 && at_u32(&inst_block, cv) == b && view.op(cv) == Op::Icmp && !at_bool(&skip_emit, cv) && !wide_icmp(cv) {
                     let cat = to_idx(at_u32(view.data, cv));
                     if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
                         let (a, bv) = (at_u32(view.extra, cat + 1), at_u32(view.extra, cat + 2));
@@ -1570,6 +1630,34 @@ pub(crate) fn emit_sota_x64<'a>(
         let crosses_call = call_pos.iter().any(|&c| c > at && c < end);
         let weight = at_u32(&use_weight, inst);
 
+        if is_wide(inst_ty) {
+            // Two consecutive spill words free from `at` to `end`; a block parameter's are
+            // always fresh, so an edge's copy into them overwrites no other value's home
+            // (emit_edge_x64 copies them first).
+            let busy = &mut spill_busy;
+            let mut found = None;
+            let reuse = view.op(inst) != Op::Param;
+            for idx in (0..busy.len().saturating_sub(1)).filter(|_| reuse) {
+                if at_usize(busy, idx) < at && at_usize(busy, idx + 1) < at {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            let s = match found {
+                Some(idx) => idx,
+                None => {
+                    let idx = busy.len();
+                    busy.push(0);
+                    busy.push(0);
+                    num_spills += 2;
+                    idx
+                }
+            };
+            set_at(busy, s, end);
+            set_at(busy, s + 1, end);
+            set_at(&mut loc_of, inst, X64Loc::WideSpill(u32_of(s)));
+            continue;
+        }
         let vinfo = is_x64_vec_ty(inst_ty, has_avx2, has_avx512);
         let is_mask = is_vec_mask_ty(inst_ty).is_some();
         let is_vec = vinfo.is_some() || is_mask;
@@ -2011,6 +2099,20 @@ pub(crate) fn emit_sota_x64<'a>(
         gpr_m.clear();
         xmm_m.clear();
         cw.clear();
+        // 128-bit arguments first, through r10, into their parameters' fresh homes: no other
+        // value's home is written, and no source is yet overwritten by the moves after.
+        for k in 0..alen {
+            if let X64Loc::WideSpill(d) = at_loc(&loc_of, tp.start + k) {
+                let sv = at_u32(view.extra, astart + k);
+                let X64Loc::WideSpill(s) = at_loc(&loc_of, to_idx(sv)) else {
+                    return Err(TierError::Refused { tier: TIER, inst: Some(sv), what: "an x86-64 i128 edge argument without its home" });
+                };
+                for w in [0, 8] {
+                    x64::load_disp(buf, 8, R10, RSP, spill_off(spill_base, s) + w);
+                    x64::store_disp(buf, 8, R10, RSP, spill_off(spill_base, d) + w);
+                }
+            }
+        }
         for k in 0..alen {
             let dst = at_loc(&loc_of, tp.start + k);
             if dst == X64Loc::None {
@@ -2032,6 +2134,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     }
                 }
                 X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) => xmm_m.push((dst, src)),
+                X64Loc::WideSpill(_) => {}
                 X64Loc::None => {}
             }
         }
@@ -2905,6 +3008,107 @@ pub(crate) fn emit_sota_x64<'a>(
                     if let Some(s) = sp {
                         x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                     }
+                }
+                inst += 1;
+                continue;
+            }
+
+            // 128-bit integers, each in its spill home (`WideSpill`, check_x64_wide): moved as two
+            // words through r10 and r11, compared as a pair.
+            let wide_home = |v: u32| match at_loc(&loc_of, to_idx(v)) {
+                X64Loc::WideSpill(s) => Ok(spill_off(spill_base, s)),
+                _ => Err(TierError::Refused { tier: TIER, inst: Some(v), what: "an x86-64 i128 without its home" }),
+            };
+            let wide_icmp_here = op == Op::Icmp && wide_icmp(inst);
+            let wide_store = op == Op::Store && is_wide(ty_at(view.tys, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst))))));
+            if (is_wide(ty) && !matches!(op, Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect)) || wide_icmp_here || wide_store {
+                // A 128-bit value nothing reads has no home, and its load nothing to do.
+                if is_wide(ty) && loc == X64Loc::None {
+                    inst += 1;
+                    continue;
+                }
+                match op {
+                    Op::Param | Op::Uninit => {}
+                    Op::Iconst | Op::IconstWide => {
+                        let home = wide_home(u32_of(inst))?;
+                        let (lo, hi) = match op {
+                            // A narrow constant word, sign-extended (blaze-lir builder `iconst`).
+                            Op::Iconst => {
+                                let w = i64::from(at_u32(view.data, inst).cast_signed());
+                                (w.cast_unsigned(), (w >> 63).cast_unsigned())
+                            }
+                            _ => {
+                                let at = to_idx(at_u32(view.data, inst));
+                                let word = |k: usize| u64::from(at_u32(view.extra, at + k));
+                                (word(0) | (word(1) << 32), word(2) | (word(3) << 32))
+                            }
+                        };
+                        x64::mov_imm64(&mut code, R10, lo);
+                        x64::store_disp(&mut code, 8, R10, RSP, home);
+                        x64::mov_imm64(&mut code, R10, hi);
+                        x64::store_disp(&mut code, 8, R10, RSP, home + 8);
+                    }
+                    Op::Load => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let (ptr, off) = (at_u32(view.extra, at), at_u32(view.extra, at + 1).cast_signed());
+                        let home = wide_home(u32_of(inst))?;
+                        let rp = load_gpr(&mut code, ptr, R11)?;
+                        x64::load_disp(&mut code, 8, R10, rp, off);
+                        x64::store_disp(&mut code, 8, R10, RSP, home);
+                        x64::load_disp(&mut code, 8, R10, rp, off + 8);
+                        x64::store_disp(&mut code, 8, R10, RSP, home + 8);
+                    }
+                    Op::Store => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let (val, ptr, off) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed());
+                        let home = wide_home(val)?;
+                        let rp = load_gpr(&mut code, ptr, R11)?;
+                        x64::load_disp(&mut code, 8, R10, RSP, home);
+                        x64::store_disp(&mut code, 8, R10, rp, off);
+                        x64::load_disp(&mut code, 8, R10, RSP, home + 8);
+                        x64::store_disp(&mut code, 8, R10, rp, off + 8);
+                    }
+                    Op::Icmp => {
+                        // eq/ne: (a.lo ^ b.lo) | (a.hi ^ b.hi); an order: cmp of the low words,
+                        // sbb of the high words, whose CF (unsigned) and SF != OF (signed) say
+                        // `a < b`; `>` and `<=` swap the operands.
+                        let at = to_idx(at_u32(view.data, inst));
+                        let cond = IntCond::from_word(at_u32(view.extra, at))
+                            .ok_or(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "invalid x86-64 icmp cond" })?;
+                        let (a, bv) = (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
+                        let (ha, hb) = (wide_home(a)?, wide_home(bv)?);
+                        let (rd, sp) = dst_gpr(inst)?;
+                        let (x, y, cc) = match cond {
+                            IntCond::Eq => (ha, hb, Cc::E),
+                            IntCond::Ne => (ha, hb, Cc::Ne),
+                            IntCond::Ult => (ha, hb, Cc::B),
+                            IntCond::Uge => (ha, hb, Cc::Ae),
+                            IntCond::Ugt => (hb, ha, Cc::B),
+                            IntCond::Ule => (hb, ha, Cc::Ae),
+                            IntCond::Slt => (ha, hb, Cc::L),
+                            IntCond::Sge => (ha, hb, Cc::Ge),
+                            IntCond::Sgt => (hb, ha, Cc::L),
+                            IntCond::Sle => (hb, ha, Cc::Ge),
+                        };
+                        x64::load_disp(&mut code, 8, R10, RSP, x);
+                        x64::load_disp(&mut code, 8, R11, RSP, x + 8);
+                        match cond {
+                            IntCond::Eq | IntCond::Ne => {
+                                x64::alu_rm(&mut code, 0x33, R10, RSP, y);
+                                x64::alu_rm(&mut code, 0x33, R11, RSP, y + 8);
+                                x64::alu_rr(&mut code, true, 0x09, R10, R11);
+                            }
+                            _ => {
+                                x64::alu_rm(&mut code, 0x3B, R10, RSP, y);
+                                x64::alu_rm(&mut code, 0x1B, R11, RSP, y + 8);
+                            }
+                        }
+                        x64::setcc_zext(&mut code, cc, rd);
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
+                    }
+                    _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 i128 operation" }),
                 }
                 inst += 1;
                 continue;
@@ -4724,6 +4928,11 @@ pub(crate) fn emit_sota_x64<'a>(
                                     }
                                     x64::store_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s));
                                 }
+                                // A 128-bit result: rax:rdx into its home.
+                                X64Loc::WideSpill(s) => {
+                                    x64::store_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s));
+                                    x64::store_disp(&mut code, 8, RDX, RSP, spill_off(spill_base, s) + 8);
+                                }
                                 _ => {}
                             }
                         }
@@ -4960,6 +5169,10 @@ pub(crate) fn emit_sota_x64<'a>(
                                 X64Loc::Gpr(s) if s != RAX => x64::mov_rr(&mut code, true, RAX, s),
                                 X64Loc::GprSpill(s) => x64::load_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s)),
                                 X64Loc::None => x64::mov_imm64(&mut code, RAX, at_opt(&const_u64, rvi).unwrap_or(0)),
+                                X64Loc::WideSpill(s) => {
+                                    x64::load_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s));
+                                    x64::load_disp(&mut code, 8, RDX, RSP, spill_off(spill_base, s) + 8);
+                                }
                                 _ => {}
                             }
                         }

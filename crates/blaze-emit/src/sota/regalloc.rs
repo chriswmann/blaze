@@ -6570,9 +6570,8 @@ mod tests {
             alloc,
         )
         .expect("emit_sota_a64 succeeds for 4x16 NEON GEMM");
-        assert_ne!(
-            emitted.unwind_frame.expect("4x16 GEMM has frame").d_pairs,
-            0,
+        assert!(
+            !matches!(emitted.unwind_frame.expect("4x16 GEMM has frame"), blaze_code::unwind::Frame::Arm64 { d_pairs: 0, .. }),
             "emitted unwind frame must record saved d_pairs for v8..v15"
         );
     }
@@ -6762,7 +6761,10 @@ mod tests {
         )
         .expect("emit_sota_a64 succeeds with RematConst + RematGlobal");
         assert_eq!(
-            emitted.unwind_frame.map_or(0, |f| f.x_pairs),
+            emitted.unwind_frame.map_or(0, |f| match f {
+                blaze_code::unwind::Frame::Arm64 { x_pairs, .. } => x_pairs,
+                blaze_code::unwind::Frame::X86_64 { saved } => saved,
+            }),
             0,
             "emitted function must save ZERO callee-saved x19..x28 pairs"
         );
