@@ -365,3 +365,15 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-11-29 — blaze-text's `{:?}` refusals surface only at monomorphisation, and only under cargo
 - **Observed**: a cargo build of the workspace on x86_64 stopped at 32 enums and 2 pattern types (`pattern_type!(u32 is 0..=999999999)`, std's `Duration`) that blaze-text's reflection walk has no form for (debug.rs `refuse_enum`, `form_of`). `cargo check` passes; only codegen of the test binaries reaches the const evaluation. Stock core's `type_info` names no variant discriminant and reports a pattern type as `TypeKind::Other` with no base, so the pattern base is now read from `type_name`.
 - **Request**: (1) a check-time lint that a type reaching blaze-text's `debug` has a form (its own `DebugForm`, or reflection that reads it), so the refusal comes from `check`; (2) reflection of a pattern type's base and of each variant's discriminant in blaze's `core::mem::type_info`, so neither the name parse nor the per-enum lines are needed.
+
+## 2026-11-30 — no way to see the LIR of a function a tier refused
+- **Observed**: on x86-64, a function refused by the Sota selector becomes an unbuilt stub whose message names only the instruction index (`refused instruction 2: an x86-64 integer past 64 bits`). Choosing how to support i128 needed the function's LIR; blaze has no command or flag that prints it, so an uncommitted `std::fs::write` of `blaze_lir::print` was patched into blaze-emit and removed again.
+- **Request**: `blaze explain <stub symbol>` (or `blaze inspect --lir <item>`) printing the LIR the tier was given, with the refused instruction marked; the stub's message could carry the item path to ask with.
+
+## 2026-11-30 — a record's relro pointers without words pass every check
+- **Observed**: the x86-64 selector copied data rows into its relro part without their relocations (`data_relocs_of`), so every pointer inside a constant was 0 at run time (a `&str` in a static table: `{0, 0x11}`). The record, the layout and the ELF all accepted it; it showed only as a null pointer in `memcmp`. A byte-identical copy of `resolve_outside` in x86_64.rs (now deleted) was the same class: a duplicate that drifted from isel's.
+- **Request**: an emitter-independent check at record conversion that every `DataRelocRec` of a data row placed in a record's relro has a `Word` at its offset (the row's relocations are known from the LIR), so a selector that drops them is refused by name; and the `dups` gate run over `blaze-emit/src/sota`.
+
+## 2026-11-30 — per-architecture counts hidden behind an `Os` parameter
+- **Observed**: `detect_tail_calls` took `crate::Os` and counted argument registers with AArch64's `pass::Regs` (eight integer registers), so on x86-64 (six) a call with stacked arguments could have been made a tail call that tears down its own outgoing area. Nothing in the signature said the count was arm64's.
+- **Request**: functions that count registers take the architecture's register file by type (as `ArgRegs` now does), and a lint flags `Regs::new(os)` reached from a module that is not arm64's.
