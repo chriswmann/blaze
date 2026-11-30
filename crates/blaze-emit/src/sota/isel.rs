@@ -3597,7 +3597,7 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
 }
 
 /// Resolves an external symbol or C name into `out.targets` (and `out.names`/`out.text`).
-fn resolve_outside<'a>(
+pub(super) fn resolve_outside<'a>(
     names: &dyn Names,
     of: Outside,
     space: Space,
@@ -3680,8 +3680,9 @@ fn emit_routine_call<'a>(
 }
 
 /// Places a `Data` row (and any transitively referenced `Data` rows) into `out.relro`, recording
-/// internal `Word` relocations (`Static`/`Vtable`/`Func`/`Data`) and `PositionRow` source-position slots!
-fn place_data_row<'a>(
+/// internal `Word` relocations (`Static`/`Vtable`/`Func`/`Data`) and `PositionRow` source-position
+/// slots. Architecture-neutral: both selectors place data through it.
+pub(super) fn place_data_row<'a>(
     root_row: u32,
     view: &View<'_>,
     names: &dyn Names,

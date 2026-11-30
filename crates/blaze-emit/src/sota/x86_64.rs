@@ -17,18 +17,19 @@
 //!   **Tail-Call Optimization** (`jmp rel32` / `jmp r11`) + cold-block sinking + 16-byte loop alignment!
 
 use crate::Allocator;
-use blaze_code::record::{OWN_RELRO, Space, Symbol, Target};
+use blaze_code::record::{OWN_RELRO, Space};
 use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
     func::{Conv, IntrinsicId, ParamKind, RefId, RefKind, SigId},
 };
 use blaze_own::{Alloc, Vec};
-use blaze_tier::{Emitted, Named, Names, Outside, Reloc, RelocKind, TierError, TierName};
+use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError, TierName};
 
 use super::CallMode;
 use super::enc_x64::{
     self as x64, Cc, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg,
 };
+use super::isel::{place_data_row, resolve_outside};
 use super::layout::compute_block_layout;
 use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{ArgRegs, MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
@@ -761,47 +762,6 @@ fn check_x64_compound(view: &View<'_>, inst: usize) -> Result<(), TierError> {
     }
 }
 
-fn resolve_x64_outside<'a>(
-    names: &dyn Names,
-    of: Outside,
-    space: Space,
-    allow_c_name: bool,
-    out: &mut Emitted<'a>,
-    inst: usize,
-) -> Result<u32, TierError> {
-    match names.name(of) {
-        Some(Named::Symbol(symbol)) => {
-            let idx = u32_of(out.targets.len());
-            out.targets.push(Target { space, symbol });
-            Ok(idx)
-        }
-        Some(Named::C(name)) => {
-            if !allow_c_name {
-                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "C name for non-func/static" });
-            }
-            let sym = Symbol::of_name(name);
-            let start = u32_of(out.text.len());
-            out.text.extend_from_slice(name.as_bytes());
-            out.names.push((sym, start, u32_of(name.len())));
-            let idx = u32_of(out.targets.len());
-            out.targets.push(Target { space: Space::Outside, symbol: sym });
-            Ok(idx)
-        }
-        Some(Named::WeakC(name)) => {
-            if !allow_c_name {
-                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "C name for non-func/static" });
-            }
-            let sym = Symbol::of_name(name);
-            let start = u32_of(out.text.len());
-            out.text.extend_from_slice(name.as_bytes());
-            out.names.push((sym, start, u32_of(name.len())));
-            let idx = u32_of(out.targets.len());
-            out.targets.push(Target { space: Space::WeakOutside, symbol: sym });
-            Ok(idx)
-        }
-        None => Err(TierError::NoName { tier: TIER, of }),
-    }
-}
 
 /// Resolves simultaneous parallel GPR copies over registers & stack spill slots using `R10`/`R11`.
 fn emit_parallel_x64_gpr<A: Allocator>(
@@ -1719,6 +1679,10 @@ pub(crate) fn emit_sota_x64<'a>(
         block_byte_off.push(0);
     }
     let mut out = Emitted::new_in(alloc);
+    let mut data_relro_off: Vec<Option<u32>, Alloc<'a>> = Vec::with_capacity_in(view.datas.len(), alloc);
+    for _ in 0..view.datas.len() {
+        data_relro_off.push(None);
+    }
 
     let mut saved_cs: Vec<XReg, Alloc<'a>> = Vec::with_capacity_in(5, alloc);
     for &r in CALLEE_SAVED_X64 {
@@ -3617,33 +3581,19 @@ pub(crate) fn emit_sota_x64<'a>(
                     let rec = view.reference(RefId(at_u32(view.data, inst)));
                     match RefKind::from_word(rec.kind) {
                         Some(RefKind::Static) => {
-                            let target = resolve_x64_outside(names, Outside::Static(rec.place), Space::Static, true, &mut out, inst)?;
+                            let target = resolve_outside(names, Outside::Static(rec.place), Space::Static, true, &mut out, inst)?;
                             let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
                             out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                         }
                         Some(RefKind::Vtable) => {
-                            let target = resolve_x64_outside(names, Outside::Vtable(rec.place), Space::Vtable, false, &mut out, inst)?;
+                            let target = resolve_outside(names, Outside::Vtable(rec.place), Space::Vtable, false, &mut out, inst)?;
                             let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
                             out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                         }
                         Some(RefKind::Data) => {
-                            let data = *view.datas.get(to_idx(rec.place)).ok_or(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "missing x64 data entry",
-                            })?;
-                            let align = 8usize.max(1 << data.align.min(12));
-                            out.relro_align = out.relro_align.max(u8_of(data.align.min(12)));
-                            while out.relro.len() % align != 0 {
-                                out.relro.push(0);
-                            }
-                            let off = i64_of(out.relro.len());
-                            let bytes = view.data_bytes_of(blaze_lir::func::DataId(rec.place));
-                            if bytes.is_empty() {
-                                out.relro.extend_from_slice(&[0; 8]);
-                            } else {
-                                out.relro.extend_from_slice(bytes);
-                            }
+                            // The row, the rows it points at, its pointers' words and its
+                            // positions, once per function (isel.rs, shared).
+                            let off = i64::from(place_data_row(rec.place, &view, names, &mut data_relro_off, &mut out, inst, alloc)?);
                             let disp_at = u32_of(x64::lea_rip_rel(&mut code, rd));
                             out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: off - 4 });
                         }
@@ -3661,9 +3611,9 @@ pub(crate) fn emit_sota_x64<'a>(
                     // index and root_at (saved and restored); the answer is built in r11.
                     let (rd, sp) = dst_gpr(inst)?;
                     let rec = view.reference(RefId(at_u32(view.data, inst)));
-                    let desc_t = resolve_x64_outside(names, Outside::TlsDesc, Space::Static, false, &mut out, inst)?;
-                    let idx_t = resolve_x64_outside(names, Outside::Tls(rec.place), Space::Tls, false, &mut out, inst)?;
-                    let getter_t = resolve_x64_outside(names, Outside::TlsGetter, Space::Func, false, &mut out, inst)?;
+                    let desc_t = resolve_outside(names, Outside::TlsDesc, Space::Static, false, &mut out, inst)?;
+                    let idx_t = resolve_outside(names, Outside::Tls(rec.place), Space::Tls, false, &mut out, inst)?;
+                    let getter_t = resolve_outside(names, Outside::TlsGetter, Space::Func, false, &mut out, inst)?;
                     x64::push_r64(&mut code, RDI);
                     x64::push_r64(&mut code, RSI);
                     x64::push_r64(&mut code, RDX);
@@ -3732,7 +3682,7 @@ pub(crate) fn emit_sota_x64<'a>(
                 Op::FuncAddr => {
                     let (rd, sp) = dst_gpr(inst)?;
                     let rec = view.reference(RefId(at_u32(view.data, inst)));
-                    let target = resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, &mut out, inst)?;
+                    let target = resolve_outside(names, Outside::Func(rec.place), Space::Func, true, &mut out, inst)?;
                     let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
                     out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                     if let Some(s) = sp {
@@ -4560,7 +4510,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     let is_tail = is_explicit_tail || at_bool(&tail_calls, inst);
                     let direct_target = if is_direct {
                         let rec = view.reference(RefId(at_u32(view.extra, at)));
-                        Some(resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, &mut out, inst)?)
+                        Some(resolve_outside(names, Outside::Func(rec.place), Space::Func, true, &mut out, inst)?)
                     } else {
                         None
                     };
