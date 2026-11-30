@@ -876,6 +876,27 @@ fn i128_overflow_and_select_match_rust() {
     }
 }
 
+/// `f(c: i64, x: f64, y: f64) -> f64 = select(c != 0, x, y)`.
+#[test]
+fn a_float_select_takes_its_side() {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::F64), Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (c, x, y) = (b.param(Ty::I64), b.param(Ty::F64), b.param(Ty::F64));
+    let zero = b.iconst(Ty::I64, 0);
+    let ne = b.icmp(IntCond::Ne, c, zero);
+    let r = b.select(Flags::NONE, ne, x, y);
+    b.ret(&[r]);
+    let exec = placed(&b.finish_checked().expect("builds"));
+    // SAFETY: an emitted System V function of an integer and two doubles, a double result.
+    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, f64, f64) -> f64>(exec.code_address() as usize) };
+    assert_eq!(f(1, 1.5, -2.5), 1.5);
+    assert_eq!(f(0, 1.5, -2.5), -2.5);
+    assert_eq!(f(7, -0.0, 3.0).to_bits(), (-0.0f64).to_bits());
+}
+
 /// `f(x: ty) -> fty`: one conversion or `fneg`.
 fn to_float(op: Op, from: Ty, to: Ty) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);

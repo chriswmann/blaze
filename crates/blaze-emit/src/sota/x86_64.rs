@@ -5067,6 +5067,33 @@ pub(crate) fn emit_sota_x64<'a>(
                         x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                     }
                 }
+                Op::Select if fp_ty.is_some() => {
+                    // A float: the condition (held 0 or 1; never fused for a float) tested, then
+                    // one move into the result each way.
+                    let double = fp_ty == Some(true);
+                    let at = to_idx(at_u32(view.data, inst));
+                    let (c, t, f) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
+                    let (vd, sp) = dst_xmm(inst)?;
+                    let rc = load_gpr(&mut code, c, R10)?;
+                    x64::test_rr(&mut code, false, rc, rc);
+                    let other = x64::jcc_rel32(&mut code, Cc::E);
+                    let vt = load_xmm(&mut code, t, double, XMM14)?;
+                    if vt != vd {
+                        x64::movfp_rr(&mut code, double, vd, vt);
+                    }
+                    let done = x64::jmp_rel32(&mut code);
+                    let here = code.len();
+                    patch_rel32(&mut code, other, here);
+                    let vf = load_xmm(&mut code, f, double, XMM15)?;
+                    if vf != vd {
+                        x64::movfp_rr(&mut code, double, vd, vf);
+                    }
+                    let here = code.len();
+                    patch_rel32(&mut code, done, here);
+                    if let Some(s) = sp {
+                        x64::store_fp_disp(&mut code, double, vd, RSP, spill_off(spill_base, s));
+                    }
+                }
                 Op::Select => {
                     let at = to_idx(at_u32(view.data, inst));
                     let (t, f) = (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
