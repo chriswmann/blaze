@@ -897,6 +897,24 @@ fn a_float_select_takes_its_side() {
     assert_eq!(f(7, -0.0, 3.0).to_bits(), (-0.0f64).to_bits());
 }
 
+/// 128-bit `umul_overflow` gives Rust's `overflowing_mul`: high words both set, a cross
+/// product past 64 bits, and the carries of the cross and final sums.
+#[test]
+fn i128_umul_overflow_matches_rust() {
+    let exec = placed(&wide_overflow_select(&[Op::UmulOverflow]));
+    // SAFETY: an emitted System V function of two 128-bit integers and a pointer.
+    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let values: [u128; 10] = [0, 1, 2, u128::MAX, 1 << 64, (1 << 64) - 1, (1 << 64) + 1, 1 << 127, 0xffff_ffff_ffff_ffff_0000_0000_0000_0001, 0x0123_4567_89ab_cdef];
+    for &a in &values {
+        for &bv in &values {
+            let mut out = [0u128; 3];
+            f(a, bv, out.as_mut_ptr());
+            let (r, o) = a.overflowing_mul(bv);
+            assert_eq!((out[0], out[1] as u64), (r, u64::from(o)), "{a:#x} * {bv:#x}");
+        }
+    }
+}
+
 /// `f(x: ty) -> fty`: one conversion or `fneg`.
 fn to_float(op: Op, from: Ty, to: Ty) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);

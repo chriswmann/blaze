@@ -283,7 +283,7 @@ fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
                     Op::CallIndirect | Op::InvokeIndirect => at_u32(view.extra, at) == v,
                     Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Mul => false,
                     Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem | Op::Neg | Op::Not | Op::Bswap => false,
-                    Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow => false,
+                    Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow => false,
                     // Its two values, not its condition.
                     Op::Select => at_u32(view.extra, at) == v,
                     _ => true,
@@ -944,8 +944,9 @@ fn check_x64_compound(view: &View<'_>, inst: usize) -> Result<(), TierError> {
                 false => refuse("a compound x86-64 call result of more than two members"),
             }
         }
-        // A 128-bit sum or difference: in its home, the flag by `adc`/`sbb`.
-        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+        // A 128-bit sum, difference or unsigned product: in its home, the flag by `adc`/`sbb`
+        // or by the product's parts (no signed 128-bit product).
+        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
             if members.len() == 2 && is_wide(Ty(members[0])) && Ty(members[1]) == Ty::I1 =>
         {
             Ok(())
@@ -4177,10 +4178,80 @@ pub(crate) fn emit_sota_x64<'a>(
                     let at = to_idx(at_u32(view.data, inst));
                     let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
                     let w = ty_at(view.tys, to_idx(a)).bits(64);
+                    if w == 128 && op == Op::UmulOverflow {
+                        // (ah:al) * (bh:bl) mod 2^128 = al*bl + ((ah*bl + al*bh) << 64). It
+                        // overflowed iff both high words are not zero, or either cross product
+                        // has a high word, or the cross sum or the final high word carries.
+                        // rax and rdx (`mul`) and rcx (the flag) saved across: the homes 24
+                        // bytes further.
+                        let (ha, hb) = (wide_home(a)? + 24, wide_home(b)? + 24);
+                        let [p0, p1] = parts[inst];
+                        x64::push_r64(&mut code, RAX);
+                        x64::push_r64(&mut code, RDX);
+                        x64::push_r64(&mut code, RCX);
+                        x64::mov_imm64(&mut code, RCX, 0);
+                        let mut fixes: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+                        // Sets rcx where the jump just before it is not taken.
+                        let flag_unless = |code: &mut Vec<u8, Alloc<'a>>, fixes: &mut Vec<usize, Alloc<'a>>, cc: Cc| {
+                            let skip = x64::jcc_rel32(code, cc);
+                            x64::mov_imm64(code, RCX, 1);
+                            fixes.push(skip);
+                        };
+                        let land = |code: &mut Vec<u8, Alloc<'a>>, fixes: &mut Vec<usize, Alloc<'a>>| {
+                            let here = code.len();
+                            for &f in fixes.iter() {
+                                patch_rel32(code, f, here);
+                            }
+                            fixes.clear();
+                        };
+                        x64::load_disp(&mut code, 8, R10, RSP, ha + 8);
+                        x64::load_disp(&mut code, 8, R11, RSP, hb + 8);
+                        x64::test_rr(&mut code, true, R10, R10);
+                        let a_small = x64::jcc_rel32(&mut code, Cc::E);
+                        x64::test_rr(&mut code, true, R11, R11);
+                        flag_unless(&mut code, &mut fixes, Cc::E);
+                        fixes.push(a_small);
+                        land(&mut code, &mut fixes);
+                        // ah * bl, then al * bh: each high word must be zero; their sum must
+                        // not carry.
+                        x64::load_disp(&mut code, 8, RAX, RSP, ha + 8);
+                        x64::load_disp(&mut code, 8, R10, RSP, hb);
+                        x64::mul_r64(&mut code, R10);
+                        x64::test_rr(&mut code, true, RDX, RDX);
+                        flag_unless(&mut code, &mut fixes, Cc::E);
+                        land(&mut code, &mut fixes);
+                        x64::mov_rr(&mut code, true, R11, RAX);
+                        x64::load_disp(&mut code, 8, RAX, RSP, ha);
+                        x64::load_disp(&mut code, 8, R10, RSP, hb + 8);
+                        x64::mul_r64(&mut code, R10);
+                        x64::test_rr(&mut code, true, RDX, RDX);
+                        flag_unless(&mut code, &mut fixes, Cc::E);
+                        land(&mut code, &mut fixes);
+                        x64::alu_rr(&mut code, true, 0x01, R11, RAX);
+                        flag_unless(&mut code, &mut fixes, Cc::Ae);
+                        land(&mut code, &mut fixes);
+                        // al * bl, its high word plus the cross sum.
+                        x64::load_disp(&mut code, 8, RAX, RSP, ha);
+                        x64::load_disp(&mut code, 8, R10, RSP, hb);
+                        x64::mul_r64(&mut code, R10);
+                        x64::alu_rr(&mut code, true, 0x01, RDX, R11);
+                        flag_unless(&mut code, &mut fixes, Cc::Ae);
+                        land(&mut code, &mut fixes);
+                        if let X64Loc::WideSpill(s) = at_loc(&loc_of, to_idx(p0)) {
+                            x64::store_disp(&mut code, 8, RAX, RSP, spill_off(spill_base, s) + 24);
+                            x64::store_disp(&mut code, 8, RDX, RSP, spill_off(spill_base, s) + 32);
+                        }
+                        x64::mov_rr(&mut code, true, R10, RCX);
+                        x64::pop_r64(&mut code, RCX);
+                        x64::pop_r64(&mut code, RDX);
+                        x64::pop_r64(&mut code, RAX);
+                        put_gpr(&mut code, p1, R10)?;
+                        inst += 1;
+                        continue;
+                    }
                     if w == 128 {
-                        // In the homes: add/adc or sub/sbb word by word (check_x64_compound takes
-                        // no 128-bit product), the value stored before the flag is read (a
-                        // store changes no flag): CF unsigned, OF signed.
+                        // In the homes: add/adc or sub/sbb word by word, the value stored before
+                        // the flag is read (a store changes no flag): CF unsigned, OF signed.
                         let (ha, hb) = (wide_home(a)?, wide_home(b)?);
                         let (lo_op, hi_op) = match op {
                             Op::UaddOverflow | Op::SaddOverflow => (0x03, 0x13),
