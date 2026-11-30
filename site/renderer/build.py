@@ -4,10 +4,11 @@
 """Builds the renderer's two wasm modules, the only Rust artifacts the site needs. Both are platform-independent:
 build them once (CI does, on every run of the site workflow) and fetch them anywhere with renderer/fetch.py.
 
-    uv run --script renderer/build.py [--out DIR]     # from site/; the Rust toolchain (rust-toolchain.toml) and clang
+    uv run --script renderer/build.py [--out DIR]     # from site/; rustup's copy of the nightly in pins/toolchain, and clang
 
     <out>/site.wasm            site-wasm: the renderer the worker runs and gen/build.ts renders the static pages with
     <out>/site-snapshot.wasm   site-snapshot: content scripts to snapshot, with Flecs's C inside (build time only)
+    target/wasm32-unknown-unknown/wasm/blaze_explore_wasm.wasm   (the root's) the explore page's core (explore/build.ts)
 
 `<out>` defaults to renderer/target/site/, where gen/build.ts looks. Each is built with the `wasm` profile (opt-level
 z, LTO, one codegen unit, panic=abort), then `wasm-opt -Oz` if wasm-opt is on PATH (else copied with a warning).
@@ -26,6 +27,9 @@ from pathlib import Path
 
 RENDERER = Path(__file__).resolve().parent
 TARGET = RENDERER / "target"
+# The one pinned nightly (pins/toolchain), the same as blaze's: the renderer's crates are root workspace members
+# and depend on blaze crates whose rust-version is the root's.
+TOOLCHAIN = (RENDERER.parents[1] / "pins" / "toolchain").read_text().strip()
 WASM_TARGET = "wasm32-unknown-unknown"
 # The features rustc's wasm32 target emits by default; V8 (Workers) and JavaScriptCore (Bun) have them all.
 FEATURES = [
@@ -67,7 +71,7 @@ async def module(package: str, out: Path) -> None:
     # Its own cargo invocation: in one, site-render's features would unify and the worker's module would get Flecs.
     # --target-dir: the module is read back from TARGET below, so cargo writes there whatever
     # CARGO_TARGET_DIR says (the ix runner image sets it to a shared cache directory).
-    await run(package, "cargo", "build", "--locked", "--profile", "wasm", "-p", package, "--target", WASM_TARGET,
+    await run(package, "cargo", f"+{TOOLCHAIN}", "build", "--locked", "--profile", "wasm", "-p", package, "--target", WASM_TARGET,
               "--target-dir", str(TARGET))
     raw = TARGET / WASM_TARGET / "wasm" / f"{package.replace('-', '_')}.wasm"
     if wasm_opt := shutil.which("wasm-opt"):
@@ -87,6 +91,9 @@ async def main() -> None:
     # One after the other: both share target/, and cargo's lock would serialise them anyway.
     await module("site-wasm", a.out / "site.wasm")
     await module("site-snapshot", a.out / "site-snapshot.wasm")
+    # The explore page's core (site/explore/build.ts), which build.ts reads from the root target directory.
+    await run("blaze-explore-wasm", "cargo", f"+{TOOLCHAIN}", "build", "--locked", "--profile", "wasm", "-p",
+              "blaze-explore-wasm", "--target", WASM_TARGET, "--target-dir", str(RENDERER.parents[1] / "target"))
 
 
 if __name__ == "__main__":

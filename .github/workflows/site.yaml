@@ -48,7 +48,7 @@ jobs:
         working-directory: site
     steps:
       - uses: actions/checkout@v7
-      # Rust 1.99.0, as site/renderer/rust-toolchain.toml pins it, with its wasm32 targets (no clippy).
+      # The nightly in pins/toolchain, which build.py names, with its wasm32 targets (no clippy).
       - uses: ./.github/actions/toolchain
         with:
           targets: wasm32-unknown-unknown wasm32-wasip2
