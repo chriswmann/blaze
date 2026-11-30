@@ -605,6 +605,80 @@ fn i128_call_result_and_constant_are_stored() {
     assert_eq!(out, [(8u128 << 64), 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef, (-5i128).cast_unsigned()]);
 }
 
+/// `f(a, b, out)`: `*out = sext(icmp eq (*a, *b))` of `<16 x i8>`, `_mm_cmpeq_epi8` as core
+/// writes it.
+fn cmpeq_sext() -> Func<Global> {
+    let v = Ty::vector(blaze_lir::Scalar::I8, 16).expect("a vector type");
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (pa, pb, out) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::PTR));
+    let (x, y) = (b.load(v, Flags::NONE, pa, 0, MemAttrs::default()), b.load(v, Flags::NONE, pb, 0, MemAttrs::default()));
+    let m = b.icmp(IntCond::Eq, x, y);
+    let s = b.convert(Op::Sext, Flags::NONE, v, m);
+    b.store(Flags::NONE, s, out, 0, MemAttrs::default());
+    b.ret(&[]);
+    b.finish_checked().expect("builds")
+}
+
+/// A compare's mask widened back to its type is 0xFF where the bytes are equal and 0 elsewhere.
+#[test]
+fn a_compare_mask_sign_extends_to_its_lanes() {
+    let exec = placed(&cmpeq_sext());
+    let a: [u8; 16] = core::array::from_fn(|i| i as u8 * 3);
+    let mut b = a;
+    for i in [0usize, 5, 15] {
+        b[i] ^= 0x40;
+    }
+    let mut out = [0x55u8; 16];
+    call3(&exec, a.as_ptr() as u64, b.as_ptr() as u64, out.as_mut_ptr() as u64);
+    let want: [u8; 16] = core::array::from_fn(|i| if a[i] == b[i] { 0xff } else { 0 });
+    assert_eq!(out, want);
+}
+
+/// `f(p) -> i16 = bitmask(icmp ne (*p, splat 0))` of `<lanes x iK>` (128 bits).
+fn bitmask_of(elem: blaze_lir::Scalar, lanes: u32) -> Func<Global> {
+    let v = Ty::vector(elem, lanes).expect("a vector type");
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I16)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let p = b.param(Ty::PTR);
+    let x = b.load(v, Flags::NONE, p, 0, MemAttrs::default());
+    let zero = b.iconst(v.lane(), 0);
+    let z = b.convert(Op::Splat, Flags::NONE, v, zero);
+    let m = b.icmp(IntCond::Ne, x, z);
+    let r = b.convert(Op::Bitmask, Flags::NONE, Ty::I16, m);
+    b.ret(&[r]);
+    b.finish_checked().expect("builds")
+}
+
+/// `bitmask` sets bit `k` exactly when lane `k` is not zero, at 8-, 16- and 32-bit lanes (a
+/// 64-bit lane compare needs SSE4.1's `pcmpeqq`, past the baseline machine these tests use).
+#[test]
+fn bitmask_gives_one_bit_a_lane() {
+    use blaze_lir::Scalar;
+    for (elem, lanes) in [(Scalar::I8, 16u32), (Scalar::I16, 8), (Scalar::I32, 4)] {
+        let exec = placed(&bitmask_of(elem, lanes));
+        let lane_bytes = 16 / lanes as usize;
+        for pattern in [0u32, 1, 0b1010_0101, 0xffff, 0x8001, 0x7ffe, 0x1234] {
+            let pattern = pattern & ((1u32 << lanes) - 1);
+            let mut bytes = [0u8; 16];
+            for k in 0..lanes as usize {
+                if pattern & (1 << k) != 0 {
+                    // One set byte anywhere in the lane makes it not zero.
+                    bytes[k * lane_bytes + (k % lane_bytes)] = 0x10;
+                }
+            }
+            let got = call1(&exec, bytes.as_ptr() as u64) as u32 & 0xffff;
+            assert_eq!(got, pattern, "{lanes} lanes, pattern {pattern:#b}");
+        }
+    }
+}
+
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {

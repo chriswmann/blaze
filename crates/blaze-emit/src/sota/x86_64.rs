@@ -578,6 +578,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::UaddSat
                 | Op::UsubSat
                 | Op::Bitrev
+                | Op::Bitmask
                 | Op::AtomicLoad
                 | Op::AtomicStore
                 | Op::AtomicRmw
@@ -647,6 +648,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             } else {
                 match op {
                     Op::Param | Op::Load | Op::Splat | Op::Uninit | Op::Freeze => true,
+                    // A compare's mask widened back to the type it compared: its lanes are all
+                    // ones or zeros already, so a copy.
+                    Op::Sext => mask_compared(view, to_idx(at_u32(view.data, inst))) == Some(ty),
                     Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => !vfp,
                     Op::Mul => !vfp && (vsize == 1 || (has_avx2 && vsize == 2)), // pmullw / vpmulld
                     Op::Smin | Op::Smax | Op::Umin | Op::Umax => !vfp && has_avx2 && vsize <= 2,
@@ -731,6 +735,14 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 extract lane/type" });
             }
         }
+        if op == Op::Bitmask {
+            // A mask of a 128-bit compare, one bit a lane: 2, 4, 8 or 16 lanes.
+            let compared = mask_compared(view, to_idx(at_u32(view.data, inst)));
+            let ok = compared.is_some_and(|c| is_vec128_ty(c).is_some() && matches!(c.lanes(), 2 | 4 | 8 | 16));
+            if !ok || !(ty.is_scalar() && ty.is_int()) {
+                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 bitmask not of a 128-bit compare's mask" });
+            }
+        }
         if matches!(op, Op::Memcpy | Op::Memset | Op::Memmove) && flags.contains(Flags::VOLATILE) {
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "volatile x86-64 memcpy, memmove or memset" });
         }
@@ -790,6 +802,16 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         }
     }
     Ok(())
+}
+
+/// The vector type a lane mask compared, when `mask` is a vector `icmp` (the selector's one
+/// mask: every lane all ones or all zeros at that type's lane width): `None` otherwise.
+fn mask_compared(view: &View<'_>, mask: usize) -> Option<Ty> {
+    if view.op(mask) != Op::Icmp {
+        return None;
+    }
+    let compared = ty_at(view.tys, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, mask)) + 1)));
+    compared.is_vector().then_some(compared)
 }
 
 /// The compounds the x86-64 selector takes: a call's two results (System V's two return
@@ -2358,6 +2380,19 @@ pub(crate) fn emit_sota_x64<'a>(
                 let l512 = vw == VecW::W512;
                 match op {
                     Op::Param => {}
+                    Op::Sext => {
+                        // A compare's mask as the type it compared (check_x64_subset): a copy.
+                        let (vd, sp) = dst_vec(inst)?;
+                        let vs = load_vec(&mut code, at_u32(view.data, inst), XMM15)?;
+                        if vs != vd {
+                            if has_avx2 {
+                                x64::vmovdqa_rr(&mut code, l256, vd, vs);
+                            } else {
+                                x64::movdqa_rr(&mut code, vd, vs);
+                            }
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
                     Op::Uninit => {
                         let (vd, sp) = dst_vec(inst)?;
                         if l512 {
@@ -3390,6 +3425,31 @@ pub(crate) fn emit_sota_x64<'a>(
                     }
                     narrow_x64(&mut code, R10, bits);
                     put_gpr(&mut code, u32_of(inst), R10)?;
+                }
+                Op::Bitmask => {
+                    // One bit a lane of a 128-bit compare's mask (check_x64_subset): the lanes'
+                    // signs, word lanes first packed to bytes (the high half then repeats the
+                    // low, so the low 8 bits are the answer).
+                    let mask_v = at_u32(view.data, inst);
+                    let compared = mask_compared(&view, to_idx(mask_v))
+                        .ok_or(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 bitmask not of a compare's mask" })?;
+                    let lane_bytes = u8_of(16 / compared.lanes());
+                    let vs = load_vec(&mut code, mask_v, XMM15)?;
+                    let (rd, sp) = dst_gpr(inst)?;
+                    if lane_bytes == 2 {
+                        x64::movdqa_rr(&mut code, XMM15, vs);
+                        x64::packsswb(&mut code, XMM15, XMM15);
+                        x64::movmsk(&mut code, 1, rd, XMM15);
+                        x64::alu_ri(&mut code, false, 4, rd, 0xff);
+                    } else {
+                        x64::movmsk(&mut code, lane_bytes, rd, vs);
+                    }
+                    if bits < 32 {
+                        narrow_x64(&mut code, rd, bits);
+                    }
+                    if let Some(s) = sp {
+                        x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                    }
                 }
                 Op::Bitrev => {
                     // `bswap`, then nibbles, pairs and bits swapped with masks in rcx (saved across,

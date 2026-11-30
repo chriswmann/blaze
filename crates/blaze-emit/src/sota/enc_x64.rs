@@ -794,6 +794,27 @@ pub(crate) fn cld<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.push(0xfc);
 }
 
+/// A lane-sign mask of `src` into the low bits of `dst32`: `pmovmskb` (`66 0F D7 /r`, a bit a
+/// byte) for 1-byte lanes, `movmskps` (`0F 50 /r`) for 4-byte, `movmskpd` (`66 0F 50 /r`) for
+/// 8-byte. The upper bits of `dst` are zero.
+pub(crate) fn movmsk<A: Allocator>(buf: &mut Vec<u8, A>, lane_bytes: u8, dst: XReg, src: XReg) {
+    if lane_bytes != 4 {
+        buf.push(0x66);
+    }
+    emit_rex(buf, false, dst, 0, src);
+    buf.push(0x0f);
+    buf.push(if lane_bytes == 1 { 0xd7 } else { 0x50 });
+    buf.push(modrm(3, dst, src));
+}
+
+/// `packsswb dst, src` (`66 0F 63 /r`): eight signed words of each, saturated to bytes; a word
+/// lane of all ones or zeros becomes a byte of the same.
+pub(crate) fn packsswb<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
+    buf.push(0x66);
+    emit_rex(buf, false, dst, 0, src);
+    buf.extend_from_slice(&[0x0f, 0x63, modrm(3, dst, src)]);
+}
+
 /// `repe cmpsb` (`F3 A6`): compares `[rsi]` with `[rdi]` (flags of `[rsi] - [rdi]`), both
 /// advancing, while equal and `rcx` is not zero; with `rcx` zero, nothing runs and the flags
 /// stay as they were.
