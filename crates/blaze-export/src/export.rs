@@ -235,7 +235,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let t_eh = runner.now_ns();
             let eh = eh_sections_with(&laid, &members, program.personality, platform, outside.as_ref(), alloc)?;
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
-            let identity = elf::write_native_par(&laid, &eh, merged.as_ref(), &seed, out, alloc, runner, &mut times)?;
+            let identity = elf::write_native_par(&laid, &eh, merged.as_ref(), program.symbol_names, &seed, out, alloc, runner, &mut times)?;
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
             (eh, identity, bound)
         }

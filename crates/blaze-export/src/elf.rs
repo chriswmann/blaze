@@ -19,6 +19,7 @@
 //! unversioned reference binds to glibc's default version of the name; a one-bucket SysV hash
 //! with every chain empty is a valid table for an executable that exports nothing.
 
+use blaze_code::record::Symbol;
 use blaze_ids::Hasher;
 use blaze_native::image::{Image, Region};
 use blaze_own::{AString, AVec, Alloc, Vec};
@@ -276,7 +277,79 @@ pub fn write_native<'a>(
     alloc: Alloc<'a>,
 ) -> Result<[u8; 16], ExportError> {
     let mut times = ExportLinkTimes::default();
-    write_native_par(laid, eh, native, seed, out, alloc, &SequentialExportRunner, &mut times)
+    write_native_par(laid, eh, native, &[], seed, out, alloc, &SequentialExportRunner, &mut times)
+}
+
+/// Appends, after every load, the section headers a debugger and `nm` read: `.text` (the
+/// code, at its image offset, which is its address), `.symtab` with one local `STT_FUNC` per
+/// placed function `symbol_names` names (the smallest name of a symbol named twice, as the
+/// Mach-O writer chooses), `.strtab` and `.shstrtab`; and points the ELF header at them. No load
+/// covers them: the loader never reads them. With no names, nothing is appended.
+fn write_symtab<'a>(laid: &Laid<'_, '_>, symbol_names: &[(Symbol, &str)], out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<(), ExportError> {
+    if symbol_names.is_empty() {
+        return Ok(());
+    }
+    let mut names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(symbol_names.len(), alloc);
+    names.extend_from_slice(symbol_names);
+    names.sort_unstable();
+    names.dedup_by_key(|&mut (sym, _)| sym);
+    let mut strtab: AVec<'_, u8> = Vec::with_capacity_in(1, alloc);
+    strtab.push(0);
+    let mut syms: AVec<'_, u8> = Vec::with_capacity_in(24 * (laid.placed.len() + 1), alloc);
+    syms.resize(24, 0);
+    for p in laid.placed.iter() {
+        let Ok(k) = names.binary_search_by_key(&p.symbol, |&(sym, _)| sym) else {
+            continue;
+        };
+        let name = names[k].1.as_bytes();
+        if name.is_empty() || name.contains(&0) {
+            continue;
+        }
+        bytes::u32(&mut syms, u32_of(strtab.len(), "an ELF symbol name offset")?);
+        syms.push(2); // STB_LOCAL, STT_FUNC
+        syms.push(0); // STV_DEFAULT
+        bytes::u16(&mut syms, 1); // .text
+        bytes::u64(&mut syms, p.at); // its home: an image offset, which is its address
+
+        bytes::u64(&mut syms, p.len);
+        strtab.extend_from_slice(name);
+        strtab.push(0);
+    }
+    let shstrtab: &[u8] = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    let symtab_at = u64_of(out.len(), "the ELF symbol table offset")?;
+    out.extend_from_slice(&syms);
+    let strtab_at = u64_of(out.len(), "the ELF string table offset")?;
+    out.extend_from_slice(&strtab);
+    let shstrtab_at = u64_of(out.len(), "the ELF section name table offset")?;
+    out.extend_from_slice(shstrtab);
+    bytes::pad(out, 8);
+    let shoff = u64_of(out.len(), "e_shoff")?;
+    let n_syms = u64_of(syms.len() / 24, "the ELF symbol count")?;
+    // (name, type, flags, addr, offset, size, link, info, align, entsize)
+    let text_len = u64_of(laid.text.len(), "the code")?;
+    let headers: [(u32, u32, u64, u64, u64, u64, u32, u32, u64, u64); 5] = [
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (1, 1, 0x6, laid.text_at, laid.text_at, text_len, 0, 0, 16, 0), // PROGBITS, ALLOC|EXECINSTR
+        (7, 2, 0, 0, symtab_at, n_syms * 24, 3, u32::try_from(n_syms).unwrap_or(u32::MAX), 8, 24), // SYMTAB, all local
+        (15, 3, 0, 0, strtab_at, u64_of(strtab.len(), "the ELF string table")?, 0, 0, 1, 0),
+        (23, 3, 0, 0, shstrtab_at, u64_of(shstrtab.len(), "the ELF section names")?, 0, 0, 1, 0),
+    ];
+    for (name, kind, flags, addr, offset, size, link, info, align, entsize) in headers {
+        bytes::u32(out, name);
+        bytes::u32(out, kind);
+        bytes::u64(out, flags);
+        bytes::u64(out, addr);
+        bytes::u64(out, offset);
+        bytes::u64(out, size);
+        bytes::u32(out, link);
+        bytes::u32(out, info);
+        bytes::u64(out, align);
+        bytes::u64(out, entsize);
+    }
+    bytes::set64(out, 0x28, shoff); // e_shoff
+    out[0x3C..0x3E].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
+    out[0x3E..0x40].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx
+    Ok(())
 }
 
 /// Parallel [`write_native`]: pre-allocates `out` to exact final length, copies `__text` in
@@ -287,6 +360,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
     eh: &EhSections<'_>,
     native: Option<&MergedElf<'_, '_>>,
+    symbol_names: &[(Symbol, &str)],
     seed: &[u8; 32],
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
@@ -666,6 +740,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     }
     out.resize(usize_of(meta_off, "meta_off")?, 0);
     out.extend_from_slice(&meta);
+    write_symtab(laid, symbol_names, out, alloc)?;
     times.write_ns = runner.now_ns().saturating_sub(t_write);
 
     let t_uuid = runner.now_ns();
