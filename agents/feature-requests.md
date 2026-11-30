@@ -377,3 +377,7 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-11-30 — per-architecture counts hidden behind an `Os` parameter
 - **Observed**: `detect_tail_calls` took `crate::Os` and counted argument registers with AArch64's `pass::Regs` (eight integer registers), so on x86-64 (six) a call with stacked arguments could have been made a tail call that tears down its own outgoing area. Nothing in the signature said the count was arm64's.
 - **Request**: functions that count registers take the architecture's register file by type (as `ArgRegs` now does), and a lint flags `Regs::new(os)` reached from a module that is not arm64's.
+
+## 2026-11-30 — the home store never recovered from a disk filling during a commit
+- **Observed**: on x86-64, a cloud session's disk filled (cargo's incremental caches) while blaze was writing. Every later command, `blaze gc` included, then stopped with "the plain store stopped while committing: the indexed root 9cc22b32c3ba of generation 279 names the index 0d100331edc6, which no segment holds", the generation rising each try. Only `blaze clean --store` (3.1 GB of records lost) recovered it. `head` and `flip` were kept for the evidence (the session's scratchpad `store-evidence/`).
+- **Request**: a DST of the plain store's commit under ENOSPC at every write (segment, index, root, head), with the oracle that the next command opens the last flipped generation; and the store's own repair (fall back to the previous root is a fallback; instead, never publish a root before its index is durable, rule 43).

@@ -71,8 +71,14 @@ Known gaps, as found in the tree:
   - Sota has an x86-64 emitter (`crates/blaze-emit/src/sota/x86_64.rs`, `enc_x64.rs`), and
     `crates/blaze-tier/src/route.rs` routes both architectures to it.
   - Optimized is the LLVM tier.
-- **The ELF writer takes both architectures** (`ElfArch` in `crates/blaze-export/src/elf.rs`);
-  `native_so.rs` (a native image's shared object) is still AArch64-only.
+- **The ELF writer takes both architectures** (`ElfArch` in `crates/blaze-export/src/elf.rs`),
+  and so does `native_so.rs` (a native image's shared object).
+- **A real project builds and runs (2026-11-30): `chriswmann/ccsbl`** (clap, strum, thiserror,
+  tracing, tempfile; 56 crates). `blaze build --release` writes a 16 MB executable (37,265
+  functions, 4 stubs: `concat_swizzle`'s vector `shuffle`) whose scripts and error paths behave
+  as its README says; `blaze run` runs it, and `blaze test` passes its 44 tests. The export
+  LTO path stops the build at the first function the x86-64 selector refuses (no stub there),
+  so a project's reached code must all be in the selector.
 - **x86-64 `asm!` is refused.** It is refused by the builder
   (`crates/blaze-build/src/walk/asm.rs`), although typeck accepts x86 register classes
   (`crates/blaze-typeck/src/asm.rs`).
