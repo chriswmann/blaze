@@ -44,13 +44,9 @@ Known gaps, as found in the tree:
   caught, and an uncaught one exits 101. The executable has a `.symtab`, so gdb and `nm` name
   its functions. Functions the Sota x86-64 selector refuses become unbuilt stubs, which print
   their reason and exit 125 when called (`strings <exe> | grep 'called unbuilt function'`).
-  hello's 8 stubs, none reached by it:
-  - `u128::from_{le,be}_bytes` (an i128 parameter: i128 values are only moved and compared,
-    `check_x64_wide`);
-  - `concat_swizzle` and other vector operations (`shuffle`, `bitmask`);
-  - `pause` (`llvm.x86.sse2.pause`, refused by blaze-build's intrinsics);
-  - memchr's `static FN` (a const-eval gap: "a pointer used as an integer"), which a panic with
-    `RUST_BACKTRACE=1` reaches.
+  hello's remaining stubs, none reached by it: vector `shuffle` (`concat_swizzle`) and `pause`
+  (`llvm.x86.sse2.pause`, refused by blaze-build's intrinsics). memchr's `static FN`, vector
+  `bitmask`, and i128 parameters and arithmetic are built now.
 
   Other gaps: compound parameters, non-C conventions, explicit tail calls of stacked
   arguments, and no x86-64 decoder, so `no_address_word` checks only the site forms. The
