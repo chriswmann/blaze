@@ -54,11 +54,17 @@ Known gaps, as found in the tree:
 
   Other gaps: compound parameters, non-C conventions, explicit tail calls of stacked
   arguments, and no x86-64 decoder, so `no_address_word` checks only the site forms. The
-  design and the gap table are in `docs/v2/plan/design/x86-64.md`. `blaze run` and
-  `blaze test` still need an x86-64 dev tier: Reference and Fast are arm64-only, and the
-  launcher's run mode refuses x86-64. CI (`.github/workflows/blaze.yaml`) and the release
+  design and the gap table are in `docs/v2/plan/design/x86-64.md`.
+- **`blaze run` and `blaze test` work on x86_64 (2026-11-30).** The dev path places Sota's
+  x86-64 records in the launcher's process (blaze-code `place`, the launcher's x86-64 stubs,
+  thunks, resolver and thread-local root). Build the launcher beside blaze:
+  `cargo +"$(cat pins/toolchain)" build --locked --release -p blaze-launcher` (a `--bin blaze`
+  build skips it). A test project's plain, `#[should_panic]` and failing tests are reported
+  as such. `blaze test crates/blaze-hex`: 3 pass, 7 not built (a vector `shr` of `u8` lanes,
+  an i128 parameter). With `RUST_BACKTRACE=1` a failing test takes about 20 s and its backtrace
+  prints no frames (not traced yet). CI (`.github/workflows/blaze.yaml`) and the release
   matrix run only on arm64 and have to be retargeted.
-- **The dev tiers are arm64-only.** Code generation passes through one seam
+- **Reference and Fast are arm64-only.** Code generation passes through one seam
   (`crates/blaze-tier/src/seam.rs`) with four tiers:
   - Reference (`crates/blaze-emit/src/tier.rs`) and Fast, the copy-and-patch JIT tier
     (`crates/blaze-emit/src/compose/fast.rs`), both refuse any machine but `Arch::Arm64`.
