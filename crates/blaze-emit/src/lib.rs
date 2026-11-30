@@ -381,29 +381,18 @@ impl From<Isa> for Machine {
     }
 }
 
-/// A machine this tier's emitter makes no code for: it makes AArch64 code only.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct NotArm64 {
-    pub machine: Machine,
-}
-
-impl core::fmt::Display for NotArm64 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "the Reference emitter makes AArch64 code only, and the machine is {:?} on {:?} (blaze-emit `Isa::of_machine`)", self.machine.arch, self.machine.os)
-    }
-}
-
 impl Isa {
-    /// The `Isa` of `machine`, for this tier's emitter: refused for any machine but arm64.
-    pub fn of_machine(machine: Machine) -> Result<Isa, NotArm64> {
+    /// The `Isa` of `machine`, for this tier's emitter, which makes AArch64 code only: `None`
+    /// for any machine but arm64 (the caller's error names the machine).
+    pub fn of_machine(machine: Machine) -> Option<Isa> {
         if machine.arch != blaze_tier::Arch::Arm64 {
-            return Err(NotArm64 { machine });
+            return None;
         }
         let os = match machine.os {
             blaze_tier::Os::MacOs => Os::MacOs,
             blaze_tier::Os::Linux => Os::Linux,
         };
-        Ok(Isa { lse: machine.features & Machine::LSE != 0, os })
+        Some(Isa { lse: machine.features & Machine::LSE != 0, os })
     }
 }
 

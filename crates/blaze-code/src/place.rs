@@ -21,6 +21,8 @@
 
 use core::fmt;
 
+use blaze_int::Int;
+
 use crate::a64::{ADD64, ADRP, BLR, LDR64, adrp, add_lo12, expect, ldr_lo12, write32};
 use crate::Arch;
 use crate::image::ImageError;
@@ -158,12 +160,12 @@ pub fn place_positions(
             // A site is its 32-bit displacement (record.rs `SiteKind::len`): a relro address
             // completes its `lea`; a load or a call reaches its target's word, as every call
             // here goes through the word (never relaxed to the home: a run's body moves).
-            let x = off as usize;
+            let x = site.at.widen_to::<usize>();
             if site.kind == SiteKind::Relro {
                 crate::x64::relro(code, x, pc, at.relro + u64::from(site.addend), symbol, off)?;
                 continue;
             }
-            let target = record.target(site.target as usize);
+            let target = record.target(site.target.widen_to::<usize>());
             let word = words.word(target, site.kind == SiteKind::Call)?;
             if word % 8 != 0 {
                 return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });

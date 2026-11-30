@@ -14,6 +14,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# Integer conversions that say what they do (widen, narrow, truncate), in place of `as`.
+blaze-int.workspace = true
 # The input: one function's columns (`View`), its ops, types and signatures.
 blaze-lir.workspace = true
 # The record form's output (`emit_record`): `CodeRecord`, its sites, words and targets. By

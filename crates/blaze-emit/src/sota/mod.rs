@@ -1066,7 +1066,7 @@ fn emitted_x64_to_code_record<'a>(emitted: Emitted<'a>, alloc: Alloc<'a>) -> Res
         match r.kind {
             RelocKind::GotPc32 if r.addend == -4 && r.target != OWN_RELRO && r.target != OWN_CODE => {
                 let target = *target_remap.get(usize::try_from(r.target).map_err(|_| refused)?).ok_or(refused)?;
-                let before = [rec.code[at - 2], rec.code[at - 1]];
+                let before = rec.code.get(at - 2..at).ok_or(refused)?;
                 let kind = if before == X64_CALL_RIP || before == X64_JMP_RIP { SiteKind::Call } else { SiteKind::Load };
                 rec.sites.push(Site { at: r.at, kind, target, addend: 0 });
             }

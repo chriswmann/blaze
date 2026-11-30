@@ -915,7 +915,7 @@ impl<'b> EntryView<'b> {
             blaze_code::Arch::X86_64 => true,
         };
         if insts as usize > record.code().len() || !whole {
-            return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() as u32 }));
+            return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() }));
         }
         let (declared, count) = c.declared_block()?;
         let statics = c.statics_block()?;

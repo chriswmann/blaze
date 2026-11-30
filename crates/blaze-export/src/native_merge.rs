@@ -128,7 +128,7 @@ impl fmt::Display for MergeError {
             MergeError::TwoExports { first, second } => write!(f, "functions {first} and {second} export one C name (Reference, abi: no_mangle)"),
             MergeError::ExportsUnsorted { at } => write!(f, "the program's C exports are not sorted by name at row {at}"),
             MergeError::Library { library } => write!(f, "the native image's library {library} was resolved for another platform than the executable's (NATIVE.md 3.5)"),
-            MergeError::Platform => write!(f, "the native image was laid for another platform than the executable's"),
+            MergeError::Platform => f.write_str("the native image was laid for another platform than the executable's"),
             MergeError::NoRegion { region } => write!(f, "the native image has no {region:?} region"),
             MergeError::Unaligned { at } => write!(f, "the native image's GOT at {at:#x} does not start a page"),
             MergeError::Shape { what, at } => write!(f, "the native image breaks {what} at {at:#x}"),

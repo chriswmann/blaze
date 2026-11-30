@@ -213,6 +213,16 @@ pub enum PositionPart {
     Relro = 1,
 }
 
+impl PositionPart {
+    /// The part's byte in a record (its discriminant).
+    pub const fn byte(self) -> u8 {
+        match self {
+            PositionPart::Code => 0,
+            PositionPart::Relro => 1,
+        }
+    }
+}
+
 /// Which one-based number of the site's source position the slot will hold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -693,7 +703,7 @@ impl<'a> CodeRecord<'a> {
             row.check_slot(&code, &relro, previous)?;
             previous = Some(row.slot());
         }
-        check_position_references(arch, &positions, |row| (row.part as u8, row.at), sites.iter().copied(), words.iter().copied())?;
+        check_position_references(arch, &positions, |row| (row.part.byte(), row.at), sites.iter().copied(), words.iter().copied())?;
         pads.sort_unstable_by_key(|p| (p.start, p.len, p.landing, p.action));
         for pad in pads.iter() {
             let past = u64::from(pad.start) + u64::from(pad.len);
@@ -892,7 +902,7 @@ impl<'a> Sealed<'a> {
             out.extend_from_slice(&row.item.to_le_bytes());
             put32(out, row.site);
             put32(out, row.at);
-            out.push(row.part as u8);
+            out.push(row.part.byte());
             out.push(row.field as u8);
             out.extend_from_slice(&[0; 6]);
         }
@@ -954,7 +964,7 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            DecodeError::Magic => write!(f, "the bytes are not a code record: no `bzcode11` head"),
+            DecodeError::Magic => f.write_str("the bytes are not a code record: no `bzcode11` head"),
             DecodeError::Older { form } => write!(
                 f,
                 "the bytes are a code record of the older form `{}` (current is `bzcode11`): rebuilt, never read (rule 26)",

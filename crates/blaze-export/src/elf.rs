@@ -144,7 +144,7 @@ impl ElfArch {
 // The interpreter's room: the note after it starts at the same 4-aligned offset for both
 // interpreters, so `TEXT_AT` and the whole layout are the same (one layout, `ElfArch`'s doc).
 const _: () = assert!(
-    (INTERP_AT + ElfArch::X86_64.interp.len() as u64 + 1 + 3) & !3 == NOTE_AT,
+    (INTERP_AT + blaze_int::Cast::<usize, u64>::widen(ElfArch::X86_64.interp.len()) + 1 + 3) & !3 == NOTE_AT,
     "the x86-64 interpreter moves the note"
 );
 /// `STB_GLOBAL << 4 | STT_FUNC`.
@@ -298,10 +298,11 @@ fn write_symtab<'a>(laid: &Laid<'_, '_>, symbol_names: &[(Symbol, &str)], out: &
     let mut syms: AVec<'_, u8> = Vec::with_capacity_in(24 * (laid.placed.len() + 1), alloc);
     syms.resize(24, 0);
     for p in laid.placed.iter() {
-        let Ok(k) = names.binary_search_by_key(&p.symbol, |&(sym, _)| sym) else {
-            continue;
+        // `names` is sorted by symbol: the first row not before `p.symbol` is its row, if any.
+        let name = match names.get(names.partition_point(|&(sym, _)| sym < p.symbol)) {
+            Some(&(sym, name)) if sym == p.symbol => name.as_bytes(),
+            _ => continue,
         };
-        let name = names[k].1.as_bytes();
         if name.is_empty() || name.contains(&0) {
             continue;
         }
@@ -330,7 +331,7 @@ fn write_symtab<'a>(laid: &Laid<'_, '_>, symbol_names: &[(Symbol, &str)], out: &
     let headers: [(u32, u32, u64, u64, u64, u64, u32, u32, u64, u64); 5] = [
         (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         (1, 1, 0x6, laid.text_at, laid.text_at, text_len, 0, 0, 16, 0), // PROGBITS, ALLOC|EXECINSTR
-        (7, 2, 0, 0, symtab_at, n_syms * 24, 3, u32::try_from(n_syms).unwrap_or(u32::MAX), 8, 24), // SYMTAB, all local
+        (7, 2, 0, 0, symtab_at, n_syms * 24, 3, u32_of(syms.len() / 24, "the ELF symbol count")?, 8, 24), // SYMTAB, all local
         (15, 3, 0, 0, strtab_at, u64_of(strtab.len(), "the ELF string table")?, 0, 0, 1, 0),
         (23, 3, 0, 0, shstrtab_at, u64_of(shstrtab.len(), "the ELF section names")?, 0, 0, 1, 0),
     ];

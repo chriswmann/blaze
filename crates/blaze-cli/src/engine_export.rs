@@ -441,7 +441,7 @@ impl fmt::Display for Hex<'_> {
 impl fmt::Display for ExportCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ExportCliError::UnsupportedHost => write!(f, "blaze build: only arm64 macOS, arm64 Linux and x86-64 Linux hosts are supported (engine_export.rs `host_platform`)"),
+            ExportCliError::UnsupportedHost => f.write_str("blaze build: only arm64 macOS, arm64 Linux and x86-64 Linux hosts are supported (engine_export.rs `host_platform`)"),
             ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),

@@ -142,7 +142,7 @@ impl fmt::Display for VtableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VtableError::NoTrait(t) => write!(f, "trait {:#x}: no trait-object facts (its methods and supertraits)", t.0),
-            VtableError::TooLarge => write!(f, "a vtable of more than 2^32 words"),
+            VtableError::TooLarge => f.write_str("a vtable of more than 2^32 words"),
             VtableError::SuperArg { trait_, super_ } => {
                 write!(f, "trait {:#x}: its supertrait {:#x} names an argument past the trait's own (malformed trait-object facts)", trait_.0, super_.0)
             }

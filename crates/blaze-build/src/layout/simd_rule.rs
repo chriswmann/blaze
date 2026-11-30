@@ -85,7 +85,7 @@ impl fmt::Display for SimdShapeRefusal {
             SimdShapeRefusal::LaneCount { count } => {
                 write!(f, "a `repr(simd)` type of {count} lanes (blaze lays out 1 to {MAX_LANES}: core_simd's `rustc_simd_monomorphize_lane_limit`)")
             }
-            SimdShapeRefusal::ZeroSizedElement => write!(f, "a `repr(simd)` type whose element is zero-sized"),
+            SimdShapeRefusal::ZeroSizedElement => f.write_str("a `repr(simd)` type whose element is zero-sized"),
             SimdShapeRefusal::TooLarge { count, elem_size } => {
                 write!(f, "a `repr(simd)` type of {count} lanes of {elem_size} bytes: its size overflows")
             }

@@ -18,6 +18,7 @@
 
 use crate::Allocator;
 use blaze_code::record::{OWN_RELRO, Space};
+use blaze_int::Int;
 use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
     func::{BlockKind, Conv, IntrinsicId, ParamKind, RefId, RefKind, SigId},
@@ -79,7 +80,7 @@ where
 
 #[inline]
 fn u64_of_usize(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
+    n.widen_to::<u64>()
 }
 
 #[inline]
@@ -147,6 +148,20 @@ fn at_i32(s: &[i32], i: usize) -> i32 {
 #[inline]
 fn at_opt<T: Copy>(s: &[Option<T>], i: usize) -> Option<T> {
     s.get(i).copied().flatten()
+}
+
+/// A compound's two part values at `inst`, or `[u32::MAX; 2]` (no parts) past the table.
+#[inline]
+fn parts_at(parts: &[[u32; 2]], inst: usize) -> [u32; 2] {
+    parts.get(inst).copied().unwrap_or([u32::MAX; 2])
+}
+
+/// `v` read as a signed 64-bit value, when it is also a signed 32-bit one: an `imm32` that a
+/// 64-bit instruction sign-extends back to `v`.
+#[inline]
+fn imm32_of(v: u64) -> Option<i32> {
+    let wide = v.cast_signed();
+    (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&wide).then(|| wide.truncate_to::<i32>())
 }
 
 #[inline]
@@ -229,7 +244,7 @@ fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
     let refuse = |inst: usize, what| Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what });
     for b in 0..view.blocks() {
         let range = view.block(Block(u32_of(b)));
-        for inst in range.clone() {
+        for inst in range.start..range.end {
             let op = view.op(inst);
             if is_wide(ty_at(view.tys, inst)) {
                 let made = matches!(
@@ -340,7 +355,7 @@ struct Rel32Patch {
 /// order, a word each, a 128-bit integer whole and 16-aligned (and the register it did not take
 /// still free for a later argument). `Stack` offsets count from the first stacked byte: the
 /// caller's `[rsp]` at the call, the callee's `[rbp + 16]`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ArgAt {
     Gpr(XReg),
     Pair(XReg, XReg),
@@ -356,9 +371,9 @@ fn sysv_places<'a>(tys: impl Iterator<Item = Ty>, alloc: Alloc<'a>) -> (Vec<ArgA
     let (mut g, mut f, mut off) = (0usize, 0usize, 0i32);
     for ty in tys {
         let at = if is_wide(ty) {
-            if g + 2 <= SYSV_ARG_GPR.len() {
+            if let Some(&[lo, hi]) = SYSV_ARG_GPR.get(g..g + 2) {
                 g += 2;
-                ArgAt::Pair(SYSV_ARG_GPR[g - 2], SYSV_ARG_GPR[g - 1])
+                ArgAt::Pair(lo, hi)
             } else {
                 off = (off + 15) & !15;
                 off += 16;
@@ -885,7 +900,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
     // member read in another block would need its register held across the blocks between.
     for b in 0..view.blocks() {
         let range = view.block(Block(u32_of(b)));
-        for inst in range.clone() {
+        for inst in range.start..range.end {
             let mut whole = false;
             regalloc::for_each_use(view, inst, |v| {
                 let vi = to_idx(v);
@@ -1173,7 +1188,8 @@ pub(crate) fn emit_sota_x64<'a>(
             out_bytes = out_bytes.max(stack);
         }
     }
-    let mut slot_cursor = u64::try_from(out_bytes).unwrap_or(0);
+    // The outgoing area is a sum of non-negative argument sizes, so its magnitude is itself.
+    let mut slot_cursor = u64::from(out_bytes.unsigned_abs());
     let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
     for slot in view.slots {
         let align = 1u64 << slot.align.min(12);
@@ -1346,7 +1362,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         } else if at_fusion(&fusion, pi) == X64Fusion::None {
                             let pat = to_idx(at_u32(view.data, pi));
                             let (l, r) = (at_u32(view.extra, pat), at_u32(view.extra, pat + 1));
-                            if let Some(cv) = at_opt(&const_u64, to_idx(r)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                            if let Some(cv) = at_opt(&const_u64, to_idx(r)).and_then(imm32_of) {
                                 if let Some(total) = cv.checked_add(off) {
                                     set_at(&mut fusion, inst, X64Fusion::MemBaseOff { base: l, off: total, imm_inst: r });
                                     set_at(&mut skip_emit, pi, true);
@@ -1657,7 +1673,7 @@ pub(crate) fn emit_sota_x64<'a>(
             let mut regs = X64RetRegs::default();
             for (k, &m) in view.members(ty_at(view.tys, inst)).iter().enumerate() {
                 let reg = regs.next(Ty(m));
-                if let Some(&part) = parts[inst].get(k).filter(|&&p| p != u32::MAX) {
+                if let Some(&part) = parts_at(&parts, inst).get(k).filter(|&&p| p != u32::MAX) {
                     set_at(&mut hint, to_idx(part), reg);
                 }
             }
@@ -1720,7 +1736,7 @@ pub(crate) fn emit_sota_x64<'a>(
     let mut alloc_order: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     for inst in 0..len {
         if matches!(ty_at(view.tys, inst).form(), blaze_lir::ty::Form::Compound) {
-            for &part in &parts[inst] {
+            for part in parts_at(&parts, inst) {
                 if part != u32::MAX {
                     alloc_order.push((to_idx(part), inst));
                 }
@@ -2180,7 +2196,7 @@ pub(crate) fn emit_sota_x64<'a>(
         if (bits == 64 || bits == 32) && at_opt(&const_u64, to_idx(bv)) == Some(0) && matches!(cond, IntCond::Eq | IntCond::Ne) {
             x64::test_rr(buf, bits == 64, ra, ra);
         } else if (bits == 64 || bits == 32)
-            && let Some(imm) = at_opt(&const_u64, to_idx(bv)).and_then(|v| i32::try_from(v.cast_signed()).ok())
+            && let Some(imm) = at_opt(&const_u64, to_idx(bv)).and_then(imm32_of)
         {
             x64::alu_ri(buf, bits == 64, 7, ra, imm); // cmp ra, imm32
         } else if signed && bits < 32 {
@@ -3524,7 +3540,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     let (ptr, by) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
                     let (rd, sp) = dst_gpr(inst)?;
                     let rp = load_gpr(&mut code, ptr, R10)?;
-                    if let Some(imm) = at_opt(&const_u64, to_idx(by)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                    if let Some(imm) = at_opt(&const_u64, to_idx(by)).and_then(imm32_of) {
                         x64::lea_base_disp(&mut code, true, rd, rp, imm);
                     } else {
                         let rb = load_gpr(&mut code, by, R11)?;
@@ -3761,7 +3777,7 @@ pub(crate) fn emit_sota_x64<'a>(
                             X64Loc::Gpr(r) => x64::alu_rr(&mut code, true, alu, R10, r),
                             X64Loc::GprSpill(s) => x64::alu_rm(&mut code, if op == Op::SaddSat { 0x03 } else { 0x2B }, R10, RSP, spill_off(spill_base, s)),
                             _ => {
-                                let imm = at_opt(&const_u64, to_idx(b)).and_then(|v| i32::try_from(v.cast_signed()).ok()).ok_or(TierError::Refused {
+                                let imm = at_opt(&const_u64, to_idx(b)).and_then(imm32_of).ok_or(TierError::Refused {
                                     tier: TIER,
                                     inst: Some(u32_of(inst)),
                                     what: "an x86-64 64-bit saturating op of a constant past 32 bits",
@@ -4185,7 +4201,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         // rax and rdx (`mul`) and rcx (the flag) saved across: the homes 24
                         // bytes further.
                         let (ha, hb) = (wide_home(a)? + 24, wide_home(b)? + 24);
-                        let [p0, p1] = parts[inst];
+                        let [p0, p1] = parts_at(&parts, inst);
                         x64::push_r64(&mut code, RAX);
                         x64::push_r64(&mut code, RDX);
                         x64::push_r64(&mut code, RCX);
@@ -4261,7 +4277,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         x64::alu_rm(&mut code, lo_op, R10, RSP, hb);
                         x64::load_disp(&mut code, 8, R11, RSP, ha + 8);
                         x64::alu_rm(&mut code, hi_op, R11, RSP, hb + 8);
-                        let [p0, p1] = parts[inst];
+                        let [p0, p1] = parts_at(&parts, inst);
                         if let X64Loc::WideSpill(s) = at_loc(&loc_of, to_idx(p0)) {
                             x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
                             x64::store_disp(&mut code, 8, R11, RSP, spill_off(spill_base, s) + 8);
@@ -4341,7 +4357,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         }
                         _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 overflow operation of this width" }),
                     }
-                    let [p0, p1] = parts[inst];
+                    let [p0, p1] = parts_at(&parts, inst);
                     put_gpr(&mut code, p0, R10)?;
                     put_gpr(&mut code, p1, R11)?;
                 }
@@ -4380,7 +4396,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     x64::mov_rr(&mut code, true, R11, RAX);
                     narrow_x64(&mut code, R11, w);
                     x64::pop_r64(&mut code, RAX);
-                    let [p0, p1] = parts[inst];
+                    let [p0, p1] = parts_at(&parts, inst);
                     put_gpr(&mut code, p0, R11)?;
                     put_gpr(&mut code, p1, R10)?;
                 }
@@ -4533,14 +4549,14 @@ pub(crate) fn emit_sota_x64<'a>(
                     } else {
                         let at = to_idx(at_u32(view.data, inst));
                         let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                        if let Some(imm) = at_opt(&const_u64, to_idx(rhs)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                        if let Some(imm) = at_opt(&const_u64, to_idx(rhs)).and_then(imm32_of) {
                             let rl = load_gpr(&mut code, lhs, R10)?;
                             if rd == rl {
                                 x64::alu_ri(&mut code, w64, 0, rd, imm);
                             } else {
                                 x64::lea_base_disp(&mut code, w64, rd, rl, imm);
                             }
-                        } else if let Some(imm) = at_opt(&const_u64, to_idx(lhs)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                        } else if let Some(imm) = at_opt(&const_u64, to_idx(lhs)).and_then(imm32_of) {
                             let rr = load_gpr(&mut code, rhs, R10)?;
                             if rd == rr {
                                 x64::alu_ri(&mut code, w64, 0, rd, imm);
@@ -4572,7 +4588,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
                     let (rd, sp) = dst_gpr(inst)?;
                     let w64 = bits != 32;
-                    if let Some(imm) = at_opt(&const_u64, to_idx(rhs)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                    if let Some(imm) = at_opt(&const_u64, to_idx(rhs)).and_then(imm32_of) {
                         let rl = load_gpr(&mut code, lhs, R10)?;
                         if rd == rl {
                             x64::alu_ri(&mut code, w64, 5, rd, imm);
@@ -4608,9 +4624,9 @@ pub(crate) fn emit_sota_x64<'a>(
                     let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
                     let (rd, sp) = dst_gpr(inst)?;
                     let w64 = bits != 32;
-                    let imm_pair = if let Some(c) = at_opt(&const_u64, to_idx(rhs)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                    let imm_pair = if let Some(c) = at_opt(&const_u64, to_idx(rhs)).and_then(imm32_of) {
                         Some((lhs, c))
-                    } else if let Some(c) = at_opt(&const_u64, to_idx(lhs)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                    } else if let Some(c) = at_opt(&const_u64, to_idx(lhs)).and_then(imm32_of) {
                         Some((rhs, c))
                     } else {
                         None
@@ -4653,9 +4669,9 @@ pub(crate) fn emit_sota_x64<'a>(
                         Op::Or => (0x09, 1),
                         _ => (0x31, 6),
                     };
-                    let imm_pair = if let Some(c) = at_opt(&const_u64, to_idx(rhs)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                    let imm_pair = if let Some(c) = at_opt(&const_u64, to_idx(rhs)).and_then(imm32_of) {
                         Some((lhs, c))
-                    } else if let Some(c) = at_opt(&const_u64, to_idx(lhs)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
+                    } else if let Some(c) = at_opt(&const_u64, to_idx(lhs)).and_then(imm32_of) {
                         Some((rhs, c))
                     } else {
                         None
@@ -5523,7 +5539,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         for (k, &m) in view.members(ty).iter().enumerate() {
                             let m = Ty(m);
                             let reg = regs.next(m);
-                            let part = parts[inst].get(k).copied().unwrap_or(u32::MAX);
+                            let part = parts_at(&parts, inst).get(k).copied().unwrap_or(u32::MAX);
                             let dst = at_loc(&loc_of, to_idx(part));
                             if dst == X64Loc::None {
                                 continue;
@@ -5672,10 +5688,10 @@ pub(crate) fn emit_sota_x64<'a>(
                         let args_at = k + 2;
                         k += 2 + argc;
                         let value = value & width_mask;
-                        match i32::try_from(value.cast_signed()) {
+                        match imm32_of(value) {
                             // A 64-bit compare sign-extends its imm32: exact for this value.
-                            Ok(imm) => x64::alu_ri(&mut code, true, 7, R10, imm),
-                            Err(_) => {
+                            Some(imm) => x64::alu_ri(&mut code, true, 7, R10, imm),
+                            None => {
                                 x64::mov_imm64(&mut code, R11, value);
                                 x64::alu_rr(&mut code, true, 0x39, R10, R11);
                             }

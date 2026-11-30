@@ -259,7 +259,7 @@ pub enum Wasm64Error {
 impl fmt::Display for Wasm64Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Wasm64Error::NoStartExport => write!(f, "wasm64 export: no function exports `_start`"),
+            Wasm64Error::NoStartExport => f.write_str("wasm64 export: no function exports `_start`"),
             Wasm64Error::InvalidMemoryRange { min_pages, max_pages } => {
                 write!(f, "wasm64 export: min_pages ({min_pages}) exceeds max_pages ({max_pages})")
             }
@@ -269,10 +269,10 @@ impl fmt::Display for Wasm64Error {
                     "wasm64 export: indirect_table function index {func_idx} out of range (total funcs {func_count})"
                 )
             }
-            Wasm64Error::DuplicateExport => write!(f, "wasm64 export: duplicate export name"),
-            Wasm64Error::BadMagic => write!(f, "wasm64 check: missing \\0asm magic"),
-            Wasm64Error::BadVersion => write!(f, "wasm64 check: unsupported wasm binary version"),
-            Wasm64Error::Truncated => write!(f, "wasm64 check: unexpected end of module"),
+            Wasm64Error::DuplicateExport => f.write_str("wasm64 export: duplicate export name"),
+            Wasm64Error::BadMagic => f.write_str("wasm64 check: missing \\0asm magic"),
+            Wasm64Error::BadVersion => f.write_str("wasm64 check: unsupported wasm binary version"),
+            Wasm64Error::Truncated => f.write_str("wasm64 check: unexpected end of module"),
             Wasm64Error::SectionOutOfOrder { prev, got } => {
                 write!(f, "wasm64 check: section {got} appeared after section {prev}")
             }
@@ -280,17 +280,17 @@ impl fmt::Display for Wasm64Error {
                 write!(f, "wasm64 check: memory limits flags {flags:#x} lack memory64 bit (0x04)")
             }
             Wasm64Error::InvalidTable => {
-                write!(f, "wasm64 check: invalid indirect-call table section")
+                f.write_str("wasm64 check: invalid indirect-call table section")
             }
             Wasm64Error::InvalidElement => {
-                write!(f, "wasm64 check: invalid element section (expected active i32.const offset)")
+                f.write_str("wasm64 check: invalid element section (expected active i32.const offset)")
             }
             Wasm64Error::MissingHostImport => {
                 write!(f, "wasm64 check: missing required `{HOST_MODULE}` sans-IO ring import")
             }
-            Wasm64Error::MissingMemoryExport => write!(f, "wasm64 check: missing `memory` export"),
+            Wasm64Error::MissingMemoryExport => f.write_str("wasm64 check: missing `memory` export"),
             Wasm64Error::DataOffsetNotI64 => {
-                write!(f, "wasm64 check: active data segment offset must use i64.const (0x42)")
+                f.write_str("wasm64 check: active data segment offset must use i64.const (0x42)")
             }
         }
     }

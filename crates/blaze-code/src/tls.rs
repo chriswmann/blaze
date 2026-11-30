@@ -36,13 +36,13 @@ pub const fn root_word(offset: i64) -> Option<u64> {
     if offset < -(1 << 62) || offset >= (1 << 62) {
         return None;
     }
-    Some((offset as u64 & !ROOT_OWN) | ROOT_OWN)
+    Some((offset.cast_unsigned() & !ROOT_OWN) | ROOT_OWN)
 }
 
 /// The byte offset from the thread pointer a Linux-form `root` word names: its low 63 bits,
 /// sign-extended from bit 62 ([`root_word`]'s inverse).
 pub const fn root_offset(word: u64) -> i64 {
-    ((word << 1) as i64) >> 1
+    (word << 1).cast_signed() >> 1
 }
 
 /// A `VarRow`'s fields: byte offsets, and its size.

@@ -30,6 +30,8 @@
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, ROW_BYTES, descriptor, var_row};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use blaze_int::Int;
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
 use blaze_own::{AVec, Vec};
@@ -230,7 +232,7 @@ fn root_word(_key: u64) -> Result<u64, RunModeError> {
     // SAFETY: reading `%fs:0` has no effect: the TCB's first word is the thread pointer itself
     // (glibc `tcbhead_t.tcb`), the address the static TLS block is addressed from.
     unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
-    let offset = (ROOT.as_ptr() as u64).wrapping_sub(tp).cast_signed();
+    let offset = ROOT.as_ptr().addr().widen_to::<u64>().wrapping_sub(tp).cast_signed();
     blaze_code::tls::root_word(offset).ok_or(RunModeError::TlsRoot { offset: offset.cast_unsigned() })
 }
 

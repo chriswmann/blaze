@@ -19,7 +19,7 @@ impl Tier for Reference {
     fn emit<'a>(&self, func: Verified<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
         // Feature bits other than LSE permit code this tier never emits: base code runs on any
         // machine that has them.
-        let isa = Isa::of_machine(machine).map_err(|_| TierError::Machine { tier: Self::NAME, machine })?;
+        let isa = Isa::of_machine(machine).ok_or(TierError::Machine { tier: Self::NAME, machine })?;
         // The routine table is the seam's input (`Names::routines`, D197 root 6 piece (a)): an
         // `f128` operation calls its routine where the caller binds it and is refused naming it
         // where not. Which routines the function calls is in the record's function targets, so

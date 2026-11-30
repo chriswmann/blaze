@@ -37,15 +37,6 @@ pub fn disp32(field: u64, to: u64, symbol: Symbol, at: u64) -> Result<[u8; 4], I
     }
 }
 
-/// The two bytes before the field at `x` in `code` (a site's `at` is at least 2: the encoder put
-/// an opcode there), or `None` when the site is at the code's head.
-fn before(code: &[u8], x: usize) -> Option<[u8; 2]> {
-    if x < 2 {
-        return None;
-    }
-    Some([*code.get(x - 2)?, *code.get(x - 1)?])
-}
-
 /// Completes the load or call site whose field is at `x` in `code` (`field`, its address) to read
 /// the word at `word`: the instruction stays as written, its displacement reaches the word.
 pub fn through_word(code: &mut [u8], x: usize, field: u64, word: u64, symbol: Symbol, at: u64) -> Result<(), ImageError> {
@@ -55,36 +46,39 @@ pub fn through_word(code: &mut [u8], x: usize, field: u64, word: u64, symbol: Sy
     Ok(())
 }
 
+/// The two opcode bytes before the field at `x` and the field's four bytes, or `None` when they
+/// are not all inside `code`.
+fn site_bytes(code: &mut [u8], x: usize) -> Option<&mut [u8; 6]> {
+    code.get_mut(x.checked_sub(2)?..)?.first_chunk_mut::<6>()
+}
+
 /// Completes the site whose field is at `x` to `to` itself, a target with a home in the image:
 /// a load becomes `lea` of `to`, a call `nop; call rel32`, a tail call `nop; jmp rel32`.
 pub fn to_home(code: &mut [u8], x: usize, field: u64, to: u64, is_call: bool, symbol: Symbol, at: u64) -> Result<(), ImageError> {
     let bytes = disp32(field, to, symbol, at)?;
-    let prior = before(code, x).ok_or(ImageError::NotInstruction { symbol, at, want: "an opcode before the displacement" })?;
-    match (is_call, prior) {
-        (true, CALL_RIP) => {
-            code[x - 2] = NOP;
-            code[x - 1] = CALL_REL32;
-        }
-        (true, JMP_RIP) => {
-            code[x - 2] = NOP;
-            code[x - 1] = JMP_REL32;
-        }
-        (false, [MOV_LOAD, _]) => code[x - 2] = LEA,
+    let [op0, op1, d0, d1, d2, d3] =
+        site_bytes(code, x).ok_or(ImageError::NotInstruction { symbol, at, want: "an opcode and a 32-bit displacement inside the code" })?;
+    match (is_call, [*op0, *op1]) {
+        (true, CALL_RIP) => [*op0, *op1] = [NOP, CALL_REL32],
+        (true, JMP_RIP) => [*op0, *op1] = [NOP, JMP_REL32],
+        (false, [MOV_LOAD, _]) => *op0 = LEA,
         (true, _) => return Err(ImageError::NotInstruction { symbol, at, want: "call or jmp [rip+disp32]" }),
         (false, _) => return Err(ImageError::NotInstruction { symbol, at, want: "mov r64, [rip+disp32]" }),
     }
-    code[x..x + 4].copy_from_slice(&bytes);
+    [*d0, *d1, *d2, *d3] = bytes;
     Ok(())
 }
 
 /// Completes the relro site whose field is at `x` (`lea r64, [rip+d]`) to the relro byte at `to`.
 pub fn relro(code: &mut [u8], x: usize, field: u64, to: u64, symbol: Symbol, at: u64) -> Result<(), ImageError> {
-    if before(code, x).map(|b| b[0]) != Some(LEA) {
-        return Err(ImageError::NotInstruction { symbol, at, want: "lea r64, [rip+disp32]" });
-    }
     let bytes = disp32(field, to, symbol, at)?;
-    code[x..x + 4].copy_from_slice(&bytes);
-    Ok(())
+    match site_bytes(code, x) {
+        Some([LEA, _, d0, d1, d2, d3]) => {
+            [*d0, *d1, *d2, *d3] = bytes;
+            Ok(())
+        }
+        _ => Err(ImageError::NotInstruction { symbol, at, want: "lea r64, [rip+disp32]" }),
+    }
 }
 
 #[cfg(test)]

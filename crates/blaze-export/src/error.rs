@@ -237,7 +237,7 @@ impl fmt::Display for ExportError {
                 write!(f, "export: the unwind index over the program's and the native image's rows is refused: {error:?} (NATIVE.md 3.9)")
             }
             ExportError::Wasm64RequiresWasmProgram => {
-                write!(f, "export: Platform::Wasm64 takes a Wasm64Program via blaze_export::export_wasm64, not AArch64 code records")
+                f.write_str("export: Platform::Wasm64 takes a Wasm64Program via blaze_export::export_wasm64, not AArch64 code records")
             }
             ExportError::NotElf { platform } => write!(f, "export: the ELF writer was handed sections for {platform:?}, which writes no ELF (elf.rs `ElfArch::of`)"),
             ExportError::X86_64NotBuilt { what, step } => {

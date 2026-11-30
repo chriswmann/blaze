@@ -839,6 +839,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-hex",
  "blaze-ids",
+ "blaze-int",
  "blaze-leb128",
  "blaze-own",
 ]
@@ -1062,6 +1063,7 @@ dependencies = [
  "blaze-blake3",
  "blaze-code",
  "blaze-inproc",
+ "blaze-int",
  "blaze-lir",
  "blaze-own",
  "blaze-sim",
@@ -1119,6 +1121,7 @@ dependencies = [
  "blaze-hash",
  "blaze-hex",
  "blaze-ids",
+ "blaze-int",
  "blaze-leb128",
  "blaze-lir",
  "blaze-mem",
@@ -1596,6 +1599,7 @@ dependencies = [
  "blaze-core",
  "blaze-export",
  "blaze-hex",
+ "blaze-int",
  "blaze-launch",
  "blaze-leb128",
  "blaze-mem",

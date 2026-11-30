@@ -104,7 +104,7 @@ pub enum DataError {
 impl fmt::Display for DataError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DataError::Empty => write!(f, "a data record with no allocation"),
+            DataError::Empty => f.write_str("a data record with no allocation"),
             DataError::Align { alloc } => write!(f, "allocation {alloc}: alignment past 4 KiB"),
             DataError::Reloc { alloc, reloc } => {
                 write!(f, "allocation {alloc}, relocation {reloc}: past the end, overlapping or out of order")
@@ -112,9 +112,9 @@ impl fmt::Display for DataError {
             DataError::Local { alloc, target } => write!(f, "allocation {alloc}: a relocation to allocation {target}, which the record lacks"),
             DataError::NoStatic { static_ } => write!(f, "a relocation to static {:#x}, which the program does not place", static_.0),
             DataError::Twice { static_ } => write!(f, "static {:#x} has two records", static_.0),
-            DataError::TooLarge => write!(f, "the statics' image passes 4 GiB"),
+            DataError::TooLarge => f.write_str("the statics' image passes 4 GiB"),
             DataError::NoFn { key } => write!(f, "a static points to fn instance {:?}, which placement has no address for", key.0),
-            DataError::Placement => write!(f, "the image was placed in a buffer of another length or alignment"),
+            DataError::Placement => f.write_str("the image was placed in a buffer of another length or alignment"),
             DataError::NoVtable { key } => write!(f, "a static points to vtable {:?}, which placement has no address for", key.0),
         }
     }

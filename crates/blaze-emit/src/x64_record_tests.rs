@@ -2,7 +2,14 @@
 //! machine code becomes a record that names x86-64, with each site at its 32-bit displacement.
 //! These tests read the record only (no code runs), so they hold on every host.
 
-use std::alloc::Global;
+use blaze_own::Alloc;
+
+/// The tests' allocator (blaze-own's testing heap).
+type A = Alloc<'static>;
+
+fn heap() -> A {
+    blaze_own::testing::heap().alloc()
+}
 
 use blaze_code::record::{Site, SiteKind, Symbol};
 use blaze_lir::{
@@ -32,8 +39,8 @@ impl Names for ByPlace {
 const X86_64_LINUX: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
 
 /// `f() -> i64 = *(data row of 8 bytes)`: one address of the record's own relro part.
-fn reads_its_row() -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn reads_its_row() -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let row = b.data(&[7, 0, 0, 0, 0, 0, 0, 0], 3, &[]);
@@ -45,11 +52,11 @@ fn reads_its_row() -> Func<Global> {
     b.finish_checked().expect("builds")
 }
 
-fn record_of(func: &Func<Global>) -> blaze_code::record::CodeRecord<'static> {
+fn record_of<B: core::alloc::Allocator>(func: &Func<B>) -> blaze_code::record::CodeRecord<'static> {
     made_of(func).0
 }
 
-fn made_of(func: &Func<Global>) -> (blaze_code::record::CodeRecord<'static>, u32) {
+fn made_of<B: core::alloc::Allocator>(func: &Func<B>) -> (blaze_code::record::CodeRecord<'static>, u32) {
     let alloc = blaze_own::testing::heap().alloc();
     let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
     let (record, insts, _, _) = emit_sota_record_for_machine_with_abi(verified, &ByPlace, &RoutinePlaces::NONE, SotaRecordAbiOpts::for_machine(X86_64_LINUX), &[], alloc)
@@ -62,8 +69,7 @@ fn made_of(func: &Func<Global>) -> (blaze_code::record::CodeRecord<'static>, u32
 /// displacement is refused, naming the form it expected.
 #[test]
 fn x64_sites_are_at_their_instruction_forms() {
-    for func in [caller_of(Ty::I32).0, reads_its_row()] {
-        let (record, insts) = made_of(&func);
+    for (record, insts) in [made_of(&caller_of(Ty::I32).0), made_of(&reads_its_row())] {
         let sites = record.sites.len();
         let mut bytes = Vec::new();
         let alloc = blaze_own::testing::heap().alloc();

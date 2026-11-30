@@ -18,6 +18,7 @@
 use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, RET, Reg, STP_FP_LR};
 use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
 use blaze_ids::Hasher;
+use blaze_int::Int;
 use blaze_own::{AVec, Alloc, Vec};
 
 use crate::error::ExportError;
@@ -117,7 +118,8 @@ impl<'a> X64Stub<'a> {
 
     /// A site's displacement of four zero bytes at the end of the code, its target `index`.
     fn site(&mut self, kind: SiteKind, index: u32) -> &mut Self {
-        let at = self.record.code.len() as u32;
+        // A start stub is a few dozen bytes, so its length always fits 32 bits.
+        let at = self.record.code.len().narrow_or_stop::<u32>();
         self.record.code.extend_from_slice(&[0; 4]);
         self.record.sites.push(Site { at, kind, target: index, addend: 0 });
         self

@@ -63,6 +63,8 @@
 
 use core::fmt;
 
+use blaze_int::Int;
+
 use crate::record::{CodeRecord, CodeView, Pad};
 
 /// The form of the frame word: arm64's standard frame record.
@@ -144,10 +146,14 @@ impl Frame {
             return Ok(None);
         }
         match word >> FORM_SHIFT {
-            FORM_FRAME if word & !FRAME_BITS == 0 => {
-                Ok(Some(Frame::Arm64 { x_pairs: (word & X_PAIRS) as u8, d_pairs: ((word >> D_SHIFT) & D_PAIRS) as u8 }))
+            // Each field is masked to its few bits first, so the low byte is the whole value.
+            FORM_FRAME if word & !FRAME_BITS == 0 => Ok(Some(Frame::Arm64 {
+                x_pairs: (word & X_PAIRS).truncate_to::<u8>(),
+                d_pairs: ((word >> D_SHIFT) & D_PAIRS).truncate_to::<u8>(),
+            })),
+            FORM_X64_FRAME if word & !((0xf << FORM_SHIFT) | X64_BITS) == 0 => {
+                Ok(Some(Frame::X86_64 { saved: (word & X64_BITS).truncate_to::<u8>() }))
             }
-            FORM_X64_FRAME if word & !((0xf << FORM_SHIFT) | X64_BITS) == 0 => Ok(Some(Frame::X86_64 { saved: (word & X64_BITS) as u8 })),
             FORM_FRAME | FORM_X64_FRAME => Err(UnwindError::FrameBits { word }),
             form => Err(UnwindError::FrameForm { word, form }),
         }
@@ -174,7 +180,7 @@ impl Frame {
             Frame::X86_64 { saved } => saved,
             Frame::Arm64 { .. } => 0,
         };
-        (0..X64_SAVED.len()).filter(move |&k| saved & (1 << k) != 0).map(|k| X64_SAVED[k])
+        X64_SAVED.into_iter().enumerate().filter(move |&(k, _)| saved & (1 << k) != 0).map(|(_, reg)| reg)
     }
 
     /// The prologue's bytes: on arm64 the frame record's two instructions and one `stp` a saved

@@ -31,6 +31,7 @@ use blaze_code::a64::{self, ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, ex
 use blaze_code::record::{CodeView, NO_TARGET, OWN_CODE, OWN_RELRO, SiteKind, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_int::Int;
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, Vec};
 
@@ -2163,6 +2164,8 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
             let m = &members[i as usize];
             let symbol = m.symbol;
             let at_home = home_slice[i as usize];
+            // Every member has a relro place (`relro_at` is made with one per member).
+            let relro_home = relro_slice[i as usize];
             let code = m.record.code();
             let local_start = rel_off - base_rel;
             slice[local_start..local_start + code.len()].copy_from_slice(code);
@@ -2175,32 +2178,28 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
                 // same thing arm64's reaches: the relro byte, a TLS index word, an import's GOT
                 // word, or a target's home.
                 if m.record.arch() == blaze_code::Arch::X86_64 {
-                    let (xu, at) = (x as usize, u64::from(site.at));
+                    let (xu, at) = (local_start + site.at.widen_to::<usize>(), u64::from(site.at));
                     if site.kind == SiteKind::Relro {
-                        let to = relro_slice[i as usize] + u64::from(site.addend);
+                        let to = relro_home + u64::from(site.addend);
                         blaze_code::x64::relro(slice, xu, pc, to, symbol, at)?;
                         continue;
                     }
-                    let t = m.record.target(site.target as usize);
+                    let t = m.record.target(site.target.widen_to::<usize>());
                     match t.space {
                         Space::Tls => {
                             if site.kind == SiteKind::Call {
                                 return Err(ExportError::CallOfData { from: symbol, at: site.at });
                             }
-                            let Some(index) = tls_targets_slice
-                                .binary_search_by_key(&t.symbol, |&(s, _)| s)
-                                .ok()
-                                .and_then(|idx| u32::try_from(idx).ok())
-                            else {
+                            let Ok(index) = tls_targets_slice.binary_search_by_key(&t.symbol, |&(s, _)| s) else {
                                 return Err(ExportError::OutOfReach { from: symbol, target: t });
                             };
-                            blaze_code::x64::through_word(slice, xu, pc, tls_indices_at + 8 * u64::from(index), symbol, at)?;
+                            blaze_code::x64::through_word(slice, xu, pc, tls_indices_at + 8 * index.widen_to::<u64>(), symbol, at)?;
                         }
                         Space::Outside | Space::WeakOutside => {
                             let Some(index) = indices_view.import_of(t.symbol) else {
-                                unreachable!("every outside target of a placed record was gathered above");
+                                return Err(ExportError::OutOfReach { from: symbol, target: t });
                             };
-                            blaze_code::x64::through_word(slice, xu, pc, got_at + 8 * index as u64, symbol, at)?;
+                            blaze_code::x64::through_word(slice, xu, pc, got_at + 8 * index.widen_to::<u64>(), symbol, at)?;
                         }
                         Space::Func | Space::Static | Space::Vtable => {
                             let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
@@ -2215,7 +2214,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
                     continue;
                 }
                 if site.kind == SiteKind::Relro {
-                    let to = relro_slice[i as usize] + u64::from(site.addend);
+                    let to = relro_home + u64::from(site.addend);
                     let first = expect(slice, x, ADRP, symbol, "adrp")?;
                     let second = expect(slice, x + 4, ADD64, symbol, "add")?;
                     write32(slice, x, adrp(first, pc, to, symbol)?);

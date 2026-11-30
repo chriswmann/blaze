@@ -38,6 +38,7 @@
 
 use core::fmt;
 
+use blaze_int::Int;
 use blaze_own::AVec;
 
 use crate::unwind::{Action, Frame, INST, Unwind, reg};
@@ -120,7 +121,7 @@ fn finish(out: &mut AVec<'_, u8>, start: usize) -> Result<(), EhError> {
 /// figure 3.36).
 const X64_RBP: u16 = 6;
 const X64_RSP: u64 = 7;
-const X64_RA: u64 = 16;
+const X64_RA: u16 = 16;
 
 /// `DW_CFA_offset` of `reg` at `CFA - 8 * words` (the data factor is -8).
 fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
@@ -152,8 +153,9 @@ pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
         out.push(CFA_DEF_CFA_REGISTER);
         blaze_leb128::write_u64_in(out, u64::from(X64_RBP));
         for (k, (reg, len)) in frame.x64_saved().enumerate() {
-            out.push(CFA_ADVANCE_LOC | len as u8);
-            offset(out, reg, 3 + k as u64);
+            // A push is 1 or 2 bytes (X64_SAVED), so its length is its low byte.
+            out.push(CFA_ADVANCE_LOC | len.truncate_to::<u8>());
+            offset(out, reg, 3 + k.widen_to::<u64>());
         }
         return;
     }
@@ -192,7 +194,7 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     let x64 = matches!(frame, Frame::X86_64 { .. });
     blaze_leb128::write_u64_in(out, if x64 { 1 } else { CODE_ALIGN });
     blaze_leb128::write_i64_in(out, DATA_ALIGN);
-    blaze_leb128::write_u64_in(out, if x64 { X64_RA } else { u64::from(reg::LR) });
+    blaze_leb128::write_u64_in(out, if x64 { u64::from(X64_RA) } else { u64::from(reg::LR) });
     match personality {
         Some(routine) => {
             blaze_leb128::write_u64_in(out, 1 + 8 + 1 + 1);
@@ -212,7 +214,7 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
         true => {
             blaze_leb128::write_u64_in(out, X64_RSP);
             blaze_leb128::write_u64_in(out, 8);
-            offset(out, X64_RA as u16, 1);
+            offset(out, X64_RA, 1);
         }
         false => {
             blaze_leb128::write_u64_in(out, u64::from(reg::SP));

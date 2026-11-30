@@ -1,7 +1,14 @@
 //! x86-64 code run on an x86-64 host (docs/v2/plan/design/x86-64.md): Sota's x86-64 selector's
 //! machine code mapped and called, so what it does is seen, not read off its bytes.
 
-use std::alloc::Global;
+use blaze_own::Alloc;
+
+/// The tests' allocator (blaze-own's testing heap).
+type A = Alloc<'static>;
+
+fn heap() -> A {
+    blaze_own::testing::heap().alloc()
+}
 
 use blaze_inproc::exec::Executable;
 use blaze_lir::{
@@ -30,8 +37,8 @@ const X86_64_LINUX: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, featu
 
 /// `f(dst, src_or_byte, len) -> ptr`: `op` (memcpy or memset) of `len` bytes, then `dst` returned,
 /// so a value held in `rdi` across the operation is seen to survive it.
-fn bulk_then_dst(op: Op) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn bulk_then_dst(op: Op) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let second = if op == Op::Memset { Ty::I8 } else { Ty::PTR };
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(second), Param::of(Ty::I64)], &[Param::of(Ty::PTR)]);
     b.set_signature(sig);
@@ -43,7 +50,7 @@ fn bulk_then_dst(op: Op) -> Func<Global> {
     b.finish_checked().expect("builds")
 }
 
-fn placed(func: &Func<Global>) -> Executable {
+fn placed(func: &Func<A>) -> Executable {
     let alloc = blaze_own::testing::heap().alloc();
     let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
     let emitted = Sota::standalone().emit(verified, &NoNames, X86_64_LINUX, alloc).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
@@ -55,7 +62,7 @@ fn placed(func: &Func<Global>) -> Executable {
 fn call3(exec: &Executable, a: u64, b: u64, c: u64) -> u64 {
     // SAFETY: the code is an emitted System V function of three integer parameters and one
     // integer return, mapped executable for as long as `exec` lives, naming nothing outside.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> u64>(exec.code_address() as usize) };
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> u64>(exec.code_address() as usize) };
     f(a, b, c)
 }
 
@@ -97,8 +104,8 @@ fn memmove_matches_copy_within_both_ways() {
 }
 
 /// `f(x: ty) -> i64 = match x { cases[i] => 10 * (i + 1), _ => 99 }`, one block per arm.
-fn switch_of(ty: Ty, cases: &[u128]) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn switch_of(ty: Ty, cases: &[u128]) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -152,13 +159,13 @@ struct Pair {
 fn call3_pair(exec: &Executable, a: u64, b: u64, c: u64) -> Pair {
     // SAFETY: the code is an emitted System V function of three integer parameters and two
     // integer results (`rax`, `rdx`), mapped executable for as long as `exec` lives.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> Pair>(exec.code_address() as usize) };
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> Pair>(exec.code_address() as usize) };
     f(a, b, c)
 }
 
 /// `f(a: ty, b: ty) -> (ty, i1)`: overflow operation `op`, both members returned.
-fn overflow_of(op: Op, ty: Ty) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn overflow_of(op: Op, ty: Ty) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(ty), Param::of(Ty::I1)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -222,8 +229,8 @@ fn overflow_ops_match_overflowing() {
 }
 
 /// `f(ptr, expected: ty, new: ty) -> (ty, i1)`: `cmpxchg`, both members returned.
-fn cmpxchg_of(ty: Ty) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn cmpxchg_of(ty: Ty) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(ty), Param::of(ty)], &[Param::of(ty), Param::of(Ty::I1)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -265,7 +272,7 @@ extern "C" fn pair_of(a: u64, b: u64) -> Pair {
 /// across the call.
 #[test]
 fn a_call_gives_two_results() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let two = [Param::of(Ty::I64), Param::of(Ty::I64)];
     let callee_sig = b.sig(Conv::C, Variadic::No, &two, &two);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &two);
@@ -283,7 +290,7 @@ fn a_call_gives_two_results() {
 }
 
 /// `r = p0; r = r * 31 + p_k` over the parameters in order: a value that tells their order.
-fn fold_params(b: &mut Builder<Global, Full>, ps: &[blaze_lir::Value]) -> blaze_lir::Value {
+fn fold_params(b: &mut Builder<A, Full>, ps: &[blaze_lir::Value]) -> blaze_lir::Value {
     let k31 = b.iconst(Ty::I64, 31);
     let mut r = ps[0];
     for &p in &ps[1..] {
@@ -301,7 +308,7 @@ fn fold_u64(ps: &[u64]) -> u64 {
 /// in order, and a narrow stacked one by its own width.
 #[test]
 fn a_definition_reads_stacked_parameters() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let mut tys = [Param::of(Ty::I64); 8];
     tys[7] = Param::of(Ty::I32);
     let sig = b.sig(Conv::C, Variadic::No, &tys, &[Param::of(Ty::I64)]);
@@ -317,7 +324,7 @@ fn a_definition_reads_stacked_parameters() {
     // SAFETY: an emitted System V function of eight integer parameters (the last `u32`) and one
     // integer result, mapped executable while `exec` lives.
     let f = unsafe {
-        std::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u32) -> u64>(exec.code_address() as usize)
+        core::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u32) -> u64>(exec.code_address() as usize)
     };
     let args = [3u64, 1, 4, 1, 5, 9, 2, 6];
     assert_eq!(f(3, 1, 4, 1, 5, 9, 2, 6), fold_u64(&args));
@@ -336,7 +343,7 @@ extern "C" fn ten_doubles(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64
 /// value held across it survives; ten doubles put two in the area the same way.
 #[test]
 fn a_call_writes_stacked_arguments() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 8], &[Param::of(Ty::I64)]);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
@@ -357,7 +364,7 @@ fn a_call_writes_stacked_arguments() {
     let want: Vec<u64> = (0..8).map(|k| 5 + k * 1000).collect();
     assert_eq!(got, fold_u64(&want).wrapping_add(1 << 50));
 
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64); 10], &[Param::of(Ty::F64)]);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::F64)]);
     b.set_signature(sig);
@@ -369,7 +376,7 @@ fn a_call_writes_stacked_arguments() {
     b.ret(&[r]);
     let exec = placed(&b.finish_checked().expect("builds"));
     // SAFETY: an emitted System V function of one pointer parameter and an `f64` result.
-    let g = unsafe { std::mem::transmute::<usize, extern "C" fn(usize) -> f64>(exec.code_address() as usize) };
+    let g = unsafe { core::mem::transmute::<usize, extern "C" fn(usize) -> f64>(exec.code_address() as usize) };
     let want = ten_doubles(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
     assert_eq!(g(ten_doubles as usize), want);
 }
@@ -382,7 +389,7 @@ unsafe extern "C" {
 /// registers in `al`: glibc's `snprintf` formats a double and an integer from them.
 #[test]
 fn a_variadic_call_formats() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let fixed = [Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)];
     let callee_sig = b.sig(Conv::C, Variadic::Yes, &fixed, &[Param::of(Ty::I32)]);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
@@ -402,8 +409,8 @@ fn a_variadic_call_formats() {
 }
 
 /// `f(ptr, v: ty) -> ty`: `atomic_rmw kind`, the old value returned.
-fn rmw_of(kind: blaze_lir::AtomicRmw, ty: Ty) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn rmw_of(kind: blaze_lir::AtomicRmw, ty: Ty) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(ty)], &[Param::of(ty)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -455,8 +462,8 @@ fn atomic_rmw_matches_rust() {
 }
 
 /// `f(a, b) -> ty`: the two-operand operation `op` (`b` unused by a one-operand one).
-fn binary_of(op: Op, ty: Ty) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn binary_of(op: Op, ty: Ty) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(ty)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -494,8 +501,8 @@ fn saturating_and_bitrev_match_rust() {
     }
 }
 
-fn memcmp_of() -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn memcmp_of() -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -528,8 +535,8 @@ fn memcmp_orders_as_slices() {
 /// `f(a: *const i128, b: *const i128) -> i8 = (*a cond *b) as i8`, through a block edge that
 /// swaps the two loaded values (each into the other's parameter) before comparing them the
 /// other way round, so a swap that overwrote a home before reading it shows.
-fn wide_icmp_of(cond: IntCond) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn wide_icmp_of(cond: IntCond) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I8)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -584,7 +591,7 @@ extern "C" fn wide_of(p: *const u64) -> u128 {
 /// constant of both halves stored beside it.
 #[test]
 fn i128_call_result_and_constant_are_stored() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I128)]);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
@@ -607,9 +614,9 @@ fn i128_call_result_and_constant_are_stored() {
 
 /// `f(a, b, out)`: `*out = sext(icmp eq (*a, *b))` of `<16 x i8>`, `_mm_cmpeq_epi8` as core
 /// writes it.
-fn cmpeq_sext() -> Func<Global> {
+fn cmpeq_sext() -> Func<A> {
     let v = Ty::vector(blaze_lir::Scalar::I8, 16).expect("a vector type");
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -639,9 +646,9 @@ fn a_compare_mask_sign_extends_to_its_lanes() {
 }
 
 /// `f(p) -> i16 = bitmask(icmp ne (*p, splat 0))` of `<lanes x iK>` (128 bits).
-fn bitmask_of(elem: blaze_lir::Scalar, lanes: u32) -> Func<Global> {
+fn bitmask_of(elem: blaze_lir::Scalar, lanes: u32) -> Func<A> {
     let v = Ty::vector(elem, lanes).expect("a vector type");
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I16)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -681,8 +688,8 @@ fn bitmask_gives_one_bit_a_lane() {
 
 /// `f(a: i128, b: i128, out)`: `out[k]` the `k`th of `ops` over `a` and `b`, passed in
 /// rdi:rsi and rdx:rcx, the out pointer in r8.
-fn wide_ops(ops: &[Op]) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn wide_ops(ops: &[Op]) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I128), Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -704,8 +711,8 @@ fn i128_arithmetic_matches_rust() {
     let exec = placed(&wide_ops(&ops));
     let shifts = placed(&wide_ops(&[Op::Shl, Op::Lshr, Op::Ashr]));
     // SAFETY: emitted System V functions of two 128-bit integers and a pointer, no result.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
-    let g = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(shifts.code_address() as usize) };
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let g = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(shifts.code_address() as usize) };
     let values: [u128; 8] = [0, 1, u128::MAX, 1 << 64, (1 << 64) - 1, 1 << 127, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 3];
     for &a in &values {
         for &bv in &values {
@@ -729,7 +736,7 @@ extern "C" fn wide_mix(a: u128, b: u128) -> u128 {
 /// the result truncated, and a narrow value sign- and zero-extended to 128 bits.
 #[test]
 fn i128_calls_extensions_and_truncation() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I128)], &[Param::of(Ty::I128)]);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
@@ -757,8 +764,8 @@ fn i128_calls_extensions_and_truncation() {
 
 /// `f(p: ptr, a: i128, b: i128, c: i128, out: ptr)`: `out[0..3] = [-a, !b, bswap c]`, so `c`
 /// is the stacked one (ptr, a and b take five registers) and `out` the sixth register.
-fn wide_unary_stacked() -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn wide_unary_stacked() -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let w = Param::of(Ty::I128);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), w, w, w, Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
@@ -782,7 +789,7 @@ fn wide_unary_stacked() -> Func<Global> {
 fn i128_stacked_parameter_and_unary_ops() {
     let exec = placed(&wide_unary_stacked());
     // SAFETY: an emitted System V function of that signature and no result.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(usize, u128, u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(usize, u128, u128, u128, *mut u128)>(exec.code_address() as usize) };
     for &(a, b, c) in &[(1u128, 0u128, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128), (0, u128::MAX, 1 << 64), (1 << 64, 1 << 127, u128::MAX - 7)] {
         let mut out = [0u128; 3];
         f(0, a, b, c, out.as_mut_ptr());
@@ -799,7 +806,7 @@ extern "C" fn three_wide(_p: usize, a: u128, b: u128, c: u128, out: *mut u128) {
 /// whose last pointer still takes a register, received by Rust's own `extern "C"` function.
 #[test]
 fn i128_stacked_argument() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let w = Param::of(Ty::I128);
     let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), w, w, w, Param::of(Ty::PTR)], &[]);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)], &[]);
@@ -821,8 +828,8 @@ fn i128_stacked_argument() {
 
 /// `f(a: i128, b: i128, out)`: for each overflow op, `out` gets its value and its flag (as a
 /// word); then `select(a < b, a, b)` (the smaller, signed).
-fn wide_overflow_select(ops: &[Op]) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn wide_overflow_select(ops: &[Op]) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I128), Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -849,7 +856,7 @@ fn i128_overflow_and_select_match_rust() {
     let ops = [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow];
     let exec = placed(&wide_overflow_select(&ops));
     // SAFETY: an emitted System V function of two 128-bit integers and a pointer.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
     let values: [u128; 6] = [0, 1, u128::MAX, 1 << 127, (1 << 127) - 1, 1 << 64];
     for &a in &values {
         for &bv in &values {
@@ -879,7 +886,7 @@ fn i128_overflow_and_select_match_rust() {
 /// `f(c: i64, x: f64, y: f64) -> f64 = select(c != 0, x, y)`.
 #[test]
 fn a_float_select_takes_its_side() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::F64), Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -891,7 +898,7 @@ fn a_float_select_takes_its_side() {
     b.ret(&[r]);
     let exec = placed(&b.finish_checked().expect("builds"));
     // SAFETY: an emitted System V function of an integer and two doubles, a double result.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, f64, f64) -> f64>(exec.code_address() as usize) };
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, f64, f64) -> f64>(exec.code_address() as usize) };
     assert_eq!(f(1, 1.5, -2.5), 1.5);
     assert_eq!(f(0, 1.5, -2.5), -2.5);
     assert_eq!(f(7, -0.0, 3.0).to_bits(), (-0.0f64).to_bits());
@@ -903,7 +910,7 @@ fn a_float_select_takes_its_side() {
 fn i128_umul_overflow_matches_rust() {
     let exec = placed(&wide_overflow_select(&[Op::UmulOverflow]));
     // SAFETY: an emitted System V function of two 128-bit integers and a pointer.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
     let values: [u128; 10] = [0, 1, 2, u128::MAX, 1 << 64, (1 << 64) - 1, (1 << 64) + 1, 1 << 127, 0xffff_ffff_ffff_ffff_0000_0000_0000_0001, 0x0123_4567_89ab_cdef];
     for &a in &values {
         for &bv in &values {
@@ -916,8 +923,8 @@ fn i128_umul_overflow_matches_rust() {
 }
 
 /// `f(x: ty) -> fty`: one conversion or `fneg`.
-fn to_float(op: Op, from: Ty, to: Ty) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn to_float(op: Op, from: Ty, to: Ty) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from)], &[Param::of(to)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -945,9 +952,9 @@ fn int_to_float_and_fneg_match_rust() {
         // SAFETY: emitted System V functions of one integer and one float result.
         let (uf, sf, us) = unsafe {
             (
-                std::mem::transmute::<usize, extern "C" fn(u64) -> f64>(uf.code_address() as usize),
-                std::mem::transmute::<usize, extern "C" fn(u64) -> f64>(sf.code_address() as usize),
-                std::mem::transmute::<usize, extern "C" fn(u64) -> f32>(us.code_address() as usize),
+                core::mem::transmute::<usize, extern "C" fn(u64) -> f64>(uf.code_address() as usize),
+                core::mem::transmute::<usize, extern "C" fn(u64) -> f64>(sf.code_address() as usize),
+                core::mem::transmute::<usize, extern "C" fn(u64) -> f32>(us.code_address() as usize),
             )
         };
         for &v in &values {
@@ -959,7 +966,7 @@ fn int_to_float_and_fneg_match_rust() {
     }
     let neg = placed(&to_float(Op::Fneg, Ty::F64, Ty::F64));
     // SAFETY: an emitted System V function of one f64 and an f64 result.
-    let neg = unsafe { std::mem::transmute::<usize, extern "C" fn(f64) -> f64>(neg.code_address() as usize) };
+    let neg = unsafe { core::mem::transmute::<usize, extern "C" fn(f64) -> f64>(neg.code_address() as usize) };
     for x in [0.0f64, -0.0, 1.5, -2.25, f64::INFINITY, f64::MIN_POSITIVE] {
         assert_eq!(neg(x).to_bits(), (-x).to_bits(), "fneg {x}");
     }
