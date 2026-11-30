@@ -22,6 +22,7 @@
 use core::fmt;
 
 use crate::a64::{ADD64, ADRP, BLR, LDR64, adrp, add_lo12, expect, ldr_lo12, write32};
+use crate::Arch;
 use crate::image::ImageError;
 use crate::record::{CodeView, OWN_CODE, OWN_RELRO, PositionPart, PositionRow, SiteKind, Space, Symbol, Target};
 
@@ -153,6 +154,23 @@ pub fn place_positions(
         let site = record.site(s);
         let off = u64::from(site.at);
         let pc = at.code + off;
+        if record.arch() == Arch::X86_64 {
+            // A site is its 32-bit displacement (record.rs `SiteKind::len`): a relro address
+            // completes its `lea`; a load or a call reaches its target's word, as every call
+            // here goes through the word (never relaxed to the home: a run's body moves).
+            let x = off as usize;
+            if site.kind == SiteKind::Relro {
+                crate::x64::relro(code, x, pc, at.relro + u64::from(site.addend), symbol, off)?;
+                continue;
+            }
+            let target = record.target(site.target as usize);
+            let word = words.word(target, site.kind == SiteKind::Call)?;
+            if word % 8 != 0 {
+                return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });
+            }
+            crate::x64::through_word(code, x, pc, word, symbol, off)?;
+            continue;
+        }
         let first = expect(code, off, ADRP, symbol, "adrp")?;
         if site.kind == SiteKind::Relro {
             let second = expect(code, off + 4, ADD64, symbol, "add")?;

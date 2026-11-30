@@ -150,9 +150,6 @@ pub enum NativeError<'a> {
     Alloc,
     /// The record's bytes give no BNL2 descriptor (blaze-native descriptor.rs).
     Descriptor(DescriptorError),
-    /// A part of the x86-64 Linux native image not built yet (docs/v2/plan/design/x86-64.md,
-    /// step 4), named.
-    X86_64NotBuilt { what: &'static str },
 }
 
 /// The record's word names in word order, read from its own descriptor (main's ruling (a),
@@ -260,9 +257,7 @@ pub(crate) fn native_library<'a>(
     let identifier = blaze_hex::encode_array_str(&key.0, &mut hex);
     match inputs.platform {
         Platform::MacosArm64 => native_dylib::write(&image, identifier, out, alloc).map_err(NativeError::Write)?,
-        Platform::LinuxArm64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
-        // native_so.rs writes an AArch64 shared object only.
-        Platform::LinuxX86_64 => return Err(NativeError::X86_64NotBuilt { what: "the native image's shared object (an x86-64 `native_so` writer)" }),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
     }
     Ok(NativeSummary {
         inputs: narrow("inputs", inputs_len)?,

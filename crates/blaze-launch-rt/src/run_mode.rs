@@ -42,8 +42,8 @@
 //! before the parent's `Down::Personality` named the program's personality routine
 //! ([`EhError::NoPersonality`]; run_mode/personality.rs); an outside name the run's binder
 //! does not bind, naming the record, the symbol and the name ([`RunModeError::Outside`]); an
-//! entry form none of `unit`, `c-main`, `hosted` and `comptime` ([`Start::parse`]); run
-//! mode on x86-64 (code records are AArch64). A parent's `Failed` stops the program with
+//! entry form none of `unit`, `c-main`, `hosted` and `comptime` ([`Start::parse`]); a record
+//! of another architecture than the launcher's. A parent's `Failed` stops the program with
 //! [`STOPPED`] (D86) naming the function.
 //!
 //! **C names** (THE BINDER SEAM, run_mode/bind.rs): a record's `Space::Outside` target, from a
@@ -1225,6 +1225,11 @@ impl<'a> RunMode<'a> {
         let mut scratch = std::vec::Vec::new();
         let bytes = self.received.bytes_of(record, source, &mut scratch)?;
         let view = CodeView::read(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        // The code runs in this process: it must be this process's architecture.
+        let host = if cfg!(target_arch = "x86_64") { blaze_code::Arch::X86_64 } else { blaze_code::Arch::Arm64 };
+        if view.arch() != host {
+            return Err(RunModeError::NotBuilt { what: "a code record of another architecture than the launcher's" });
+        }
         let unwind = blaze_code::unwind::read(view).map_err(|why| RunModeError::Unwind { record, why })?;
         let code_at = match region {
             // The record states its own alignments (blaze-code record.rs, form `bzcode06`: a
@@ -2376,9 +2381,6 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
 ) -> Result<i32, RunModeError> {
     use std::os::fd::AsRawFd;
 
-    if cfg!(not(target_arch = "aarch64")) {
-        return Err(RunModeError::NotBuilt { what: "run mode on x86-64: code records are AArch64 (blaze-code a64)" });
-    }
     let raw = fd.as_raw_fd();
     // Capture process `argc`/`argv` once before guest execution starts so eager initializers,
     // lazy initializers (allocation-free in `table::resolve`), and `Handed::CMain` all share the
