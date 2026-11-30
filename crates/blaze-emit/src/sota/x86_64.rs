@@ -518,6 +518,10 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Memmove
                 | Op::Memcpy
                 | Op::Memset
+                | Op::Memcmp
+                | Op::UaddSat
+                | Op::UsubSat
+                | Op::Bitrev
                 | Op::AtomicLoad
                 | Op::AtomicStore
                 | Op::AtomicRmw
@@ -3127,6 +3131,98 @@ pub(crate) fn emit_sota_x64<'a>(
                     x64::pop_r64(&mut code, RCX);
                     x64::pop_r64(&mut code, second);
                     x64::pop_r64(&mut code, RDI);
+                }
+                Op::UaddSat | Op::UsubSat => {
+                    // The operation, then `sbb r11, r11` turns its carry into a mask: all ones
+                    // saturate a sum (`or`), clear a difference (`and` of its complement). At 8
+                    // and 16 bits a sum is done in 64 bits and carried past `w` iff bits past
+                    // `w` are set (`neg` sets CF iff its operand is not zero).
+                    let at = to_idx(at_u32(view.data, inst));
+                    let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                    let ra = load_gpr(&mut code, a, R10)?;
+                    if ra != R10 {
+                        x64::mov_rr(&mut code, true, R10, ra);
+                    }
+                    let rb = load_gpr(&mut code, b, R11)?;
+                    let wide = bits >= 32;
+                    if op == Op::UaddSat {
+                        x64::alu_rr(&mut code, bits == 64, 0x01, R10, rb);
+                        if !wide {
+                            x64::mov_rr(&mut code, true, R11, R10);
+                            x64::shift_ri(&mut code, true, 5, R11, u8_of(bits));
+                            x64::neg_r(&mut code, true, R11);
+                        }
+                        x64::sbb_rr(&mut code, R11, R11);
+                        x64::alu_rr(&mut code, true, 0x09, R10, R11);
+                    } else {
+                        // Zero-extended narrow operands borrow in 64 bits exactly when they do at `w`.
+                        x64::alu_rr(&mut code, bits != 32, 0x29, R10, rb);
+                        x64::sbb_rr(&mut code, R11, R11);
+                        x64::not_r(&mut code, true, R11);
+                        x64::alu_rr(&mut code, true, 0x21, R10, R11);
+                    }
+                    narrow_x64(&mut code, R10, bits);
+                    put_gpr(&mut code, u32_of(inst), R10)?;
+                }
+                Op::Bitrev => {
+                    // `bswap`, then nibbles, pairs and bits swapped with masks in rcx (saved across,
+                    // the operand read first), then shifted down to the width.
+                    let ra = load_gpr(&mut code, at_u32(view.data, inst), R10)?;
+                    if ra != R10 {
+                        x64::mov_rr(&mut code, true, R10, ra);
+                    }
+                    x64::push_r64(&mut code, RCX);
+                    x64::bswap(&mut code, true, R10);
+                    for (k, m) in [(4u8, 0x0F0F_0F0F_0F0F_0F0Fu64), (2, 0x3333_3333_3333_3333), (1, 0x5555_5555_5555_5555)] {
+                        x64::mov_imm64(&mut code, RCX, m);
+                        x64::mov_rr(&mut code, true, R11, R10);
+                        x64::shift_ri(&mut code, true, 5, R11, k);
+                        x64::alu_rr(&mut code, true, 0x21, R11, RCX);
+                        x64::alu_rr(&mut code, true, 0x21, R10, RCX);
+                        x64::shift_ri(&mut code, true, 4, R10, k);
+                        x64::alu_rr(&mut code, true, 0x09, R10, R11);
+                    }
+                    x64::pop_r64(&mut code, RCX);
+                    if bits < 64 {
+                        x64::shift_ri(&mut code, true, 5, R10, u8_of(64 - bits));
+                    }
+                    put_gpr(&mut code, u32_of(inst), R10)?;
+                }
+                Op::Memcmp => {
+                    // `repe cmpsb` over `len` bytes of `a` (rsi) and `b` (rdi), saved like
+                    // `memcpy`'s (operands read first); a mismatch is the difference of the
+                    // first unequal bytes as unsigned, zero if none (C's `memcmp` sign).
+                    let at = to_idx(at_u32(view.data, inst));
+                    let (a_v, b_v, len_v) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
+                    let rlen = load_gpr(&mut code, len_v, R11)?;
+                    x64::mov_gpr_to_xmm(&mut code, true, XMM14, rlen);
+                    let ra = load_gpr(&mut code, a_v, R11)?;
+                    if ra != R11 {
+                        x64::mov_rr(&mut code, true, R11, ra);
+                    }
+                    let rb = load_gpr(&mut code, b_v, R10)?;
+                    if rb != R10 {
+                        x64::mov_rr(&mut code, true, R10, rb);
+                    }
+                    x64::push_r64(&mut code, RDI);
+                    x64::push_r64(&mut code, RSI);
+                    x64::push_r64(&mut code, RCX);
+                    x64::mov_rr(&mut code, true, RSI, R11);
+                    x64::mov_rr(&mut code, true, RDI, R10);
+                    x64::mov_xmm_to_gpr(&mut code, true, RCX, XMM14);
+                    // `xor` sets ZF, which a zero-length `repe cmpsb` leaves as it is: equal.
+                    x64::alu_rr(&mut code, false, 0x31, R10, R10);
+                    x64::repe_cmpsb(&mut code);
+                    let equal = x64::jcc_rel32(&mut code, Cc::E);
+                    x64::load_disp(&mut code, 1, R10, RSI, -1);
+                    x64::load_disp(&mut code, 1, R11, RDI, -1);
+                    x64::alu_rr(&mut code, false, 0x29, R10, R11);
+                    let here = code.len();
+                    patch_rel32(&mut code, equal, here);
+                    x64::pop_r64(&mut code, RCX);
+                    x64::pop_r64(&mut code, RSI);
+                    x64::pop_r64(&mut code, RDI);
+                    put_gpr(&mut code, u32_of(inst), R10)?;
                 }
                 Op::Memmove
                     if !at_opt(&const_u64, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 2)))

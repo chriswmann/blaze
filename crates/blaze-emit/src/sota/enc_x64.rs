@@ -785,6 +785,13 @@ pub(crate) fn cld<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.push(0xfc);
 }
 
+/// `repe cmpsb` (`F3 A6`): compares `[rsi]` with `[rdi]` (flags of `[rsi] - [rdi]`), both
+/// advancing, while equal and `rcx` is not zero; with `rcx` zero, nothing runs and the flags
+/// stay as they were.
+pub(crate) fn repe_cmpsb<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0xa6]);
+}
+
 /// `rep stosb` (`F3 AA`): stores `al` into `rcx` bytes from `[rdi]`, upward.
 pub(crate) fn rep_stosb<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0xf3, 0xaa]);
@@ -1105,7 +1112,6 @@ pub(crate) fn adc_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
 }
 
 /// `sbb dst, src` (64-bit subtract with borrow flag: `REX.W 19 /r`, `rm = dst, reg = src`).
-#[allow(dead_code)]
 pub(crate) fn sbb_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
     buf.push(rex(true, src, 0, dst));
     buf.extend_from_slice(&[0x19, modrm(3, src, dst)]);

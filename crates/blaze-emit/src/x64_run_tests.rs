@@ -454,6 +454,77 @@ fn atomic_rmw_matches_rust() {
     }
 }
 
+/// `f(a, b) -> ty`: the two-operand operation `op` (`b` unused by a one-operand one).
+fn binary_of(op: Op, ty: Ty) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(ty)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y) = (b.param(ty), b.param(ty));
+    let r = match op {
+        Op::Bitrev => b.unary(op, Flags::NONE, x),
+        _ => b.binary(op, Flags::NONE, x, y),
+    };
+    b.ret(&[r]);
+    b.finish_checked().expect("builds")
+}
+
+/// `uadd_sat`, `usub_sat` and `bitrev` at 8, 16, 32 and 64 bits match Rust's `saturating_*`
+/// and `reverse_bits`.
+#[test]
+fn saturating_and_bitrev_match_rust() {
+    let values = [0u64, 1, 2, 0x7f, 0x80, 0xfe, 0xff, 0x7fff, 0xffff, 0xffff_fffe, 0xffff_ffff, u64::MAX - 1, u64::MAX, 0x0123_4567_89ab_cdef];
+    for (ty, w) in [(Ty::I8, 8u32), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        for op in [Op::UaddSat, Op::UsubSat, Op::Bitrev] {
+            let exec = placed(&binary_of(op, ty));
+            for &x in &values {
+                for &y in &values {
+                    let (a, b) = (x & mask, y & mask);
+                    let want = match op {
+                        Op::UaddSat => a.saturating_add(b).min(mask),
+                        Op::UsubSat => a.saturating_sub(b),
+                        _ => a.reverse_bits() >> (64 - w),
+                    };
+                    assert_eq!(call3(&exec, a, b, 0), want, "{} i{w} {a:#x} {b:#x}", op.name());
+                }
+            }
+        }
+    }
+}
+
+fn memcmp_of() -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y, n) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::I64));
+    let r = b.memcmp(x, y, n, MemAttrs::default());
+    b.ret(&[r]);
+    b.finish_checked().expect("builds")
+}
+
+/// `memcmp` orders as the slices do (unsigned bytes, first difference), zero when equal or of
+/// length zero, for every length 0..=40 and a difference at each position.
+#[test]
+fn memcmp_orders_as_slices() {
+    let exec = placed(&memcmp_of());
+    for len in 0..=40usize {
+        let a: Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(37)).collect();
+        assert_eq!(call3(&exec, a.as_ptr() as u64, a.clone().as_ptr() as u64, len as u64), 0, "equal, len {len}");
+        for at in 0..len {
+            for delta in [1u8, 0x80, 0xff] {
+                let mut b = a.clone();
+                b[at] = b[at].wrapping_add(delta);
+                let got = call3(&exec, a.as_ptr() as u64, b.as_ptr() as u64, len as u64) as u32 as i32;
+                assert_eq!(got.signum(), a.cmp(&b) as i32, "len {len}, at {at}, +{delta:#x}");
+            }
+        }
+    }
+}
+
 /// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {
