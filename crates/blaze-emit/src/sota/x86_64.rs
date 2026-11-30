@@ -261,6 +261,9 @@ fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
                         | Op::Neg
                         | Op::Not
                         | Op::Bswap
+                        | Op::Select
+                        // A 128-bit sum's or difference's value (check_x64_compound).
+                        | Op::Project
                 );
                 if !made {
                     return refuse(inst, "an x86-64 i128 made by an operation the selector holds no form for");
@@ -280,6 +283,9 @@ fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
                     Op::CallIndirect | Op::InvokeIndirect => at_u32(view.extra, at) == v,
                     Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Mul => false,
                     Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem | Op::Neg | Op::Not | Op::Bswap => false,
+                    Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow => false,
+                    // Its two values, not its condition.
+                    Op::Select => at_u32(view.extra, at) == v,
                     _ => true,
                 };
             });
@@ -938,6 +944,12 @@ fn check_x64_compound(view: &View<'_>, inst: usize) -> Result<(), TierError> {
                 false => refuse("a compound x86-64 call result of more than two members"),
             }
         }
+        // A 128-bit sum or difference: in its home, the flag by `adc`/`sbb`.
+        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+            if members.len() == 2 && is_wide(Ty(members[0])) && Ty(members[1]) == Ty::I1 =>
+        {
+            Ok(())
+        }
         Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
         | Op::Cmpxchg => match members.len() == 2 && word(Ty(members[0])) && Ty(members[1]) == Ty::I1 {
             true => Ok(()),
@@ -1431,7 +1443,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     }
                 }
             }
-            Op::Select if is_x64_vec_ty(ty, has_avx2, has_avx512).is_none() => {
+            Op::Select if is_x64_vec_ty(ty, has_avx2, has_avx512).is_none() && !is_wide(ty) => {
                 let at = to_idx(at_u32(view.data, inst));
                 let cv = to_idx(at_u32(view.extra, at));
                 if is_fp_ty(ty).is_none() && at_u32(&use_count, cv) == 1 && at_u32(&inst_block, cv) == b && view.op(cv) == Op::Icmp && !at_bool(&skip_emit, cv) && !wide_icmp(cv) {
@@ -3349,6 +3361,26 @@ pub(crate) fn emit_sota_x64<'a>(
                         x64::store_disp(&mut code, 8, R10, RSP, home);
                         x64::store_disp(&mut code, 8, R11, RSP, home + 8);
                     }
+                    Op::Select => {
+                        // One home's two words, by the condition (held 0 or 1), into this one.
+                        let at = to_idx(at_u32(view.data, inst));
+                        let (c, t, f) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
+                        let (ht, hf, home) = (wide_home(t)?, wide_home(f)?, wide_home(u32_of(inst))?);
+                        let rc = load_gpr(&mut code, c, R10)?;
+                        x64::test_rr(&mut code, false, rc, rc);
+                        let other = x64::jcc_rel32(&mut code, Cc::E);
+                        x64::load_disp(&mut code, 8, R10, RSP, ht);
+                        x64::load_disp(&mut code, 8, R11, RSP, ht + 8);
+                        let done = x64::jmp_rel32(&mut code);
+                        let here = code.len();
+                        patch_rel32(&mut code, other, here);
+                        x64::load_disp(&mut code, 8, R10, RSP, hf);
+                        x64::load_disp(&mut code, 8, R11, RSP, hf + 8);
+                        let here = code.len();
+                        patch_rel32(&mut code, done, here);
+                        x64::store_disp(&mut code, 8, R10, RSP, home);
+                        x64::store_disp(&mut code, 8, R11, RSP, home + 8);
+                    }
                     Op::Neg | Op::Not | Op::Bswap => {
                         // neg: the low word negated (CF: it was not zero), the borrow into the
                         // high (`adc 0`, then negated); not: both words; bswap: each word's bytes
@@ -4145,6 +4177,30 @@ pub(crate) fn emit_sota_x64<'a>(
                     let at = to_idx(at_u32(view.data, inst));
                     let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
                     let w = ty_at(view.tys, to_idx(a)).bits(64);
+                    if w == 128 {
+                        // In the homes: add/adc or sub/sbb word by word (check_x64_compound takes
+                        // no 128-bit product), the value stored before the flag is read (a
+                        // store changes no flag): CF unsigned, OF signed.
+                        let (ha, hb) = (wide_home(a)?, wide_home(b)?);
+                        let (lo_op, hi_op) = match op {
+                            Op::UaddOverflow | Op::SaddOverflow => (0x03, 0x13),
+                            _ => (0x2B, 0x1B),
+                        };
+                        x64::load_disp(&mut code, 8, R10, RSP, ha);
+                        x64::alu_rm(&mut code, lo_op, R10, RSP, hb);
+                        x64::load_disp(&mut code, 8, R11, RSP, ha + 8);
+                        x64::alu_rm(&mut code, hi_op, R11, RSP, hb + 8);
+                        let [p0, p1] = parts[inst];
+                        if let X64Loc::WideSpill(s) = at_loc(&loc_of, to_idx(p0)) {
+                            x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
+                            x64::store_disp(&mut code, 8, R11, RSP, spill_off(spill_base, s) + 8);
+                        }
+                        let signed = matches!(op, Op::SaddOverflow | Op::SsubOverflow);
+                        x64::setcc_zext(&mut code, if signed { Cc::O } else { Cc::B }, R10);
+                        put_gpr(&mut code, p1, R10)?;
+                        inst += 1;
+                        continue;
+                    }
                     let ra = load_gpr(&mut code, a, R10)?;
                     if ra != R10 {
                         x64::mov_rr(&mut code, true, R10, ra);

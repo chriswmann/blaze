@@ -819,6 +819,63 @@ fn i128_stacked_argument() {
     assert_eq!(out, [4, k, k << 4]);
 }
 
+/// `f(a: i128, b: i128, out)`: for each overflow op, `out` gets its value and its flag (as a
+/// word); then `select(a < b, a, b)` (the smaller, signed).
+fn wide_overflow_select(ops: &[Op]) -> Func<Global> {
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I128), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y, out) = (b.param(Ty::I128), b.param(Ty::I128), b.param(Ty::PTR));
+    for (k, &op) in ops.iter().enumerate() {
+        let both = b.overflow(op, x, y);
+        let (r, o) = (b.project(both, 0), b.project(both, 1));
+        b.store(Flags::NONE, r, out, 32 * k as i32, MemAttrs::default());
+        let o64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, o);
+        b.store(Flags::NONE, o64, out, 32 * k as i32 + 16, MemAttrs::default());
+    }
+    let less = b.icmp(IntCond::Slt, x, y);
+    let min = b.select(Flags::NONE, less, x, y);
+    b.store(Flags::NONE, min, out, 32 * ops.len() as i32, MemAttrs::default());
+    b.ret(&[]);
+    b.finish_checked().expect("builds")
+}
+
+/// 128-bit `uadd`/`sadd`/`usub`/`ssub_overflow` give Rust's `overflowing_*`, and a 128-bit
+/// `select` takes the chosen home's two words.
+#[test]
+fn i128_overflow_and_select_match_rust() {
+    let ops = [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow];
+    let exec = placed(&wide_overflow_select(&ops));
+    // SAFETY: an emitted System V function of two 128-bit integers and a pointer.
+    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let values: [u128; 6] = [0, 1, u128::MAX, 1 << 127, (1 << 127) - 1, 1 << 64];
+    for &a in &values {
+        for &bv in &values {
+            let mut out = [0u128; 9];
+            f(a, bv, out.as_mut_ptr());
+            let (sa, sb) = (a as i128, bv as i128);
+            let want = [
+                a.overflowing_add(bv),
+                {
+                    let (r, o) = sa.overflowing_add(sb);
+                    (r as u128, o)
+                },
+                a.overflowing_sub(bv),
+                {
+                    let (r, o) = sa.overflowing_sub(sb);
+                    (r as u128, o)
+                },
+            ];
+            for (k, &(r, o)) in want.iter().enumerate() {
+                assert_eq!((out[2 * k], out[2 * k + 1] as u64), (r, u64::from(o)), "{} {a:#x} {bv:#x}", ops[k].name());
+            }
+            assert_eq!(out[8], sa.min(sb) as u128, "select {a:#x} {bv:#x}");
+        }
+    }
+}
+
 /// `f(x: ty) -> fty`: one conversion or `fneg`.
 fn to_float(op: Op, from: Ty, to: Ty) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
