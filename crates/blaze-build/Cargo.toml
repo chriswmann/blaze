@@ -31,9 +31,12 @@ blaze-code.workspace = true
 # layout-drift test).
 blaze-emit = { workspace = true, optional = true }
 blaze-inproc = { workspace = true, optional = true }
+# On an x86-64 host the read-back function is emitted by the Sota x86-64 selector through the
+# tier seam (`Tier::emit`), with a test heap for its allocator.
+blaze-tier = { workspace = true, optional = true }
 
 [features]
-testing = ["dep:blaze-emit", "dep:blaze-inproc"]
+testing = ["dep:blaze-emit", "dep:blaze-inproc", "dep:blaze-tier", "blaze-own/testing"]
 
 [dev-dependencies]
 # `InferCtx`: the bodies of the tests are checked before they are built. `testing`: the

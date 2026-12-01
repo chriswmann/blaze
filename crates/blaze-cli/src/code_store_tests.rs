@@ -11,7 +11,7 @@ use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, Namespace, Settings as StoreSettings, Tag};
 use blaze_core::FileName;
 use blaze_core::sim::{Faults, Sim};
-use blaze_emit::{Isa, Os};
+use blaze_emit::{Isa, Machine, Os};
 use blaze_ids::ContentId;
 use blaze_ids::producer::{CodeBuilder, Producers};
 use blaze_ladder::body_ids::{BodyId, Read, record_key};
@@ -67,7 +67,7 @@ fn back(lent: Lent<Sim, StoreAlloc>) -> Sim {
 /// What the lazy parent builds for (run_parent.rs `builder_for`), with a fixed toolchain id.
 fn builder() -> Builder {
     Builder {
-        isa: Isa { os: Os::MacOs, lse: true },
+        machine: Isa { os: Os::MacOs, lse: true }.into(),
         tier: TierName::Reference,
         settings: Settings { overflow_checks: OverflowChecks::On, debug_assertions: false, panic: PanicStrategy::Unwind },
         toolchain: ToolchainId([7; 32]),
@@ -160,7 +160,7 @@ fn a_second_walk_over_the_home_store_emits_nothing() {
     let lent = process(back(lent), 2);
     let second = walk(&mut HomeCodeStore::new(&lent));
     let kept = HomeCodeStore::new(&lent);
-    let made = make_getter_entry(builder().isa, heap.alloc()).expect("the getter emits");
+    let made = make_getter_entry(builder().machine, heap.alloc()).expect("the getter emits");
     assert_eq!(kept.get(code_key(&getter_parts(), &builder())).expect("a get"), Some(&made[..]), "the kept getter entry is not the bytes a fresh emission writes");
     let control_first = walk(&mut MemoryStore::new_in(heap.alloc()));
     let control = walk(&mut MemoryStore::new_in(heap.alloc()));
@@ -198,8 +198,9 @@ fn every_covered_input_moved_alone_is_a_miss() {
     moved.push(("the panic strategy", with_builder(Builder { settings: Settings { panic: PanicStrategy::Abort, ..base.settings }, ..base })));
     moved.push(("the tier", with_builder(Builder { tier: TierName::Optimized, ..base })));
     moved.push(("the toolchain", with_builder(Builder { toolchain: ToolchainId([8; 32]), ..base })));
-    moved.push(("the target's LSE", with_builder(Builder { isa: Isa { lse: false, ..base.isa }, ..base })));
-    moved.push(("the target's OS", with_builder(Builder { isa: Isa { os: Os::Linux, ..base.isa }, ..base })));
+    moved.push(("the target's LSE", with_builder(Builder { machine: Machine { features: 0, ..base.machine }, ..base })));
+    moved.push(("the target's OS", with_builder(Builder { machine: Machine { os: blaze_tier::Os::Linux, ..base.machine }, ..base })));
+    moved.push(("the target's architecture", with_builder(Builder { machine: Machine { arch: blaze_tier::Arch::X86_64, ..base.machine }, ..base })));
     let comment = with_parts(KeyParts { body: body_digest("fn f1() -> u32 { /* why */ 1 }", Some(reads(1, 0))), ..base_parts });
 
     // record_key (body_ids.rs): one BodyCheck read and one crate fact.

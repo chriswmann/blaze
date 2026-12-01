@@ -3274,7 +3274,7 @@ mod tests {
         (sessions, runs)
     }
 
-    /// The invariant: a device fold hides every descendant, including a selected agent, without changing runtime,
+    /// A device fold hides every descendant, including a selected agent, without changing runtime,
     /// selection or individual session folds. Restoring the device restores the exact row list; devices are independent.
     #[test]
     fn device_header_fold_hides_agents_and_restores_the_group() {

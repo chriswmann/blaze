@@ -281,7 +281,7 @@ impl Words for Table {
 /// The Reference tier's kind of record, every site kind once: `call f; x1 = &g; x0 = &relro[8];
 /// x2 = &puts; ret`, with relro words `&g + 4`, its own code and `&puts`.
 fn v1_record(alloc: Alloc<'static>) -> CodeRecord<'static> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, ADRP_X1, LDR_X1, ADRP_X0, ADD_X0, ADRP_X2, LDR_X2, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -406,7 +406,7 @@ fn from_v1_carries_the_columns_and_places_slots_alike() {
 #[test]
 fn weak_outside_round_trips_through_bzcode10_and_from_v1() {
     let alloc = Alloc::global();
-    let mut v1 = CodeRecord::new_in(alloc);
+    let mut v1 = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [0x9000_0000u32, 0xF940_0000, 0xD65F_03C0] {
         v1.code.extend_from_slice(&inst.to_le_bytes());
     }

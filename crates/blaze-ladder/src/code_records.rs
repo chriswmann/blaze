@@ -51,7 +51,8 @@ use std::boxed::Box;
 
 use blaze_build::tls;
 use blaze_code::record::{CodeView, DecodeError, MAGIC, RecordError, Symbol, TrapSource};
-use blaze_emit::{AddressWord, Isa, Named, Names, Os, Outside, RecordEmitError, emit_sota_record_measured, no_address_word};
+use blaze_emit::{AddressWord, Isa, Machine, Named, Names, Os, Outside, RecordEmitError, emit_sota_record_measured, no_address_word};
+use blaze_tier::{Arch, Os as TierOs};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Verified;
@@ -160,7 +161,10 @@ pub const EMITTING: TierName = TierName::Reference;
 /// What every record of one run is built for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Builder {
-    pub isa: Isa,
+    /// The machine the code is for: its architecture, system and feature bits, all in the key.
+    /// Every entry is made for it ([`make_entry_with_vtables`]: Sota's record path, x86-64's own
+    /// on an x86-64 machine).
+    pub machine: Machine,
     /// The tier whose emitter makes the code: the byte the key holds is the emitter that ran,
     /// never the tier the command asked for ([`EMITTING`]).
     pub tier: TierName,
@@ -195,11 +199,13 @@ impl Builder {
     }
 }
 
-/// The target triple of the code `isa` describes (the emitter makes AArch64 code only).
-pub fn triple(isa: Isa) -> &'static str {
-    match isa.os {
-        Os::MacOs => "aarch64-apple-darwin",
-        Os::Linux => "aarch64-unknown-linux-gnu",
+/// The target triple of the code `machine` describes.
+pub fn triple(machine: Machine) -> &'static str {
+    match (machine.arch, machine.os) {
+        (Arch::Arm64, TierOs::MacOs) => "aarch64-apple-darwin",
+        (Arch::Arm64, TierOs::Linux) => "aarch64-unknown-linux-gnu",
+        (Arch::X86_64, TierOs::MacOs) => "x86_64-apple-darwin",
+        (Arch::X86_64, TierOs::Linux) => "x86_64-unknown-linux-gnu",
     }
 }
 
@@ -243,8 +249,8 @@ pub fn code_key_planted(parts: &KeyParts, builder: &Builder, plant: KeyPlant) ->
     h.part(&parts.symbol.0);
     h.id(&parts.body);
     h.id(&parts.ground);
-    h.part(triple(builder.isa).as_bytes());
-    h.part(&[u8::from(builder.isa.lse)]);
+    h.part(triple(builder.machine).as_bytes());
+    h.part(&builder.machine.features.to_le_bytes());
     if plant != KeyPlant::WithoutTier {
         h.part(&[builder.tier as u8]);
     }
@@ -519,10 +525,10 @@ pub fn make_entry<'a, 'd>(
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
     declared: &mut AVec<'_, Declared<'d>>,
-    isa: Isa,
+    machine: Machine,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
-    make_entry_reading(func, names, routines, declared, &ReadList::empty(alloc), isa, alloc)
+    make_entry_reading(func, names, routines, declared, &ReadList::empty(alloc), machine, alloc)
 }
 
 /// [`make_entry`] with the build's read list `reads` ([`reads::ReadLog::seal`]).
@@ -532,10 +538,10 @@ pub fn make_entry_reading<'a, 'd>(
     routines: crate::front2::builtins_shim::Routines<'d>,
     declared: &mut AVec<'_, Declared<'d>>,
     reads: &ReadList<'_>,
-    isa: Isa,
+    machine: Machine,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
-    make_entry_with_vtables(func, names, &mut Vec::new_in(alloc), routines, declared, reads, &[], isa, alloc)
+    make_entry_with_vtables(func, names, &mut Vec::new_in(alloc), routines, declared, reads, &[], machine, alloc)
 }
 
 /// [`make_entry_reading`] carrying `vtables`, the datum of each vtable the record names (form 6:
@@ -553,11 +559,11 @@ pub fn make_entry_with_vtables<'a, 'd>(
     declared: &mut AVec<'_, Declared<'d>>,
     reads: &ReadList<'_>,
     traps: &[TrapSource],
-    isa: Isa,
+    machine: Machine,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
     let (record, insts, called) =
-        emit_sota_record_measured(func, names, routines.places(), isa, traps, alloc).map_err(|why| routines.refusal(why))?;
+        emit_sota_record_measured(func, names, routines.places(), machine, traps, alloc).map_err(|why| routines.refusal(why))?;
     // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
     // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
     for r in called.iter() {
@@ -608,33 +614,26 @@ pub fn make_entry_with_vtables<'a, 'd>(
     Ok(out)
 }
 
-/// Target [`blaze_tier::Machine`] for `blaze export` on `isa`: starts from `isa`'s baseline
-/// features (`LSE`, plus `DOTPROD | CRC32` on `Os::MacOs`), and on macOS arm64 probes `sysctlbyname`
-/// (via safe `blaze_sys::macos::sysctl_u32`) for `FEAT_SME`, `FEAT_SME2`, `FEAT_CSSC`, and
-/// `FEAT_SHA3` so exported binaries use the host CPU's full native ISA.
-pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
-    use blaze_tier::{Arch, Machine, Os as TierOs};
-    let os = match isa.os {
-        Os::MacOs => TierOs::MacOs,
-        Os::Linux => TierOs::Linux,
-    };
-    let mut features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+/// Target [`blaze_tier::Machine`] for `blaze export` on `machine`: its own features, plus
+/// `DOTPROD | CRC32` on arm64 macOS, where it also probes `sysctlbyname` (via safe
+/// `blaze_sys::macos::sysctl_u32`) for `FEAT_SME`, `FEAT_SME2`, `FEAT_CSSC`, and `FEAT_SHA3` so
+/// exported binaries use the host CPU's full native ISA. An x86-64 machine keeps the features it
+/// is given (its base set).
+pub fn export_machine(machine: Machine) -> Machine {
+    let apple_arm64 = machine.arch == Arch::Arm64 && machine.os == TierOs::MacOs;
+    let features = machine.features | (if apple_arm64 { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if isa.os == Os::MacOs {
+    let features = {
         const PROBES: [(&core::ffi::CStr, u64); 4] = [
             (c"hw.optional.arm.FEAT_SME", Machine::SME),
             (c"hw.optional.arm.FEAT_SME2", Machine::SME2),
             (c"hw.optional.arm.FEAT_CSSC", Machine::CSSC),
             (c"hw.optional.arm.FEAT_SHA3", Machine::SHA3),
         ];
-        for (name, bit) in PROBES {
-            if matches!(blaze_sys::macos::sysctl_u32(name), Ok(Some(v)) if v != 0) {
-                features |= bit;
-            }
-        }
-    }
-    Machine { arch: Arch::Arm64, os, features }
+        let probed = |name| matches!(blaze_sys::macos::sysctl_u32(name), Ok(Some(v)) if v != 0);
+        PROBES.into_iter().fold(features, |features, (name, bit)| if apple_arm64 && probed(name) { features | bit } else { features })
+    };
+    Machine { features, ..machine }
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` targeting explicit host `machine` features
@@ -738,12 +737,12 @@ pub fn getter_parts() -> KeyParts {
 
 /// The thread-local getter's entry: its LIR emitted with its calls named as the C functions
 /// they are, declaring no instance.
-pub fn make_getter_entry<'a>(isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+pub fn make_getter_entry<'a>(machine: Machine, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
     let func = tls::index::getter(alloc).map_err(CodeRecordError::Getter)?;
     let funcs = tls::index::GETTER_IMPORTS.map(Callee::C);
     let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
     let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
-    make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, isa, alloc)
+    make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, machine, alloc)
 }
 
 /// Why an entry's bytes do not read.
@@ -906,8 +905,13 @@ impl<'b> EntryView<'b> {
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
         let record = CodeView::read(c.take(len, "record")?).map_err(EntryError::Record)?;
-        if insts as usize > record.code().len() || insts % 4 != 0 {
-            return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() as u32 }));
+        // Whole instructions: AArch64's are 4 bytes; x86-64's have no fixed width.
+        let whole = match record.arch() {
+            blaze_code::Arch::Arm64 => insts % 4 == 0,
+            blaze_code::Arch::X86_64 => true,
+        };
+        if insts as usize > record.code().len() || !whole {
+            return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() }));
         }
         let (declared, count) = c.declared_block()?;
         let statics = c.statics_block()?;

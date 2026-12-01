@@ -374,6 +374,20 @@ impl Clone for Io {
 impl blaze_own::Share for Io {}
 impl blaze_own::Share for Reach {}
 
+/// `{:?}` of a [`Reach`]: which world it is, not the world's lock or worker cells.
+impl blaze_text::DebugForm for Reach {
+    fn debug_form(&self, out: &mut dyn blaze_text::Put) {
+        out.put_str(match self {
+            Reach::Shared { .. } => "Shared { .. }",
+            Reach::Hosted => "Hosted",
+        });
+    }
+}
+
+// blaze-text's `{:?}` of the planted-bug list, an enum its reflection walk cannot read
+// (debug.rs `refuse_enum`): its `#[derive(Debug)]`.
+blaze_text::debug_from_fmt!(crate::Plant);
+
 /// Where an [`Io`]'s world is.
 #[derive(Clone)]
 enum Reach {

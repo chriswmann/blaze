@@ -2727,6 +2727,24 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.work.mem.copy(ps, pd, total)?;
                 Ok(Val::Zst)
             }
+            // `simd_splat::<V, T>(x)`: "Creates a vector where every lane has the provided
+            // value" (core's `Simd::splat` and `Simd::ZERO`): the result's bytes are its lanes
+            // in order, each `x`.
+            Intrinsic::Simd(blaze_build::intrinsics::simd::SimdOp::Splat) => {
+                let (x, lane_t) = *vals.first().ok_or(malformed("`simd_splat` with no value"))?;
+                let lane = x.as_scalar().ok_or(malformed("`simd_splat` of a value that is not a scalar"))?;
+                let (lane_size, _) = self.size_align(lane_t)?;
+                let info = self.tyinfo(rt)?;
+                let (size, _) = self.size_align(rt)?;
+                if lane_size == 0 || size % lane_size != 0 || !matches!(info.repr, Repr::Mem(_)) {
+                    return Err(malformed("a `simd_splat` result that is not whole lanes in memory"));
+                }
+                let p = self.temp_i(info)?;
+                for k in 0..size / lane_size {
+                    self.work.mem.write(p.at(k * lane_size), lane_size, lane)?;
+                }
+                Ok(Val::Mem(p))
+            }
             // A row of the table the evaluator does not compute: refused by its name.
             other => Err(unsupported(other.entry().name)),
         }

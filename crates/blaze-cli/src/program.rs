@@ -75,8 +75,8 @@ pub(crate) fn run_builder(
     let overflow = dev_overflow(cx, root, frame)?;
     let panic = dev_panic(cx, root, frame)?;
     let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
-    let isa = crate::run_parent::isa().map_err(parent)?;
-    crate::run_parent::builder_for(edition, overflow, panic, producer, isa).map_err(parent)
+    let machine = crate::run_parent::machine().map_err(parent)?;
+    crate::run_parent::builder_for(edition, overflow, panic, producer, machine).map_err(parent)
 }
 
 #[expect(unused_variables, reason = "`units` waits for the image path that loads the program from its records")]

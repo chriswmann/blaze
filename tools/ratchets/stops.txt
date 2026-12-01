@@ -145,7 +145,7 @@ blaze-sys	50
 blaze-sysmon	93
 blaze-tar	28
 blaze-term-api	29
-blaze-text	187
+blaze-text	186
 blaze-text-size	7
 blaze-tier	121
 blaze-tiling	25

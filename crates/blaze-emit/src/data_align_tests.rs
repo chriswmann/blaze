@@ -98,7 +98,7 @@ fn record_bytes<'a>(func: blaze_lir::View<'_>, force: Option<u8>, alloc: Alloc<'
 
 /// A record of one `ret` (4 bytes of code), at the least alignments.
 fn filler<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
     let sealed = r.seal().expect("the filler seals");
     let mut out = Vec::new_in(alloc);

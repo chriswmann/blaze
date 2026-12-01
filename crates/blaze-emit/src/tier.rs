@@ -6,9 +6,9 @@
 
 use blaze_lir::Verified;
 use blaze_own::Alloc;
-use blaze_tier::{Arch, Emitted, Machine, Names, Tier, TierError, TierName};
+use blaze_tier::{Emitted, Machine, Names, Tier, TierError, TierName};
 
-use crate::{EmitError, Isa, Os, RecordEmitError, Selector, emit_record};
+use crate::{EmitError, Isa, RecordEmitError, Selector, emit_record};
 
 /// The Reference tier: every value in its stack cell, arm64 only.
 pub struct Reference;
@@ -17,16 +17,9 @@ impl Tier for Reference {
     const NAME: TierName = TierName::Reference;
 
     fn emit<'a>(&self, func: Verified<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
-        if machine.arch != Arch::Arm64 {
-            return Err(TierError::Machine { tier: Self::NAME, machine });
-        }
-        let os = match machine.os {
-            blaze_tier::Os::MacOs => Os::MacOs,
-            blaze_tier::Os::Linux => Os::Linux,
-        };
         // Feature bits other than LSE permit code this tier never emits: base code runs on any
         // machine that has them.
-        let isa = Isa { lse: machine.features & Machine::LSE != 0, os };
+        let isa = Isa::of_machine(machine).ok_or(TierError::Machine { tier: Self::NAME, machine })?;
         // The routine table is the seam's input (`Names::routines`, D197 root 6 piece (a)): an
         // `f128` operation calls its routine where the caller binds it and is refused naming it
         // where not. Which routines the function calls is in the record's function targets, so
@@ -78,6 +71,7 @@ fn refused(error: RecordEmitError) -> TierError {
             what: match selector {
                 Selector::Misel => "misel's machine code does not convert into a code record (a bug of misel)",
                 Selector::Isel => "isel's machine code does not convert into a code record (a bug of isel)",
+                Selector::X64 => "x64's machine code does not convert into an x86-64 code record (a bug of x64, or a relocation the record has no site for)",
             },
         },
         RecordEmitError::NoSymbol { of } => TierError::NoName { tier: TIER, of },

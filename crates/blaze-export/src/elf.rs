@@ -19,6 +19,7 @@
 //! unversioned reference binds to glibc's default version of the name; a one-bucket SysV hash
 //! with every chain empty is a valid table for an executable that exports nothing.
 
+use blaze_code::record::Symbol;
 use blaze_ids::Hasher;
 use blaze_native::image::{Image, Region};
 use blaze_own::{AString, AVec, Alloc, Vec};
@@ -26,6 +27,7 @@ use blaze_own::{AString, AVec, Alloc, Vec};
 use crate::bytes;
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
+use crate::input::Platform;
 use crate::layout::{FixTo, Laid, Plan};
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
@@ -93,6 +95,58 @@ pub(crate) const R_AARCH64_GLOB_DAT: u64 = 1025;
 pub(crate) const R_AARCH64_RELATIVE: u64 = 1027;
 const R_AARCH64_TLS_TPREL64: u64 = 1030;
 const R_AARCH64_TLSDESC: u64 = 1031;
+
+/// What differs between the arm64 and x86-64 ELF files this writer makes: the machine, the
+/// interpreter, and the dynamic relocation types (System V gABI; the AArch64 ELF supplement; the
+/// System V AMD64 psABI 4.4). Everything else (the program headers, `.dynamic`, the layout) is
+/// the same, one ELF layout for both.
+#[derive(Clone, Copy)]
+pub(crate) struct ElfArch {
+    pub machine: u16,
+    pub interp: &'static str,
+    pub relative: u64,
+    pub glob_dat: u64,
+    pub abs64: u64,
+    pub tprel64: u64,
+    pub tlsdesc: u64,
+}
+
+impl ElfArch {
+    pub const ARM64: ElfArch = ElfArch {
+        machine: 183, // EM_AARCH64
+        interp: INTERP,
+        relative: R_AARCH64_RELATIVE,
+        glob_dat: R_AARCH64_GLOB_DAT,
+        abs64: R_AARCH64_ABS64,
+        tprel64: R_AARCH64_TLS_TPREL64,
+        tlsdesc: R_AARCH64_TLSDESC,
+    };
+    pub const X86_64: ElfArch = ElfArch {
+        machine: 62, // EM_X86_64
+        interp: "/lib64/ld-linux-x86-64.so.2",
+        relative: 8,  // R_X86_64_RELATIVE
+        glob_dat: 6,  // R_X86_64_GLOB_DAT
+        abs64: 1,     // R_X86_64_64
+        tprel64: 18,  // R_X86_64_TPOFF64
+        tlsdesc: 36,  // R_X86_64_TLSDESC
+    };
+
+    /// The ELF form of `platform`'s files; `None` for one that writes no ELF.
+    pub fn of(platform: Platform) -> Option<ElfArch> {
+        match platform {
+            Platform::LinuxArm64 => Some(ElfArch::ARM64),
+            Platform::LinuxX86_64 => Some(ElfArch::X86_64),
+            Platform::MacosArm64 | Platform::Wasm64 => None,
+        }
+    }
+}
+
+// The interpreter's room: the note after it starts at the same 4-aligned offset for both
+// interpreters, so `TEXT_AT` and the whole layout are the same (one layout, `ElfArch`'s doc).
+const _: () = assert!(
+    (INTERP_AT + blaze_int::Cast::<usize, u64>::widen(ElfArch::X86_64.interp.len()) + 1 + 3) & !3 == NOTE_AT,
+    "the x86-64 interpreter moves the note"
+);
 /// `STB_GLOBAL << 4 | STT_FUNC`.
 const GLOBAL_FUNC: u8 = 0x12;
 const STB_GLOBAL: u8 = 1;
@@ -151,6 +205,22 @@ pub(crate) fn tls_root_offset(natives: Option<&Image<'_>>) -> Result<u64, MergeE
     Ok(align + up(c_memsz, 8))
 }
 
+/// x86-64's descriptor `root` word (TLS variant II, System V AMD64 psABI and Drepper's "ELF
+/// Handling For Thread-Local Storage" 3.4.6): the executable's `PT_TLS` block ends at `%fs:0`, at
+/// `-up(p_memsz, p_align)`. With only Rust's 8-byte `ROOT` (`p_align` [`TLS_ROOT_ALIGN`]), `ROOT`
+/// is at `%fs:0 - 16`. C thread-locals in the native image are refused by name: their templates'
+/// offsets in a variant II block are not laid yet.
+pub(crate) fn tls_root_word_x64(natives: Option<&Image<'_>>) -> Result<u64, ExportError> {
+    if let Some(image) = natives {
+        let held = |r: Region| image.region(r).is_some_and(|it| it.len > 0);
+        if held(Region::ThreadData) || held(Region::ThreadZero) {
+            return Err(ExportError::X86_64NotBuilt { what: "C thread-locals in the native image (TLS variant II)", step: 4 });
+        }
+    }
+    let offset = -i64::try_from(up(TLS_ROOT_MEMSZ, TLS_ROOT_ALIGN)).map_err(|_| ExportError::TooLarge { what: "the TLS block", len: TLS_ROOT_MEMSZ })?;
+    blaze_code::tls::root_word(offset).ok_or(ExportError::TooLarge { what: "the TLS root offset", len: TLS_ROOT_MEMSZ })
+}
+
 fn up(n: u64, to: u64) -> u64 {
     (n + to - 1) & !(to - 1)
 }
@@ -207,7 +277,80 @@ pub fn write_native<'a>(
     alloc: Alloc<'a>,
 ) -> Result<[u8; 16], ExportError> {
     let mut times = ExportLinkTimes::default();
-    write_native_par(laid, eh, native, seed, out, alloc, &SequentialExportRunner, &mut times)
+    write_native_par(laid, eh, native, &[], seed, out, alloc, &SequentialExportRunner, &mut times)
+}
+
+/// Appends, after every load, the section headers a debugger and `nm` read: `.text` (the
+/// code, at its image offset, which is its address), `.symtab` with one local `STT_FUNC` per
+/// placed function `symbol_names` names (the smallest name of a symbol named twice, as the
+/// Mach-O writer chooses), `.strtab` and `.shstrtab`; and points the ELF header at them. No load
+/// covers them: the loader never reads them. With no names, nothing is appended.
+fn write_symtab<'a>(laid: &Laid<'_, '_>, symbol_names: &[(Symbol, &str)], out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<(), ExportError> {
+    if symbol_names.is_empty() {
+        return Ok(());
+    }
+    let mut names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(symbol_names.len(), alloc);
+    names.extend_from_slice(symbol_names);
+    names.sort_unstable();
+    names.dedup_by_key(|&mut (sym, _)| sym);
+    let mut strtab: AVec<'_, u8> = Vec::with_capacity_in(1, alloc);
+    strtab.push(0);
+    let mut syms: AVec<'_, u8> = Vec::with_capacity_in(24 * (laid.placed.len() + 1), alloc);
+    syms.resize(24, 0);
+    for p in laid.placed.iter() {
+        // `names` is sorted by symbol: the first row not before `p.symbol` is its row, if any.
+        let name = match names.get(names.partition_point(|&(sym, _)| sym < p.symbol)) {
+            Some(&(sym, name)) if sym == p.symbol => name.as_bytes(),
+            _ => continue,
+        };
+        if name.is_empty() || name.contains(&0) {
+            continue;
+        }
+        bytes::u32(&mut syms, u32_of(strtab.len(), "an ELF symbol name offset")?);
+        syms.push(2); // STB_LOCAL, STT_FUNC
+        syms.push(0); // STV_DEFAULT
+        bytes::u16(&mut syms, 1); // .text
+        bytes::u64(&mut syms, p.at); // its home: an image offset, which is its address
+
+        bytes::u64(&mut syms, p.len);
+        strtab.extend_from_slice(name);
+        strtab.push(0);
+    }
+    let shstrtab: &[u8] = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    let symtab_at = u64_of(out.len(), "the ELF symbol table offset")?;
+    out.extend_from_slice(&syms);
+    let strtab_at = u64_of(out.len(), "the ELF string table offset")?;
+    out.extend_from_slice(&strtab);
+    let shstrtab_at = u64_of(out.len(), "the ELF section name table offset")?;
+    out.extend_from_slice(shstrtab);
+    bytes::pad(out, 8);
+    let shoff = u64_of(out.len(), "e_shoff")?;
+    let n_syms = u64_of(syms.len() / 24, "the ELF symbol count")?;
+    // (name, type, flags, addr, offset, size, link, info, align, entsize)
+    let text_len = u64_of(laid.text.len(), "the code")?;
+    let headers: [(u32, u32, u64, u64, u64, u64, u32, u32, u64, u64); 5] = [
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (1, 1, 0x6, laid.text_at, laid.text_at, text_len, 0, 0, 16, 0), // PROGBITS, ALLOC|EXECINSTR
+        (7, 2, 0, 0, symtab_at, n_syms * 24, 3, u32_of(syms.len() / 24, "the ELF symbol count")?, 8, 24), // SYMTAB, all local
+        (15, 3, 0, 0, strtab_at, u64_of(strtab.len(), "the ELF string table")?, 0, 0, 1, 0),
+        (23, 3, 0, 0, shstrtab_at, u64_of(shstrtab.len(), "the ELF section names")?, 0, 0, 1, 0),
+    ];
+    for (name, kind, flags, addr, offset, size, link, info, align, entsize) in headers {
+        bytes::u32(out, name);
+        bytes::u32(out, kind);
+        bytes::u64(out, flags);
+        bytes::u64(out, addr);
+        bytes::u64(out, offset);
+        bytes::u64(out, size);
+        bytes::u32(out, link);
+        bytes::u32(out, info);
+        bytes::u64(out, align);
+        bytes::u64(out, entsize);
+    }
+    bytes::set64(out, 0x28, shoff); // e_shoff
+    out[0x3C..0x3E].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
+    out[0x3E..0x40].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx
+    Ok(())
 }
 
 /// Parallel [`write_native`]: pre-allocates `out` to exact final length, copies `__text` in
@@ -218,6 +361,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
     eh: &EhSections<'_>,
     native: Option<&MergedElf<'_, '_>>,
+    symbol_names: &[(Symbol, &str)],
     seed: &[u8; 32],
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
@@ -225,6 +369,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> {
     let t_write = runner.now_ns();
+    let arch = ElfArch::of(eh.platform).ok_or(ExportError::NotElf { platform: eh.platform })?;
     // Program imports defined by the native image — plus ELF linker-synthesized symbols such as
     // `__dso_handle` (the image's ELF header at vaddr 0, matching crtbegin.o / lld's
     // `ElfSym::__dso_handle`) — become `R_AARCH64_RELATIVE` and leave `.dynsym`.
@@ -344,14 +489,14 @@ pub fn write_native_par<'a, R: ExportRunner>(
         match f.to {
             FixTo::Rebase { target } => {
                 bytes::u64(&mut meta, f.at);
-                bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+                bytes::u64(&mut meta, arch.relative);
                 bytes::u64(&mut meta, target);
                 relative += 1;
             }
             FixTo::Bind { import } => {
                 if let Some(target) = direct(import) {
                     bytes::u64(&mut meta, f.at);
-                    bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+                    bytes::u64(&mut meta, arch.relative);
                     bytes::u64(&mut meta, target);
                     relative += 1;
                 }
@@ -361,7 +506,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     if let Some(m) = native {
         for &(at, target) in m.relative.iter() {
             bytes::u64(&mut meta, at);
-            bytes::u64(&mut meta, R_AARCH64_RELATIVE);
+            bytes::u64(&mut meta, arch.relative);
             bytes::u64(&mut meta, target);
             relative += 1;
         }
@@ -371,7 +516,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
         if let FixTo::Bind { import } = f.to
             && direct(import).is_none()
         {
-            let kind = if f.at >= laid.got_at && f.at < got_end { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+            let kind = if f.at >= laid.got_at && f.at < got_end { arch.glob_dat } else { arch.abs64 };
             let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(import) })?;
             let Some(&row) = row_of.get(idx) else {
                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
@@ -387,17 +532,17 @@ pub fn write_native_par<'a, R: ExportRunner>(
             bytes::u64(&mut meta, r.at);
             match r.kind {
                 ElfRelaKind::Import { import, addend, got } => {
-                    let kind = if got && addend == 0 { R_AARCH64_GLOB_DAT } else { R_AARCH64_ABS64 };
+                    let kind = if got && addend == 0 { arch.glob_dat } else { arch.abs64 };
                     let sym = native_sym_base + u64::from(import);
                     bytes::u64(&mut meta, (sym << 32) | kind);
                     meta.extend_from_slice(&addend.to_le_bytes());
                 }
                 ElfRelaKind::TlsDesc { offset } => {
-                    bytes::u64(&mut meta, R_AARCH64_TLSDESC);
+                    bytes::u64(&mut meta, arch.tlsdesc);
                     bytes::u64(&mut meta, offset);
                 }
                 ElfRelaKind::TlsTpRel { offset } => {
-                    bytes::u64(&mut meta, R_AARCH64_TLS_TPREL64);
+                    bytes::u64(&mut meta, arch.tprel64);
                     bytes::u64(&mut meta, offset);
                 }
             }
@@ -496,7 +641,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     let phnum = MAX_PHDRS - u64::from(!has_data) - u64::from(tls_phdr.is_none()) - native_missing;
     let phnum16 = u16::try_from(phnum).map_err(|_| ExportError::TooLarge { what: "e_phnum", len: phnum })?;
     bytes::u16(out, 3); // ET_DYN
-    bytes::u16(out, 183); // EM_AARCH64
+    bytes::u16(out, arch.machine);
     bytes::u32(out, 1); // EV_CURRENT
     bytes::u64(out, laid.entry);
     bytes::u64(out, EHDR); // e_phoff
@@ -509,7 +654,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     bytes::u16(out, 0); // e_shnum
     bytes::u16(out, 0); // e_shstrndx
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
-    let interp_len = u64_of(INTERP.len(), "PT_INTERP")? + 1;
+    let interp_len = u64_of(arch.interp.len(), "PT_INTERP")? + 1;
     phdr(out, PT_INTERP, PF_R, INTERP_AT, INTERP_AT, interp_len, interp_len, 1);
     phdr(out, PT_NOTE, PF_R, NOTE_AT, NOTE_AT, NOTE_LEN, NOTE_LEN, 4);
     // The executable load holds the code and, after it, the unwind tables (eh_out.rs).
@@ -538,7 +683,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
         return Err(ExportError::Remeasured { what: "the ELF program headers", measured: EHDR + phnum * PHDR, written: ph_written });
     }
     out.resize(usize_of(INTERP_AT, "INTERP_AT")?, 0);
-    out.extend_from_slice(INTERP.as_bytes());
+    out.extend_from_slice(arch.interp.as_bytes());
     out.push(0);
     out.resize(usize_of(NOTE_AT, "NOTE_AT")?, 0);
     bytes::u32(out, 4); // namesz
@@ -596,6 +741,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     }
     out.resize(usize_of(meta_off, "meta_off")?, 0);
     out.extend_from_slice(&meta);
+    write_symtab(laid, symbol_names, out, alloc)?;
     times.write_ns = runner.now_ns().saturating_sub(t_write);
 
     let t_uuid = runner.now_ns();

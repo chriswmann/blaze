@@ -79,6 +79,7 @@ impl Exported {
         let form = match self.platform {
             Platform::MacosArm64 => "Mach-O for arm64 macOS, signed ad hoc",
             Platform::LinuxArm64 => "ELF for arm64 Linux",
+            Platform::LinuxX86_64 => "ELF for x86-64 Linux",
             Platform::Wasm64 => "WebAssembly memory64 for Wasmtime 64 (blaze_host_v1)",
         };
         writeln!(
@@ -163,6 +164,12 @@ pub fn export_par<'a, R: ExportRunner>(
             }
             Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
+        (Some(image), Platform::LinuxX86_64) => {
+            if image.platform != NativePlatform::LinuxX86_64 {
+                return Err(ExportError::Native(MergeError::Platform));
+            }
+            Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
+        }
     };
     let (plan, initial_root, native_tail_len) = match platform {
         Platform::MacosArm64 => (macho::plan_for(natives.as_ref().map(|(_, libraries)| &libraries[..])), 0u64, 0u64),
@@ -174,6 +181,16 @@ pub fn export_par<'a, R: ExportRunner>(
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
             (elf::plan_for(libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len)
+        }
+        // The same ELF plan; the root is x86-64's (TLS variant II, below `%fs:0`).
+        Platform::LinuxX86_64 => {
+            let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
+            let has_rust_inits = program.bootstrap_init.is_some() || !program.inits.is_empty();
+            let has_inits = has_rust_inits || native_inits_len > 0;
+            let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
+            let root = elf::tls_root_word_x64(natives.as_ref().map(|(image, _)| *image))?;
+            (elf::plan_for(libs, has_inits), root, native_tail_len)
         }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
@@ -206,7 +223,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
             (eh, identity, bound)
         }
-        Platform::LinuxArm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let merged = match natives {
                 None => None,
                 Some((image, libraries)) => Some(native_merge::merge_elf(&laid, image, program.exports, libraries, alloc).map_err(ExportError::Native)?),
@@ -218,7 +235,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let t_eh = runner.now_ns();
             let eh = eh_sections_with(&laid, &members, program.personality, platform, outside.as_ref(), alloc)?;
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
-            let identity = elf::write_native_par(&laid, &eh, merged.as_ref(), &seed, out, alloc, runner, &mut times)?;
+            let identity = elf::write_native_par(&laid, &eh, merged.as_ref(), program.symbol_names, &seed, out, alloc, runner, &mut times)?;
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
             (eh, identity, bound)
         }

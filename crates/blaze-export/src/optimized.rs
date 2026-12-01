@@ -215,7 +215,7 @@ impl LayoutMember for Member02<'_> {
 /// targets. Its in-program targets are declared by `by` (bzcode03, D106).
 pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<(), FormError> {
     view.require_positionless("optimized export").map_err(FormError::V1Record)?;
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(view.arch(), alloc);
     r.code.extend_from_slice(view.code());
     r.relro.extend_from_slice(view.relro());
     r.frame = view.frame();
@@ -334,6 +334,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let (plan, initial_root) = match platform {
         Platform::MacosArm64 => (macho::plan(), 0u64),
         Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
+        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the ELF plan and its thread-local root (TLS variant II)", step: 3 }),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
@@ -351,6 +352,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let identity = match platform {
         Platform::MacosArm64 => macho::write(&laid, &eh, program.name, &seed, out, alloc)?,
         Platform::LinuxArm64 => elf::write(&laid, &eh, &seed, out, alloc)?,
+        Platform::LinuxX86_64 => return Err(ExportError::X86_64NotBuilt { what: "the x86-64 ELF writer (EM_X86_64, R_X86_64_* relocations)", step: 3 }),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let (mut functions, mut folded, mut fast, mut optimized, mut made_count) = (0u32, 0u32, 0u32, 0u32, 0u32);

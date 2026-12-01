@@ -71,7 +71,7 @@ fn alignment_enum() -> Subject {
 /// `brk #0xff02` at 4, 8 and 12: AlignmentEnum's copy (held in x9, sited), a two-variant enum's
 /// (held in x9, no site), a `match` whose value is not known.
 fn record_bytes(alloc: blaze_own::Alloc<'_>) -> blaze_own::AVec<'_, u8> {
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     let brk = 0xd420_0000 | (trap::UNREACHABLE << 5);
     for word in [0xd503_201fu32, brk, brk, brk] {
         record.code.extend_from_slice(&word.to_le_bytes());

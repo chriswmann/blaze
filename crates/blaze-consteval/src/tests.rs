@@ -16,11 +16,13 @@ use crate::{ConstError, Intrinsic, Layouts, Limits, Op, PanicPart, Refusal, eval
 
 mod byte_intrinsics;
 mod closure_fn_ptr;
+mod fn_item_as_ptr;
 mod dst_tail;
 mod fn_fact;
 mod needs_drop;
 mod read_via_copy;
 mod records_unions;
+mod simd_splat;
 mod transmute_unchecked;
 mod type_id;
 mod ub_checks;

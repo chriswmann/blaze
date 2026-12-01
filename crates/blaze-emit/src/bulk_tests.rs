@@ -1,27 +1,32 @@
 //! `memcpy`, `memmove` and `memset` run on this Mac, inline and called, and the measurement
-//! behind [`crate::BULK_INLINE_MOST`].
-
-#![cfg(target_arch = "aarch64")]
+//! behind [`crate::BULK_INLINE_MOST`]. Every item that runs code is AArch64-only; [`bulk`] builds
+//! LIR and is shared with record_tests.rs on every target.
 
 use std::alloc::Global;
 
 use blaze_lir::{
-    Builder, Flags, Full, IntCond, Op, Ty,
+    Builder, Flags, Full, Op, Ty,
     builder::{MemAttrs, Param, Variadic},
     func::{BlockKind, Conv, Func},
 };
 
+#[cfg(target_arch = "aarch64")]
+use blaze_lir::IntCond;
+
+#[cfg(target_arch = "aarch64")]
 use crate::{
     BULK_INLINE_MOST, Code, RelocTo, Routine, emit_inline_up_to,
     tests::{ISA, run},
 };
 
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     fn memset(dst: *mut u8, byte: i32, n: usize) -> *mut u8;
 }
 
+#[cfg(target_arch = "aarch64")]
 fn routine(to: RelocTo) -> u64 {
     match to {
         RelocTo::Routine(Routine::Memcpy) => memcpy as usize as u64,
@@ -31,12 +36,14 @@ fn routine(to: RelocTo) -> u64 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn emitted_up_to(func: &Func<Global>, most: u64) -> Code<Global> {
     let mut code = Code::new_in(Global);
     emit_inline_up_to(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], &crate::RoutinePlaces::NONE, ISA, most, &mut code, blaze_own::testing::heap().alloc()).expect("emits");
     code
 }
 
+#[cfg(target_arch = "aarch64")]
 fn calls_a_routine(code: &Code<Global>) -> bool {
     code.relocs.iter().any(|r| matches!(r.to, RelocTo::Routine(_)))
 }
@@ -68,10 +75,12 @@ pub(crate) fn bulk(op: Op, len: Option<u64>) -> Func<Global> {
     b.finish_checked().expect("builds")
 }
 
-const LENS: [u64; 22] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129];
+#[cfg(target_arch = "aarch64")]
+const LENS:[u64; 22] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129];
 
 /// Each length inline and called: exactly the bytes asked are written, overlapping moves in
 /// both directions included.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn bulk_operations_write_exactly_their_bytes() {
     for op in [Op::Memcpy, Op::Memmove, Op::Memset] {
@@ -113,6 +122,7 @@ fn bulk_operations_write_exactly_their_bytes() {
 }
 
 /// Volatile bulk memory stays refused by name.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn volatile_bulk_is_refused() {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
@@ -132,6 +142,7 @@ fn volatile_bulk_is_refused() {
 }
 
 /// `f(dst, src, count)`: `count` copies of `n` bytes, `src` to `dst`.
+#[cfg(target_arch = "aarch64")]
 fn copy_loop(n: u64) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(
@@ -170,6 +181,7 @@ fn copy_loop(n: u64) -> Func<Global> {
 /// The measurement behind [`BULK_INLINE_MOST`]: 10^7 copies of each size from 8 to 256 bytes,
 /// inline and through `memcpy`, in this tier's code (each value through its stack cell). Run
 /// with `--ignored --nocapture inline_or_call`.
+#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "a measurement, printed"]
 fn inline_or_call() {

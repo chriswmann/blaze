@@ -1198,6 +1198,10 @@ mod after {
         model.answer(all, plant, alloc)
     }
 
+    /// The invariant: after any steps (edits, reverts, creates, deletes, renames, ignore rules,
+    /// stages, commits, a journal overflow), the status made from the previous answer and the
+    /// journal's changed paths is the whole status computed afresh; it is computed whole only for
+    /// a reason the model sees, and asks nothing of a path the journal did not name.
     #[test]
     fn the_status_after_a_change_is_the_whole_status() {
         blaze_sim::controls(Config::cases(256), case);

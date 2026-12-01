@@ -21,6 +21,8 @@ doctest = false
 blaze-format.workspace = true
 # Every collection: `Vec`, `VecDeque`, `SortedMap`, `SortedSet`, `Soa` (no `alloc`).
 blaze-own.workspace = true
+# `debug_from_fmt!`: the `{:?}` form of `ChildError` (lib.rs).
+blaze-text.workspace = true
 # The two insert-heavy maps (the tier's reverse map, the suite's postings), where a sorted
 # vector would shift its tail on almost every insert.
 blaze-hash.workspace = true

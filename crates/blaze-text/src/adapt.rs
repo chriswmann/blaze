@@ -160,6 +160,27 @@ pub trait PutDisplay: Put {
 
 impl<P: Put + ?Sized> PutDisplay for P {}
 
+/// Writing a type's `core::fmt::Debug` (a `#[derive(Debug)]`) through `core::fmt`.
+pub trait PutFmtDebug: Put {
+    /// `value`'s `core::fmt::Debug` form, through `fmt::Arguments`: the bridge
+    /// [`debug_from_fmt!`](crate::debug_from_fmt) gives an enum with fields whose variant the
+    /// reflection walk cannot read. It costs what `{:?}` costs.
+    ///
+    /// # Panics
+    ///
+    /// When `value`'s `Debug` returns an error while the sink did not: a `Debug` impl that
+    /// fails on its own is a bug in it.
+    fn put_fmt_debug(&mut self, value: &dyn fmt::Debug) -> &mut Self {
+        let mut out = FromFormat(self);
+        if fmt::write(&mut out, format_args!("{value:?}")).is_err() {
+            panic!("blaze_text::put_fmt_debug: a `Debug` impl returned an error on its own");
+        }
+        out.0
+    }
+}
+
+impl<P: Put + ?Sized> PutFmtDebug for P {}
+
 /// `format_args!(..)` as a [`Show`]: what keeps a `format_args!` caller of a writer that takes
 /// a `Show` (bstd's `Out::line`) compiling until it is a chain. Through `core::fmt`, so it
 /// costs what `{}` costs; text with no arguments goes straight to the sink.

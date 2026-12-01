@@ -57,6 +57,8 @@ pub mod tapes;
 pub mod tier;
 pub mod viewer;
 pub mod child;
+// blaze-text's `{:?}` of an enum with fields its reflection walk cannot read (debug.rs `refuse_enum`).
+blaze_text::debug_from_fmt!(child::ChildError<'_>);
 pub mod oscall;
 pub mod wire;
 pub mod zygote;

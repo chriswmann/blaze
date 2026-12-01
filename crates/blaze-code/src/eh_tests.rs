@@ -17,7 +17,7 @@ const CODE_AT: u64 = 0x1_0000_4000;
 const PERSONALITY: u64 = 0x1_0000_0100;
 
 fn encoded(insts: u32, frame: Frame, rows: &[Row], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for _ in 0..insts {
         r.code.extend_from_slice(&NOP.to_le_bytes());
     }
@@ -29,7 +29,7 @@ fn encoded(insts: u32, frame: Frame, rows: &[Row], alloc: Alloc<'static>) -> AVe
 
 /// A record's bytes with its rows written as raw pads, unchecked (to plant broken rows).
 fn raw(insts: u32, word: u32, pads: &[Pad], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for _ in 0..insts {
         r.code.extend_from_slice(&NOP.to_le_bytes());
     }
@@ -50,7 +50,7 @@ fn row(start: u32, landing: u32, action: Action) -> Row {
 #[test]
 fn rows_round_trip_and_every_break_is_refused() {
     let alloc = blaze_own::testing::heap().alloc();
-    let frame = Frame { x_pairs: 0b10001, d_pairs: 0b0010 };
+    let frame = Frame::Arm64 { x_pairs: 0b10001, d_pairs: 0b0010 };
     let rows = [row(40, 0, Action::Continue), row(24, 60, Action::Cleanup), row(48, 64, Action::Catch)];
     let bytes = encoded(24, frame, &rows, alloc);
     let view = CodeView::read(&bytes).unwrap();
@@ -61,9 +61,14 @@ fn rows_round_trip_and_every_break_is_refused() {
     assert_eq!(back, [rows[1], rows[0], rows[2]]);
     assert_eq!(Frame::of_word(frame.word().unwrap()).unwrap(), Some(frame));
 
-    assert_eq!(Frame::of_word(0x2000_0000), Err(UnwindError::FrameForm { word: 0x2000_0000, form: 2 }));
+    assert_eq!(Frame::of_word(0x3000_0000), Err(UnwindError::FrameForm { word: 0x3000_0000, form: 3 }));
     assert_eq!(Frame::of_word(0x1000_0020), Err(UnwindError::FrameBits { word: 0x1000_0020 }));
-    assert!(matches!(Frame { x_pairs: 0x20, d_pairs: 0 }.word(), Err(UnwindError::FrameBits { .. })));
+    assert!(matches!(Frame::Arm64 { x_pairs: 0x20, d_pairs: 0 }.word(), Err(UnwindError::FrameBits { .. })));
+    // x86-64's form: its five saved registers, and no bit past them.
+    let x64 = Frame::X86_64 { saved: 0b10011 };
+    assert_eq!(Frame::of_word(x64.word().unwrap()).unwrap(), Some(x64));
+    assert_eq!(x64.prologue(), 4 + 1 + 2 + 2, "push rbp; mov rbp, rsp; push rbx; push r12; push r15");
+    assert_eq!(Frame::of_word(0x2000_0020), Err(UnwindError::FrameBits { word: 0x2000_0020 }));
 
     let word = Frame::PLAIN.word().unwrap();
     let pad = |start, len, landing, action| Pad { start, len, landing, action };
@@ -359,7 +364,7 @@ fn three_functions_read_back() {
     assert_eq!(unwind_at(&b, CODE_AT + 8).personality, Some(PERSONALITY));
 
     // Three: saved pairs, a catch, a terminate and a cleanup.
-    let frame = Frame { x_pairs: 0b101, d_pairs: 0b1 };
+    let frame = Frame::Arm64 { x_pairs: 0b101, d_pairs: 0b1 };
     let rows = [row(24, 60, Action::Catch), row(36, 72, Action::Terminate), row(48, 64, Action::Cleanup)];
     let b = check(20, frame, &rows, &rows, &[52]).unwrap();
     let body = unwind_at(&b, CODE_AT + u64::from(frame.prologue()));

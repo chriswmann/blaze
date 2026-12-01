@@ -29,7 +29,7 @@ use blaze_own::{AVec, Alloc, Vec};
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn rec<'a>(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }

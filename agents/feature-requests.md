@@ -357,3 +357,47 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-11-28 — a by-value generic parameter is an unchecked sink for must-handle errors
 - **Observed**: `fn harness(what: &str, error: impl Display) -> Broke` (blaze-cli store/take_tests.rs) and `words_of(error: impl Display)` (tests/engine_check_tests.rs) end a must-handle `CliError`/`TakeError` without `bstd::error::ignored`, and the check accepts it: the generic body's `E` is no marked ADT, and the call site counts the move into the argument as consumed.
 - **Request**: decide whether a generic callee whose parameter's type is a type parameter (no `#[blaze::consumes]`, no bound that consumes) ends a must-handle value at the instantiation; if it should not, refuse it there with a fix naming `ignored`, and give tests a `bstd::test` sink that takes a reason.
+
+## 2026-11-29 — supported targets are string rows in many tables, so a new target fails one table at a time
+- **Observed**: porting to `x86_64-unknown-linux-gnu`, hello-world stopped first at blaze-world toolchain.rs `STD_SCRIPT_CFG` (no row), then at blaze-cli native_image.rs `platform()` (blaze-native `Platform` has only `MacosArm64`, `LinuxArm64`). The same triple-keyed shape is in blaze-proc-macro fact_pins.rs, blaze-cc flags.rs, blaze-base-tools pins.rs, blaze-ladder crates.rs, among others; each is found only by running.
+- **Request**: one closed `Target` enum (one home) that every per-target table is an exhaustive `match` over, so adding a variant is a compile error at each table that lacks it, instead of a runtime refusal.
+
+## 2026-11-29 — blaze-text's `{:?}` refusals surface only at monomorphisation, and only under cargo
+- **Observed**: a cargo build of the workspace on x86_64 stopped at 32 enums and 2 pattern types (`pattern_type!(u32 is 0..=999999999)`, std's `Duration`) that blaze-text's reflection walk has no form for (debug.rs `refuse_enum`, `form_of`). `cargo check` passes; only codegen of the test binaries reaches the const evaluation. Stock core's `type_info` names no variant discriminant and reports a pattern type as `TypeKind::Other` with no base, so the pattern base is now read from `type_name`.
+- **Request**: (1) a check-time lint that a type reaching blaze-text's `debug` has a form (its own `DebugForm`, or reflection that reads it), so the refusal comes from `check`; (2) reflection of a pattern type's base and of each variant's discriminant in blaze's `core::mem::type_info`, so neither the name parse nor the per-enum lines are needed.
+
+## 2026-11-30 — no way to see the LIR of a function a tier refused
+- **Observed**: on x86-64, a function refused by the Sota selector becomes an unbuilt stub whose message names only the instruction index (`refused instruction 2: an x86-64 integer past 64 bits`). Choosing how to support i128 needed the function's LIR; blaze has no command or flag that prints it, so an uncommitted `std::fs::write` of `blaze_lir::print` was patched into blaze-emit and removed again.
+- **Request**: `blaze explain <stub symbol>` (or `blaze inspect --lir <item>`) printing the LIR the tier was given, with the refused instruction marked; the stub's message could carry the item path to ask with.
+
+## 2026-11-30 — a record's relro pointers without words pass every check
+- **Observed**: the x86-64 selector copied data rows into its relro part without their relocations (`data_relocs_of`), so every pointer inside a constant was 0 at run time (a `&str` in a static table: `{0, 0x11}`). The record, the layout and the ELF all accepted it; it showed only as a null pointer in `memcmp`. A byte-identical copy of `resolve_outside` in x86_64.rs (now deleted) was the same class: a duplicate that drifted from isel's.
+- **Request**: an emitter-independent check at record conversion that every `DataRelocRec` of a data row placed in a record's relro has a `Word` at its offset (the row's relocations are known from the LIR), so a selector that drops them is refused by name; and the `dups` gate run over `blaze-emit/src/sota`.
+
+## 2026-11-30 — per-architecture counts hidden behind an `Os` parameter
+- **Observed**: `detect_tail_calls` took `crate::Os` and counted argument registers with AArch64's `pass::Regs` (eight integer registers), so on x86-64 (six) a call with stacked arguments could have been made a tail call that tears down its own outgoing area. Nothing in the signature said the count was arm64's.
+- **Request**: functions that count registers take the architecture's register file by type (as `ArgRegs` now does), and a lint flags `Regs::new(os)` reached from a module that is not arm64's.
+
+## 2026-11-30 — the home store never recovered from a disk filling during a commit
+- **Observed**: on x86-64, a cloud session's disk filled (cargo's incremental caches) while blaze was writing. Every later command, `blaze gc` included, then stopped with "the plain store stopped while committing: the indexed root 9cc22b32c3ba of generation 279 names the index 0d100331edc6, which no segment holds", the generation rising each try. Only `blaze clean --store` (3.1 GB of records lost) recovered it. `head` and `flip` were kept for the evidence (the session's scratchpad `store-evidence/`).
+- **Request**: a DST of the plain store's commit under ENOSPC at every write (segment, index, root, head), with the oracle that the next command opens the last flipped generation; and the store's own repair (fall back to the previous root is a fallback; instead, never publish a root before its index is durable, rule 43).
+
+## 2026-11-30 — checking one huge function holds 13.6 GB and never finishes (P0, rule 16)
+- **Observed**: on x86_64 (4 cores, 15 GB), `blaze check crates/blaze-code` (its closure takes in blaze-emit) and `blaze check .` are killed by the OOM killer, with `BLAZE_CORES=1` as with all cores. `--status-every 15`: Heads done in 60 s; Bodies 0 of 267,543 tasks done after 240 s, its 4 running tasks the bodies of `emit_sota_x64` (about 5,800 lines, one function) and `emit_sota_a64_with_abi_profile`, each over 220 s; footprint 14.2 GB, `Api` live 9.4 GB. Upstream's 64-core runners hid it; GitHub's 16 GB runners cannot run the check, so CI (`.github/workflows/blaze.yaml`) leaves it out.
+- **Request**: trace which phase of a body's check holds memory per statement (the profile's `Api` tag) and bound it by the function's size; and split the selector functions (rule 62's second fix to one mechanism: a 5,800-line function is the mechanism).
+
+## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
+- **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with
+  "Scripts and Names have pending readers with no runnable producer (engine_check.rs)" when the
+  home was warmed by `blaze warm-toolchain` first (268 records put). The cold build, no-op and
+  both edits pass. Removing the cause: the same fresh HOME (the toolchain shelf only), not
+  warmed, gives `verdict ok`. It was first seen in CI (`blaze.yaml`, run 46490448897) and
+  reproduced locally at `586f7772c`. The `blaze` job no longer warms before the smoke.
+- **Observed too**: the smoke's "fresh `BLAZE_HOME`" isolates nothing. blaze ignores
+  `BLAZE_HOME` (blaze-core home.rs: the home is `HOME`), so every smoke run shares
+  `~/.blaze/v2/store`. A second run then finds `test`'s result kept ("1 reused from kept
+  results") and fails its "one executed and passing test".
+- **Request**: (1) a test that warms a home and then checks a workspace, reduced from the
+  smoke, and the fix in the Scripts/Names admission (`one_phase`); (2) the smoke gives each
+  project a fresh `HOME` holding only the toolchain shelf, or blaze has one named variable for
+  the home, which the smoke sets.

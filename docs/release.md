@@ -4,23 +4,25 @@ summary: Releases: what release.yaml builds and publishes, the R2 layout, the sm
 ---
 # Releases
 
-`.github/workflows/release.yaml`, on a `v0.*` tag or by hand, builds `blaze` (blaze-cli) for
-macOS ARM64, Linux x86-64 and Linux ARM64 with the stage 0 `.github/blaze-cli-version` names,
-publishes it to R2 and GitHub, and moves `canary` and `stable` to it (`stable` optional by
-hand). There is no yanking and no promotion apart from a release.
+`.github/workflows/release.yaml`, on a `v0.*` tag or by hand, builds `blaze` (blaze-cli),
+`blaze-launcher` and `blaze-fact-shim` for Linux x86-64, this fork's one platform (CLAUDE.md),
+publishes them to this repository's GitHub Releases, and moves `canary` and `stable` to it
+(`stable` optional by hand). There is no yanking and no promotion apart from a release. Until a
+blaze builds blaze on x86-64, the binaries are built with cargo and the nightly in
+`pins/toolchain` (`.github/actions/blaze`, the interim exception in CLAUDE.md).
 
 ## Where the bytes are
 
-Everything fetched from blaze's own releases comes from one place, the R2 bucket
-`blaze-releases` at its custom domain `https://blaze-releases.ix.dev`, served from Cloudflare's
-edge: a release's archive and sums, the channels' pointers, the standard library's source
-archive, install.sh's download (CI's stage 0 too, `.github/actions/blaze`) and the pinned LLVM
-(`pins/llvm.json`'s `release`, which `llvm.py fetch` reads). The v2 binary fetches none of it. GitHub's release CDN ran at 0.3 to 0.55 MB/s per download from a
-developer's Mac on 2026-11-05, minutes for a 155 MB archive. GitHub is no fallback: a key R2
-lacks is an error naming it (install.sh's `BLAZE_RELEASES` names another place laid out the same). Every
-byte is still checked against its pinned hash before use (the release's `SHA256SUMS` and
-`B3SUMS`, the library's digest, the pin's sha256), so the bucket and the edge are trusted for
+A release's archives and sums are assets of its tag's GitHub release; the channels' pointers
+(`stable`, `canary`) are assets of the release `channels`. install.sh reads both at
+`https://github.com/chriswmann/blaze/releases/download/<tag>/<asset>`, laid out as below
+(`BLAZE_RELEASES` names another place laid out the same). Every byte is checked against its
+pinned hash before use (the release's `SHA256SUMS` and `B3SUMS`), so GitHub is trusted for
 availability, not for content.
+
+Upstream publishes to the R2 bucket `blaze-releases` (`https://blaze-releases.ix.dev`), which
+this fork does not own or write; the pinned LLVM (`pins/llvm.json`'s `release`) is still fetched
+from there, and `llvm.yaml`, which writes it, runs by hand only. The layout, shared by both:
 
 | key | what | `Cache-Control` |
 |---|---|---|
@@ -91,9 +93,9 @@ installed release), in dev and with `--release`, which v2's `run` and `test` do 
 ## Installing a channel
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh                         # stable
-curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary  # the newest release
-curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261028.0
+curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh                         # stable
+curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh -s -- --channel canary  # the newest release
+curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh -s -- --version 0.20261028.0
 ```
 
 `BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel.

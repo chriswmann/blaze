@@ -35,6 +35,16 @@ pub mod git;
 mod git_attributes;
 mod git_ignore;
 mod git_objects;
+// blaze-text's `{:?}` of a fieldless enum its reflection walk cannot read (debug.rs `refuse_enum`).
+blaze_text::debug_variants!(git::WholeWhy {
+    NoPrevious,
+    OtherQuestion,
+    NotCovered,
+    GitFolder,
+    RulesChanged,
+    WorkNamed,
+    GitFolderOutside,
+});
 pub mod host_tools;
 pub mod instr;
 pub mod key;

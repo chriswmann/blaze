@@ -228,6 +228,16 @@ mod tests {
         TooLong { words: usize },
     }
 
+    /// Its form by hand: blaze-text's reflection walk reads no enum's variant, and there is no
+    /// `Debug` to forward to.
+    impl blaze_text::DebugForm for Refused {
+        fn debug_form(&self, out: &mut dyn blaze_text::Put) {
+            match self {
+                Refused::TooLong { words } => _ = out.str("TooLong { words: ").int(*words).str(" }"),
+            }
+        }
+    }
+
     fn a() -> Opaque {
         Opaque { id: 1, name: "a" }
     }

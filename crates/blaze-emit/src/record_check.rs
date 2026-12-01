@@ -11,6 +11,7 @@
 use core::fmt;
 
 use blaze_code::record::{CodeRecord, CodeView, SiteKind, TrapSource};
+use blaze_int::Int;
 use blaze_lir::Verified;
 use blaze_own::Alloc;
 
@@ -34,7 +35,7 @@ pub fn emit_record_measured<'a>(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddressWord {
     /// `insts` is not a whole number of instructions inside the code's `code` bytes.
-    Instructions { insts: u32, code: u32 },
+    Instructions { insts: u32, code: usize },
     /// A load of a literal word (A64 "load register (literal)") at `at`: an address the
     /// placement would have to fill.
     LiteralLoad { at: u32 },
@@ -95,10 +96,55 @@ pub(crate) fn adr_reaches(code: &[u8], end: usize, at: usize, word: u32) -> i64 
 /// (a call site), or `add xD, xN, #0` (a relro site, `Rn = xN`, zero offset, `Rd = xD`); and no
 /// site row is left over. The number of sites on success.
 pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
+    match view.arch() {
+        blaze_code::Arch::Arm64 => no_address_word_a64(view, insts),
+        blaze_code::Arch::X86_64 => no_address_word_x64(view, insts),
+    }
+}
+
+/// x86-64's check: `insts` bytes inside the code, and every site at the 32-bit displacement of
+/// the one instruction its kind is (`mov r64, [rip+d]` a load, `call [rip+d]` or `jmp [rip+d]` a
+/// call, `lea r64, [rip+d]` a relro site, each REX.W and ModRM `mod 00, rm 101`). The number of
+/// sites on success.
+///
+/// INTERIM (docs/v2/plan/design/x86-64.md, step 2): with no x86-64 instruction decoder, the
+/// bytes between sites are not scanned for an absolute address, as arm64's are for a literal
+/// load; the x86-64 selector writes none (its every outside reference is a site).
+fn no_address_word_x64(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
     let code = view.code();
-    let end = insts as usize;
+    let end = insts.widen_to::<usize>();
+    if end > code.len() {
+        return Err(AddressWord::Instructions { insts, code: code.len() });
+    }
+    let rip_modrm = |b: u8| b & 0b1100_0111 == 0b0000_0101;
+    let rex_w = |b: u8| b & 0b1111_1000 == 0b0100_1000;
+    for i in 0..view.sites() {
+        let site = view.site(i);
+        let at = site.at.widen_to::<usize>();
+        let before = |n: usize| if at >= n { code.get(at - n).copied() } else { None };
+        let formed = match site.kind {
+            SiteKind::Load => matches!((before(3), before(2), before(1)), (Some(r), Some(0x8B), Some(m)) if rex_w(r) && rip_modrm(m)),
+            SiteKind::Relro => matches!((before(3), before(2), before(1)), (Some(r), Some(0x8D), Some(m)) if rex_w(r) && rip_modrm(m)),
+            SiteKind::Call => matches!((before(2), before(1)), (Some(0xFF), Some(0x15 | 0x25))),
+        };
+        if !formed || at + 4 > end {
+            let what = match site.kind {
+                SiteKind::Load => "mov r64, [rip+disp32]",
+                SiteKind::Relro => "lea r64, [rip+disp32]",
+                SiteKind::Call => "call or jmp [rip+disp32]",
+            };
+            return Err(AddressWord::SiteForm { at: site.at, what });
+        }
+    }
+    Ok(view.sites())
+}
+
+/// AArch64's check ([`no_address_word`]'s doc above).
+fn no_address_word_a64(view: &CodeView<'_>, insts: u32) -> Result<usize, AddressWord> {
+    let code = view.code();
+    let end = insts.widen_to::<usize>();
     if end % 4 != 0 || end > code.len() {
-        return Err(AddressWord::Instructions { insts, code: code.len() as u32 });
+        return Err(AddressWord::Instructions { insts, code: code.len() });
     }
     let (mut at, mut site) = (0usize, 0usize);
     while at < end {
@@ -125,7 +171,7 @@ pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, Address
         if word != 0x9000_0000 | rd {
             return Err(AddressWord::SiteForm { at: here, what: "adrp xN, 0" });
         }
-        if at + row.kind.len() as usize > end {
+        if at + row.kind.len(view.arch()).widen_to::<usize>() > end {
             return Err(AddressWord::SiteForm { at: here, what: "a whole site inside the instructions" });
         }
         let second = inst(code, at + 4);
@@ -145,7 +191,7 @@ pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, Address
             return Err(AddressWord::SiteForm { at: here, what: "a load into x16, then blr x16" });
         }
         site += 1;
-        at += row.kind.len() as usize;
+        at += row.kind.len(view.arch()).widen_to::<usize>();
     }
     if site != view.sites() {
         let at = if site < view.sites() { view.site(site).at } else { insts };

@@ -158,7 +158,7 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
             assert_eq!(inst(code, at + 8), 0xd63f_0200, "`blr x16` ends the call site at {at}");
         }
         site += 1;
-        at += row.kind.len() as usize;
+        at += row.kind.len(view.arch()) as usize;
     }
     assert_eq!(site, view.sites(), "a site row with no `adrp` in the instructions\n{}", text());
 

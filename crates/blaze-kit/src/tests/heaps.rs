@@ -71,6 +71,9 @@ fn wheel_case(tape: &Tape) -> Result<(), Broke> {
     no_leaks(&alloc)
 }
 
+/// The invariant: a timer wheel agrees with a list of deadlines through any inserts, cancels
+/// and advances, at any scale of ticks: what it fires, cancels, counts and contains is the
+/// list's, and it leaks nothing.
 #[test]
 fn timer_wheel_matches_a_list_of_deadlines() {
     blaze_sim::check(Config::cases(400), wheel_case);

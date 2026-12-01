@@ -357,9 +357,6 @@ main with all the others, so:
 - **Work comes from decisions and designs.** A lane is one task: a named piece of a row of
   [v2/plan/decisions.json](v2/plan/decisions.json) or of a design, done when its check passes. How a session
   picks, briefs, integrates and lands is [the plan's loop](v2/plan.md#how-the-work-is-run).
-- **Work runs on the Mac**: builds, tests, smokes and benches, at most three heavy builds at
-  once; no VM and no AWS host. Linux-only work runs in CI. Where neither can do something, stop
-  and say what is missing (rule `work-on-the-mac`).
 - **Every command has a timeout** sized to its expected time, and on expiry the status or
   stall line (`--status-every`, SIGINFO or SIGUSR1) is taken and quoted; a hang is a bug to
   report, never waited out (rule `every-command-has-a-timeout`).
@@ -368,7 +365,7 @@ main with all the others, so:
   never a heredoc, `sed` or a script (rule `edit-rust-by-syntax`), and commits its own piece;
   it builds nothing. A rewrite gets a fresh core in new crates beside the old code. The main
   agent builds once and admits each piece alone onto the last green head; no new wave of lanes starts while the tree does not compile (rules
-  `fan-out-write-only`, `one-directory-for-lanes`, `agents-are-a-cost`). There is no worktree
+  `fan-out-write-only`, `one-directory-for-lanes`). There is no worktree
   per lane and no cap on the number of lanes.
 - **Never `git stash`.** It takes every lane's uncommitted changes in the directory, so a pop
   can take another lane's changes.

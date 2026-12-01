@@ -128,7 +128,7 @@ impl fmt::Display for MergeError {
             MergeError::TwoExports { first, second } => write!(f, "functions {first} and {second} export one C name (Reference, abi: no_mangle)"),
             MergeError::ExportsUnsorted { at } => write!(f, "the program's C exports are not sorted by name at row {at}"),
             MergeError::Library { library } => write!(f, "the native image's library {library} was resolved for another platform than the executable's (NATIVE.md 3.5)"),
-            MergeError::Platform => write!(f, "the native image was laid for another platform than the executable's"),
+            MergeError::Platform => f.write_str("the native image was laid for another platform than the executable's"),
             MergeError::NoRegion { region } => write!(f, "the native image has no {region:?} region"),
             MergeError::Unaligned { at } => write!(f, "the native image's GOT at {at:#x} does not start a page"),
             MergeError::Shape { what, at } => write!(f, "the native image breaks {what} at {at:#x}"),
@@ -314,7 +314,7 @@ fn u32_of_usize(n: usize, what: &'static str) -> Result<u32, MergeError> {
 pub fn libraries<'a>(image: &Image<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, MergeError> {
     let bases: &[&str] = match image.platform {
         NativePlatform::MacosArm64 => &[macho::LIB_SYSTEM],
-        NativePlatform::LinuxArm64 => &[elf::LIBC, elf::LIBM],
+        NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64 => &[elf::LIBC, elf::LIBM],
     };
     let mut paths: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for (k, library) in image.libraries.iter().enumerate() {
@@ -534,7 +534,10 @@ pub fn merge_elf<'a, 'i>(
     libraries: AVec<'a, AString<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<MergedElf<'a, 'i>, MergeError> {
-    if image.platform != NativePlatform::LinuxArm64 {
+    // Both Linux images merge alike: the relocations are kinds (`ElfRelaKind`) the writer types
+    // by architecture (elf.rs `ElfArch`). An x86-64 image holds no C object code (blaze-native
+    // refuses an x86-64 object) and no C thread-local (elf.rs `tls_root_word_x64` refuses one).
+    if !matches!(image.platform, NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64) {
         return Err(MergeError::Platform);
     }
     check_exports(exports)?;

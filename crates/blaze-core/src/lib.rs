@@ -454,6 +454,9 @@ pub enum DirName {
     Named(FileName),
 }
 
+// blaze-text's `{:?}` of an enum with fields its reflection walk cannot read (debug.rs `refuse_enum`).
+blaze_text::debug_from_fmt!(DirName);
+
 impl DirName {
     /// The directory's name beneath the root; `None` for the root.
     pub fn name(&self) -> Option<&FileName> {

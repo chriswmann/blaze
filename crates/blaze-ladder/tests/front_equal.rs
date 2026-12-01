@@ -78,7 +78,7 @@ fn world() -> World {
 
 fn builder(overflow: OverflowChecks) -> Builder {
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        machine: Isa { lse: true, os: Os::MacOs }.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(overflow, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),

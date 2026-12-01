@@ -10,7 +10,6 @@
 use core::fmt;
 
 use blaze_code::record::{Subject, Symbol, Target as CodeTarget, TrapKind, TrapSource};
-use blaze_emit::Isa;
 use blaze_hash::{FixedState, Map};
 use blaze_hex::Hex;
 use blaze_lir::{
@@ -94,9 +93,9 @@ impl ExportLtoOpts<'static> {
     /// and aggressive cross-function inlining (`lto_optimize_module_par` enforces `Inline::Never`
     /// and `policy.max_callee_insts` when deciding whether a body may be inlined into its own
     /// callers).
-    pub fn for_export(isa: Isa) -> Self {
+    pub fn for_export(machine: Machine) -> Self {
         Self {
-            machine: export_machine(isa),
+            machine: export_machine(machine),
             max_callee_insts: 512,
             max_always_inline_insts: 1024,
             max_caller_insts: 32_768,
@@ -2065,7 +2064,7 @@ mod tests {
 
     #[test]
     fn non_seed_filter_keeps_non_cold_library_callers_and_excludes_cold_and_noreturn() {
-        let opts = ExportLtoOpts::for_export(Isa { lse: true, os: blaze_emit::Os::Linux });
+        let opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::Linux }.into());
         let no_inline = FnAttrs(0).with_inline(Inline::Never).0;
         let always_inline = FnAttrs(0).with_inline(Inline::Always).0;
         let hint_inline = FnAttrs(0).with_inline(Inline::Hint).0;

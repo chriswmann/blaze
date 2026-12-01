@@ -431,7 +431,7 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
     let os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
     let isa = Isa { lse: true, os };
     let builder = Builder {
-        isa,
+        machine: isa.into(),
         tier: blaze_ladder::code_records::TierName::Reference,
         settings: Settings::baseline(overflow, blaze_build::Panic::Unwind),
         toolchain: blaze_toolchain::PINNED,

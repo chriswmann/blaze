@@ -406,7 +406,9 @@ pub fn discover<'a>(recipe: &Recipe<'_>, bytes: &mut AVec<'a, u8>, fields: &mut 
         at += width;
     }
     if let Some(site) = recipe.site {
-        let site_bytes = usize::try_from(site.kind.len()).map_err(|_| GenError::TooLong { pattern })?;
+        // Discovery runs over the arm64 recipes only (`recipes`: x86-64's templates are written
+        // apart, table_gen/x86_64.rs), so a recipe's site is arm64's.
+        let site_bytes = usize::try_from(site.kind.len(Arch::Arm64)).map_err(|_| GenError::TooLong { pattern })?;
         if usize::from(site.byte) + site_bytes > len || usize::from(site.operand) >= OPERANDS {
             return Err(GenError::TooLong { pattern });
         }

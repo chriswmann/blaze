@@ -2,12 +2,12 @@
 # Installs blaze, so that `blaze build`, `blaze test` and `blaze run` work, on a machine with or
 # without Rust:
 #
-#   curl -fsSL https://ix.dev/blaze | sh
-#   curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
-#   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261028.0
+#   curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh -s -- --channel canary
+#   curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh -s -- --version 0.20261028.0
 #
-# It downloads the release built for this machine (macOS on Apple silicon, Linux on x86-64 or
-# ARM64) from https://blaze-releases.ix.dev (docs/release.md, "Where the bytes are"), checks it
+# It downloads the release built for this machine (Linux on x86-64, this fork's one platform:
+# CLAUDE.md) from this repository's GitHub Releases (.github/workflows/release.yaml), checks it
 # against the checksums published with it, puts `blaze` and the programs
 # it runs in ${CARGO_HOME:-~/.cargo}/bin, and has blaze download the Rust it builds
 # with, once (125 to 160 MB; none when rustup already has it). It never asks anything. Running it
@@ -27,8 +27,10 @@
 
 set -eu
 
-REPO=indexable-inc/blaze
-RELEASES="${BLAZE_RELEASES:-https://blaze-releases.ix.dev}"
+REPO=chriswmann/blaze
+# GitHub's download addresses are laid out as blaze's: <it>/v<version>/<asset> (a release's tag)
+# and <it>/channels/<channel> (the `channels` release's pointers).
+RELEASES="${BLAZE_RELEASES:-https://github.com/$REPO/releases/download}"
 RELEASES="${RELEASES%/}"
 case "$RELEASES" in
     https://*) ;;
@@ -67,7 +69,7 @@ while [ $# -gt 0 ]; do
         --verbose | -v) VERBOSE=1; shift ;;
         --yes | -y) shift ;;
         --help | -h)
-            sed -n '2,/^$/s/^# \{0,1\}//p' "$0" 2>/dev/null || say "See https://ix.dev/blaze"
+            sed -n '2,/^$/s/^# \{0,1\}//p' "$0" 2>/dev/null || say "See https://github.com/$REPO"
             exit 0
             ;;
         *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --verbose and --yes." ;;
@@ -89,20 +91,12 @@ os=$(uname -s)
 arch=$(uname -m)
 case "$os" in
     Darwin)
-        # A shell under Rosetta says x86_64 on an Apple silicon Mac.
-        if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
-            arch=arm64
-        fi
-        case "$arch" in
-            arm64 | aarch64) target=aarch64-apple-darwin; machine="macOS on Apple silicon" ;;
-            *) fail "blaze has no build for Intel Macs yet." "It runs on macOS with Apple silicon and on Linux (x86-64, ARM64)." ;;
-        esac
+        fail "this blaze has no build for macOS." "It is built for Linux on x86-64 only."
         ;;
     Linux)
         case "$arch" in
             x86_64 | amd64) target=x86_64-unknown-linux-gnu; machine="Linux on x86-64" ;;
-            aarch64 | arm64) target=aarch64-unknown-linux-gnu; machine="Linux on ARM64" ;;
-            *) fail "blaze has no build for Linux on $arch yet." "It runs on Linux on x86-64 and ARM64, and on macOS with Apple silicon." ;;
+            *) fail "this blaze has no build for Linux on $arch." "It is built for Linux on x86-64 only." ;;
         esac
         if ldd --version 2>&1 | grep -qi musl; then
             fail "blaze's Linux builds need glibc, and this system uses musl (Alpine?)." \
@@ -125,9 +119,9 @@ case "$os" in
         esac
         ;;
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
-        fail "blaze does not support Windows yet." "It runs on macOS with Apple silicon and on Linux; there is no Windows build to install."
+        fail "this blaze has no build for Windows." "It is built for Linux on x86-64 only."
         ;;
-    *) fail "blaze has no build for $os yet." "It runs on macOS with Apple silicon and on Linux (x86-64, ARM64)." ;;
+    *) fail "this blaze has no build for $os." "It is built for Linux on x86-64 only." ;;
 esac
 
 # ---------------------------------------------------------------------------------------------
@@ -398,12 +392,7 @@ fi
 
 # Rust links a program with the system's C compiler, which blaze does not bring.
 linker_note=""
-if [ "$os" = Darwin ]; then
-    xcode-select -p >/dev/null 2>&1 ||
-        linker_note="blaze links programs with Apple's command line tools, which are not installed. Install them with:
-
-    xcode-select --install"
-elif ! command -v cc >/dev/null 2>&1; then
+if ! command -v cc >/dev/null 2>&1; then
     linker_note="blaze links programs with the system's C compiler (cc), and none is installed. Install one:
 
     sudo apt install gcc libc6-dev     (Debian, Ubuntu)

@@ -7,12 +7,9 @@
 
 pub mod x86_64;
 
-/// A target's instruction set.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum Arch {
-    Arm64,
-    X86_64,
-}
+/// A target's instruction set: blaze-code's, which every code record names (its one home, below
+/// this crate, which depends on blaze-code).
+pub use blaze_code::Arch;
 
 /// The operating system a record is made for (its calling convention's variants and its traps).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

@@ -279,17 +279,6 @@ rather than `blaze-sys`.
 
 See [docs/v2/plan/design/sys.md](../../../docs/v2/plan/design/sys.md).
 
-## flag-jank-or-monumentous-in-all-caps (rule 89)
-
-Never quietly slip in a hacky workaround or partial stopgap, or silently sink into a monumental
-multi-day undertaking. If you cannot solve something the proper way (you are considering a jank
-workaround just to get it working) OR you find the proper fix is a monumental task whose scope the
-user may not yet realize, WRITE IT IN ALL CAPS: (1) WHAT IS JANK OR MONUMENTAL, (2) WHY THE PROPER
-WAY IS HUGE OR BLOCKED, and (3) THE OPTIONS. Then carry on with the long-term design (`sota-first`,
-`own-the-language`) without waiting for an answer; an interim form is marked and listed as
-`own-the-language` says. Stop and wait only when the next step cannot be undone (deleting data, a
-published interface, a change of direction).
-
 ## narrow-collection-views (rule 91)
 
 Do not pass bare `&mut Vec<T>` across trait or API boundaries when the callee only needs one narrow

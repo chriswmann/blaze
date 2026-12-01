@@ -101,7 +101,7 @@ impl Types for Names<'_> {
             FinishTuple(usize),
             FinishArray(u64),
             FinishSlice,
-            FinishFnPtr { count: usize, has_ret: bool },
+            FinishFnPtr { count: usize, has_ret: bool, header: blaze_typeck::FnPtrHeader },
         }
         let mut work = Vec::new_in(heap());
         let mut vals: Vec<PTy> = Vec::new_in(heap());
@@ -157,9 +157,21 @@ impl Types for Names<'_> {
                             continue;
                         }
                         TypeRef::Never => PNode::Never,
-                        // A safe Rust-ABI fn pointer: the inputs, then the output last (unit when none is
-                        // written), as blaze-ladder's front reads one.
-                        TypeRef::FnPtr { params, ret, abi: None, unsafety: false, extern_: false, variadic: false } => {
+                        // A fn pointer of the Rust or the C ABI, safe or `unsafe`: the inputs, then the
+                        // output last (unit when none is written), as blaze-ladder's front reads one.
+                        // `extern` with no ABI written is `extern "C"` (the Reference, "External blocks").
+                        TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic: false } => {
+                            let abi = match (extern_, abi) {
+                                (false, None) => blaze_typeck::Abi::Rust,
+                                (true, None) => blaze_typeck::Abi::C,
+                                (_, Some(r)) => match v.text_at(r)?.trim_matches('"') {
+                                    "C" => blaze_typeck::Abi::C,
+                                    "Rust" => blaze_typeck::Abi::Rust,
+                                    _ => return Err(refuse("a fn pointer ABI the fixture does not resolve")),
+                                },
+                            };
+                            let safety = if unsafety { blaze_typeck::Safety::Unsafe } else { blaze_typeck::Safety::Safe };
+                            let header = blaze_typeck::FnPtrHeader { abi, safety, c_variadic: false };
                             let rows = v.rows(params)?;
                             for &n in rows {
                                 let p = Param::decode(n)?;
@@ -168,7 +180,7 @@ impl Types for Names<'_> {
                                 }
                             }
                             let count = rows.len() + usize::from(ret.is_some());
-                            work.push(Step::FinishFnPtr { count, has_ret: ret.is_some() });
+                            work.push(Step::FinishFnPtr { count, has_ret: ret.is_some(), header });
                             if let Some(r) = ret {
                                 work.push(Step::Visit(r));
                             }
@@ -207,7 +219,7 @@ impl Types for Names<'_> {
                     let elem = vals.pop().ok_or(refuse("type stack underflow"))?;
                     vals.push(tys.intern(PNode::Slice(elem))?);
                 }
-                Step::FinishFnPtr { count, has_ret } => {
+                Step::FinishFnPtr { count, has_ret, header } => {
                     if !has_ret {
                         let unit = tys.intern(PNode::Tuple(List::EMPTY))?;
                         vals.push(unit);
@@ -217,11 +229,6 @@ impl Types for Names<'_> {
                     let slice = vals.get(start..).ok_or(refuse("type stack underflow"))?;
                     let list = tys.intern_list(slice)?;
                     vals.truncate(start);
-                    let header = blaze_typeck::FnPtrHeader {
-                        abi: blaze_typeck::Abi::Rust,
-                        safety: blaze_typeck::Safety::Safe,
-                        c_variadic: false,
-                    };
                     vals.push(tys.intern(PNode::FnPtr(list, header))?);
                 }
             }

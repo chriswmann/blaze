@@ -31,6 +31,8 @@ default = ["std"]
 [dependencies]
 # Every owner in the caller's allocator.
 blaze-own.workspace = true
+# `debug_from_fmt!`: the `{:?}` form of `ListError` (lib.rs).
+blaze-text.workspace = true
 # A stored file's name: its SHA-256's 64 digits (`stored_files`).
 blaze-hex.workspace = true
 # The graph this crate reads: units, their features, cfg, edition, dependencies; `implicit`.

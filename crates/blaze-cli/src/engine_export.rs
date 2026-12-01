@@ -441,7 +441,7 @@ impl fmt::Display for Hex<'_> {
 impl fmt::Display for ExportCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ExportCliError::UnsupportedHost => write!(f, "blaze build: only arm64 macOS and arm64 Linux hosts are supported (engine_export.rs)"),
+            ExportCliError::UnsupportedHost => f.write_str("blaze build: only arm64 macOS, arm64 Linux and x86-64 Linux hosts are supported (engine_export.rs `host_platform`)"),
             ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
@@ -601,6 +601,8 @@ fn host_platform() -> Option<Platform> {
         Some(Platform::MacosArm64)
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some(Platform::LinuxArm64)
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(Platform::LinuxX86_64)
     } else {
         None
     }
@@ -985,12 +987,43 @@ fn make_unbuilt_stub_record<'a>(
         msg_len -= 1;
     }
     let slice = message.get(..msg_len).unwrap_or("");
-    let mut rec = CodeRecord::new_in(alloc);
+    // The export's platform is this host's (`host_platform`): the stub is its code.
+    let arch = host_platform().and_then(Platform::arch).unwrap_or(blaze_code::Arch::Arm64);
+    let mut rec = CodeRecord::new_in(arch, alloc);
     rec.relro.extend_from_slice(slice.as_bytes());
     if !slice.ends_with('\n') {
         rec.relro.push(b'\n');
     }
     let len_u32 = u32::try_from(rec.relro.len()).unwrap_or(0);
+    if arch == blaze_code::Arch::X86_64 {
+        // System V: write(2, msg, len); _exit(125). Each site is its rel32 (blaze-code x64.rs).
+        let mut code: [u8; 40] = [
+            0x55, // 0: push rbp
+            0x48, 0x89, 0xE5, // 1: mov rbp, rsp
+            0xBF, 2, 0, 0, 0, // 4: mov edi, 2 (stderr)
+            0x48, 0x8D, 0x35, 0, 0, 0, 0, // 9: lea rsi, [rip+msg] (relro site at 12)
+            0xBA, 0, 0, 0, 0, // 16: mov edx, len
+            0xFF, 0x15, 0, 0, 0, 0, // 21: call [rip+write] (site at 23)
+            0xBF, 0, 0, 0, 0, // 27: mov edi, 125 (NOT_RUN)
+            0xFF, 0x15, 0, 0, 0, 0, // 32: call [rip+_exit] (site at 34)
+            0x0F, 0x0B, // 38: ud2: `_exit` does not return
+        ];
+        code[17..21].copy_from_slice(&len_u32.to_le_bytes());
+        code[28..32].copy_from_slice(&u32::from(program::NOT_RUN).to_le_bytes());
+        rec.code.extend_from_slice(&code);
+        let write_idx = rec.outside("write");
+        let exit_idx = rec.outside("_exit");
+        rec.sites.push(Site { at: 12, kind: SiteKind::Relro, target: NO_TARGET, addend: 0 });
+        rec.sites.push(Site { at: 23, kind: SiteKind::Call, target: write_idx, addend: 0 });
+        rec.sites.push(Site { at: 34, kind: SiteKind::Call, target: exit_idx, addend: 0 });
+        let sealed = rec.seal().map_err(|why| ExportCliError::Materialize {
+            symbol: symbol.0,
+            shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), frame, heap.alloc()),
+        })?;
+        let mut out = Vec::new_in(alloc);
+        sealed.encode(&mut out);
+        return Ok(out);
+    }
     let mov_w2_len = 0x5280_0002u32 | ((len_u32 & 0xffff) << 5);
     let exit_imm = u32::from(program::NOT_RUN);
     let mov_w0_exit = 0x5280_0000u32 | ((exit_imm & 0xffff) << 5);
@@ -1102,7 +1135,8 @@ fn materialize_positionless<'a>(
         return Ok(view);
     }
     let alloc = bump.alloc();
-    let mut rec = CodeRecord::new_in(alloc);
+    // The copy is the same code: the same architecture.
+    let mut rec = CodeRecord::new_in(view.arch(), alloc);
     rec.code.extend_from_slice(view.code());
     rec.relro.extend_from_slice(view.relro());
     rec.frame = view.frame();
@@ -3759,9 +3793,9 @@ fn export_program<'f>(
         blaze_manifest::layout::panic::ProfilePanic::Unwind => Panic::Unwind,
         blaze_manifest::layout::panic::ProfilePanic::Abort => Panic::Abort,
     };
-    let isa = crate::run_parent::isa().map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
+    let machine = crate::run_parent::machine().map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-    let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, isa)
+    let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, machine)
         .map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
 
     let lent = standing.lent;
@@ -3860,7 +3894,7 @@ fn export_program<'f>(
         .unwrap_or(0)
         .min(MAX_EXPORT_WORKERS);
 
-    let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
+    let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(machine);
     let lto_producer_digest = blaze_ladder::code_records::code_key(
         &blaze_ladder::code_records::KeyParts {
             symbol: CodeSymbol([0u8; 32]),
@@ -5185,7 +5219,7 @@ mod tests {
         let alloc = bump.alloc();
         let heap = blaze_own::testing::heap();
 
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
         rec.relro.extend_from_slice(&[0u8; 8]);
         rec.positions.push(PositionRow {
@@ -5268,14 +5302,14 @@ mod tests {
         let getter = CodeSymbol::of_name("tls_getter");
         let desc = CodeSymbol::of_name("tls_desc");
 
-        let mut plain = CodeRecord::new_in(alloc);
+        let mut plain = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         plain.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         let mut plain_bytes = Vec::new_in(alloc);
         plain.seal().expect("seal").encode(&mut plain_bytes);
         let plain_view = CodeView::read(plain_bytes.as_slice()).expect("read");
         assert!(!code_touches_tls(&plain_view, getter, desc));
 
-        let mut with_tls = CodeRecord::new_in(alloc);
+        let mut with_tls = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         with_tls.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         with_tls.target(Target { space: Space::Tls, symbol: CodeSymbol::of_name("var") });
         let mut tls_bytes = Vec::new_in(alloc);
@@ -6425,7 +6459,7 @@ mod tests {
             .collect();
         let mut encoded: std::vec::Vec<AVec<'static, u8>> = std::vec::Vec::with_capacity(num_fns);
         for i in 0..num_fns {
-            let mut r = CodeRecord::new_in(alloc);
+            let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
             r.code.extend_from_slice(&stp.to_le_bytes());
             r.code.extend_from_slice(&mov_fp.to_le_bytes());
             let call_at = u32::try_from(r.code.len()).unwrap();

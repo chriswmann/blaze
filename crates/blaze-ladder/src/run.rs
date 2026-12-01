@@ -24,7 +24,7 @@ use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, Stati
 /// name blaze-build.
 pub use blaze_build::OverflowChecks;
 pub use blaze_build::Panic;
-use blaze_emit::{Code, EmitError, Isa, Os, Via};
+use blaze_emit::{Code, EmitError, Isa, Machine, Os, Via};
 use blaze_own::Alloc;
 use blaze_typeck::{
     Adt, CheckError, DiagCode, ExprId, ItemKey, LangItem, List, Mutbl, PNode, PTy, PatId, PortableTys,
@@ -3384,7 +3384,7 @@ fn finish_code_record<'d>(
         declared.push(Declared { tabled: *tabled, name: &bytes[..] });
     }
     let reads = run.reads.seal(ground, alloc).map_err(|e| fail(CodeRecordError::Reads(e)))?;
-    let entry = crate::code_records::make_entry_reading(func, names, routines, &mut declared, &reads, run.builder.isa, alloc).map_err(fail)?;
+    let entry = crate::code_records::make_entry_reading(func, names, routines, &mut declared, &reads, run.builder.machine, alloc).map_err(fail)?;
     // Put under its content key, and its code key pointed at it: an entry built again
     // after a stale one replaces the pointer, never the bytes under a key.
     let content = crate::code_records::content_key(&entry);
@@ -4433,7 +4433,7 @@ pub extern \"C\" fn main() -> i32 {
         let ground = PortableTys::new_in(alloc);
         crate::symbols::encode_instance(main_key, List::EMPTY, ground.view(), alloc, &mut name).expect("encode main");
 
-        let mut state = make_one::MakerState::new(&lazy, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
+        let mut state = make_one::MakerState::new(&lazy, main_key, isa().into(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
             .expect("MakerState::new");
         let mut checks = make_one::CheckCount::default();
         let mut entry = blaze_own::Vec::new_in(alloc);
@@ -4454,7 +4454,7 @@ pub extern \"C\" fn main() -> i32 {
         let main_key = unfillable.function(main_i).key;
         let mut name = blaze_own::Vec::new_in(alloc);
         crate::symbols::encode_instance(main_key, List::EMPTY, ground.view(), alloc, &mut name).expect("encode main");
-        let mut state = make_one::MakerState::new(&unfillable, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
+        let mut state = make_one::MakerState::new(&unfillable, main_key, isa().into(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
             .expect("MakerState::new");
         let mut checks = make_one::CheckCount::default();
         let mut entry = blaze_own::Vec::new_in(alloc);
@@ -4475,7 +4475,7 @@ pub extern \"C\" fn main() -> i32 {
         let main_key = left.function(main_i).key;
         let mut name = blaze_own::Vec::new_in(alloc);
         crate::symbols::encode_instance(main_key, List::EMPTY, ground.view(), alloc, &mut name).expect("encode main");
-        let mut state = make_one::MakerState::new(&left, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
+        let mut state = make_one::MakerState::new(&left, main_key, isa().into(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
             .expect("MakerState::new");
         let mut checks = make_one::CheckCount::default();
         let mut entry = blaze_own::Vec::new_in(alloc);

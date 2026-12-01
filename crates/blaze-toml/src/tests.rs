@@ -714,6 +714,8 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
     }
 }
 
+/// The invariant: read(write(v)) == v for documents, and setting a new key at the root inserts
+/// only its own bytes and reads back as the value with that key.
 #[test]
 fn the_round_trip_and_the_edit_hold() {
     blaze_sim::check(Config::cases(400), |tape| round_trip(tape, NoPlant));

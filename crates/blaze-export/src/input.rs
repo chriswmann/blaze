@@ -115,17 +115,29 @@ pub enum Platform {
     MacosArm64,
     /// ELF `ET_DYN` (PIE), AArch64, glibc's dynamic loader.
     LinuxArm64,
+    /// ELF `ET_DYN` (PIE), x86-64 (System V AMD64), glibc's dynamic loader.
+    LinuxX86_64,
     /// WebAssembly 64-bit linear memory (`memory64`, Wasmtime 64) over Blaze's sans-IO ring ABI.
     Wasm64,
 }
 
 impl Platform {
     /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux and Wasm64
-    /// 64 KiB (arm64 max kernel page / WebAssembly page size).
+    /// 64 KiB (arm64 max kernel page / WebAssembly page size). x86-64 Linux takes the same
+    /// 64 KiB, a multiple of its 4 KiB page, so both Linux files share one ELF layout (`elf::PAGE`).
     pub fn page(self) -> u64 {
         match self {
             Platform::MacosArm64 => 0x4000,
-            Platform::LinuxArm64 | Platform::Wasm64 => 0x1_0000,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 | Platform::Wasm64 => 0x1_0000,
+        }
+    }
+
+    /// The instruction set the platform's code is: what every function's record must name.
+    pub fn arch(self) -> Option<blaze_code::Arch> {
+        match self {
+            Platform::MacosArm64 | Platform::LinuxArm64 => Some(blaze_code::Arch::Arm64),
+            Platform::LinuxX86_64 => Some(blaze_code::Arch::X86_64),
+            Platform::Wasm64 => None,
         }
     }
 }

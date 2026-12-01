@@ -1,7 +1,7 @@
 # Formatting, after the merge instead of before it: no check refuses a pull request for it. On
-# each push to main, `blaze fmt --all` (AGENTS.md rule blaze-builds-blaze: blaze's own formatter,
-# crates/blaze-fmt, in its process; no cargo, rustfmt or toolchain), with the release
-# .github/blaze-version names, as the other workflows build with. vendor/ is formatted too: the
+# each push to main, `blaze fmt --all` (blaze's own formatter, crates/blaze-fmt, in its process;
+# no rustfmt), with the blaze .github/actions/blaze builds from this checkout on x86_64 Linux (with
+# cargo, the interim exception in CLAUDE.md), as the other workflows build with. vendor/ is formatted too: the
 # forks' rustfmt.toml files are read for their code, and a fork's own edits are held to them like
 # blaze's. When that changes a file, a commit `fmt` on main. The token that pushes is the one
 # pgo.yaml's pin uses: the ruleset on main refuses a push from the workflow's own token
@@ -35,16 +35,16 @@ env:
 jobs:
   fmt:
     name: blaze fmt
-    runs-on: [ix, arm64, ix-mode-cold]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           token: ${{ secrets.BLAZE_BOT_TOKEN || github.token }}
-      # The release .github/blaze-version names, as .github/actions/blaze installs it, but with no
-      # toolchain and no store: blaze fmt compiles nothing.
-      - name: blaze (the release .github/blaze-version names)
-        run: sh site/install.sh --version "$(cat .github/blaze-version)" --no-toolchain --verbose
+      # blaze built from this checkout; no toolchain records are warmed: blaze fmt compiles nothing.
+      - uses: ./.github/actions/blaze
+        with:
+          warm-toolchain: "false"
       - name: blaze fmt --all
         id: fmt
         continue-on-error: true

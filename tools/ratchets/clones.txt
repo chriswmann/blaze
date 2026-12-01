@@ -11,7 +11,7 @@ blaze-ask	6
 blaze-audit	30
 blaze-blake3	1
 blaze-bstd-convert	44
-blaze-build	21
+blaze-build	20
 blaze-build-script	19
 blaze-bzip2	12
 blaze-c	2

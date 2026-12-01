@@ -40,7 +40,7 @@ fn func(name: &str) -> Target {
 /// A sealed, encoded record of `code` with sites `(at, kind, target)` and calls of C names.
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -504,7 +504,7 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
     // Build `main`: loads DESC, TLS_INIT, TLS_ZERO, TLS_PTR; also has a relro word naming
     // TLS_ZERO with addend +5 (must fold to integer index + 5, not a rebase).
     let main_bytes = {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         let code = [
             ADRP_X0, LDR_X0, // 0: DESC
             ADRP_X0, LDR_X0, // 8: TLS_INIT
@@ -1421,7 +1421,7 @@ fn macho_emits_local_n_sect_function_symbols() {
 fn extern_weak_elf_macho_and_strong_overrides_weak() {
     let alloc = blaze_own::testing::heap().alloc();
     let make_load_rec = |strong: &[&str], weak: &[&str]| -> AVec<'static, u8> {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         let mut at = 0u32;
         for &name in strong {
             for inst in [ADRP_X0, LDR_X0] {
@@ -1698,7 +1698,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
     // Build a record with a USED `WeakOutside("opt_sym")` load site and an UNUSED strong
     // `Outside("opt_sym")` target retained in the target table by `CodeRecord::seal`.
     let make_rec = |use_strong: bool| {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         let code = if use_strong {
             &[STP, MOV_FP, ADRP_X0, LDR_X0, ADRP_X16, LDR_X16, LDP, RET][..]
         } else {
@@ -1911,7 +1911,7 @@ fn make_synthetic_export_records(
         })
         .collect();
     for i in 0..num_fns {
-        let mut r = CodeRecord::new_in(alloc);
+        let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         r.code.extend_from_slice(&STP.to_le_bytes());
         r.code.extend_from_slice(&MOV_FP.to_le_bytes());
         // Direct call to next function in ring (relocation + BL relaxation) and outside import on fn 0.
@@ -1993,7 +1993,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             Platform::LinuxArm64 => {
                 check::elf(&seq_out).expect("sequential ELF must validate");
             }
-            Platform::Wasm64 => unreachable!(),
+            Platform::LinuxX86_64 | Platform::Wasm64 => unreachable!("this test exports for the arm64 platforms only"),
         }
         for workers in [2usize, 4, 8] {
             let runner = ThreadExportRunner::new(workers);

@@ -78,12 +78,11 @@ zero checks reports success` is a property). Then name the class (every instance
 allows, not the one you met), and choose the strongest prevention you can build, in the order
 `type-then-lint-then-rule` gives. Then solve it: build the prevention in the same change or the
 next, run it over the whole tree, and land it; do not stop at the write-up. The size of the right
-fix is not a reason to prefer the wrong one: if it is large, say so
-(`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
-`agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
-`dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
-anecdote. When several entries share a class, that class is the work: one architectural change, not
-one patch per entry.
+fix is not a reason to prefer the wrong one: if it is large, say so and start it. Record the root
+cause and class in `agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored
+gotchas/facts or `dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the
+class, not the anecdote. When several entries share a class, that class is the work: one
+architectural change, not one patch per entry.
 
 See [docs/contributing.md#what-a-change-needs](../../../docs/contributing.md#what-a-change-needs).
 
@@ -122,31 +121,31 @@ literature, the profile) and write the end state before more code: one short spe
 what the thing must do, states the invariant, covers the whole path the symptom runs through and not
 only the component the last bug was in, and says how the best existing systems solve it (name the
 file); someone outside the work reviews it and its cost table before the build. Then build that end
-state directly: split it into its independent pieces and run them at once in parallel lanes
-(`agents-are-a-cost`), merge them into one tree, verify, measure. An intermediate version is built
-only where the end state cannot be reached without it or where it is itself the measurement that
-decides the design; it is never the plan. Delete what the end state replaces in the same piece of
-work: a new mechanism beside the old ones (a fourth validity check, a third store for one thing, a
-second way a crate is loaded), or an open `tools/switches.txt` row (old path beside new) kept longer
-than the build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct
-local fixes can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not
-by cause: the second fix in one week to one mechanism (the memory gate, admission, a validity check,
-a loader) or for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a
-cache that misses) stops all work on it, yours and every lane's, before that second fix lands. The
-stop ends only with an outside verdict: someone outside the work (a fresh agent given the code and
-the best competing system's source but not your reasoning, or a person) says whether the mechanism
-should exist at all; one that should not is deleted with what made it needed, not fixed. Other signs
-to stop on: a fast path that is an exception to a slower default and must survive a list of
-conditions; a list of special cases that keeps growing; a second mechanism added to cover the first
-one's gap; a fix whose explanation was a guess; work described as written and not compiled for more
-than one round. The speed of the next fix is never a reason to keep the design. (4) Prove the result
-where it counts, judged by end-to-end measurements on a quiet machine before and after: the real
-target projects build and pass their own tests under blaze (tempoxyz/tempo and paradigmxyz/reth
-first, `verify-on-real-projects`), blaze's own invariants are tested and simulated (`testing`
-skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best competitor on the
-same machine is won on every row (`incremental-first` says which rows come first). A change is not
-finished at "the micro-benchmark improved"; it is finished when the real targets work and the
-comparison is won, or when what still blocks that is written down with its evidence.
+state directly: split it into its independent pieces and run them at once in parallel lanes, merge
+them into one tree, verify, measure. An intermediate version is built only where the end state
+cannot be reached without it or where it is itself the measurement that decides the design; it is
+never the plan. Delete what the end state replaces in the same piece of work: a new mechanism beside
+the old ones (a fourth validity check, a third store for one thing, a second way a crate is loaded),
+or an open `tools/switches.txt` row (old path beside new) kept longer than the build of the new one,
+fails this rule. (3) Stop on the second fix. A sequence of correct local fixes can stay inside a
+wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the second fix in one
+week to one mechanism (the memory gate, admission, a validity check, a loader) or for one symptom (a
+no-op that walks, memory that grows, a restart that recomputes, a cache that misses) stops all work
+on it, yours and every lane's, before that second fix lands. The stop ends only with an outside
+verdict: someone outside the work (a fresh agent given the code and the best competing system's
+source but not your reasoning, or a person) says whether the mechanism should exist at all; one that
+should not is deleted with what made it needed, not fixed. Other signs to stop on: a fast path that
+is an exception to a slower default and must survive a list of conditions; a list of special cases
+that keeps growing; a second mechanism added to cover the first one's gap; a fix whose explanation
+was a guess; work described as written and not compiled for more than one round. The speed of the
+next fix is never a reason to keep the design. (4) Prove the result where it counts, judged by
+end-to-end measurements on a quiet machine before and after: the real target projects build and pass
+their own tests under blaze (tempoxyz/tempo and paradigmxyz/reth first, `verify-on-real-projects`),
+blaze's own invariants are tested and simulated (`testing` skill), parsers of hostile bytes are
+fuzzed, and the head-to-head against the best competitor on the same machine is won on every row
+(`incremental-first` says which rows come first). A change is not finished at "the micro-benchmark
+improved"; it is finished when the real targets work and the comparison is won, or when what still
+blocks that is written down with its evidence.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -259,11 +258,11 @@ not for an implementation, and put the equality test beside it.
 A rewrite of a part, or a new subsystem, starts with its interface: one small crate of the types,
 traits and sans-IO state machines the rest is written against (`blaze-keyed` for the target design),
 compiling, with a simulation that drives it and an oracle. Other builders then write against it,
-each in new crates beside the old code (`agents-are-a-cost`, `fan-out-write-only`), never by editing
-the old code in place; the old code is switched off and deleted as soon as its replacement passes
-(`sota-first`), in the same piece of work. The interface crate changes only by whole ports
-(`whole-ports`). How: before splitting work across lanes, land the interface crate on the green
-head; every brief names it and the crate the lane owns.
+each in new crates beside the old code (`fan-out-write-only`), never by editing the old code in
+place; the old code is switched off and deleted as soon as its replacement passes (`sota-first`), in
+the same piece of work. The interface crate changes only by whole ports (`whole-ports`). How: before
+splitting work across lanes, land the interface crate on the green head; every brief names it and
+the crate the lane owns.
 
 ## options-struct (rule 83)
 
@@ -297,14 +296,7 @@ Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
 
 ## flag-jank-or-monumentous-in-all-caps (rule 89)
 
-Never quietly slip in a hacky workaround or partial stopgap, or silently sink into a monumental
-multi-day undertaking. If you cannot solve something the proper way (you are considering a jank
-workaround just to get it working) OR you find the proper fix is a monumental task whose scope the
-user may not yet realize, WRITE IT IN ALL CAPS: (1) WHAT IS JANK OR MONUMENTAL, (2) WHY THE PROPER
-WAY IS HUGE OR BLOCKED, and (3) THE OPTIONS. Then carry on with the long-term design (`sota-first`,
-`own-the-language`) without waiting for an answer; an interim form is marked and listed as
-`own-the-language` says. Stop and wait only when the next step cannot be undone (deleting data, a
-published interface, a change of direction).
+Retired on 2026-11-29 by the repository owner; nothing replaces it.
 
 ## narrow-collection-views (rule 91)
 

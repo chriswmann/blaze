@@ -189,7 +189,9 @@ pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result
             }
             crate::macho::read(bytes, alloc)
         }
-        Platform::LinuxArm64 => {
+        // The ELF reader takes AArch64 objects only: an x86-64 object is refused naming its
+        // `e_machine` (elf.rs), until the x86-64 relocations are read (x86-64.md, step 4).
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             if bytes.get(0..4) != Some(&crate::elf::MAGIC_BYTES[..]) {
                 return Err(ReadError::WrongFormat { want: platform });
             }

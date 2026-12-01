@@ -65,6 +65,26 @@ pub enum Step<A: Allocator> {
     Order { id: String<A>, prompt: String<A>, items: Vec<String<A>, A>, why: String<A> },
 }
 
+/// `{:?}` of a step: its kind and the field that names it (a read's title, a check's id).
+impl<A: Allocator> blaze_text::DebugForm for Step<A> {
+    fn debug_form(&self, out: &mut dyn Put) {
+        _ = match self {
+            Step::Read { title, .. } => out.str("Read { title: ").debug(title.as_str()),
+            Step::Choice { id, .. } => out.str("Choice { id: ").debug(id.as_str()),
+            Step::Fill { id, .. } => out.str("Fill { id: ").debug(id.as_str()),
+            Step::Order { id, .. } => out.str("Order { id: ").debug(id.as_str()),
+        }
+        .str(", .. }");
+    }
+}
+
+/// `{:?}` of a course error: its [`Show`] text, as its `core::fmt::Debug` writes.
+impl<A: Allocator> blaze_text::DebugForm for CourseError<A> {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
 impl<A: Allocator> Step<A> {
     /// A check's id; `None` for a [`Step::Read`], which asks nothing.
     pub fn check_id(&self) -> Option<&str> {

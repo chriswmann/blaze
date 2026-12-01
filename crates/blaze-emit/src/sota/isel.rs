@@ -29,7 +29,7 @@ use blaze_tier::{
 use super::CallMode;
 use super::regalloc::{self, AllocLoc, ScratchOrder, is_fp_ty, is_gpr_pair_ty, is_vec128_ty, is_vec_mask_ty};
 use super::release_opts::{
-    MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls,
+    ArgRegs, MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls,
 };
 use crate::enc::{
     self, Barrier, Cond, FP, Ftype, LR, Lse, Reg, SP, Size, X0, X1, X2, X8, X9, X10, X11, X12, X13, X14, X16, ZR,
@@ -3597,7 +3597,7 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
 }
 
 /// Resolves an external symbol or C name into `out.targets` (and `out.names`/`out.text`).
-fn resolve_outside<'a>(
+pub(super) fn resolve_outside<'a>(
     names: &dyn Names,
     of: Outside,
     space: Space,
@@ -3640,7 +3640,7 @@ fn resolve_outside<'a>(
 }
 
 /// Resolves a C runtime routine (e.g. `"memcpy"`, `"_Unwind_Resume"`, `"__udivti3"`) into `out.targets`.
-fn resolve_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
+pub(super) fn resolve_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
     let sym = Symbol::of_name(name);
     for (idx, t) in out.targets.iter().enumerate() {
         if t.space == Space::Outside && t.symbol == sym {
@@ -3680,8 +3680,9 @@ fn emit_routine_call<'a>(
 }
 
 /// Places a `Data` row (and any transitively referenced `Data` rows) into `out.relro`, recording
-/// internal `Word` relocations (`Static`/`Vtable`/`Func`/`Data`) and `PositionRow` source-position slots!
-fn place_data_row<'a>(
+/// internal `Word` relocations (`Static`/`Vtable`/`Func`/`Data`) and `PositionRow` source-position
+/// slots. Architecture-neutral: both selectors place data through it.
+pub(super) fn place_data_row<'a>(
     root_row: u32,
     view: &View<'_>,
     names: &dyn Names,
@@ -3941,7 +3942,7 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
         }
         tc
     } else {
-        detect_tail_calls(&view, call_mode == CallMode::DirectBl, os, alloc)
+        detect_tail_calls(&view, call_mode == CallMode::DirectBl, ArgRegs::Arm64(os), alloc)
     };
     let hot_layout = if fast_mode {
         super::layout::compute_fast_block_layout(&view, alloc)
@@ -9371,7 +9372,7 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
                 words.push(enc::stp_pre_d(hi, lo, SP, -16));
             }
         }
-        let unwind_frame = blaze_code::unwind::Frame { x_pairs, d_pairs };
+        let unwind_frame = blaze_code::unwind::Frame::Arm64 { x_pairs, d_pairs };
         out.frame = unwind_frame.word().unwrap_or(0);
         out.unwind_frame = Some(unwind_frame);
 
@@ -20653,7 +20654,7 @@ mod tests {
 
         assert_eq!(
             emitted.unwind_frame,
-            Some(blaze_code::unwind::Frame { x_pairs: 0x1f, d_pairs: 0 }),
+            Some(blaze_code::unwind::Frame::Arm64 { x_pairs: 0x1f, d_pairs: 0 }),
             "27-GPR leaf must save x19..=x28 (x_pairs = 0x1f) alongside FP/LR frame"
         );
         assert!(
@@ -20758,7 +20759,7 @@ mod tests {
 
         assert_eq!(
             emitted.unwind_frame,
-            Some(blaze_code::unwind::Frame { x_pairs: 0x1f, d_pairs: 0 }),
+            Some(blaze_code::unwind::Frame::Arm64 { x_pairs: 0x1f, d_pairs: 0 }),
             "28-GPR leaf must save x19..=x28 (x_pairs = 0x1f) alongside FP/LR frame"
         );
         assert!(

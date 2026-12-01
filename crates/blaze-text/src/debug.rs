@@ -325,23 +325,25 @@ fn char_debug(c: char, out: &mut dyn Put) {
 /// every character `char::escape_debug` escapes (non-printable, grapheme-extending) as
 /// `\u{..}`; the single quote is left alone. Plain printable ASCII is copied in runs.
 pub(crate) fn str_debug(text: &str, out: &mut dyn Put) {
+    let plain = |c: char| match c {
+        '"' | '\\' => false,
+        ' '..='~' => true,
+        _ if c.is_ascii() => false,
+        _ => c.escape_debug().len() == 1,
+    };
     out.put_byte(b'"');
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        let plain = match c {
-            '"' | '\\' => false,
-            ' '..='~' => true,
-            _ if c.is_ascii() => false,
-            _ => c.escape_debug().len() == 1,
-        };
-        if plain {
-            continue;
+    // Each piece is a run of plain characters, then the one character that ends it (escaped),
+    // except a last piece that is all plain.
+    for piece in text.split_inclusive(|c: char| !plain(c)) {
+        let mut chars = piece.chars();
+        match chars.next_back() {
+            Some(c) if !plain(c) => {
+                out.put_str(chars.as_str());
+                escape_char(c, out);
+            }
+            _ => out.put_str(piece),
         }
-        out.put_str(&text[start..i]);
-        escape_char(c, out);
-        start = i + c.len_utf8();
     }
-    out.put_str(&text[start..]);
     out.put_byte(b'"');
 }
 
@@ -404,9 +406,19 @@ fn form_of(id: TypeId, name: &'static str) -> Form {
             Form::Enum { type_name: name, variants: variants_of(id, count, name) }
         }
         TypeKind::Enum => refuse_enum(id, name),
+        // A pattern type (`pattern_type!(u32 is 0..=999999999)`, std's `Duration` nanoseconds)
+        // is `Other` to reflection, which names no base; it has its base's layout, and its
+        // name is the only place the base is written.
+        TypeKind::Other if starts_with(name, PATTERN_TYPE_U) => Form::Unsigned(size),
+        TypeKind::Other if starts_with(name, PATTERN_TYPE_I) => Form::Signed(size),
         _ => refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for"),
     }
 }
+
+/// How `type_name` starts a pattern type over an unsigned integer (`u8` to `u128`, `usize`).
+const PATTERN_TYPE_U: &str = "pattern_type!(u";
+/// How `type_name` starts a pattern type over a signed integer (`i8` to `i128`, `isize`).
+const PATTERN_TYPE_I: &str = "pattern_type!(i";
 
 /// Whether the enum named `name` is one whose variant indexes are proved equal to its
 /// discriminants: `core`'s `Option` and `Result`, whose definitions in the pinned `core` set
@@ -456,7 +468,19 @@ fn refuse_enum(id: TypeId, name: &'static str) -> ! {
     let why = "blaze-text: no debug form for the enum `";
     let cannot = "`: reflection names no variant's discriminant, so which variant a value is cannot be read from it (blaze-text's debug module says why); give it its own form: ";
     if !fieldless || count == 0 {
-        panic!("{}", join(&[why, name, cannot, "`impl blaze_text::DebugForm for ", short_name(name), " { .. }`"]));
+        panic!(
+            "{}",
+            join(&[
+                why,
+                name,
+                cannot,
+                "`blaze_text::debug_from_fmt!(",
+                short_name(name),
+                ");` (its `#[derive(Debug)]`), or `impl blaze_text::DebugForm for ",
+                short_name(name),
+                " { .. }`",
+            ])
+        );
     }
     // `blaze_text::debug_variants!(Name { A, B, C });`
     let room = 2 * count + 6;
@@ -519,7 +543,10 @@ fn reflect_of(id: TypeId, name: &'static str) -> DynMetadata<dyn Reflect> {
 /// their index.
 #[rustc_comptime]
 fn named(fields: &[Field]) -> bool {
-    !fields.is_empty() && !is_index_const(fields[0].name)
+    match fields {
+        [first, ..] => !is_index_const(first.name),
+        [] => false,
+    }
 }
 
 #[rustc_comptime]
@@ -1082,6 +1109,22 @@ macro_rules! debug_variants {
 }
 
 debug_variants!(core::cmp::Ordering { Less, Equal, Greater });
+
+/// The debug form of a type with a `core::fmt::Debug` (a `#[derive(Debug)]`), for an enum with
+/// fields, whose variant the walk cannot read: `blaze_text::debug_from_fmt!(Error, Other<'_>);`.
+/// It writes through `core::fmt` ([`PutFmtDebug`](crate::PutFmtDebug)), so it costs what `{:?}`
+/// costs; a type that `{:?}`s on a hot path writes its own [`DebugForm`]. The build's refusal of
+/// an enum with fields prints this line for it.
+#[macro_export]
+macro_rules! debug_from_fmt {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl $crate::DebugForm for $ty {
+            fn debug_form(&self, out: &mut dyn $crate::Put) {
+                $crate::PutFmtDebug::put_fmt_debug(out, self);
+            }
+        })+
+    };
+}
 
 /// `3..7`, as `{:?}` writes a range.
 impl<T> DebugForm for Range<T> {

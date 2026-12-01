@@ -1,11 +1,17 @@
 name: release
 
 # Builds and publishes self-contained v2 `blaze` (`blaze-cli`), `blaze-launcher`, `blaze-fact-shim`,
-# and the pinned v2 toolchain shelf (`crates/blaze-toolchain/PINNED` + source packs) for macOS ARM64
-# and Linux ARM64 using pinned v2 `blaze` (zero cargo, zero rustc).
-# Uploads all release assets + SHA256SUMS + B3SUMS + library archive to Cloudflare R2
-# (`blaze-releases`, served at https://blaze-releases.ix.dev) and GitHub Releases, and updates
-# the `canary` (and optionally `stable`) channel pointers.
+# and the pinned v2 toolchain shelf (`crates/blaze-toolchain/PINNED` + source packs) for x86_64
+# Linux, this fork's one platform (CLAUDE.md).
+#
+# STILL CARGO, the interim exception (CLAUDE.md, "Current goal: x86_64 Linux only"): no blaze can
+# build blaze on x86_64 yet, so the release binaries are built with cargo and the nightly in
+# pins/toolchain (.github/actions/blaze), as are the scripts (.github/actions/script).
+#
+# Uploads all release assets + SHA256SUMS + B3SUMS + library archive to this repository's GitHub
+# Releases and updates the `canary` (and optionally `stable`) channel pointers there. Upstream's
+# Cloudflare R2 bucket (`blaze-releases`, blaze-releases.ix.dev) is not this fork's and is not
+# written.
 on:
   push:
     tags: ["v0.*"]
@@ -34,7 +40,7 @@ env:
 jobs:
   prepare:
     name: prepare release
-    runs-on: [ix, arm64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -85,7 +91,7 @@ jobs:
           if [ -d "$HOME/.blaze/v2/sources" ]; then
             sources="$HOME/.blaze/v2/sources"
           fi
-          timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
+          timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"x86_64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
           if [ ! -f "$shelf/$pinned" ]; then
             echo "::error::crates/blaze-toolchain/PINNED ($pinned) does not match toolchain_cut output in $shelf" >&2
             exit 1
@@ -107,8 +113,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: [macos-15] }
-          - { target: aarch64-unknown-linux-gnu, os: [ix, arm64, ix-cpu-64, blaze] }
+          # The oldest hosted Ubuntu, so that the binaries ask for an old glibc.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
@@ -118,26 +124,10 @@ jobs:
         with:
           name: toolchain-shelf
           path: ${{ runner.temp }}/toolchain-shelf
+      # Builds target/release/{blaze,blaze-launcher,blaze-fact-shim} from this checkout.
       - uses: ./.github/actions/blaze
-      - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: |
-          set -euo pipefail
-          mkdir -p target/release
-          run_bounded() {
-            local secs=$1; shift
-            if command -v timeout >/dev/null 2>&1; then
-              timeout -k 30 "$secs" "$@"
-            elif command -v gtimeout >/dev/null 2>&1; then
-              gtimeout -k 30 "$secs" "$@"
-            else
-              "$@"
-            fi
-          }
-          run_bounded 9000 blaze build --release -p blaze-cli --bin blaze -o target/release/blaze
-          run_bounded 1800 blaze build --release -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
-          run_bounded 1800 blaze build --release -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+        with:
+          warm-toolchain: "false"
       - name: Archive and checksum
         run: |
           set -euo pipefail
@@ -155,21 +145,12 @@ jobs:
           "$NAME/blaze" --version
           "$NAME/blaze" toolchain
           if ! command -v xz >/dev/null 2>&1; then
-            if command -v brew >/dev/null 2>&1; then
-              brew install xz
-            else
-              sudo apt-get update && sudo apt-get install -y xz-utils
-            fi
+            sudo apt-get update && sudo apt-get install -y xz-utils
           fi
           tar cf - "$NAME" | xz -9e -T0 > "$NAME.tar.xz"
           tar czf "$NAME.tar.gz" "$NAME"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
-            sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
-          else
-            shasum -a 256 "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
-            shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
-          fi
+          sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
           ls -lh "$NAME.tar.xz" "$NAME.tar.gz"
       - uses: actions/upload-artifact@v7
         with:
@@ -225,20 +206,13 @@ jobs:
           EOF
           cat out/SHA256SUMS
           cat out/B3SUMS
-      - name: Upload release assets to R2
-        env:
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true, \"s3\": true}"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
           ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/blaze-*.tar.gz out/blaze-*.tar.gz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
-          NOTES="Blaze $TAG — native zero-Wasm proc-macro & hermetic build-script pipeline, Sota AArch64 backend (memory, spilling, scalar FP), ThinArc/ThinVec, Rust Lean 4 kernel checker, and blaze-lint jank rules."
+          NOTES="Blaze $TAG for x86_64 Linux."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
             if [ "$PROMOTE_STABLE" = "true" ]; then
@@ -258,17 +232,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p channels
+          # The pointers' release, made on this repository's first release.
+          if ! gh release view channels --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create channels --repo "$GITHUB_REPOSITORY" --title channels --notes "Channel pointers: the versions \`stable\` and \`canary\` name." --prerelease
+          fi
           printf '%s\n' "$VERSION" > channels/canary
           if [ "$PROMOTE_STABLE" = "true" ]; then
             printf '%s\n' "$VERSION" > channels/stable
           else
-            curl -fsSL https://blaze-releases.ix.dev/channels/stable > channels/stable
+            gh release download channels --repo "$GITHUB_REPOSITORY" --pattern stable --dir channels
           fi
           gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
-      - name: Upload channel pointers to R2
-        env:
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'

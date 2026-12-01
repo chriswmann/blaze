@@ -294,6 +294,9 @@ fn every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answer
     });
 }
 
+/// The invariant: a connection gets only answers to requests it sent, each with its own id and
+/// its own request's result, each at most once; once the run settles every live connection has
+/// had one answer or one error for each request; a browser's answer is never refused as crossed.
 #[test]
 fn seeded_plans_pass() {
     blaze_sim::check(Config::cases(CONTROL_SEEDS), |tape| run(&plan(tape), false));

@@ -20,7 +20,7 @@ fn func(name: &str) -> Target {
 /// A record of `code`, whose call sites (`adrp; ldr; blr` at the offset given) name `calls`,
 /// with targets added in the order given. Encoded.
 fn record(code: &[u32], calls: &[(u32, Target)], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -46,7 +46,7 @@ fn record_is_canonical() {
     let code = [ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, RET];
     let one = record(&code, &[(0, func("g")), (12, func("h"))], alloc);
     // The same calls, the targets added the other way round.
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for &i in &code {
         r.code.extend_from_slice(&i.to_le_bytes());
     }
@@ -69,7 +69,7 @@ fn record_is_canonical() {
 /// Prints `refused: a code record's site at 4 covers 12 bytes past its 8 bytes of code`.
 #[test]
 fn site_past_the_code_is_refused() {
-    let mut r = CodeRecord::new_in(blaze_own::testing::heap().alloc());
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, blaze_own::testing::heap().alloc());
     r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
     r.code.extend_from_slice(&LDR_X16.to_le_bytes());
     let g = r.target(func("g"));
@@ -182,7 +182,7 @@ fn adrp_refuses_a_page_past_its_field_by_type() {
 #[test]
 fn image_append_preserves_weak_outside() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     for &inst in &[ADRP_X16, LDR_X16, ADRP_X16, LDR_X16, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -232,7 +232,7 @@ fn image_append_preserves_weak_outside() {
     assert!(weak_entries.iter().all(|w| w.weak), "Space::WeakOutside must record weak: true");
 
     // Control: nonzero addend on weak outside is still refused.
-    let mut bad = CodeRecord::new_in(alloc);
+    let mut bad = CodeRecord::new_in(crate::Arch::Arm64, alloc);
     bad.code.extend_from_slice(&RET.to_le_bytes());
     let w_idx = bad.weak_outside("bad_weak");
     bad.relro.extend_from_slice(&[0u8; 8]);

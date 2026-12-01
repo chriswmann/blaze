@@ -145,7 +145,7 @@ pub fn at(view: &CodeView<'_>, offset: u64) -> Option<TrapAt> {
     let mut after_call = None;
     for i in 0..view.sites() {
         let site = view.site(i);
-        if site.kind == SiteKind::Call && u64::from(site.at) + u64::from(SiteKind::Call.len()) == offset {
+        if site.kind == SiteKind::Call && u64::from(site.at) + u64::from(SiteKind::Call.len(view.arch())) == offset {
             let target = view.target(site.target as usize);
             if target.space == Space::Func || target.space.is_outside() {
                 after_call = Some(target.symbol);
@@ -192,7 +192,7 @@ mod tests {
         let erased = Erased::new(&inline);
         let alloc = erased.handle();
         let callee = Symbol([0x5a; 32]);
-        let mut record = CodeRecord::new_in(alloc);
+        let mut record = CodeRecord::new_in(crate::Arch::Arm64, alloc);
         // adrp x16; ldr x16, [x16]; blr x16; brk #0xff02; nop; brk #0xfe00
         for word in [0x9000_0010u32, 0xf940_0210, 0xd63f_0200, 0xd420_0000 | (UNREACHABLE << 5), 0xd503_201f, 0xd420_0000 | (ABORT << 5)] {
             record.code.extend_from_slice(&word.to_le_bytes());

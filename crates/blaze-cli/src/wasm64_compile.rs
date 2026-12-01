@@ -1098,7 +1098,7 @@ fn tc_edition(written: &str) -> Result<Edition, std::string::String> {
 fn wasm64_builder(id: ToolchainId, producers: &Producers) -> Builder {
     let producer: ProducerId<CodeBuilder> = producers.get::<CodeBuilder>();
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        machine: Isa { lse: true, os: Os::MacOs }.into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Abort),
         toolchain: id,
@@ -7738,11 +7738,11 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
                 Serial.map(n, f, out);
             }
 
-            fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+            fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
                 let mut frame = self.call_frame.borrow_mut();
                 frame.scope(|f| {
                     let erased = Erased::new(f);
-                    work(erased.handle());
+                    work(erased.arena());
                 });
                 Scratch::Reset
             }

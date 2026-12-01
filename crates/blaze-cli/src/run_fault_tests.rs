@@ -44,7 +44,7 @@ fn a_trap_is_said_by_its_reason_and_the_call_it_ends() {
     let inline = Inline::<16384>::new();
     let erased = Erased::new(&inline);
     let alloc = erased.handle();
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     // 0xfc nops (to 0x3f0), then adrp x16; ldr x16, [x16]; blr x16 (the call at 0x3f0);
     // brk #0xff02 at 0x3fc; brk #0xfe00 at 0x400.
     for _ in 0..0xfc {

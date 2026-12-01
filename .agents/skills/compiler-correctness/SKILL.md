@@ -164,8 +164,8 @@ form is allowed only while the piece is being built: it is marked at the spot (`
 lands: <what changes>`), listed in the lane's report and its decision row, and removed when the
 piece lands. Never leave the weaker design standing with a note that the tree lacked something (a
 scalar loop where the design is vectorized, a hand-written impl where reflection should derive it, a
-guessed number where a measurement tool should exist). If the piece is large, say so
-(`flag-jank-or-monumentous-in-all-caps`) and start it; do not quietly scope it out.
+guessed number where a measurement tool should exist). If the piece is large, say so and start it;
+do not quietly scope it out.
 
 See [docs/v2/plan/design/edition.md](../../../docs/v2/plan/design/edition.md).
 
@@ -280,12 +280,6 @@ D164).
 
 ## alarm-on-any-compile-failure (rule 90)
 
-Whenever ANY target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
-a single item unchecked (including partial checks, missing `MacroModule`/`CrateScope` records,
-failing build scripts or proc macros, or incomplete typeck/borrowck), PLASTER 🚨🚨🚨 PROMINENTLY ACROSS
-THE TOP AND BODY OF YOUR RESPONSE. Never bury partial compilation failures in footnotes, never treat
-a subset passing as the whole repo working, and never report benchmark timings from an incomplete
-check without 🚨🚨🚨 explicitly naming the repo, exit status, unchecked item count, and exact root
-cause.
+Retired on 2026-11-29 by the repository owner; nothing replaces it.
 
 <!-- End of the generated rules. Hand-written notes follow. -->

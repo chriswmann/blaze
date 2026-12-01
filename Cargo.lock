@@ -558,6 +558,7 @@ dependencies = [
  "blaze-sim",
  "blaze-spawn",
  "blaze-surface",
+ "blaze-text",
  "blaze-unit-graph",
 ]
 
@@ -700,6 +701,7 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-std",
+ "blaze-text",
  "blaze-trace",
  "libc",
 ]
@@ -812,6 +814,7 @@ dependencies = [
  "blaze-sys",
  "blaze-tar",
  "blaze-text",
+ "blaze-tier",
  "blaze-toml",
  "blaze-toolchain",
  "blaze-typeck",
@@ -836,6 +839,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-hex",
  "blaze-ids",
+ "blaze-int",
  "blaze-leb128",
  "blaze-own",
 ]
@@ -927,6 +931,7 @@ dependencies = [
  "blaze-sim",
  "blaze-spin",
  "blaze-sys",
+ "blaze-text",
  "libc",
 ]
 
@@ -1058,10 +1063,12 @@ dependencies = [
  "blaze-blake3",
  "blaze-code",
  "blaze-inproc",
+ "blaze-int",
  "blaze-lir",
  "blaze-own",
  "blaze-sim",
  "blaze-std",
+ "blaze-text",
  "blaze-tier",
 ]
 
@@ -1075,6 +1082,7 @@ dependencies = [
  "blaze-id",
  "blaze-own",
  "blaze-sim",
+ "blaze-text",
 ]
 
 [[package]]
@@ -1114,6 +1122,7 @@ dependencies = [
  "blaze-hash",
  "blaze-hex",
  "blaze-ids",
+ "blaze-int",
  "blaze-leb128",
  "blaze-lir",
  "blaze-mem",
@@ -1591,6 +1600,7 @@ dependencies = [
  "blaze-core",
  "blaze-export",
  "blaze-hex",
+ "blaze-int",
  "blaze-launch",
  "blaze-leb128",
  "blaze-mem",
@@ -2064,6 +2074,7 @@ dependencies = [
  "blaze-launch",
  "blaze-own",
  "blaze-sim",
+ "blaze-text",
 ]
 
 [[package]]
@@ -2730,6 +2741,7 @@ dependencies = [
  "blaze-proc-macro",
  "blaze-scope",
  "blaze-surface",
+ "blaze-text",
  "blaze-toolchain",
  "blaze-unit-graph",
  "blaze-world",

@@ -41,7 +41,7 @@ impl Places for World {
 /// The record: `nop`, then `brk #0xff02` at 4, 8 and 12; trap rows at 4 (a `match`, sited) and
 /// 8 (a `let`-`else`, no site); none at 12.
 fn record_bytes(alloc: blaze_own::Alloc<'_>) -> blaze_own::AVec<'_, u8> {
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     let brk = 0xd420_0000 | (trap::UNREACHABLE << 5);
     for word in [0xd503_201fu32, brk, brk, brk] {
         record.code.extend_from_slice(&word.to_le_bytes());

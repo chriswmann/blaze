@@ -82,7 +82,7 @@ fn isa() -> Isa {
 
 fn builder() -> Builder {
     Builder {
-        isa: isa(),
+        machine: isa().into(),
         tier: TierName::Reference,
         settings: Settings::baseline(OVERFLOW, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),

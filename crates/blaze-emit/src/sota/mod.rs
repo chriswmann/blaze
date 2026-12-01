@@ -355,6 +355,8 @@ pub enum Selector {
     Misel,
     /// The ISLE-style fused AArch64 emitter (`isel`).
     Isel,
+    /// The System V AMD64 emitter (`x86_64.rs` `emit_sota_x64`), x86-64's one selector.
+    X64,
 }
 
 impl Selector {
@@ -362,6 +364,7 @@ impl Selector {
         match self {
             Selector::Misel => "misel",
             Selector::Isel => "isel",
+            Selector::X64 => "x64",
         }
     }
 }
@@ -866,7 +869,7 @@ fn emitted_to_code_record<'a>(
 ) -> Result<(CodeRecord<'a>, u32), RecordFault> {
     blaze_code::unwind::Frame::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
 
-    let mut rec = CodeRecord::new_in(alloc);
+    let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     let insts = u32::try_from(emitted.code.len()).map_err(|_| RecordFault::Length { what: "code" })?;
     rec.code = emitted.code;
     rec.relro = emitted.relro;
@@ -962,6 +965,120 @@ fn emitted_to_code_record<'a>(
             i += 2;
         } else {
             return Err(unpaired);
+        }
+    }
+    Ok((rec, insts))
+}
+
+/// An x86-64 code record of `func` for `machine`: the same legalization as the AArch64 path (a
+/// non-native vector width or `f16`/`f128` lowered to scalars and routine calls first), then the
+/// [`Sota`] tier with `GotSlot` calls (every outside target reached through its import word, as
+/// a record's sites are), then [`emitted_x64_to_code_record`].
+///
+/// INTERIM, named here and in docs/v2/plan/design/x86-64.md (step 2): the x86-64 selector records
+/// no frame word and no trap rows, so an x86-64 record has no unwind description and its traps
+/// (`ud2`) report no reason. Both come with the x86-64 unwind rows (step 4).
+fn emit_sota_record_x64<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    machine: Machine,
+    alloc: Alloc<'a>,
+) -> Result<SotaRecordMade<'a>, RecordEmitError> {
+    let (legal_owned, called) = if needs_pre_sota_legalize(&func.view()) {
+        crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
+    } else {
+        (None, Called::NONE)
+    };
+    let legal = match legal_owned {
+        Some(owned) => Some(VerifiedFunc::new(owned).map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))?),
+        None => None,
+    };
+    let work = legal.as_ref().map_or(func, VerifiedFunc::verified);
+    let emitted = Sota::standalone()
+        .emit(work, names, machine, alloc)
+        .map_err(|error| RecordEmitError::Emit(EmitError::Selector { selector: Selector::X64, inst: None, op: None, error }))?;
+    let (record, insts) = emitted_x64_to_code_record(emitted, alloc)
+        .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector: Selector::X64, why }))?;
+    Ok(SotaRecordMade { record, insts, called, clobbers: CallClobbers::C_ABI_X64, tier: RecordTier::Sota(SelectorChoice::X64) })
+}
+
+/// The two bytes before a `call [rip+disp32]`'s displacement (`FF /2`, ModRM `00 010 101`).
+const X64_CALL_RIP: [u8; 2] = [0xFF, 0x15];
+/// The two bytes before a `jmp [rip+disp32]`'s displacement (`FF /4`, ModRM `00 100 101`): a tail
+/// call through the target's word.
+const X64_JMP_RIP: [u8; 2] = [0xFF, 0x25];
+
+/// Converts Sota's x86-64 [`Emitted`] into blaze-code's [`CodeRecord`] for [`Arch::X86_64`]. Every
+/// x86-64 site is one 32-bit displacement relative to the end of its instruction (the field's own
+/// end, as no immediate follows it in these forms), and the site's `at` is the displacement's
+/// offset. A `GotPc32` against an outside target is a [`SiteKind::Call`] when its instruction is
+/// `call [rip+w]` or `jmp [rip+w]`, else a [`SiteKind::Load`] (`mov r, [rip+w]`). A `Pc32`
+/// against the record's relro part is a [`SiteKind::Relro`], whose addend is the relro byte (the
+/// emitter's addend is that byte minus 4, the displacement's own width). Any other relocation is
+/// refused, naming its offset.
+fn emitted_x64_to_code_record<'a>(emitted: Emitted<'a>, alloc: Alloc<'a>) -> Result<(CodeRecord<'a>, u32), RecordFault> {
+    blaze_code::unwind::Frame::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
+    let mut rec = CodeRecord::new_in(Arch::X86_64, alloc);
+    let insts = u32::try_from(emitted.code.len()).map_err(|_| RecordFault::Length { what: "code" })?;
+    rec.code = emitted.code;
+    rec.relro = emitted.relro;
+    rec.frame = emitted.frame;
+    rec.pads = emitted.pads;
+    rec.code_align = emitted.code_align;
+    rec.relro_align = emitted.relro_align;
+    rec.positions = emitted.position_slots;
+
+    let mut target_remap: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::with_capacity_in(emitted.targets.len(), alloc);
+    for (at, t) in emitted.targets.iter().enumerate() {
+        let target = u32::try_from(at).map_err(|_| RecordFault::Length { what: "targets" })?;
+        if t.space.is_outside() {
+            let no_name = RecordFault::OutsideName { target };
+            let &(_, start, len) = emitted.names.iter().find(|(sym, _, _)| *sym == t.symbol).ok_or(no_name)?;
+            let start_idx = usize::try_from(start).map_err(|_| no_name)?;
+            let end_idx = usize::try_from(start.checked_add(len).ok_or(no_name)?).map_err(|_| no_name)?;
+            let s = core::str::from_utf8(emitted.text.get(start_idx..end_idx).ok_or(no_name)?).map_err(|_| no_name)?;
+            let idx = if t.space == Space::WeakOutside { rec.weak_outside(s) } else { rec.outside(s) };
+            target_remap.push(idx);
+        } else {
+            let idx = u32::try_from(rec.targets.len()).map_err(|_| RecordFault::Length { what: "targets" })?;
+            rec.targets.push(*t);
+            target_remap.push(idx);
+        }
+    }
+
+    for w in emitted.words.iter() {
+        let target = if w.target == OWN_CODE || w.target == OWN_RELRO {
+            w.target
+        } else {
+            let past = RecordFault::WordTarget { at: w.at, target: w.target };
+            *target_remap.get(usize::try_from(w.target).map_err(|_| past)?).ok_or(past)?
+        };
+        rec.words.push(Word { at: w.at, target, addend: w.addend });
+    }
+
+    for r in emitted.relocs.iter() {
+        let refused = RecordFault::Reloc { at: r.at };
+        let at = usize::try_from(r.at).map_err(|_| refused)?;
+        if r.in_relro || at < 2 || at + 4 > rec.code.len() || r.addend > i64::from(i32::MAX) {
+            return Err(refused);
+        }
+        match r.kind {
+            RelocKind::GotPc32 if r.addend == -4 && r.target != OWN_RELRO && r.target != OWN_CODE => {
+                let target = *target_remap.get(usize::try_from(r.target).map_err(|_| refused)?).ok_or(refused)?;
+                let before = rec.code.get(at - 2..at).ok_or(refused)?;
+                let kind = if before == X64_CALL_RIP || before == X64_JMP_RIP { SiteKind::Call } else { SiteKind::Load };
+                rec.sites.push(Site { at: r.at, kind, target, addend: 0 });
+            }
+            RelocKind::Pc32 if r.target == OWN_RELRO => {
+                let byte = r.addend.checked_add(4).ok_or(refused)?;
+                let addend = u32::try_from(byte).map_err(|_| refused)?;
+                if usize::try_from(addend).map_err(|_| refused)? >= rec.relro.len() {
+                    return Err(refused);
+                }
+                rec.sites.push(Site { at: r.at, kind: SiteKind::Relro, target: NO_TARGET, addend });
+            }
+            _ => return Err(refused),
         }
     }
     Ok((rec, insts))
@@ -1339,6 +1456,8 @@ pub enum SelectorChoice {
     /// not need `misel`, and `isel`'s subset check (`isel::check_subset`) accepted it: `isel`
     /// selects it.
     Isel { misel_refused: TierError },
+    /// The machine is x86-64, whose one selector is `x64`: no subset check chooses it.
+    X64,
 }
 
 impl SelectorChoice {
@@ -1346,6 +1465,7 @@ impl SelectorChoice {
         match self {
             SelectorChoice::Misel => Selector::Misel,
             SelectorChoice::Isel { .. } => Selector::Isel,
+            SelectorChoice::X64 => Selector::X64,
         }
     }
 }
@@ -1574,6 +1694,15 @@ fn try_emit_sota_a64_core<'a>(
             alloc,
         )
         .map_err(|error| selector_refused(Selector::Isel, None, error))?,
+        // `a64_covers` chooses between the AArch64 selectors only; an x86-64 machine takes
+        // `emit_sota_record_x64` before this core is reached.
+        SelectorChoice::X64 => {
+            return Err(selector_refused(
+                Selector::X64,
+                None,
+                TierError::Refused { tier: TierName::Sota, inst: None, what: "the AArch64 record core was handed the x64 selector" },
+            ));
+        }
     };
     let (rec, insts) = emitted_to_code_record(emitted, traps, alloc)
         .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector, why }))?;
@@ -1638,6 +1767,10 @@ pub(crate) fn emit_sota_record_planted<'a>(
     alloc: Alloc<'a>,
 ) -> Result<SotaRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
+    // x86-64 has one selector and no Reference record form: its own path, start to end.
+    if machine.arch == Arch::X86_64 {
+        return emit_sota_record_x64(func, names, routines, machine, alloc);
+    }
     let isa = Isa {
         lse: (machine.features & Machine::LSE) != 0,
         os: match machine.os {
@@ -1747,11 +1880,11 @@ pub fn emit_sota_record_measured<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
-    isa: Isa,
+    machine: Machine,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
-    let made = emit_sota_record_measured_routed(func, names, routines, isa, traps, alloc)?;
+    let made = emit_sota_record_measured_routed(func, names, routines, machine, traps, alloc)?;
     Ok((made.record, made.insts, made.called))
 }
 
@@ -1761,16 +1894,17 @@ pub fn emit_sota_record_measured_routed<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     routines: &RoutinePlaces,
-    isa: Isa,
+    machine: Machine,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<SotaRecordMade<'a>, RecordEmitError> {
-    let features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
-    let os = match isa.os {
-        crate::Os::MacOs => blaze_tier::Os::MacOs,
-        crate::Os::Linux => blaze_tier::Os::Linux,
-    };
-    let machine = Machine { arch: Arch::Arm64, os, features };
-    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(machine), traps, alloc)
+    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(measured_machine(machine)), traps, alloc)
+}
+
+/// The machine a measured (dev) record is made for: `machine`'s own features, plus on arm64
+/// macOS the `DOTPROD | CRC32` every Apple M-series core has. One home of that rule.
+pub const fn measured_machine(machine: Machine) -> Machine {
+    let apple_arm64 = matches!(machine.arch, Arch::Arm64) && matches!(machine.os, blaze_tier::Os::MacOs);
+    let extra = if apple_arm64 { Machine::DOTPROD | Machine::CRC32 } else { 0 };
+    Machine { arch: machine.arch, os: machine.os, features: machine.features | extra }
 }

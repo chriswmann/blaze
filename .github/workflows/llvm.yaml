@@ -1,18 +1,17 @@
 name: llvm
 
-# Builds the LLVM every native blaze links (pins/llvm.json: our fork
-# indexable-inc/llvm, ix/23.x, LLVM 23.1.4 with our fixes, the commit ix-aot pins) on each runner
-# a release of blaze is built on, and Windows, with .github/scripts/llvm.py, and puts the
+# Builds the LLVM every native blaze links (pins/llvm.json: the fork indexable-inc/llvm, ix/23.x,
+# LLVM 23.1.4 with its fixes) for x86_64 Linux, the one platform this fork builds a release of
+# blaze for, with .github/scripts/llvm.py, and puts the
 # archives into the R2 bucket blaze-releases (`native/<name>`, under llvm.json's `release`,
 # .github/scripts/r2.py), each under a name that carries its sha256. The
 # fork is public, so no token is needed. The run's summary has the `targets` to write into llvm.json
 # (`llvm.py` with `{"command": "pin", ...}`), which the flake, CI and the release then fetch by that hash.
 #
-# It runs when the recipe changes, and by hand after moving the pinned commit.
+# It runs by hand only: its publish job writes into the R2 bucket blaze-releases, which this fork
+# does not own (a push that changed the recipe would spend a five-hour build to fail there).
 on:
   workflow_dispatch:
-  push:
-    paths: [.github/scripts/llvm.py, .github/workflows/llvm.yaml]
 
 concurrency:
   group: llvm-${{ github.ref }}
@@ -28,20 +27,17 @@ env:
 jobs:
   build:
     name: ${{ matrix.target }}
-    # Hosted runners, Linux too, for the glibc a release asks for: the oldest hosted Ubuntu, not ix's
-    # 24.04 (docs/harness.md "ix runners"). TODO(sysroot): ix once blaze links against an older
-    # glibc sysroot (docs/v2/plan/design/c.md, D174); it has no --sysroot today.
+    # A hosted runner for the glibc a release asks for: the oldest hosted Ubuntu. TODO(sysroot): a
+    # newer one once blaze links against an older glibc sysroot (docs/v2/plan/design/c.md, D174).
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          # The release's runners: the oldest hosted Ubuntu, so that what links LLVM asks for an old glibc.
+          # This fork's one platform (CLAUDE.md): the oldest hosted Ubuntu, so that what links LLVM
+          # asks for an old glibc.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
@@ -68,7 +64,7 @@ jobs:
   publish:
     name: publish
     needs: build
-    runs-on: [ix, arm64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read

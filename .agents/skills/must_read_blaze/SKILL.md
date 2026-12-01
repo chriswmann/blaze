@@ -12,7 +12,7 @@ Read this before touching Rust, Cargo, or tooling in this repo. Also check [`age
 ## 1. What `blaze` is
 
 - Vertically integrated Rust stack owning every layer: language, `bstd`, MIR/LIR, ABI, JIT/PGO/AOT, exporter, linter, runtime, and bare-metal/unikernel VMs (kernel too). Design in full: [`docs/v2/plan/design/bottom.md`](../../../docs/v2/plan/design/bottom.md).
-- **Commands**: `blaze check`, `blaze build` (JIT-on-call, PGO by default; `--release` AOT), `blaze run`, `blaze test`. **Never `rustc`** (rules 1, 2). blaze builds, checks and tests blaze (`blaze check`, `blaze test -p <crate>`), never `cargo`, and the work runs on the Mac.
+- **Commands**: `blaze check`, `blaze build` (JIT-on-call, PGO by default; `--release` AOT), `blaze run`, `blaze test`. **Never `rustc`** (rules 1, 2). blaze builds, checks and tests blaze (`blaze check`, `blaze test crates/<crate> -- <filter>`), never `cargo`; on x86_64, until blaze can build itself there, cargo is the interim builder (`CLAUDE.md`).
 - **Storage & incrementality**: Item-grain records keyed from text before work (rule 65), written once, read in place via kernel page cache only; no in-memory dependency graph; restarts re-index nothing. A new checkout is served by the machine's own content-deduplicated store; fetching published records (`--origin`, `blaze store publish`) is built, off unless chosen.
 
 ## 2. `bstd` (`crates/blaze-std`) & Batteries

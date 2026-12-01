@@ -38,29 +38,26 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// names (synthetic.rs) are laid in the image (a pointer to `___dso_handle` was an import).
 pub const LAYOUT_VERSION: u32 = 2;
 
+/// An image's page and header room, and the platform it is for (named, not inferred from the
+/// two sizes, which x86-64 Linux and arm64 Linux share).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS: 0x4000, 0x4000; Linux: 0x10000, 0x10000
+pub struct Layout { pub page: u64, pub header_reserve: u64, pub platform: Platform }
 
 impl Layout {
-    pub const MACOS_ARM64: Layout = Layout { page: 0x4000, header_reserve: 0x4000 };
-    pub const LINUX_ARM64: Layout = Layout { page: 0x1_0000, header_reserve: 0x1_0000 };
+    pub const MACOS_ARM64: Layout = Layout { page: 0x4000, header_reserve: 0x4000, platform: Platform::MacosArm64 };
+    pub const LINUX_ARM64: Layout = Layout { page: 0x1_0000, header_reserve: 0x1_0000, platform: Platform::LinuxArm64 };
+    /// x86-64 Linux: arm64 Linux's sizes (64 KiB, a multiple of its 4 KiB page), one ELF layout.
+    pub const LINUX_X86_64: Layout = Layout { page: 0x1_0000, header_reserve: 0x1_0000, platform: Platform::LinuxX86_64 };
 
-    /// The platform a layout is for: the two pairs NATIVE.md W3 fixes, nothing else.
-    pub fn platform(self) -> Option<Platform> {
-        if self == Layout::MACOS_ARM64 {
-            Some(Platform::MacosArm64)
-        } else if self == Layout::LINUX_ARM64 {
-            Some(Platform::LinuxArm64)
-        } else {
-            None
-        }
+    /// The platform the layout is for.
+    pub fn platform(self) -> Platform {
+        self.platform
     }
 }
 
 /// Why `lay` refused. Beyond NATIVE.md W3's list (kept verbatim): `Unplaced` (a reference to
 /// a name the plan does not resolve, a local symbol with no place, or a section the layout did
-/// not lay: a dropped COMDAT section, a skipped one), and `UnknownLayout` (a `Layout` that is
-/// neither platform's pair, since `lay` takes the platform from it).
+/// not lay: a dropped COMDAT section, a skipped one).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LayoutError<'a> {
     Section { from: Origin<'a>, segment: &'a [u8], name: &'a [u8] },     // SectionKind::Other
@@ -72,7 +69,6 @@ pub enum LayoutError<'a> {
     Linker(Unmade<'a>),
     Unwind { from: Origin<'a>, why: &'static str }, Alloc,
     Unplaced { name: &'a [u8], from: Origin<'a> },
-    UnknownLayout { page: u64, header_reserve: u64 },
     /// The descriptor reserved `counted` pointer rows (the relocations whose target is a Rust
     /// word) and relocation made `found` `FixTo::Word` fixups: the count's test and `apply`'s
     /// disagree (BNL2, descriptor.rs).
@@ -1161,7 +1157,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let len = unwind::unwind_info_len(&list).map_err(|e| self.unwind_error(&rows, e))?;
                 Ok(len as u64)
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 if self.eh.is_empty() {
                     return Ok(0);
                 }
@@ -1427,7 +1423,7 @@ impl<'p, 'a> Lay<'p, 'a> {
 }
 
 pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: Alloc<'a>) -> Result<Image<'a>, LayoutError<'a>> {
-    let platform = layout.platform().ok_or(LayoutError::UnknownLayout { page: layout.page, header_reserve: layout.header_reserve })?;
+    let platform = layout.platform();
     let mut me = Lay {
         plan,
         inputs,
@@ -1642,7 +1638,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 unwind::unwind_info(&list, &mut out).map_err(|e| me.unwind_error(&rows, e))?;
                 unwind_rows = list;
             }
-            Platform::LinuxArm64 => {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 let i = (eh_at - layout.header_reserve) as usize;
                 let eh = &me.bytes[i..i + me.eh.len()];
                 unwind::eh_frame_hdr(eh, eh_at, unwind_at, &mut out).map_err(|e| me.unwind_error(&[], e))?;

@@ -233,6 +233,15 @@ pub(crate) fn alu_rr<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, op: u8, dst:
     buf.push(modrm(3, src, dst));
 }
 
+/// 64-bit binary ALU of a register and memory, `dst op= [base + disp]` (`REX.W op /r`, the
+/// `r, r/m` form): `op` is `0x03` add, `0x13` adc, `0x2B` sub, `0x1B` sbb, `0x0B` or, `0x23` and,
+/// `0x33` xor, `0x3B` cmp.
+pub(crate) fn alu_rm<A: Allocator>(buf: &mut Vec<u8, A>, op: u8, dst: XReg, base: XReg, disp: i32) {
+    buf.push(rex(true, dst, 0, base));
+    buf.push(op);
+    emit_mem_base_disp(buf, dst, base, disp);
+}
+
 /// Binary ALU reg-imm (`dst op= imm32`): `ext`: `add=0, or=1, and=4, sub=5, xor=6, cmp=7`.
 pub(crate) fn alu_ri<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, dst: XReg, imm: i32) {
     emit_rex(buf, w64, 0, 0, dst);
@@ -571,20 +580,43 @@ pub(crate) fn mfence<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0xae, 0xf0]);
 }
 
-/// `lock xadd [ptr], val` (returns old value in `val`).
-pub(crate) fn lock_xadd64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(0xf0); // LOCK
-    buf.push(rex(true, val, 0, ptr));
+/// The operand-size prefix and REX of a `bytes`-wide (1, 2, 4 or 8) operation of register
+/// `reg` on memory at `[base]`: a byte `reg` of `spl`..`dil` needs the REX prefix to name it.
+fn sized_prefix<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, reg: XReg, base: XReg) {
+    if bytes == 2 {
+        buf.push(0x66);
+    }
+    let r = rex(bytes == 8, reg, 0, base);
+    if r != 0x40 || (bytes == 1 && reg >= 4) {
+        buf.push(r);
+    }
+}
+
+/// `lock xadd [ptr], val` of `bytes` (`F0 [66] [REX] 0F C0/C1 /r`): the old value in `val`.
+pub(crate) fn lock_xadd<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
+    buf.push(0xf0);
+    sized_prefix(buf, bytes, val, ptr);
     buf.push(0x0f);
-    buf.push(0xc1);
+    buf.push(if bytes == 1 { 0xc0 } else { 0xc1 });
     emit_mem_base_disp(buf, val, ptr, 0);
 }
 
-/// `xchg [ptr], val` (implicit LOCK on x86-64; returns old value in `val`).
-pub(crate) fn xchg64<A: Allocator>(buf: &mut Vec<u8, A>, ptr: XReg, val: XReg) {
-    buf.push(rex(true, val, 0, ptr));
-    buf.push(0x87);
+/// `xchg [ptr], val` of `bytes` (`[66] [REX] 86/87 /r`, locked by itself): the old value in `val`.
+pub(crate) fn xchg_mem<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
+    sized_prefix(buf, bytes, val, ptr);
+    buf.push(if bytes == 1 { 0x86 } else { 0x87 });
     emit_mem_base_disp(buf, val, ptr, 0);
+}
+
+/// `lock cmpxchg [ptr], src` of `bytes` (1, 2, 4 or 8; `F0 [66] [REX] 0F B0/B1 /r`): if the
+/// memory equals `rax`'s low `bytes`, stores `src` and sets ZF; else loads it into `rax` and
+/// clears ZF. A byte `src` of `spl`..`dil` needs the REX prefix to name it.
+pub(crate) fn lock_cmpxchg<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, src: XReg) {
+    buf.push(0xf0); // LOCK
+    sized_prefix(buf, bytes, src, ptr);
+    buf.push(0x0f);
+    buf.push(if bytes == 1 { 0xb0 } else { 0xb1 });
+    emit_mem_base_disp(buf, src, ptr, 0);
 }
 
 // --- Scalar SSE2 Floating-Point (`f32`/`f64`) ---
@@ -733,6 +765,87 @@ pub(crate) fn ret<A: Allocator>(buf: &mut Vec<u8, A>) {
 
 pub(crate) fn ud2<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0x0b]);
+}
+
+/// `rep movsb` (`F3 A4`): copies `rcx` bytes from `[rsi]` to `[rdi]`, upward (the direction flag
+/// is clear across calls, System V AMD64 3.2.1), leaving `rsi`, `rdi` past them and `rcx` 0.
+pub(crate) fn rep_movsb<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0xa4]);
+}
+
+/// `mov dst, fs:[0]` (`64 REX.W 8B /r`, ModRM `00 dst 100`, SIB `25`, disp32 0): the thread
+/// pointer on x86-64 Linux, whose TCB's first word is its own address (glibc `tcbhead_t.tcb`).
+pub(crate) fn mov_fs0<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg) {
+    buf.push(0x64);
+    buf.push(rex(true, dst, 0, 0));
+    buf.push(0x8b);
+    buf.push(modrm(0, dst, 4));
+    buf.push(0x25);
+    buf.extend_from_slice(&0i32.to_le_bytes());
+}
+
+/// `std` (`FD`): string instructions move downward until `cld`.
+pub(crate) fn std_flag<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.push(0xfd);
+}
+
+/// `cld` (`FC`): string instructions move upward again, as System V requires across calls.
+pub(crate) fn cld<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.push(0xfc);
+}
+
+/// `cvtsi2sd` / `cvtsi2ss xmm, r64` (`F2`/`F3 REX.W 0F 2A /r`): the signed 64-bit integer in
+/// `src` converted to a double / single in `dst`'s low lane, rounded by MXCSR (to nearest).
+pub(crate) fn cvtsi2s<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst: XReg, src: XReg) {
+    buf.push(if double { 0xf2 } else { 0xf3 });
+    buf.push(rex(true, dst, 0, src));
+    buf.extend_from_slice(&[0x0f, 0x2a, modrm(3, dst, src)]);
+}
+
+/// `shld dst, src, cl` (`REX.W 0F A5 /r`) or `shrd` (`0F AD`): `dst` shifted by `cl` (mod 64),
+/// the bits shifted in from `src`.
+pub(crate) fn shxd_cl<A: Allocator>(buf: &mut Vec<u8, A>, left: bool, dst: XReg, src: XReg) {
+    buf.push(rex(true, src, 0, dst));
+    buf.extend_from_slice(&[0x0f, if left { 0xa5 } else { 0xad }, modrm(3, src, dst)]);
+}
+
+/// `btc dst, imm8` (`REX.W 0F BA /7 ib`): bit `imm` of `dst` complemented.
+pub(crate) fn btc_ri<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, imm: u8) {
+    buf.push(rex(true, 0, 0, dst));
+    buf.extend_from_slice(&[0x0f, 0xba, modrm(3, 7, dst), imm]);
+}
+
+/// A lane-sign mask of `src` into the low bits of `dst32`: `pmovmskb` (`66 0F D7 /r`, a bit a
+/// byte) for 1-byte lanes, `movmskps` (`0F 50 /r`) for 4-byte, `movmskpd` (`66 0F 50 /r`) for
+/// 8-byte. The upper bits of `dst` are zero.
+pub(crate) fn movmsk<A: Allocator>(buf: &mut Vec<u8, A>, lane_bytes: u8, dst: XReg, src: XReg) {
+    if lane_bytes != 4 {
+        buf.push(0x66);
+    }
+    emit_rex(buf, false, dst, 0, src);
+    buf.push(0x0f);
+    buf.push(if lane_bytes == 1 { 0xd7 } else { 0x50 });
+    buf.push(modrm(3, dst, src));
+}
+
+/// `packsswb dst, src` (`66 0F 63 /r`): eight signed words of each, saturated to bytes; a word
+/// lane of all ones or zeros becomes a byte of the same.
+pub(crate) fn packsswb<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
+    buf.push(0x66);
+    emit_rex(buf, false, dst, 0, src);
+    buf.extend_from_slice(&[0x0f, 0x63, modrm(3, dst, src)]);
+}
+
+/// `repe cmpsb` (`F3 A6`): compares `[rsi]` with `[rdi]` (flags of `[rsi] - [rdi]`), both
+/// advancing, while equal and `rcx` is not zero; with `rcx` zero, nothing runs and the flags
+/// stay as they were.
+pub(crate) fn repe_cmpsb<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0xa6]);
+}
+
+/// `rep stosb` (`F3 AA`): stores `al` into `rcx` bytes from `[rdi]`, upward.
+pub(crate) fn rep_stosb<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0xaa]);
 }
 
 /// Emits optimal multi-byte Intel/AMD NOP padding up to `n` bytes (for 16-byte loop header alignment).
@@ -1050,7 +1163,6 @@ pub(crate) fn adc_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
 }
 
 /// `sbb dst, src` (64-bit subtract with borrow flag: `REX.W 19 /r`, `rm = dst, reg = src`).
-#[allow(dead_code)]
 pub(crate) fn sbb_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
     buf.push(rex(true, src, 0, dst));
     buf.extend_from_slice(&[0x19, modrm(3, src, dst)]);

@@ -473,7 +473,7 @@ mod tests {
         let mut declared: AVec<'_, Declared<'_>> = AVec::new_in(alloc);
         let isa = Isa { lse: true, os: Os::MacOs };
         let func = add_f128(alloc);
-        let entry = make_entry(blaze_lir::verify(func.view()).expect("the f128 add is valid LIR"), &names, routines, &mut declared, isa, alloc)
+        let entry = make_entry(blaze_lir::verify(func.view()).expect("the f128 add is valid LIR"), &names, routines, &mut declared, isa.into(), alloc)
             .unwrap_or_else(|why| panic!("an f128 add with every routine bound makes an entry: {why}"));
         let view = EntryView::read(&entry).unwrap_or_else(|why| panic!("the entry reads: {why}"));
         // At most one declared fn per routine: a fixed list, no allocator.

@@ -14,7 +14,7 @@
 //!
 //! | bits | what |
 //! |---|---|
-//! | 28..32 | the form: `1` is arm64's standard frame record (below); any other is refused |
+//! | 28..32 | the form: `1` is arm64's standard frame record (below), `2` x86-64's `rbp` frame ([`Frame::X86_64`], bits 0..5 its saved registers); any other is refused |
 //! | 0..5 | the pairs `x19:x20`, `x21:x22`, `x23:x24`, `x25:x26`, `x27:x28` saved, one bit each |
 //! | 8..12 | the pairs `d8:d9`, `d10:d11`, `d12:d13`, `d14:d15` saved, one bit each |
 //! | the rest | zero, or the word is refused |
@@ -63,6 +63,8 @@
 
 use core::fmt;
 
+use blaze_int::Int;
+
 use crate::record::{CodeRecord, CodeView, Pad};
 
 /// The form of the frame word: arm64's standard frame record.
@@ -88,25 +90,54 @@ pub mod reg {
     pub const V8: u16 = 72;
 }
 
-/// A function's frame, as its prologue makes it (the module's doc says the layout).
+/// A function's frame, as its prologue makes it (the module's doc says the layout), by
+/// architecture.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Frame {
-    /// Bit `k`: the pair `x(19 + 2k):x(20 + 2k)` is saved.
-    pub x_pairs: u8,
-    /// Bit `k`: the pair `d(8 + 2k):d(9 + 2k)` is saved.
-    pub d_pairs: u8,
+pub enum Frame {
+    /// arm64's standard frame record ([`FORM_FRAME`]).
+    Arm64 {
+        /// Bit `k`: the pair `x(19 + 2k):x(20 + 2k)` is saved.
+        x_pairs: u8,
+        /// Bit `k`: the pair `d(8 + 2k):d(9 + 2k)` is saved.
+        d_pairs: u8,
+    },
+    /// x86-64's frame ([`FORM_X64_FRAME`]): `push rbp` (1 byte), `mov rbp, rsp` (3 bytes), then
+    /// one `push` of each saved register in [`X64_SAVED`]'s order (1 byte for `rbx`, 2 for
+    /// `r12`..`r15`). From then on the frame address is `rbp + 16`, the return address at
+    /// `CFA - 8`, `rbp` at `CFA - 16` and the `k`th saved register at `CFA - 24 - 8k`. The
+    /// stack below them (`sub rsp`) is `rbp`-relative and never needed by an unwinder.
+    X86_64 {
+        /// Bit `k`: [`X64_SAVED`]`[k]` is saved.
+        saved: u8,
+    },
 }
+
+/// The form of the frame word: x86-64's `rbp` frame ([`Frame::X86_64`]).
+pub const FORM_X64_FRAME: u32 = 2;
+const X64_BITS: u32 = 0x1f;
+
+/// x86-64's callee-saved registers besides `rbp`, in the order the prologue pushes them: each
+/// as its DWARF number (System V AMD64 psABI, figure 3.36) and its `push`'s length.
+pub const X64_SAVED: [(u16, u32); 5] = [(3, 1), (12, 2), (13, 2), (14, 2), (15, 2)];
 
 impl Frame {
     /// The frame record and nothing else saved: what blaze-emit's prologue makes today.
-    pub const PLAIN: Frame = Frame { x_pairs: 0, d_pairs: 0 };
+    pub const PLAIN: Frame = Frame::Arm64 { x_pairs: 0, d_pairs: 0 };
 
     /// The frame word, or the field past its bits named.
     pub fn word(self) -> Result<u32, UnwindError> {
-        if u32::from(self.x_pairs) & !X_PAIRS != 0 || u32::from(self.d_pairs) & !D_PAIRS != 0 {
-            return Err(UnwindError::FrameBits { word: (u32::from(self.d_pairs) << D_SHIFT) | u32::from(self.x_pairs) });
+        match self {
+            Frame::Arm64 { x_pairs, d_pairs } => {
+                if u32::from(x_pairs) & !X_PAIRS != 0 || u32::from(d_pairs) & !D_PAIRS != 0 {
+                    return Err(UnwindError::FrameBits { word: (u32::from(d_pairs) << D_SHIFT) | u32::from(x_pairs) });
+                }
+                Ok((FORM_FRAME << FORM_SHIFT) | (u32::from(d_pairs) << D_SHIFT) | u32::from(x_pairs))
+            }
+            Frame::X86_64 { saved } => match u32::from(saved) & !X64_BITS {
+                0 => Ok((FORM_X64_FRAME << FORM_SHIFT) | u32::from(saved)),
+                _ => Err(UnwindError::FrameBits { word: u32::from(saved) }),
+            },
         }
-        Ok((FORM_FRAME << FORM_SHIFT) | (u32::from(self.d_pairs) << D_SHIFT) | u32::from(self.x_pairs))
     }
 
     /// The frame a word names; `None` for the word `0` (no description).
@@ -114,30 +145,60 @@ impl Frame {
         if word == 0 {
             return Ok(None);
         }
-        let form = word >> FORM_SHIFT;
-        if form != FORM_FRAME {
-            return Err(UnwindError::FrameForm { word, form });
+        match word >> FORM_SHIFT {
+            // Each field is masked to its few bits first, so the low byte is the whole value.
+            FORM_FRAME if word & !FRAME_BITS == 0 => Ok(Some(Frame::Arm64 {
+                x_pairs: (word & X_PAIRS).truncate_to::<u8>(),
+                d_pairs: ((word >> D_SHIFT) & D_PAIRS).truncate_to::<u8>(),
+            })),
+            FORM_X64_FRAME if word & !((0xf << FORM_SHIFT) | X64_BITS) == 0 => {
+                Ok(Some(Frame::X86_64 { saved: (word & X64_BITS).truncate_to::<u8>() }))
+            }
+            FORM_FRAME | FORM_X64_FRAME => Err(UnwindError::FrameBits { word }),
+            form => Err(UnwindError::FrameForm { word, form }),
         }
-        if word & !FRAME_BITS != 0 {
-            return Err(UnwindError::FrameBits { word });
-        }
-        Ok(Some(Frame { x_pairs: (word & X_PAIRS) as u8, d_pairs: ((word >> D_SHIFT) & D_PAIRS) as u8 }))
     }
 
-    /// The saved pairs, in the order their `stp`s come, each as its `stp` names them:
+    /// arm64's saved pairs, in the order their `stp`s come, each as its `stp` names them:
     /// `(the register at the lower address, the one at the higher)` as DWARF numbers, the `k`th
     /// at `CFA - 32 - 16k` and `CFA - 24 - 16k`. That is `(x20, x19)`: the platform's order
-    /// (module doc, "The frame word").
+    /// (module doc, "The frame word"). None for another architecture's frame.
     pub fn pairs(self) -> impl Iterator<Item = (u16, u16)> {
-        let x = (0..5u16).filter(move |k| self.x_pairs & (1 << k) != 0).map(|k| (reg::X19 + 2 * k + 1, reg::X19 + 2 * k));
-        let d = (0..4u16).filter(move |k| self.d_pairs & (1 << k) != 0).map(|k| (reg::V8 + 2 * k + 1, reg::V8 + 2 * k));
+        let (xs, ds) = match self {
+            Frame::Arm64 { x_pairs, d_pairs } => (x_pairs, d_pairs),
+            Frame::X86_64 { .. } => (0, 0),
+        };
+        let x = (0..5u16).filter(move |k| xs & (1 << k) != 0).map(|k| (reg::X19 + 2 * k + 1, reg::X19 + 2 * k));
+        let d = (0..4u16).filter(move |k| ds & (1 << k) != 0).map(|k| (reg::V8 + 2 * k + 1, reg::V8 + 2 * k));
         x.chain(d)
     }
 
-    /// The prologue's bytes: the frame record's two instructions and one `stp` a saved pair.
-    /// No call is before this offset.
+    /// x86-64's saved registers in push order, each as its DWARF number and its `push`'s
+    /// length. None for another architecture's frame.
+    pub fn x64_saved(self) -> impl Iterator<Item = (u16, u32)> {
+        let saved = match self {
+            Frame::X86_64 { saved } => saved,
+            Frame::Arm64 { .. } => 0,
+        };
+        X64_SAVED.into_iter().enumerate().filter(move |&(k, _)| saved & (1 << k) != 0).map(|(_, reg)| reg)
+    }
+
+    /// The prologue's bytes: on arm64 the frame record's two instructions and one `stp` a saved
+    /// pair; on x86-64 `push rbp; mov rbp, rsp` and the pushes. No call is before this offset.
     pub fn prologue(self) -> u32 {
-        INST * (2 + self.x_pairs.count_ones() + self.d_pairs.count_ones())
+        match self {
+            Frame::Arm64 { x_pairs, d_pairs } => INST * (2 + x_pairs.count_ones() + d_pairs.count_ones()),
+            Frame::X86_64 { .. } => 4 + self.x64_saved().map(|(_, len)| len).sum::<u32>(),
+        }
+    }
+
+    /// The granularity of an instruction offset: a pad's start, length and landing are
+    /// multiples of it (arm64's fixed 4 bytes; x86-64's instructions are of any length).
+    pub fn inst(self) -> u32 {
+        match self {
+            Frame::Arm64 { .. } => INST,
+            Frame::X86_64 { .. } => 1,
+        }
     }
 }
 
@@ -233,7 +294,7 @@ impl fmt::Display for UnwindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = "(blaze-code unwind.rs, \"The frame word\", \"A pad\")";
         match *self {
-            UnwindError::FrameForm { word, form } => write!(f, "a code record's frame word {word:#x} names form {form}, which is not arm64's frame record (1) {rule}"),
+            UnwindError::FrameForm { word, form } => write!(f, "a code record's frame word {word:#x} names form {form}, which is neither arm64's frame record (1) nor x86-64's rbp frame (2) {rule}"),
             UnwindError::FrameBits { word } => write!(f, "a code record's frame word {word:#x} sets bits its form does not use {rule}"),
             UnwindError::PadsWithoutFrame { pads } => write!(f, "a code record has {pads} landing pads and no frame description {rule}"),
             UnwindError::PadAction { start, action } => write!(f, "a code record's pad at {start} has the unknown action {action} {rule}"),
@@ -304,11 +365,12 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pa
         };
     };
     let prologue = frame.prologue();
+    let inst = frame.inst();
     let mut end = 0u64;
     for i in 0..pads {
         let pad = pad(i);
         let action = Action::of_code(pad.action).ok_or(UnwindError::PadAction { start: pad.start, action: pad.action })?;
-        if pad.len == 0 || pad.start % INST != 0 || pad.len % INST != 0 {
+        if pad.len == 0 || pad.start % inst != 0 || pad.len % inst != 0 {
             return Err(UnwindError::PadShape { start: pad.start, len: pad.len });
         }
         if pad.start < prologue {
@@ -325,7 +387,7 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, pad: impl Fn(usize) -> Pa
         let lands = action != Action::Continue;
         let landing_ok = match lands {
             false => pad.landing == 0,
-            true => pad.landing >= prologue && pad.landing % INST == 0 && u64::from(pad.landing) < code,
+            true => pad.landing >= prologue && pad.landing % inst == 0 && u64::from(pad.landing) < code,
         };
         if !landing_ok {
             return Err(UnwindError::PadLanding { start: pad.start, landing: pad.landing, action });

@@ -83,8 +83,8 @@ fn asks(tape: &Tape, root: &RealRoot, plant: TreePlant) -> Result<(), Broken<Esc
     Ok(())
 }
 
-/// A link out of the tree is refused and one inside it is served; with the prefix check
-/// removed, a file outside is served and the oracle names it.
+/// The invariant: a link out of the served tree is refused and one inside it is served; with
+/// the prefix check removed, a file outside is served and the oracle names it.
 #[test]
 fn a_link_out_of_the_served_tree_is_refused() {
     let tree = fixture("links");

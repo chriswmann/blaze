@@ -30,14 +30,32 @@ use blaze_own::{AVec, Alloc, Vec};
 /// `bzcode06` the alignment each part asks of its placement ([`CodeRecord::code_align`],
 /// [`CodeRecord::relro_align`]: data aligned past 16, as `vzipq_u8`'s 64-aligned table).
 /// `bzcode07` adds item-relative source positions ([`PositionRow`]). `bzcode09` adds weak
-/// outside targets ([`Space::WeakOutside`] for `#[linkage = "extern_weak"]`). `02`, `03`, `08`,
-/// and `10` are blaze-tier's own forms (record/form.rs), so this form skips them and a record
-/// of one form is never read as another's. A record of an older form of this one is refused
-/// naming its form ([`DecodeError::Older`]) and rebuilt, never read (rule 26).
-pub const MAGIC: [u8; 8] = *b"bzcode09";
+/// outside targets ([`Space::WeakOutside`] for `#[linkage = "extern_weak"]`). `bzcode11` names
+/// the record's architecture ([`CodeRecord::arch`], head byte 14). `02`, `03`, `08`, and `10`
+/// are blaze-tier's own forms (record/form.rs), so this form skips them and a record of one form
+/// is never read as another's. A record of an older form of this one is refused naming its form
+/// ([`DecodeError::Older`]) and rebuilt, never read (rule 26).
+pub const MAGIC: [u8; 8] = *b"bzcode11";
 
 /// The forms before [`MAGIC`] that were this record's: refused by name, never read.
-const OLDER: [[u8; 8]; 4] = [*b"bzcode04", *b"bzcode05", *b"bzcode06", *b"bzcode07"];
+const OLDER: [[u8; 8]; 5] = [*b"bzcode04", *b"bzcode05", *b"bzcode06", *b"bzcode07", *b"bzcode09"];
+
+/// The head's architecture byte: its one encoding.
+const fn arch_byte(arch: crate::Arch) -> u8 {
+    match arch {
+        crate::Arch::Arm64 => 0,
+        crate::Arch::X86_64 => 1,
+    }
+}
+
+/// The architecture a head byte names, `None` for a byte that names none.
+const fn arch_of_byte(byte: u8) -> Option<crate::Arch> {
+    match byte {
+        0 => Some(crate::Arch::Arm64),
+        1 => Some(crate::Arch::X86_64),
+        _ => None,
+    }
+}
 
 /// The least alignment, as log2, of a record's code: 16 bytes, what every placement gives
 /// (image.rs `lay_out`, blaze-launch-rt run_mode.rs) and what a 16-aligned data row of the code
@@ -144,12 +162,23 @@ impl SiteKind {
         SiteKind::ALL.get(usize::from(byte)).copied()
     }
 
-    /// The bytes of code the site covers.
-    pub fn len(self) -> u32 {
-        match self {
-            SiteKind::Load | SiteKind::Relro => 8,
-            SiteKind::Call => 12,
+    /// The bytes of code the site covers on `arch`: on arm64 its instructions (`adrp` and `ldr` or
+    /// `add`, and a call's `blr`); on x86-64 its one 32-bit displacement (the site's `at`).
+    pub fn len(self, arch: crate::Arch) -> u32 {
+        match (arch, self) {
+            (crate::Arch::Arm64, SiteKind::Load | SiteKind::Relro) => 8,
+            (crate::Arch::Arm64, SiteKind::Call) => 12,
+            (crate::Arch::X86_64, _) => 4,
         }
+    }
+}
+
+/// Whether a site may start at `at` on `arch`: on an instruction on arm64 (4-aligned); at any
+/// byte on x86-64, whose instructions have no alignment.
+const fn site_aligned(arch: crate::Arch, at: u32) -> bool {
+    match arch {
+        crate::Arch::Arm64 => at % 4 == 0,
+        crate::Arch::X86_64 => true,
     }
 }
 
@@ -182,6 +211,16 @@ pub struct Word {
 pub enum PositionPart {
     Code = 0,
     Relro = 1,
+}
+
+impl PositionPart {
+    /// The part's byte in a record (its discriminant).
+    pub const fn byte(self) -> u8 {
+        match self {
+            PositionPart::Code => 0,
+            PositionPart::Relro => 1,
+        }
+    }
 }
 
 /// Which one-based number of the site's source position the slot will hold.
@@ -505,6 +544,9 @@ pub struct CodeRecord<'a> {
     pub sites: AVec<'a, Site>,
     pub words: AVec<'a, Word>,
     pub positions: AVec<'a, PositionRow>,
+    /// The instruction set `code` is: how a layout completes the sites, and how a reader reads
+    /// the traps. Named by whoever makes the record ([`CodeRecord::new_in`]), never assumed.
+    pub arch: crate::Arch,
     pub frame: u32,
     /// log2 of the alignment the code's first byte is placed at: the most its data rows ask
     /// (each row's offset in `code` is a multiple of its own alignment), at least
@@ -524,7 +566,7 @@ pub struct CodeRecord<'a> {
 }
 
 impl<'a> CodeRecord<'a> {
-    pub fn new_in(alloc: Alloc<'a>) -> CodeRecord<'a> {
+    pub fn new_in(arch: crate::Arch, alloc: Alloc<'a>) -> CodeRecord<'a> {
         CodeRecord {
             code: Vec::new_in(alloc),
             relro: Vec::new_in(alloc),
@@ -532,6 +574,7 @@ impl<'a> CodeRecord<'a> {
             sites: Vec::new_in(alloc),
             words: Vec::new_in(alloc),
             positions: Vec::new_in(alloc),
+            arch,
             frame: 0,
             code_align: LEAST_CODE_ALIGN,
             relro_align: LEAST_RELRO_ALIGN,
@@ -572,7 +615,7 @@ impl<'a> CodeRecord<'a> {
     /// sites and words sorted by offset, pads by start, names by symbol; every rule of the form
     /// checked once here, so a [`Sealed`] needs no check again (rule 74).
     pub fn seal(self) -> Result<Sealed<'a>, RecordError> {
-        let CodeRecord { code, relro, targets, mut sites, mut words, mut positions, frame, code_align, relro_align, mut pads, mut traps, names, text, alloc } = self;
+        let CodeRecord { code, relro, targets, mut sites, mut words, mut positions, arch, frame, code_align, relro_align, mut pads, mut traps, names, text, alloc } = self;
         if !(LEAST_CODE_ALIGN..=MOST_PART_ALIGN).contains(&code_align) {
             return Err(RecordError::Align { part: "code", align: code_align });
         }
@@ -618,15 +661,15 @@ impl<'a> CodeRecord<'a> {
         sites.sort_unstable_by_key(|s| s.at);
         let mut end = 0u64;
         for site in sites.iter() {
-            if site.at % 4 != 0 {
+            if !site_aligned(arch, site.at) {
                 return Err(RecordError::SiteMisaligned { at: site.at });
             }
             if u64::from(site.at) < end {
                 return Err(RecordError::SitesOverlap { at: site.at });
             }
-            end = u64::from(site.at) + u64::from(site.kind.len());
+            end = u64::from(site.at) + u64::from(site.kind.len(arch));
             if end > u64::from(code_len) {
-                return Err(RecordError::SiteOutside { at: site.at, len: site.kind.len(), code: code_len });
+                return Err(RecordError::SiteOutside { at: site.at, len: site.kind.len(arch), code: code_len });
             }
         }
         for word in words.iter_mut() {
@@ -660,7 +703,7 @@ impl<'a> CodeRecord<'a> {
             row.check_slot(&code, &relro, previous)?;
             previous = Some(row.slot());
         }
-        check_position_references(&positions, |row| (row.part as u8, row.at), sites.iter().copied(), words.iter().copied())?;
+        check_position_references(arch, &positions, |row| (row.part.byte(), row.at), sites.iter().copied(), words.iter().copied())?;
         pads.sort_unstable_by_key(|p| (p.start, p.len, p.landing, p.action));
         for pad in pads.iter() {
             let past = u64::from(pad.start) + u64::from(pad.len);
@@ -731,6 +774,7 @@ impl<'a> CodeRecord<'a> {
             sites,
             words,
             positions,
+            arch,
             frame,
             code_align,
             relro_align,
@@ -753,12 +797,12 @@ fn fits(len: usize, what: &'static str) -> Result<(), RecordError> {
 /// A position and an address patch must never own the same bytes. Search only when the
 /// record has position rows, using the already checked slot order, in memory or on disk.
 fn check_position_references<T>(
-    positions: &[T], slot: impl Fn(&T) -> (u8, u32), sites: impl Iterator<Item = Site>, words: impl Iterator<Item = Word>,
+    arch: crate::Arch, positions: &[T], slot: impl Fn(&T) -> (u8, u32), sites: impl Iterator<Item = Site>, words: impl Iterator<Item = Word>,
 ) -> Result<(), RecordError> {
     if positions.is_empty() {
         return Ok(());
     }
-    let code = sites.map(|s| (PositionPart::Code, s.at, s.kind.len()));
+    let code = sites.map(|s| (PositionPart::Code, s.at, s.kind.len(arch)));
     let relro = words.map(|w| (PositionPart::Relro, w.at, 8));
     for (part, at, len) in code.chain(relro) {
         // A malformed reference could start within a position slot, so include the slot
@@ -788,7 +832,7 @@ impl<'a> Sealed<'a> {
         let start = out.len();
         out.extend_from_slice(&MAGIC);
         put32(out, r.frame);
-        out.extend_from_slice(&[r.code_align, r.relro_align, 0, 0]);
+        out.extend_from_slice(&[r.code_align, r.relro_align, arch_byte(r.arch), 0]);
         let subjects = r.traps.iter().filter(|t| t.subject.is_some()).count();
         for count in [r.code.len(), r.relro.len(), r.targets.len(), r.sites.len(), r.words.len(), r.pads.len(), r.names.len(), r.text.len(), r.traps.len(), subjects, r.positions.len()] {
             put32(out, count as u32);
@@ -858,7 +902,7 @@ impl<'a> Sealed<'a> {
             out.extend_from_slice(&row.item.to_le_bytes());
             put32(out, row.site);
             put32(out, row.at);
-            out.push(row.part as u8);
+            out.push(row.part.byte());
             out.push(row.field as u8);
             out.extend_from_slice(&[0; 6]);
         }
@@ -911,23 +955,26 @@ pub enum DecodeError {
     /// `bzcode05`, which held no part alignments): never read, rebuilt (rule 26).
     Older { form: [u8; 8] },
     /// The head's `part` alignment `align` (log2) is outside what [`CodeRecord::seal`] allows,
-    /// or the two bytes after the alignments are not zero (`align` is then the first such byte).
+    /// or the byte after the architecture is not zero (`align` is then that byte).
     Align { part: &'static str, align: u8 },
+    /// The head's architecture byte names no [`crate::Arch`].
+    Arch { byte: u8 },
 }
 
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            DecodeError::Magic => write!(f, "the bytes are not a code record: no `bzcode09` head"),
+            DecodeError::Magic => f.write_str("the bytes are not a code record: no `bzcode11` head"),
             DecodeError::Older { form } => write!(
                 f,
-                "the bytes are a code record of the older form `{}` (current is `bzcode09`): rebuilt, never read (rule 26)",
+                "the bytes are a code record of the older form `{}` (current is `bzcode11`): rebuilt, never read (rule 26)",
                 core::str::from_utf8(&form).unwrap_or("bzcode0?")
             ),
             DecodeError::Align { part, align } => write!(
                 f,
                 "a code record's head gives its {part} the alignment byte {align}: outside code 2^{LEAST_CODE_ALIGN}..2^{MOST_PART_ALIGN}, relro 2^{LEAST_RELRO_ALIGN}..2^{MOST_PART_ALIGN}, or a byte after them not zero"
             ),
+            DecodeError::Arch { byte } => write!(f, "a code record's head names the unknown architecture {byte} (0 is arm64, 1 is x86-64)"),
             DecodeError::TrapKind { row, byte } => write!(f, "a code record's trap row {row} has the unknown kind {byte}"),
             DecodeError::Held { row } => write!(f, "a code record's trap row {row} has a malformed held value (an unknown tag or a register past x30)"),
             DecodeError::Subject { row } => write!(f, "a code record's subject row {row} is not the subject of one of its trap rows"),
@@ -959,6 +1006,7 @@ impl core::error::Error for DecodeError {}
 #[derive(Clone, Copy)]
 pub struct CodeView<'b> {
     bytes: &'b [u8],
+    arch: crate::Arch,
     frame: u32,
     code_align: u8,
     relro_align: u8,
@@ -1048,8 +1096,11 @@ impl<'b> CodeView<'b> {
         if !(LEAST_RELRO_ALIGN..=MOST_PART_ALIGN).contains(&relro_align) {
             return Err(DecodeError::Align { part: "relro part", align: relro_align });
         }
-        if let Some(&byte) = bytes[14..16].iter().find(|&&b| b != 0) {
-            return Err(DecodeError::Align { part: "head's zero bytes", align: byte });
+        let Some(arch) = arch_of_byte(bytes[14]) else {
+            return Err(DecodeError::Arch { byte: bytes[14] });
+        };
+        if bytes[15] != 0 {
+            return Err(DecodeError::Align { part: "head's zero byte", align: bytes[15] });
         }
         let count = |i: usize| get32(bytes, 16 + 4 * i) as usize;
         let lens = [
@@ -1122,8 +1173,9 @@ impl<'b> CodeView<'b> {
                 return Err(DecodeError::Kind { row: row as u32, byte });
             }
         }
-        let view = CodeView { bytes, frame, code_align, relro_align, code, relro, targets, sites, words, pads, traps, subjects, positions, names, text };
+        let view = CodeView { bytes, arch, frame, code_align, relro_align, code, relro, targets, sites, words, pads, traps, subjects, positions, names, text };
         check_position_references(
+            arch,
             positions,
             |row| (row[24], get32(row, 20)),
             (0..view.sites()).map(|i| view.site(i)),
@@ -1150,6 +1202,11 @@ impl<'b> CodeView<'b> {
 
     pub fn frame(&self) -> u32 {
         self.frame
+    }
+
+    /// The instruction set the code is ([`CodeRecord::arch`]).
+    pub fn arch(&self) -> crate::Arch {
+        self.arch
     }
 
     pub fn code(&self) -> &'b [u8] {

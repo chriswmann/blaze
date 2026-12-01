@@ -3118,7 +3118,7 @@ mod tests {
         let r_tail = walk.root::<()>( (ItemKey(2), b"callee_tail"), 16 ).unwrap();
         let r_addr = walk.root::<()>( (ItemKey(3), b"callee_fnptr"), 16 ).unwrap();
 
-        let mut rec = CodeRecord::new_in(alloc);
+        let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
         let t_call = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(r_call) });
         let t_tail = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(r_tail) });
         let t_addr = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(r_addr) });
@@ -3169,7 +3169,7 @@ mod tests {
                 node_scc[n as usize] = scc_idx as u32;
             }
         }
-        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs }.into());
         base_opts.machine = arm64_machine();
         let prod = Some([0x77; 32]);
 
@@ -3237,7 +3237,7 @@ mod tests {
         let sym_leaf = walk.symbol(r_leaf);
 
         let make_code_rec = |callee: Option<Symbol>| -> Vec<u8, SharedAlloc<'static>> {
-            let mut rec = CodeRecord::new_in(alloc);
+            let mut rec = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
             if let Some(c) = callee {
                 let t = rec.target(CodeTarget { space: Space::Func, symbol: c });
                 rec.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
@@ -3392,7 +3392,7 @@ mod tests {
             store: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None })),
             shared,
         };
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs }.into());
         opts.machine = arm64_machine();
 
         // 1. Cold run: all 4 rows optimize; non-workspace `lib_outer` inlines `lib_leaf`!

@@ -238,6 +238,10 @@ mod tests;
 mod record_tests;
 #[cfg(test)]
 mod unwind_tests;
+#[cfg(test)]
+mod x64_record_tests;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x64_run_tests;
 
 #[cfg(test)]
 mod reloc_tests;
@@ -362,6 +366,34 @@ pub struct Isa {
 pub enum Os {
     MacOs,
     Linux,
+}
+
+/// The arm64 machine an [`Isa`] describes: this tier's emitter makes AArch64 code only, so an
+/// `Isa` is never another architecture's. The way back, from a machine to an `Isa`, is
+/// [`Isa::of_machine`], which refuses any machine but arm64.
+impl From<Isa> for Machine {
+    fn from(isa: Isa) -> Machine {
+        let os = match isa.os {
+            Os::MacOs => blaze_tier::Os::MacOs,
+            Os::Linux => blaze_tier::Os::Linux,
+        };
+        Machine { arch: blaze_tier::Arch::Arm64, os, features: if isa.lse { Machine::LSE } else { 0 } }
+    }
+}
+
+impl Isa {
+    /// The `Isa` of `machine`, for this tier's emitter, which makes AArch64 code only: `None`
+    /// for any machine but arm64 (the caller's error names the machine).
+    pub fn of_machine(machine: Machine) -> Option<Isa> {
+        if machine.arch != blaze_tier::Arch::Arm64 {
+            return None;
+        }
+        let os = match machine.os {
+            blaze_tier::Os::MacOs => Os::MacOs,
+            blaze_tier::Os::Linux => Os::Linux,
+        };
+        Some(Isa { lse: machine.features & Machine::LSE != 0, os })
+    }
 }
 
 /// A routine of the system's C library or its compiler runtime the code calls (C convention,

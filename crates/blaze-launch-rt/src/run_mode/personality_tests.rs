@@ -53,7 +53,7 @@ const ABSPTR: u8 = 0x00;
 /// at the `ret` at 12 as a cleanup (what blaze-build's `call_unwinding` makes for a call with a
 /// value live across it).
 fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }

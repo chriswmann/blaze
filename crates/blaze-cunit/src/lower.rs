@@ -198,7 +198,7 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
     if atom.align_log2 > MOST_PART_ALIGN {
         return Err(LowerError::Align { atom: shown, align_log2: atom.align_log2 });
     }
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     record.code.extend_from_slice(atom.bytes);
     record.code_align = atom.align_log2.max(LEAST_CODE_ALIGN);
     // One veneer a target, at the code's end, in the order first branched to.

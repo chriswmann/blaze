@@ -10,7 +10,7 @@ blaze-cli	4195
 blaze-cond	35
 blaze-consteval	460
 blaze-ctx	46
-blaze-emit	2414
+blaze-emit	2409
 blaze-ladder	2964
 blaze-launcher	10
 blaze-lint	522

@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: blaze builds, checks and tests blaze (never cargo or rustc), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the coordinator builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree. How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: blaze builds, checks and tests blaze (never cargo or rustc), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the coordinator builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree. How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -50,17 +50,7 @@ committing. A result you can't tie to a tree is not evidence.
 
 ## work-on-the-mac (rule 34)
 
-Agent work runs on the Mac: builds, checks, one crate's tests or the whole test run, the smoke
-before a merge (`proof-before-merge`), benchmarks and real-project runs. There is no VM for agent
-work and no AWS host: no VM per lane, no shared build VM, no dev host (`fleet-ops`, `dev-aws-N`).
-Work only Linux can show (a Linux kernel behaviour, x86-64) runs in CI; where CI cannot do it
-either, stop and say what is missing. On the Mac the coordinator runs the builds (lanes run none:
-`fan-out-write-only`): at most three heavy builds at once in all, niced, each with its own target
-directory, outputs kept outside `/tmp`, the disk watched (a 312 GB target filled it on 2026-11-13;
-the machine restarted under load on 2026-11-15). A measurement a claim rests on runs alone, since
-three runs at once made every number of a night unusable; it names the load it was taken under, and
-the edit-loop table compares base and new alternately in one window (`scripts/src/bin/bench_wave.rs`
-runs alternating isolated A/B trials and the rule 68 smoke in one command).
+Retired on 2026-11-29 by the repository owner; nothing replaces it.
 
 See [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel).
 
@@ -106,19 +96,18 @@ that exact commit and the smoke run has passed on it (`proof-before-merge`).
 
 ## one-directory-for-lanes (rule 36)
 
-All lanes work in one directory: the integration checkout on the Mac, on the integration branch.
-There is no worktree per lane. Every lane edits there, within the paths its brief gives it, and
-commits its own piece; the coordinator builds and tests once and admits each piece
-(`fan-out-write-only`). A lane's paths are new files, or the files of one area (one crate, one
-module) that no other lane touches; a brief that would have two lanes edit one area's old code in
-place is split differently, or the rewrite gets a fresh core beside the old code
-(`agents-are-a-cost`). A lane says when its piece is ready to be built and what test shows it; until
-then its half-written files must not break the build for the others (add new code beside the old and
-switch over last, or keep it behind a module that is not yet referenced). Two lanes never write the
-same file: the brief's paths say who owns what, and a lane that needs a line in another's file asks
-the coordinator; two pieces that must rewrite one file are one lane's, or run one after the other.
-Never `git stash`: it takes every lane's uncommitted changes in the directory, and its one stack is
-shared by the whole repository.
+All lanes work in one directory: the integration checkout, on the integration branch. There is no
+worktree per lane. Every lane edits there, within the paths its brief gives it, and commits its own
+piece; the coordinator builds and tests once and admits each piece (`fan-out-write-only`). A lane's
+paths are new files, or the files of one area (one crate, one module) that no other lane touches; a
+brief that would have two lanes edit one area's old code in place is split differently, or the
+rewrite gets a fresh core beside the old code. A lane says when its piece is ready to be built and
+what test shows it; until then its half-written files must not break the build for the others (add
+new code beside the old and switch over last, or keep it behind a module that is not yet
+referenced). Two lanes never write the same file: the brief's paths say who owns what, and a lane
+that needs a line in another's file asks the coordinator; two pieces that must rewrite one file are
+one lane's, or run one after the other. Never `git stash`: it takes every lane's uncommitted changes
+in the directory, and its one stack is shared by the whole repository.
 
 ## clean-up-lane (rule 39)
 
@@ -147,24 +136,7 @@ See [docs/v2/plan/design/tasks.md](../../../docs/v2/plan/design/tasks.md).
 
 ## agents-are-a-cost (rule 48)
 
-Spawn tasks as subagents by default so the coordinator stays free for incoming tasks. An agent costs
-its whole context, and its report loses detail both ways, so the coordinator does tiny
-reads/deletions itself and never starts a fleet just to summarise. But work that splits into
-independent, large pieces is done in parallel (`sota-first`): one lane per piece, with a brief that
-states its outcome, its check and its paths (`one-directory-for-lanes` says how lanes share one
-directory; `fan-out-write-only` how their pieces are built and admitted). There is no cap on the
-number of lanes: what limits them is disjoint files and a tree that compiles. A lane that finds
-itself appending to a list every other lane appends to has found a duplicated fact: say so, and the
-list becomes one declaration. A rewrite of a part is not split across lanes editing the old code in
-place (`interfaces-first`). Do not give one lane a numbered list of pieces that do not depend on
-each other: it will do the first and the rest wait unstarted for hours. When you write such a list,
-ask of each item whether it needs another item's result; each one that does not is its own lane,
-started in the same message or in the next free slot, with its own files and its own check. The same
-holds for you: when you say a piece is "queued", "next" or "when a lane frees up", and nothing it
-needs is missing and a slot is free, start it instead; when you hold something back, say which limit
-holds it (a file that would collide, a tree that does not compile). Review the lanes' lists when
-they report: a "not started" item that could have run beside the others is moved to a lane of its
-own.
+Retired on 2026-11-29 by the repository owner; nothing replaces it.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -226,16 +198,6 @@ box, write clean textual IR dumpers and side-by-side instruction/stall diff scri
 single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
 itself on iteration two and compounds across every agent that touches the tree.
 
-## alarm-on-any-compile-failure (rule 90)
-
-Whenever ANY target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
-a single item unchecked (including partial checks, missing `MacroModule`/`CrateScope` records,
-failing build scripts or proc macros, or incomplete typeck/borrowck), PLASTER 🚨🚨🚨 PROMINENTLY ACROSS
-THE TOP AND BODY OF YOUR RESPONSE. Never bury partial compilation failures in footnotes, never treat
-a subset passing as the whole repo working, and never report benchmark timings from an incomplete
-check without 🚨🚨🚨 explicitly naming the repo, exit status, unchecked item count, and exact root
-cause.
-
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 ## How a lane runs
@@ -247,14 +209,13 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
   and runs nothing else, and the main agent builds once and admits; never `git stash`.
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
-- Builds, tests, smokes and benchmarks run on the Mac (rule 34); Linux-only work runs in CI.
 - Every command has a timeout (`every-command-has-a-timeout`): `timeout --kill-after=10s <s> <cmd>`
   in a shell, the Bash tool's `timeout`, `timeout=` in Python. On expiry take a stack sample
   (`sample <pid>`) before the kill and quote it.
 - The main agent checks each piece as it is reported, with blaze (rule 2): `blaze check` in the
   checkout's root, then `blaze test crates/<crate>`, with the piece applied alone onto the last
   green head; the head moves only if that passes. Errors go back to the lane at once.
-- Rounds on the green head: the Mac checks the whole tree once and runs everything
+- Rounds on the green head: the coordinator checks the whole tree once and runs everything
   (`blaze test`), keep-going, every failure handed back with the tree, command and
   error.
 - Before a merge: the hello-world smoke of a release blaze built from the exact merge commit

@@ -1825,10 +1825,11 @@ fn check_unwind(r: &impl Rows, code: u32) -> Result<(), FormError> {
         };
     };
     let prologue = frame.prologue();
+    let inst = frame.inst();
     let mut end = 0u64;
     for i in 0..rows {
         let row = r.unwind_row(i);
-        if row.len == 0 || row.start % INST != 0 || row.len % INST != 0 {
+        if row.len == 0 || row.start % inst != 0 || row.len % inst != 0 {
             return Err(FormError::Unwind(UnwindError::PadShape { start: row.start, len: row.len }));
         }
         if row.start < prologue {
@@ -1844,7 +1845,7 @@ fn check_unwind(r: &impl Rows, code: u32) -> Result<(), FormError> {
         end = past;
         let landing_ok = match row.action {
             Action::Continue => row.landing == 0,
-            _ => row.landing >= prologue && row.landing % INST == 0 && row.landing < code,
+            _ => row.landing >= prologue && row.landing % inst == 0 && row.landing < code,
         };
         if !landing_ok {
             return Err(FormError::Unwind(UnwindError::PadLanding { start: row.start, landing: row.landing, action: row.action }));

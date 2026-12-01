@@ -19,10 +19,10 @@
 ## Install
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh
+curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh
 ```
 
-For macOS on Apple silicon and Linux, with or without Rust installed: blaze builds with its own
+For Linux on x86-64 (this fork's one platform), with or without Rust installed: blaze builds with its own
 Rust, whatever rustup or the project pins, and the installer downloads it once (about 125 to
 160 MB; none when rustup already has that same nightly; v2's blaze cannot fetch it yet:
 [toolchain.md](docs/toolchain.md)). Rather use crates.io or Nix?
@@ -32,7 +32,7 @@ That installs **stable**. **Canary** is the newest release, out as soon as it is
 ([release.md](docs/release.md)):
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
+curl -fsSL https://raw.githubusercontent.com/chriswmann/blaze/main/site/install.sh | sh -s -- --channel canary
 ```
 
 ## Try it
@@ -58,8 +58,8 @@ under it and no daemon. After an edit it compiles only the functions you changed
 
 ## Good to know
 
-- **macOS on Apple silicon and Linux.** Windows has no installer, and v2 has not been run there
-  ([v1 on Windows](docs/platforms.md#windows-x86-64-msvc)).
+- **Linux on x86-64 only.** This fork builds and releases blaze for one platform; upstream's
+  arm64 (macOS on Apple silicon, Linux AArch64) code stays in the tree as a reference.
 - **blaze is its own toolchain.** It builds every project with its own Rust, `blaze-2026-10-27`
   (today the nightly of that date), whatever the project pins; stable code and
   `#![feature(...)]` code build. Your toolchain and CI stay the final word

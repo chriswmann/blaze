@@ -160,9 +160,13 @@ impl Outside<'_, '_> {
 /// The compact encoding of `frame`: frame mode, with `UNWIND_ARM64_FRAME_X19_X20_PAIR`
 /// (0x001) .. `X27_X28_PAIR` (0x010) from the frame word's x bits and `D8_D9_PAIR` (0x100) ..
 /// `D14_D15_PAIR` (0x800) from its d bits (`<mach-o/compact_unwind_encoding.h>`:296-304). The
-/// layouts agree (the module's doc), so every frame has one.
-pub fn compact(frame: Frame) -> u32 {
-    COMPACT_FRAME | u32::from(frame.x_pairs) | (u32::from(frame.d_pairs) << 8)
+/// layouts agree (the module's doc), so every arm64 frame has one. An x86-64 frame has none: a
+/// Mach-O here is arm64's.
+pub fn compact(frame: Frame) -> Option<u32> {
+    match frame {
+        Frame::Arm64 { x_pairs, d_pairs } => Some(COMPACT_FRAME | u32::from(x_pairs) | (u32::from(d_pairs) << 8)),
+        Frame::X86_64 { .. } => None,
+    }
 }
 
 /// One placed function the tables cover, at its image offset.
@@ -224,10 +228,28 @@ fn finish(f: &mut AVec<'_, u8>, start: usize) -> Result<(), ExportError> {
     Ok(())
 }
 
+/// The architecture of a platform's CIE. Wasm64 keeps the arm64 form it had (its tables are not
+/// read by an unwinder of the host).
+const fn cie_arch(platform: Platform) -> blaze_code::Arch {
+    match platform {
+        Platform::LinuxX86_64 => blaze_code::Arch::X86_64,
+        Platform::MacosArm64 | Platform::LinuxArm64 | Platform::Wasm64 => blaze_code::Arch::Arm64,
+    }
+}
+
+/// x86-64's DWARF register numbers (System V AMD64 psABI, figure 3.36): `rsp` 7, the return
+/// address column 16.
+const X64_RSP: u64 = 7;
+const X64_RA: u8 = 16;
+/// `DW_CFA_offset` (high two bits `10`, the register in the low six).
+const CFA_OFFSET: u8 = 0x80;
+
 /// Appends a CIE: id 0, version 1, the augmentation (`zPLR` with a personality, else `zR`),
-/// code factor 4, data factor -8, return address `x30`, the augmentation data, and the frame
-/// address `sp + 0` at a function's entry.
-fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>) -> Result<(), ExportError> {
+/// then by architecture: on arm64 code factor 4, data factor -8, return address `x30` and the
+/// frame address `sp + 0` at a function's entry; on x86-64 code factor 1, data factor -8, return
+/// address column 16, and at entry the frame address `rsp + 8` with the return address at
+/// `CFA - 8` (psABI 3.7: `call` pushed it).
+fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (usize, PatchTo)>, arch: blaze_code::Arch) -> Result<(), ExportError> {
     let start = f.len();
     f.extend_from_slice(&[0; 8]);
     f.push(1);
@@ -235,9 +257,18 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
         Some(_) => f.extend_from_slice(b"zPLR\0"),
         None => f.extend_from_slice(b"zR\0"),
     }
-    blaze_leb128::write_u64_in(f, CODE_ALIGN);
-    blaze_leb128::write_i64_in(f, DATA_ALIGN);
-    blaze_leb128::write_u64_in(f, u64::from(reg::LR));
+    match arch {
+        blaze_code::Arch::Arm64 => {
+            blaze_leb128::write_u64_in(f, CODE_ALIGN);
+            blaze_leb128::write_i64_in(f, DATA_ALIGN);
+            blaze_leb128::write_u64_in(f, u64::from(reg::LR));
+        }
+        blaze_code::Arch::X86_64 => {
+            blaze_leb128::write_u64_in(f, 1);
+            blaze_leb128::write_i64_in(f, -8);
+            blaze_leb128::write_u64_in(f, u64::from(X64_RA));
+        }
+    }
     match personality {
         Some(routine) => {
             // P: its encoding and the pointer; L: the FDEs' LSDA encoding; R: their pc encoding.
@@ -254,8 +285,19 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
         }
     }
     f.push(CFA_DEF_CFA);
-    blaze_leb128::write_u64_in(f, u64::from(reg::SP));
-    blaze_leb128::write_u64_in(f, 0);
+    match arch {
+        blaze_code::Arch::Arm64 => {
+            blaze_leb128::write_u64_in(f, u64::from(reg::SP));
+            blaze_leb128::write_u64_in(f, 0);
+        }
+        blaze_code::Arch::X86_64 => {
+            blaze_leb128::write_u64_in(f, X64_RSP);
+            blaze_leb128::write_u64_in(f, 8);
+            // The return address at CFA - 8: factored offset 1 of the data factor -8.
+            f.push(CFA_OFFSET | X64_RA);
+            blaze_leb128::write_u64_in(f, 1);
+        }
+    }
     finish(f, start)
 }
 
@@ -296,12 +338,13 @@ fn measure_tables(
     let mut scratch_cie: AVec<'_, u8> = Vec::with_capacity_in(64, alloc);
     let mut scratch_patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let mut eh_frame_len = 0u64;
+    let arch = cie_arch(platform);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 | Platform::Wasm64 => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, None, &mut scratch_patches)?;
+            cie(&mut scratch_cie, None, &mut scratch_patches, arch)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -312,7 +355,7 @@ fn measure_tables(
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
-            cie(&mut scratch_cie, Some(routine), &mut scratch_patches)?;
+            cie(&mut scratch_cie, Some(routine), &mut scratch_patches, arch)?;
             let off = eh_frame_len;
             eh_frame_len += scratch_cie.len() as u64;
             Some(off)
@@ -392,7 +435,7 @@ fn measure_tables(
             }
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
-        Platform::LinuxArm64 => 12 + 8 * u64::from(functions),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(functions),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
 
@@ -440,11 +483,12 @@ fn tables<'a>(
     // DWARF-mode FDE offsets stay within `__unwind_info`'s 24-bit field even on large binaries.
     let mut f: AVec<'a, u8> = Vec::new_in(alloc);
     let mut patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
+    let arch = cie_arch(platform);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 | Platform::Wasm64 => {
             let offset = f.len();
-            cie(&mut f, None, &mut patches)?;
+            cie(&mut f, None, &mut patches, arch)?;
             Some(offset)
         }
     };
@@ -452,7 +496,7 @@ fn tables<'a>(
         (0, _) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = f.len();
-            cie(&mut f, Some(routine), &mut patches)?;
+            cie(&mut f, Some(routine), &mut patches, arch)?;
             Some(offset)
         }
     };
@@ -535,7 +579,7 @@ fn tables<'a>(
     let mut eh_frame_hdr: AVec<'a, u8> = Vec::new_in(alloc);
     match platform {
         Platform::MacosArm64 => write_unwind_info(covered, &given, outside, native_at, alloc, &mut unwind_info)?,
-        Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     }
     Ok(EhSections {
@@ -559,7 +603,7 @@ fn encoding(c: &Covered<'_>, given: Given) -> Result<u32, ExportError> {
         return Ok(0);
     };
     match given.lsda {
-        None => Ok(compact(frame)),
+        None => compact(frame).ok_or(ExportError::X86_64NotBuilt { what: "a compact unwind word of an x86-64 frame (Mach-O is arm64's)", step: 3 }),
         Some(_) => match given.fde {
             Some(fde) if fde & !DWARF_OFFSET == 0 => Ok(COMPACT_DWARF | fde),
             Some(fde) => Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) }),
@@ -701,7 +745,7 @@ pub fn eh_room_with<'a>(functions: &[Member<'_>], personality: Option<Symbol>, p
     let personality_at = personality.map(|_| 0);
     let page = match platform {
         Platform::MacosArm64 | Platform::Wasm64 => NATIVE_PAGE,
-        Platform::LinuxArm64 => crate::elf::PAGE,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => crate::elf::PAGE,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
     let measured_end = measure_tables(&covered, personality_at, base, platform, standin.as_ref(), alloc)?;

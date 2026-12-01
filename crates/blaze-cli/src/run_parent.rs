@@ -55,7 +55,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_emit::{Isa, Os};
+use blaze_emit::{Isa, Machine, Os};
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
 use blaze_hex::Hex;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
@@ -206,8 +206,8 @@ pub enum ParentError {
     NotStored { symbol: [u8; 32] },
     /// The entry of `symbol` does not read.
     Entry { symbol: [u8; 32], why: EntryError },
-    /// Code records are AArch64 (blaze-emit): the run mode does not start on another machine.
-    NotAarch64,
+    /// A host blaze makes no records for: neither arm64 nor x86-64 Linux (`machine`).
+    UnsupportedHost,
     /// A record's file name or the records folder.
     Path(PathError),
     /// Writing or looking at a record's file.
@@ -368,7 +368,7 @@ impl ParentError {
             | ParentError::Store { .. }
             | ParentError::NotStored { .. }
             | ParentError::Entry { .. }
-            | ParentError::NotAarch64
+            | ParentError::UnsupportedHost
             | ParentError::Path(_)
             | ParentError::Fs(_)
             | ParentError::Home(_)
@@ -443,7 +443,7 @@ impl fmt::Display for ParentError {
             ParentError::Store { symbol, why } => write!(f, "{rule}: the code entry of symbol {}: {why}", Hex(symbol)),
             ParentError::NotStored { symbol } => write!(f, "{rule}: the record walk found symbol {} and the store holds no entry under its key", Hex(symbol)),
             ParentError::Entry { symbol, why } => write!(f, "{rule}: the code entry of symbol {} does not read: {why}", Hex(symbol)),
-            ParentError::NotAarch64 => write!(f, "{rule}: code records are AArch64 and this machine is not"),
+            ParentError::UnsupportedHost => write!(f, "{rule}: blaze makes records for arm64 and x86-64 Linux, and this machine is neither"),
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
             ParentError::Home(why) => write!(f, "{rule}: the records folder `{RECORDS}`: {why}"),
@@ -471,18 +471,22 @@ impl From<WireError> for ParentError {
     }
 }
 
-/// The machine the records are made for: this one (the program runs on it).
-pub(crate) fn isa() -> Result<Isa, ParentError> {
-    if !cfg!(target_arch = "aarch64") {
-        return Err(ParentError::NotAarch64);
-    }
-    Ok(Isa {
-        lse: true,
-        os: match cfg!(target_os = "macos") {
+/// The machine the records are made for: this one (the program runs on it). On arm64, FEAT_LSE
+/// (every Apple M-series core and every arm64 host blaze runs on). On x86-64 Linux, the
+/// `x86_64-unknown-linux-gnu` base set (SSE2): no code feature bit (`BMI2`, `FMA`, `AVX2`) is
+/// assumed of the machine. Any other host is refused by name.
+pub(crate) fn machine() -> Result<Machine, ParentError> {
+    if cfg!(target_arch = "aarch64") {
+        let os = match cfg!(target_os = "macos") {
             true => Os::MacOs,
             false => Os::Linux,
-        },
-    })
+        };
+        return Ok(Isa { lse: true, os }.into());
+    }
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        return Ok(Machine { arch: blaze_tier::Arch::X86_64, os: blaze_tier::Os::Linux, features: 0 });
+    }
+    Err(ParentError::UnsupportedHost)
 }
 
 /// What the program's records are made for, the code key's builder half. THE COMMAND'S PANIC
@@ -492,9 +496,9 @@ pub(crate) fn isa() -> Result<Isa, ParentError> {
 /// the emitter's that makes every entry (code_records.rs `EMITTING`, checked by `emits`), the
 /// toolchain the pinned one, `producer` the code builder's identity (D105), `edition` the
 /// program package's as its manifest writes it.
-pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_ladder::run::Panic, producer: ProducerId<CodeBuilder>, isa: Isa) -> Result<Builder, ParentError> {
+pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_ladder::run::Panic, producer: ProducerId<CodeBuilder>, machine: Machine) -> Result<Builder, ParentError> {
     let edition = edition::PackageEdition::of_manifest(edition).map_err(|_| ParentError::Build(RunError::Edition { written: Box::from(edition) }))?;
-    Builder { isa, tier: TierName::Reference, settings: Settings::baseline(overflow, panic), toolchain: blaze_toolchain::PINNED, producer, edition }.emits().map_err(ParentError::NotEmitting)
+    Builder { machine, tier: TierName::Reference, settings: Settings::baseline(overflow, panic), toolchain: blaze_toolchain::PINNED, producer, edition }.emits().map_err(ParentError::NotEmitting)
 }
 
 /// The launcher run mode's environment: the command's own (`env`, each pair in the world's
@@ -2863,7 +2867,7 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let frame = bstd::mem::Frame::with_reserve(1 << 17, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = CodeRecord::new_in(blaze_code::Arch::Arm64, alloc);
     record.relro.resize(8, 0);
     let line = PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line };
     record.positions.push(line);

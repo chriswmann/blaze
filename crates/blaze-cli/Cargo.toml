@@ -95,6 +95,8 @@ blaze-native.workspace = true
 # the start list's head (start_list.rs) and rebuilt from it.
 blaze-code.workspace = true
 blaze-emit.workspace = true
+# The machine records are made for (`run_parent::machine`): its `Arch` and `Os`.
+blaze-tier.workspace = true
 blaze-blake3.workspace = true
 # The shared cache's read path (remote-read.md): a named origin folder read by range, checked
 # against a signed head. Without `bucket`: no HTTP client, no TLS, in this binary's graph.
