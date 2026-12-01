@@ -4806,7 +4806,7 @@ fn checking<'f, 's: 'f>(
             let Some(lines) = last_lines.as_ref() else { return Err(without("the last lines record")) };
             let pre_start = last_stored.answer();
             let pre_records = RecordKeys { base: Some(last_stored as &dyn crate::engine_answer_rows::RowHeaders), changes: SMap::new_in(alloc) };
-            let setup = match ready_setup(cx, root, &stamps, stood, followed, last, lines, last_stored, &pre_start, &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
+            let setup = match ready_setup(cx, root, &stamps, stood, followed, &last.places, lines, last_stored, &pre_start, &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
                 Ok(setup) => setup,
                 Err(why) => return Ok(Err(why)),
             };
@@ -8001,7 +8001,9 @@ fn ready_setup<'f, 'h, 'a>(
     // The sweep's proof that no layout row moved: what the setup stands on (rule 74).
     _stood: &crate::engine_units::Stood,
     followed: &sweep::Followed<'_>,
-    last: &blaze_engine::pages::Root<'_>,
+    // Every planned file's place, as the stored answer keeps them (the page root's, or the rows
+    // answer's places record, D5).
+    stored_places: &SMap<'_, Name, blaze_engine::pages::FilePlace>,
     // The last request's lines: each skipped target's note is carried from it.
     last_lines: &crate::engine_lines::Last<'_, '_>,
     stored: &crate::engine_answer::Stored<'_>,
@@ -8020,7 +8022,7 @@ fn ready_setup<'f, 'h, 'a>(
     let cx = cx.span(READY_SETUP_SPAN);
     // 1. The graph's row, its record and the crate list sealed in it.
     let name = Name::unit_graph();
-    let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else { return Ok(Err(ReadyRefused::NoRow { name })) };
+    let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(stored, name).map_err(EngineError::from)? else { return Ok(Err(ReadyRefused::NoRow { name })) };
     let row = header.facts;
     let Some(key) = header.record else { return Ok(Err(ReadyRefused::Graph(crate::engine_units::BackRefused::NoKey))) };
     let names = {
@@ -8065,7 +8067,7 @@ fn ready_setup<'f, 'h, 'a>(
     let mut skipped_files: SVec<'h, Name> = SVec::new_in(alloc);
     let mut external_files: SVec<'h, Name> = SVec::new_in(alloc);
     let mut unnoted = 0usize;
-    for (&file, place) in last.places.iter() {
+    for (&file, place) in stored_places.iter() {
         let is_listed = listed.contains(&file);
         if place.unit == file && !is_listed {
             let noted = match last_lines.block(file) {
@@ -8114,7 +8116,7 @@ fn ready_setup<'f, 'h, 'a>(
             continue;
         }
         let file = Name::file(slot.as_bytes());
-        let Some(&place) = last.places.get(&file) else { return Ok(Err(ReadyRefused::NoPlace { file })) };
+        let Some(&place) = stored_places.get(&file) else { return Ok(Err(ReadyRefused::NoPlace { file })) };
         places.push((file, place));
         let mut held = SVec::new_in(alloc);
         held.extend_from_slice(slot.as_bytes());
@@ -8150,11 +8152,11 @@ fn ready_setup<'f, 'h, 'a>(
     }
     // O(1) completeness check: only scan deferred slots if the stored root has fewer places than
     // leaf slots (which never happens on a valid answer) so `ReadyRefused::NoPlace` still fires.
-    if usize::try_from(slots).unwrap_or(usize::MAX) > last.places.len() {
+    if usize::try_from(slots).unwrap_or(usize::MAX) > stored_places.len() {
         for &at in deferred.iter() {
             if let Some(leaf) = followed.now.rows.get(usize::try_from(at).unwrap_or(usize::MAX)) {
                 let file = Name::file(followed.now.path(leaf).as_bytes());
-                if !last.places.contains_key(&file) {
+                if !stored_places.contains_key(&file) {
                     return Ok(Err(ReadyRefused::NoPlace { file }));
                 }
             }
