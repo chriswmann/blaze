@@ -33,6 +33,8 @@ blaze-blake3.workspace = true
 blaze-blake3.workspace = true
 
 [dev-dependencies]
+# The x86-64 run tests' assertion messages (`show_with`, `Writes`), for bstd's `assert_eq!`.
+blaze-text.workspace = true
 # `Alloc::global()`, the handle the record tests hand `emit_record`.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # `examples/gen_table.rs`: the files it writes, through bstd's effect layer.

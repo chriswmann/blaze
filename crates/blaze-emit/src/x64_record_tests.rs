@@ -71,13 +71,11 @@ fn made_of<B: core::alloc::Allocator>(func: &Func<B>) -> (blaze_code::record::Co
 fn x64_sites_are_at_their_instruction_forms() {
     for (record, insts) in [made_of(&caller_of(Ty::I32).0), made_of(&reads_its_row())] {
         let sites = record.sites.len();
-        let mut bytes = Vec::new();
         let alloc = blaze_own::testing::heap().alloc();
         let mut encoded = blaze_own::Vec::new_in(alloc);
         record.seal().expect("seals").encode(&mut encoded);
-        bytes.extend_from_slice(&encoded);
-        let view = blaze_code::record::CodeView::read(&bytes).expect("reads back");
-        assert_eq!(crate::no_address_word(&view, insts), Ok(sites));
+        let view = blaze_code::record::CodeView::read(&encoded).expect("reads back");
+        assert!(matches!(crate::no_address_word(&view, insts), Ok(n) if n == sites), "every site is counted");
     }
     let (mut record, insts) = made_of(&reads_its_row());
     let row = record.sites.iter_mut().find(|s| s.kind == SiteKind::Relro).expect("a relro site");
@@ -95,11 +93,12 @@ fn x64_sites_are_at_their_instruction_forms() {
 fn a_call_is_a_call_site_at_its_displacement() {
     let (func, ()) = caller_of(Ty::I32);
     let record = record_of(&func);
-    assert_eq!(record.arch, Arch::X86_64);
-    let calls: Vec<&Site> = record.sites.iter().filter(|s| s.kind == SiteKind::Call).collect();
-    assert_eq!(calls.len(), 1, "one call, through its word: {:?}", record.sites);
-    let at = calls[0].at as usize;
-    assert_eq!(&record.code[at - 2..at], &[0xFF, 0x15], "the site is the displacement of `call [rip+disp32]`");
+    assert!(record.arch == Arch::X86_64, "the record names x86-64");
+    let mut calls = record.sites.iter().filter(|s| s.kind == SiteKind::Call);
+    let (call, more) = (calls.next(), calls.next());
+    assert!(call.is_some() && more.is_none(), "one call, through its word: {:?}", record.sites);
+    let at = call.expect("one call").at as usize;
+    bstd::test::assert_eq!(&record.code[at - 2..at], &[0xFF, 0x15], "the site is the displacement of `call [rip+disp32]`");
     assert!(record.sites.iter().all(|s| s.kind != SiteKind::Relro), "no data row is addressed");
 }
 
@@ -108,11 +107,12 @@ fn a_call_is_a_call_site_at_its_displacement() {
 #[test]
 fn a_row_address_is_a_relro_site() {
     let record = record_of(&reads_its_row());
-    let rows: Vec<&Site> = record.sites.iter().filter(|s| s.kind == SiteKind::Relro).collect();
-    assert_eq!(rows.len(), 1, "one row address: {:?}", record.sites);
-    let site = rows[0];
+    let mut rows = record.sites.iter().filter(|s| s.kind == SiteKind::Relro);
+    let (row, more) = (rows.next(), rows.next());
+    assert!(row.is_some() && more.is_none(), "one row address: {:?}", record.sites);
+    let site = row.expect("one row address");
     let at = site.at as usize;
-    assert_eq!(record.code[at - 2], 0x8D, "`lea` before the ModRM byte");
-    assert_eq!(record.code[at - 1] & 0b1100_0111, 0b0000_0101, "ModRM `mod = 00, rm = 101`: RIP-relative");
-    assert_eq!(&record.relro[site.addend as usize..site.addend as usize + 8], &[7, 0, 0, 0, 0, 0, 0, 0], "the addend is the row's byte");
+    bstd::test::assert_eq!(record.code[at - 2], 0x8D, "`lea` before the ModRM byte");
+    bstd::test::assert_eq!(record.code[at - 1] & 0b1100_0111, 0b0000_0101, "ModRM `mod = 00, rm = 101`: RIP-relative");
+    bstd::test::assert_eq!(&record.relro[site.addend as usize..site.addend as usize + 8], &[7, 0, 0, 0, 0, 0, 0, 0], "the addend is the row's byte");
 }

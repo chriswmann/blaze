@@ -53,7 +53,7 @@ blaze-dust	3
 blaze-ecs	460
 blaze-ecs-wasm	8
 blaze-ed25519	3
-blaze-emit	218
+blaze-emit	208
 blaze-engine	209
 blaze-expand	59
 blaze-export	60

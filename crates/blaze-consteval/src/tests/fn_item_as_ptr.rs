@@ -18,9 +18,9 @@ fn a_fn_item_as_a_raw_pointer_is_its_fn_pointer() {
     w.konst("P", "*mut ()", "detect as *mut ()");
     w.build();
     let r = w.eval("P").unwrap_or_else(|e| panic!("`P`: {:?}", e.refusal));
-    assert_eq!(r.data.allocs.len(), 1, "one word, the pointer");
-    assert_eq!(r.data.allocs[0].bytes.len(), 8, "a thin pointer");
-    assert_eq!(r.data.allocs[0].relocs.len(), 1, "its one relocation");
+    bstd::test::assert_eq!(r.data.allocs.len(), 1, "one word, the pointer");
+    bstd::test::assert_eq!(r.data.allocs[0].bytes.len(), 8, "a thin pointer");
+    bstd::test::assert_eq!(r.data.allocs[0].relocs.len(), 1, "its one relocation");
     assert!(matches!(r.data.allocs[0].relocs[0].target, DataTarget::Fn(_)), "the target is a fn instance");
     assert!(matches!(&r.fns[..], [f] if f.instance.item == detect), "the instance is `detect`");
 }

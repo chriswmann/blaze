@@ -18,7 +18,7 @@ fn every_lane_is_the_value() {
     w.konst("Z", "[u8; 16]", "simd_splat::<[u8; 16], u8>(0)");
     w.build();
     let s = w.eval("S").unwrap_or_else(|e| panic!("`S`: {:?}", e.refusal));
-    assert_eq!(s.data.allocs[0].bytes.as_slice(), &[2, 1, 2, 1, 2, 1, 2, 1], "four lanes of 0x0102, little-endian");
+    bstd::test::assert_eq!(s.data.allocs[0].bytes.as_slice(), &[2, 1, 2, 1, 2, 1, 2, 1], "four lanes of 0x0102, little-endian");
     let z = w.eval("Z").unwrap_or_else(|e| panic!("`Z`: {:?}", e.refusal));
-    assert_eq!(z.data.allocs[0].bytes.as_slice(), &[0; 16]);
+    bstd::test::assert_eq!(z.data.allocs[0].bytes.as_slice(), &[0; 16]);
 }

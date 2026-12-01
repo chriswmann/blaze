@@ -296,7 +296,7 @@ pub struct Write {
 
 /// One outside word the launcher binds at start with `dlsym`: `symbol` at address `at`.
 /// When `weak` is true (`Space::WeakOutside`), a missing symbol resolves to zero.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OutsideWord {
     pub at: u64,
     pub symbol: Symbol,

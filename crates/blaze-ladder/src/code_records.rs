@@ -621,22 +621,18 @@ pub fn make_entry_with_vtables<'a, 'd>(
 /// is given (its base set).
 pub fn export_machine(machine: Machine) -> Machine {
     let apple_arm64 = machine.arch == Arch::Arm64 && machine.os == TierOs::MacOs;
-    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), expect(unused_mut, reason = "the probes below set more bits on arm64 macOS only"))]
-    let mut features = machine.features | (if apple_arm64 { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+    let features = machine.features | (if apple_arm64 { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if apple_arm64 {
+    let features = {
         const PROBES: [(&core::ffi::CStr, u64); 4] = [
             (c"hw.optional.arm.FEAT_SME", Machine::SME),
             (c"hw.optional.arm.FEAT_SME2", Machine::SME2),
             (c"hw.optional.arm.FEAT_CSSC", Machine::CSSC),
             (c"hw.optional.arm.FEAT_SHA3", Machine::SHA3),
         ];
-        for (name, bit) in PROBES {
-            if matches!(blaze_sys::macos::sysctl_u32(name), Ok(Some(v)) if v != 0) {
-                features |= bit;
-            }
-        }
-    }
+        let probed = |name| matches!(blaze_sys::macos::sysctl_u32(name), Ok(Some(v)) if v != 0);
+        PROBES.into_iter().fold(features, |features, (name, bit)| if apple_arm64 && probed(name) { features | bit } else { features })
+    };
     Machine { features, ..machine }
 }
 

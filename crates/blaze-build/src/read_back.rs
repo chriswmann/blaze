@@ -22,7 +22,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_emit::{Code, Isa, Os, emit};
 use blaze_inproc::exec::Executable;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv};
@@ -41,16 +40,13 @@ pub enum ReadBackError {
     /// The record breaks its form (a relocation past its allocation, a bad local).
     Record { why: &'static str },
     Build(blaze_lir::BuildError),
-    Emit(blaze_emit::EmitError),
-    /// The x86-64 selector refused the read-back function (on an x86-64 host).
+    /// The x86-64 selector refused the read-back function.
     Tier(blaze_tier::TierError),
 }
 
 /// The read-back function names nothing outside itself.
-#[cfg(target_arch = "x86_64")]
 struct NoNames;
 
-#[cfg(target_arch = "x86_64")]
 impl blaze_emit::Names for NoNames {
     fn name(&self, _: blaze_emit::Outside) -> Option<blaze_emit::Named<'_>> {
         None
@@ -68,8 +64,7 @@ impl core::fmt::Display for ReadBackError {
             ReadBackError::Refused { ty, why } => write!(f, "type {}: the read-back harness does not read {why}", ty.0),
             ReadBackError::Record { why } => write!(f, "the record: {why}"),
             ReadBackError::Build(e) => write!(f, "the read-back function: {e}"),
-            ReadBackError::Emit(e) => write!(f, "emitting the read-back function: {e}"),
-            ReadBackError::Tier(e) => write!(f, "emitting the read-back function for x86-64: {e:?}"),
+            ReadBackError::Tier(e) => write!(f, "emitting the read-back function: {e}"),
         }
     }
 }
@@ -265,9 +260,8 @@ pub fn read_back<A: Allocator + Clone>(
     }
     b.ret(&[]);
     let func = b.finish_verified().map_err(ReadBackError::Build)?;
-    // The code runs here, so it is emitted for this host: AArch64 by the Reference emitter, x86-64
-    // by the Sota x86-64 selector.
-    #[cfg(target_arch = "x86_64")]
+    // The code runs here, on this fork's one platform (x86-64 Linux), by the Sota x86-64
+    // selector.
     let exec = {
         use blaze_tier::Tier;
         let heap = blaze_own::testing::heap();
@@ -278,17 +272,6 @@ pub fn read_back<A: Allocator + Clone>(
         }
         let bytes = emitted.code;
         Executable::written(bytes.len(), 0, |o, _| o.copy_from_slice(&bytes)).map_err(|_| ReadBackError::Record { why: "the code did not map" })?
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let exec = {
-        let mut code = Code::new_in(alloc.clone());
-        // Every Apple M-series core implements FEAT_LSE; the function has no atomics anyway.
-        emit(func.verified(), &[], Isa { lse: true, os: Os::MacOs }, &mut code).map_err(ReadBackError::Emit)?;
-        if !code.fixups.is_empty() || !code.relocs.is_empty() {
-            return Err(ReadBackError::Record { why: "a read-back function with words to place (it calls nothing)" });
-        }
-        Executable::written(code.bytes.len(), 0, |o, _| o.copy_from_slice(&code.bytes))
-            .map_err(|_| ReadBackError::Record { why: "the code did not map" })?
     };
     let mut got: Vec<u64, A> = Vec::new_in(alloc);
     got.resize(leaves as usize, 0);

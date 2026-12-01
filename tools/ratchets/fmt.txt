@@ -29,7 +29,7 @@ blaze-body-flow	2	0	8	43	25
 blaze-body-lower	0	0	13	0	0
 blaze-borrow	1	0	42	7	3
 blaze-bstd-convert	2	0	49	609	12
-blaze-build	20	0	108	130	75
+blaze-build	20	0	108	125	75
 blaze-build-script	28	0	197	152	99
 blaze-bytes	1	2	0	2	11
 blaze-bzip2	1	0	12	0	5
@@ -69,7 +69,7 @@ blaze-effects	2	0	30	0	15
 blaze-emit	13	1	175	134	98
 blaze-engine	10	1	93	149	41
 blaze-expand	27	0	181	171	126
-blaze-export	5	0	67	103	23
+blaze-export	5	0	67	94	23
 blaze-facts	0	0	13	0	0
 blaze-fetch	9	4	103	79	54
 blaze-file-items	4	1	27	73	16
@@ -166,7 +166,7 @@ blaze-tar	5	1	17	22	21
 blaze-term-api	2	0	9	9	7
 blaze-text	0	0	14	23	1
 blaze-text-size	0	2	0	5	7
-blaze-tier	7	1	44	87	30
+blaze-tier	7	1	43	87	30
 blaze-tiling	0	0	13	0	0
 blaze-tokens	2	0	14	10	10
 blaze-toml	6	3	16	0	40

@@ -1,6 +1,7 @@
 //! x86-64 code run on an x86-64 host (docs/v2/plan/design/x86-64.md): Sota's x86-64 selector's
 //! machine code mapped and called, so what it does is seen, not read off its bytes.
 
+use blaze_text::{Writes, show_with};
 use blaze_own::Alloc;
 
 /// The tests' allocator (blaze-own's testing heap).
@@ -71,12 +72,12 @@ fn call3(exec: &Executable, a: u64, b: u64, c: u64) -> u64 {
 #[test]
 fn memcpy_copies_exactly_its_bytes() {
     let exec = placed(&bulk_then_dst(Op::Memcpy));
-    let src: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+    let src: [u8; 80] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
     for len in 0..=70usize {
-        let mut dst = vec![0xEEu8; 80];
+        let mut dst = [0xEEu8; 80];
         let got = call3(&exec, dst.as_mut_ptr() as u64, src.as_ptr() as u64, len as u64);
-        assert_eq!(got, dst.as_ptr() as u64, "dst survives the copy (len {len})");
-        assert_eq!(&dst[..len], &src[..len], "the copied bytes (len {len})");
+        bstd::test::assert_eq!(got, dst.as_ptr() as u64, show_with(|o| _ = o.str("dst survives the copy (len ").int(len).str(")")));
+        bstd::test::assert_eq!(&dst[..len], &src[..len], show_with(|o| _ = o.str("the copied bytes (len ").int(len).str(")")));
         assert!(dst[len..].iter().all(|&b| b == 0xEE), "nothing past len {len} written");
     }
 }
@@ -89,15 +90,15 @@ fn memmove_matches_copy_within_both_ways() {
     for len in 0..=70usize {
         for shift in 1..=9usize {
             for forward in [true, false] {
-                let fresh: Vec<u8> = (0..100u8).collect();
+                let fresh: [u8; 100] = core::array::from_fn(|i| i as u8);
                 let (src_at, dst_at) = if forward { (20, 20 + shift) } else { (20 + shift, 20) };
-                let mut want = fresh.clone();
+                let mut want = fresh;
                 want.copy_within(src_at..src_at + len, dst_at);
-                let mut got = fresh.clone();
+                let mut got = fresh;
                 let base = got.as_mut_ptr() as u64;
                 let r = call3(&exec, base + dst_at as u64, base + src_at as u64, len as u64);
-                assert_eq!(r, base + dst_at as u64, "dst survives (len {len}, shift {shift})");
-                assert_eq!(got, want, "len {len}, shift {shift}, dst {} src", if forward { "above" } else { "below" });
+                bstd::test::assert_eq!(r, base + dst_at as u64, show_with(|o| _ = o.str("dst survives (len ").int(len).str(", shift ").int(shift).str(")")));
+                bstd::test::assert_eq!(got, want, show_with(|o| _ = o.str("len ").int(len).str(", shift ").int(shift).str(", dst ").str(if forward { "above" } else { "below" }).str(" src")));
             }
         }
     }
@@ -109,11 +110,17 @@ fn switch_of(ty: Ty, cases: &[u128]) -> Func<A> {
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
-    let arms: Vec<_> = cases.iter().map(|_| b.create_block(BlockKind::Normal)).collect();
+    let mut arms = blaze_own::Vec::new_in(heap());
+    for _ in cases {
+        arms.push(b.create_block(BlockKind::Normal));
+    }
     let default = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let x = b.param(ty);
-    let pairs: Vec<(u128, blaze_lir::builder::To<'_>)> = cases.iter().zip(&arms).map(|(&v, &blk)| (v, (blk, &[][..]))).collect();
+    let mut pairs: blaze_own::Vec<(u128, blaze_lir::builder::To<'_>), A> = blaze_own::Vec::new_in(heap());
+    for (&v, &blk) in cases.iter().zip(arms.iter()) {
+        pairs.push((v, (blk, &[][..])));
+    }
     b.switch(x, (default, &[]), &pairs);
     for (i, &blk) in arms.iter().enumerate() {
         b.begin(blk);
@@ -136,16 +143,16 @@ fn call1(exec: &Executable, a: u64) -> u64 {
 fn switch_takes_its_case_or_the_default() {
     let neg = u128::from((-3i64).cast_unsigned());
     let exec = placed(&switch_of(Ty::I64, &[0, 5, 1 << 40, neg]));
-    assert_eq!(call1(&exec, 0), 10);
-    assert_eq!(call1(&exec, 5), 20);
-    assert_eq!(call1(&exec, 1 << 40), 30);
-    assert_eq!(call1(&exec, (-3i64).cast_unsigned()), 40);
-    assert_eq!(call1(&exec, 6), 99);
-    assert_eq!(call1(&exec, (1 << 40) + 1), 99);
+    bstd::test::assert_eq!(call1(&exec, 0), 10);
+    bstd::test::assert_eq!(call1(&exec, 5), 20);
+    bstd::test::assert_eq!(call1(&exec, 1 << 40), 30);
+    bstd::test::assert_eq!(call1(&exec, (-3i64).cast_unsigned()), 40);
+    bstd::test::assert_eq!(call1(&exec, 6), 99);
+    bstd::test::assert_eq!(call1(&exec, (1 << 40) + 1), 99);
     let byte = placed(&switch_of(Ty::I8, &[1, 200]));
-    assert_eq!(call1(&byte, 0xDEAD_BE00 | 1), 10, "only the low byte is the value");
-    assert_eq!(call1(&byte, 0xFF00 | 200), 20);
-    assert_eq!(call1(&byte, 2), 99);
+    bstd::test::assert_eq!(call1(&byte, 0xDEAD_BE00 | 1), 10, "only the low byte is the value");
+    bstd::test::assert_eq!(call1(&byte, 0xFF00 | 200), 20);
+    bstd::test::assert_eq!(call1(&byte, 2), 99);
 }
 
 /// Two integer words, returned in `rax` and `rdx` (System V's two-eightbyte aggregate).
@@ -182,8 +189,9 @@ fn overflow_of(op: Op, ty: Ty) -> Func<A> {
 #[test]
 fn overflow_ops_match_overflowing() {
     let ops = [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow];
-    let mut values: Vec<u64> = vec![0, 1, 2, 3, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
-    values.extend([i64::MAX as u64, i64::MIN as u64, u64::MAX, u64::MAX - 1, 1 << 32, (1 << 32) + 1]);
+    let mut values = blaze_own::Vec::new_in(heap());
+    values.extend_from_slice(&[0u64, 1, 2, 3, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff]);
+    values.extend_from_slice(&[i64::MAX as u64, i64::MIN as u64, u64::MAX, u64::MAX - 1, 1 << 32, (1 << 32) + 1]);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     for _ in 0..40 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -195,8 +203,8 @@ fn overflow_ops_match_overflowing() {
         let sext = |v: u64| ((v << (64 - w)) as i64) >> (64 - w);
         for op in ops {
             let exec = placed(&overflow_of(op, ty));
-            for &x in &values {
-                for &y in &values {
+            for &x in values.iter() {
+                for &y in values.iter() {
                     let (a, b) = (x & mask, y & mask);
                     let want = match op {
                         Op::UaddOverflow => {
@@ -221,7 +229,7 @@ fn overflow_ops_match_overflowing() {
                     };
                     // Garbage above a narrow operand's bits: the parameter's own width is the value.
                     let got = call3_pair(&exec, x | !mask & 0xA5A5_0000_0000_0000, y, 0);
-                    assert_eq!((got.a, got.b), (want.0, u64::from(want.1)), "{} i{w} {a:#x}, {b:#x}", op.name());
+                    bstd::test::assert_eq!((got.a, got.b), (want.0, u64::from(want.1)), show_with(|o| _ = o.str(op.name()).str(" i").int(w).str(" ").str("0x").hex(a).str(", ").str("0x").hex(b)));
                 }
             }
         }
@@ -255,9 +263,9 @@ fn cmpxchg_swaps_only_on_equal() {
             mem[8..8 + bytes].copy_from_slice(&held.to_le_bytes()[..bytes]);
             let new = 0xCAFE_F00D_DEAD_BEEFu64 & mask;
             let got = call3_pair(&exec, mem[8..].as_mut_ptr() as u64, expected, new);
-            assert_eq!(got, Pair { a: held, b: u64::from(swaps) }, "i{} expected {expected:#x}", 8 * bytes);
+            bstd::test::assert_eq!(got, Pair { a: held, b: u64::from(swaps) }, show_with(|o| _ = o.str("i").int(8 * bytes).str(" expected ").str("0x").hex(expected)));
             let want = if swaps { new } else { held };
-            assert_eq!(&mem[8..8 + bytes], &want.to_le_bytes()[..bytes], "i{} memory", 8 * bytes);
+            bstd::test::assert_eq!(&mem[8..8 + bytes], &want.to_le_bytes()[..bytes], show_with(|o| _ = o.str("i").int(8 * bytes).str(" memory")));
             assert!(mem[..8].iter().chain(&mem[8 + bytes..]).all(|&b| b == 0xEE), "i{}: no byte outside written", 8 * bytes);
         }
     }
@@ -286,7 +294,7 @@ fn a_call_gives_two_results() {
     b.ret(&[sum, r0]);
     let exec = placed(&b.finish_checked().expect("builds"));
     let got = call3_pair(&exec, pair_of as usize as u64, 7, 0x1234);
-    assert_eq!(got, Pair { a: (0x1234 ^ 0xFF) + 7, b: 21 });
+    bstd::test::assert_eq!(got, Pair { a: (0x1234 ^ 0xFF) + 7, b: 21 });
 }
 
 /// `r = p0; r = r * 31 + p_k` over the parameters in order: a value that tells their order.
@@ -315,7 +323,10 @@ fn a_definition_reads_stacked_parameters() {
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut ps: Vec<_> = (0..7).map(|_| b.param(Ty::I64)).collect();
+    let mut ps = blaze_own::Vec::new_in(heap());
+    for _ in 0..7 {
+        ps.push(b.param(Ty::I64));
+    }
     let last = b.param(Ty::I32);
     ps.push(b.convert(Op::Zext, Flags::NONE, Ty::I64, last));
     let r = fold_params(&mut b, &ps);
@@ -327,8 +338,8 @@ fn a_definition_reads_stacked_parameters() {
         core::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u32) -> u64>(exec.code_address() as usize)
     };
     let args = [3u64, 1, 4, 1, 5, 9, 2, 6];
-    assert_eq!(f(3, 1, 4, 1, 5, 9, 2, 6), fold_u64(&args));
-    assert_eq!(f(1 << 40, 0, 0, 0, 0, 0, 7, 0xFFFF_FFFF), fold_u64(&[1 << 40, 0, 0, 0, 0, 0, 7, 0xFFFF_FFFF]));
+    bstd::test::assert_eq!(f(3, 1, 4, 1, 5, 9, 2, 6), fold_u64(&args));
+    bstd::test::assert_eq!(f(1 << 40, 0, 0, 0, 0, 0, 7, 0xFFFF_FFFF), fold_u64(&[1 << 40, 0, 0, 0, 0, 0, 7, 0xFFFF_FFFF]));
 }
 
 extern "C" fn eight(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
@@ -350,19 +361,17 @@ fn a_call_writes_stacked_arguments() {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let (f, x, y) = (b.param(Ty::PTR), b.param(Ty::I64), b.param(Ty::I64));
-    let args: Vec<_> = (0..8u128)
-        .map(|k| {
-            let c = b.iconst(Ty::I64, k * 1000);
-            b.binary(Op::Add, Flags::NONE, x, c)
-        })
-        .collect();
+    let args: [blaze_lir::Value; 8] = core::array::from_fn(|k| {
+        let c = b.iconst(Ty::I64, k as u128 * 1000);
+        b.binary(Op::Add, Flags::NONE, x, c)
+    });
     let r = b.call_indirect(Flags::NONE, f, callee_sig, &args);
     let sum = b.binary(Op::Add, Flags::NONE, r, y);
     b.ret(&[sum]);
     let exec = placed(&b.finish_checked().expect("builds"));
     let got = call3(&exec, eight as usize as u64, 5, 1 << 50);
-    let want: Vec<u64> = (0..8).map(|k| 5 + k * 1000).collect();
-    assert_eq!(got, fold_u64(&want).wrapping_add(1 << 50));
+    let want: [u64; 8] = core::array::from_fn(|k| 5 + k as u64 * 1000);
+    bstd::test::assert_eq!(got, fold_u64(&want).wrapping_add(1 << 50));
 
     let mut b = Builder::<A, Full>::new_in(64, heap());
     let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64); 10], &[Param::of(Ty::F64)]);
@@ -371,14 +380,14 @@ fn a_call_writes_stacked_arguments() {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let f = b.param(Ty::PTR);
-    let args: Vec<_> = (0..10u32).map(|k| b.fconst(Ty::F64, u128::from((f64::from(k) + 0.5).to_bits()))).collect();
+    let args: [blaze_lir::Value; 10] = core::array::from_fn(|k| b.fconst(Ty::F64, u128::from((k as f64 + 0.5).to_bits())));
     let r = b.call_indirect(Flags::NONE, f, callee_sig, &args);
     b.ret(&[r]);
     let exec = placed(&b.finish_checked().expect("builds"));
     // SAFETY: an emitted System V function of one pointer parameter and an `f64` result.
     let g = unsafe { core::mem::transmute::<usize, extern "C" fn(usize) -> f64>(exec.code_address() as usize) };
     let want = ten_doubles(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
-    assert_eq!(g(ten_doubles as usize), want);
+    bstd::test::assert_eq!(g(ten_doubles as usize), want);
 }
 
 unsafe extern "C" {
@@ -405,7 +414,7 @@ fn a_variadic_call_formats() {
     let exec = placed(&b.finish_checked().expect("builds"));
     let mut out = [0u8; 32];
     let wrote = call3(&exec, snprintf as usize as u64, out.as_mut_ptr() as u64, c"%.1f %ld".as_ptr() as u64);
-    assert_eq!(&out[..wrote as usize], b"1.5 42");
+    bstd::test::assert_eq!(&out[..wrote as usize], b"1.5 42");
 }
 
 /// `f(ptr, v: ty) -> ty`: `atomic_rmw kind`, the old value returned.
@@ -452,8 +461,8 @@ fn atomic_rmw_matches_rust() {
                     let mut mem = [0xEEu8; 24];
                     mem[8..8 + bytes].copy_from_slice(&held.to_le_bytes()[..bytes]);
                     let got = call3(&exec, mem[8..].as_mut_ptr() as u64, v, 0);
-                    assert_eq!(got, held, "{kind:?} i{w} {held:#x} {v:#x}: the old value");
-                    assert_eq!(&mem[8..8 + bytes], &want.to_le_bytes()[..bytes], "{kind:?} i{w} {held:#x} {v:#x}: memory");
+                    bstd::test::assert_eq!(got, held, show_with(|o| _ = o.str(kind.name()).str(" i").int(w).str(" ").str("0x").hex(held).str(" ").str("0x").hex(v).str(": the old value")));
+                    bstd::test::assert_eq!(&mem[8..8 + bytes], &want.to_le_bytes()[..bytes], show_with(|o| _ = o.str(kind.name()).str(" i").int(w).str(" ").str("0x").hex(held).str(" ").str("0x").hex(v).str(": memory")));
                     assert!(mem[..8].iter().chain(&mem[8 + bytes..]).all(|&b| b == 0xEE), "{kind:?} i{w}: no byte outside");
                 }
             }
@@ -494,7 +503,7 @@ fn saturating_and_bitrev_match_rust() {
                         Op::UsubSat => a.saturating_sub(b),
                         _ => a.reverse_bits() >> (64 - w),
                     };
-                    assert_eq!(call3(&exec, a, b, 0), want, "{} i{w} {a:#x} {b:#x}", op.name());
+                    bstd::test::assert_eq!(call3(&exec, a, b, 0), want, show_with(|o| _ = o.str(op.name()).str(" i").int(w).str(" ").str("0x").hex(a).str(" ").str("0x").hex(b)));
                 }
             }
         }
@@ -519,14 +528,16 @@ fn memcmp_of() -> Func<A> {
 fn memcmp_orders_as_slices() {
     let exec = placed(&memcmp_of());
     for len in 0..=40usize {
-        let a: Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(37)).collect();
-        assert_eq!(call3(&exec, a.as_ptr() as u64, a.clone().as_ptr() as u64, len as u64), 0, "equal, len {len}");
+        let whole: [u8; 40] = core::array::from_fn(|i| (i as u8).wrapping_mul(37));
+        let (a, same) = (&whole[..len], whole);
+        bstd::test::assert_eq!(call3(&exec, a.as_ptr() as u64, same.as_ptr() as u64, len as u64), 0, show_with(|o| _ = o.str("equal, len ").int(len)));
         for at in 0..len {
             for delta in [1u8, 0x80, 0xff] {
-                let mut b = a.clone();
-                b[at] = b[at].wrapping_add(delta);
+                let mut changed = whole;
+                changed[at] = changed[at].wrapping_add(delta);
+                let b = &changed[..len];
                 let got = call3(&exec, a.as_ptr() as u64, b.as_ptr() as u64, len as u64) as u32 as i32;
-                assert_eq!(got.signum(), a.cmp(&b) as i32, "len {len}, at {at}, +{delta:#x}");
+                bstd::test::assert_eq!(got.signum(), a.cmp(&b) as i32, show_with(|o| _ = o.str("len ").int(len).str(", at ").int(at).str(", +").str("0x").hex(delta)));
             }
         }
     }
@@ -575,7 +586,7 @@ fn i128_compares_match_rust() {
                     IntCond::Uge => (a as u128) >= (bv as u128),
                 };
                 let got = call3(&exec, &a as *const i128 as u64, &bv as *const i128 as u64, 0);
-                assert_eq!(got, u64::from(want), "{cond:?} {a:#x} {bv:#x}");
+                bstd::test::assert_eq!(got, u64::from(want), show_with(|o| _ = o.str(cond.name()).str(" ").str("0x").hex(a).str(" ").str("0x").hex(bv)));
             }
         }
     }
@@ -609,7 +620,7 @@ fn i128_call_result_and_constant_are_stored() {
     let src = [u64::MAX, 7u64];
     let mut out = [0u128; 3];
     call3(&exec, wide_of as usize as u64, src.as_ptr() as u64, out.as_mut_ptr() as u64);
-    assert_eq!(out, [(8u128 << 64), 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef, (-5i128).cast_unsigned()]);
+    bstd::test::assert_eq!(out, [(8u128 << 64), 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef, (-5i128).cast_unsigned()]);
 }
 
 /// `f(a, b, out)`: `*out = sext(icmp eq (*a, *b))` of `<16 x i8>`, `_mm_cmpeq_epi8` as core
@@ -642,7 +653,7 @@ fn a_compare_mask_sign_extends_to_its_lanes() {
     let mut out = [0x55u8; 16];
     call3(&exec, a.as_ptr() as u64, b.as_ptr() as u64, out.as_mut_ptr() as u64);
     let want: [u8; 16] = core::array::from_fn(|i| if a[i] == b[i] { 0xff } else { 0 });
-    assert_eq!(out, want);
+    bstd::test::assert_eq!(out, want);
 }
 
 /// `f(p) -> i16 = bitmask(icmp ne (*p, splat 0))` of `<lanes x iK>` (128 bits).
@@ -681,7 +692,7 @@ fn bitmask_gives_one_bit_a_lane() {
                 }
             }
             let got = call1(&exec, bytes.as_ptr() as u64) as u32 & 0xffff;
-            assert_eq!(got, pattern, "{lanes} lanes, pattern {pattern:#b}");
+            bstd::test::assert_eq!(got, pattern, show_with(|o| _ = o.int(lanes).str(" lanes, pattern ").str("0b").bin(pattern)));
         }
     }
 }
@@ -718,12 +729,12 @@ fn i128_arithmetic_matches_rust() {
         for &bv in &values {
             let mut out = [0u128; 6];
             f(a, bv, out.as_mut_ptr());
-            assert_eq!(out, [a.wrapping_add(bv), a.wrapping_sub(bv), a & bv, a | bv, a ^ bv, a.wrapping_mul(bv)], "{a:#x} {bv:#x}");
+            bstd::test::assert_eq!(out, [a.wrapping_add(bv), a.wrapping_sub(bv), a & bv, a | bv, a ^ bv, a.wrapping_mul(bv)], show_with(|o| _ = o.str("0x").hex(a).str(" ").str("0x").hex(bv)));
         }
         for n in [0u32, 1, 31, 63, 64, 65, 100, 127] {
             let mut out = [0u128; 3];
             g(a, u128::from(n), out.as_mut_ptr());
-            assert_eq!(out, [a << n, a >> n, ((a as i128) >> n) as u128], "{a:#x} by {n}");
+            bstd::test::assert_eq!(out, [a << n, a >> n, ((a as i128) >> n) as u128], show_with(|o| _ = o.str("0x").hex(a).str(" by ").int(n)));
         }
     }
 }
@@ -757,8 +768,8 @@ fn i128_calls_extensions_and_truncation() {
         let got = call3(&exec, wide_mix as usize as u64, u64::from(n.cast_unsigned()), out.as_mut_ptr() as u64);
         let (s, z) = ((n as i128) as u128, u128::from(n.cast_unsigned()));
         let r = wide_mix(s, z);
-        assert_eq!(out, [s, z, r], "{n}");
-        assert_eq!(got, r as u64, "{n}: the low word");
+        bstd::test::assert_eq!(out, [s, z, r], show_with(|o| _ = o.int(n)));
+        bstd::test::assert_eq!(got, r as u64, show_with(|o| _ = o.int(n).str(": the low word")));
     }
 }
 
@@ -793,7 +804,7 @@ fn i128_stacked_parameter_and_unary_ops() {
     for &(a, b, c) in &[(1u128, 0u128, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128), (0, u128::MAX, 1 << 64), (1 << 64, 1 << 127, u128::MAX - 7)] {
         let mut out = [0u128; 3];
         f(0, a, b, c, out.as_mut_ptr());
-        assert_eq!(out, [a.wrapping_neg(), !b, c.swap_bytes()], "{a:#x} {b:#x} {c:#x}");
+        bstd::test::assert_eq!(out, [a.wrapping_neg(), !b, c.swap_bytes()], show_with(|o| _ = o.str("0x").hex(a).str(" ").str("0x").hex(b).str(" ").str("0x").hex(c)));
     }
 }
 
@@ -823,7 +834,7 @@ fn i128_stacked_argument() {
     let mut out = [0u128; 3];
     call3(&exec, three_wide as usize as u64, 4, out.as_mut_ptr() as u64);
     let k = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
-    assert_eq!(out, [4, k, k << 4]);
+    bstd::test::assert_eq!(out, [4, k, k << 4]);
 }
 
 /// `f(a: i128, b: i128, out)`: for each overflow op, `out` gets its value and its flag (as a
@@ -876,9 +887,9 @@ fn i128_overflow_and_select_match_rust() {
                 },
             ];
             for (k, &(r, o)) in want.iter().enumerate() {
-                assert_eq!((out[2 * k], out[2 * k + 1] as u64), (r, u64::from(o)), "{} {a:#x} {bv:#x}", ops[k].name());
+                bstd::test::assert_eq!((out[2 * k], out[2 * k + 1] as u64), (r, u64::from(o)), show_with(|o| _ = o.str(ops[k].name()).str(" ").str("0x").hex(a).str(" ").str("0x").hex(bv)));
             }
-            assert_eq!(out[8], sa.min(sb) as u128, "select {a:#x} {bv:#x}");
+            bstd::test::assert_eq!(out[8], sa.min(sb) as u128, show_with(|o| _ = o.str("select ").str("0x").hex(a).str(" ").str("0x").hex(bv)));
         }
     }
 }
@@ -899,9 +910,9 @@ fn a_float_select_takes_its_side() {
     let exec = placed(&b.finish_checked().expect("builds"));
     // SAFETY: an emitted System V function of an integer and two doubles, a double result.
     let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, f64, f64) -> f64>(exec.code_address() as usize) };
-    assert_eq!(f(1, 1.5, -2.5), 1.5);
-    assert_eq!(f(0, 1.5, -2.5), -2.5);
-    assert_eq!(f(7, -0.0, 3.0).to_bits(), (-0.0f64).to_bits());
+    bstd::test::assert_eq!(f(1, 1.5, -2.5), 1.5);
+    bstd::test::assert_eq!(f(0, 1.5, -2.5), -2.5);
+    bstd::test::assert_eq!(f(7, -0.0, 3.0).to_bits(), (-0.0f64).to_bits());
 }
 
 /// 128-bit `umul_overflow` gives Rust's `overflowing_mul`: high words both set, a cross
@@ -917,7 +928,7 @@ fn i128_umul_overflow_matches_rust() {
             let mut out = [0u128; 3];
             f(a, bv, out.as_mut_ptr());
             let (r, o) = a.overflowing_mul(bv);
-            assert_eq!((out[0], out[1] as u64), (r, u64::from(o)), "{a:#x} * {bv:#x}");
+            bstd::test::assert_eq!((out[0], out[1] as u64), (r, u64::from(o)), show_with(|o| _ = o.str("0x").hex(a).str(" * ").str("0x").hex(bv)));
         }
     }
 }
@@ -959,16 +970,16 @@ fn int_to_float_and_fneg_match_rust() {
         };
         for &v in &values {
             let v = v & mask;
-            assert_eq!(uf(v).to_bits(), (v as f64).to_bits(), "uitofp i{w} {v:#x} -> f64");
-            assert_eq!(us(v).to_bits(), (v as f32).to_bits(), "uitofp i{w} {v:#x} -> f32");
-            assert_eq!(sf(v).to_bits(), (sext(v) as f64).to_bits(), "sitofp i{w} {v:#x}");
+            bstd::test::assert_eq!(uf(v).to_bits(), (v as f64).to_bits(), show_with(|o| _ = o.str("uitofp i").int(w).str(" ").str("0x").hex(v).str(" -> f64")));
+            bstd::test::assert_eq!(us(v).to_bits(), (v as f32).to_bits(), show_with(|o| _ = o.str("uitofp i").int(w).str(" ").str("0x").hex(v).str(" -> f32")));
+            bstd::test::assert_eq!(sf(v).to_bits(), (sext(v) as f64).to_bits(), show_with(|o| _ = o.str("sitofp i").int(w).str(" ").str("0x").hex(v)));
         }
     }
     let neg = placed(&to_float(Op::Fneg, Ty::F64, Ty::F64));
     // SAFETY: an emitted System V function of one f64 and an f64 result.
     let neg = unsafe { core::mem::transmute::<usize, extern "C" fn(f64) -> f64>(neg.code_address() as usize) };
     for x in [0.0f64, -0.0, 1.5, -2.25, f64::INFINITY, f64::MIN_POSITIVE] {
-        assert_eq!(neg(x).to_bits(), (-x).to_bits(), "fneg {x}");
+        bstd::test::assert_eq!(neg(x).to_bits(), (-x).to_bits(), show_with(|o| _ = o.str("fneg ").float(x)));
     }
 }
 
@@ -987,7 +998,7 @@ fn signed_saturation_matches_rust() {
                     let (a, b) = (x & mask, y & mask);
                     let exact = if op == Op::SaddSat { sext(a) + sext(b) } else { sext(a) - sext(b) };
                     let want = (exact.clamp(lo, hi) as u64) & mask;
-                    assert_eq!(call3(&exec, a, b, 0), want, "{} i{w} {a:#x} {b:#x}", op.name());
+                    bstd::test::assert_eq!(call3(&exec, a, b, 0), want, show_with(|o| _ = o.str(op.name()).str(" i").int(w).str(" ").str("0x").hex(a).str(" ").str("0x").hex(b)));
                 }
             }
         }
@@ -999,9 +1010,9 @@ fn signed_saturation_matches_rust() {
 fn memset_fills_exactly_its_bytes() {
     let exec = placed(&bulk_then_dst(Op::Memset));
     for len in 0..=70usize {
-        let mut dst = vec![0x11u8; 80];
+        let mut dst = [0x11u8; 80];
         let got = call3(&exec, dst.as_mut_ptr() as u64, 0xA5, len as u64);
-        assert_eq!(got, dst.as_ptr() as u64, "dst survives the fill (len {len})");
+        bstd::test::assert_eq!(got, dst.as_ptr() as u64, show_with(|o| _ = o.str("dst survives the fill (len ").int(len).str(")")));
         assert!(dst[..len].iter().all(|&b| b == 0xA5), "the filled bytes (len {len})");
         assert!(dst[len..].iter().all(|&b| b == 0x11), "nothing past len {len} written");
     }
