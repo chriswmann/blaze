@@ -4074,7 +4074,7 @@ pub(crate) fn push_reach_shards<'f, D: Driver, S: Sharing>(
     Ok(())
 }
 
-fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
+pub(crate) fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
     use crate::engine_answer_rows::PublishError;
     match error {
         PublishError::Command(error) => error,

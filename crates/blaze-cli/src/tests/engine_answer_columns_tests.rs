@@ -789,3 +789,64 @@ fn a_cut_commit_leaves_the_last_answer_whole() {
     let second = whole.open(names.checkout.as_str()).expect("the second answer opens");
     assert_ne!(digest_of(&second, 3), digest_of(&before, 3), "the second answer holds the moved head");
 }
+
+/// SAVE: a request's rows answer saved as `check` will save it (D5, `save_rows`: the commit's
+/// segments and root, the places record, the lines, the pointer sealed last) reads back from
+/// the name alone: the pointer, the root its commit wrote, its rows (every entered row there,
+/// with its out), and the places as given. The control: a pointer whose places record was never
+/// put is the stated path, naming the record, not an answer with no places.
+#[test]
+fn a_saved_rows_answer_reads_back_from_its_name() {
+    use blaze_engine::pages::FilePlace;
+    let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
+    let world = World::first();
+    let (stored, outs) = with_store(&io, |cx, store, opts, lent| {
+        let frame = cx.frame();
+        let heap = heap_of(&io);
+        let fs = io.need_fs().expect("files");
+        let clock = io.need_clock().expect("a clock");
+        let dir = fs.open_dir(cx, &bstd::path::Path::new("ws").expect("a path")).expect("open");
+        let journal = crate::journal_sweep::take(cx, &fs, &dir, &dir, &clock, crate::journal_sweep::Stored::NONE, frame).expect("the journal");
+        let leaves = crate::sweep::Rows::new_in(frame);
+        let finished = request(&world, Handed::Whole, RowsAnswer::empty(opts.heap.shared()), opts.heap.shared(), blaze_engine::Plant::None);
+        let places = [(file_name(), FilePlace { unit: file_name(), edition: 3, flags: 1 })];
+        let lines = (Key(ContentId([5; 32])), &b"lines"[..]);
+        let save = crate::engine_answer_rows::RowsSave {
+            name: "engine.saved",
+            toolchain: opts.toolchain,
+            tools: &tools(),
+            close: close(&world),
+            places: &places,
+            lines,
+            leaves: &leaves,
+            journal: &journal,
+            beside: &[],
+        };
+        let stored = crate::engine_answer_rows::save_rows(cx, &mut *store, lent, &finished.answer, &save, heap.alloc(), frame).expect("the save");
+        let mut outs: AVec<'static, (Name, ContentId)> = Vec::new_in(heap.alloc());
+        for name in finished.entered.iter() {
+            let ours = finished.answer.work().rows.get(name).and_then(Option::as_ref).expect("its row this request");
+            outs.push((*name, ours.out));
+        }
+        (stored, outs)
+    });
+    // The store's commit made the pins visible: a second command reads the name.
+    with_store(&io, |cx, store, opts, _| {
+        let places = [(file_name(), FilePlace { unit: file_name(), edition: 3, flags: 1 })];
+        let pointer = crate::engine_answer_rows::load_rows_pointer(cx, &mut *store, "engine.saved").expect("the store reads").expect("a pointer pinned").expect("the pointer reads");
+        assert_eq!((pointer.key, pointer.root, pointer.places), (stored.pointer, stored.root, stored.places));
+        let (_, rows, read_places) = crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &pointer, opts.heap.shared()).expect("the store reads").expect("the answer reads");
+        assert_eq!(&read_places[..], &places[..], "the places as given");
+        for (name, out) in outs.iter() {
+            let task = rows.task(name).unwrap_or_else(|| panic!("{name:?}, entered, has a stored row"));
+            let row = rows.row(task).expect("a row reads").expect("a row");
+            assert_eq!(row.out, *out, "{name:?}'s out as the request made it");
+        }
+        let unput = crate::engine_answer_rows::RowsPointer { places: Key(ContentId([6; 32])), ..pointer };
+        match crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &unput, opts.heap.shared()).expect("the store reads") {
+            Err(crate::engine_answer_rows::RowsUnreadable::Missing { key }) => assert_eq!(key, Key(ContentId([6; 32])), "control: the unput places record is named"),
+            Err(other) => panic!("control: an unput places record is Missing, not {other:?}"),
+            Ok(_) => panic!("control: a pointer whose places record was never put does not read"),
+        }
+    });
+}

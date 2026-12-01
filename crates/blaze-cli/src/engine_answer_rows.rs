@@ -156,6 +156,8 @@ pub(crate) enum RowsUnreadable {
     Answer(LastError),
     /// The root's summary is not this form's.
     Summary { bytes: usize },
+    /// The places record the pointer names (D5, [`decode_places`]).
+    Places(PlacesUnreadable),
 }
 
 impl fmt::Display for RowsUnreadable {
@@ -170,6 +172,7 @@ impl fmt::Display for RowsUnreadable {
             RowsUnreadable::RootDigest { expected, found } => write!(f, "the named root {expected:?} has digest {found:?}")?,
             RowsUnreadable::Answer(why) => write!(f, "{why}")?,
             RowsUnreadable::Summary { bytes } => write!(f, "its root's summary is {bytes} bytes, not the certificate's {SUMMARY_BYTES}")?,
+            RowsUnreadable::Places(why) => write!(f, "its places record does not read ({why:?})")?,
         }
         write!(f, "; answering in full and writing them anew")
     }
@@ -1782,4 +1785,118 @@ pub(crate) fn open_rows_pointer(first: Key, sealed: &[u8]) -> Result<Result<Rows
         id
     };
     Ok(Ok(RowsPointer { key: first, root: Key(ContentId(key_at(4))), places: Key(ContentId(key_at(36))), tools: ContentId(key_at(68)), leaves, journal }))
+}
+
+/// What a request's end hands the rows answer's save ([`save_rows`]) beside the folded answer.
+pub(crate) struct RowsSave<'c> {
+    /// The answer's root name (engine_answer.rs `root_name`, `scoped_root_name`): its pointer's
+    /// pin, and the base of the rows root's and its index's names.
+    pub(crate) name: &'c str,
+    pub(crate) toolchain: blaze_toolchain::ToolchainId,
+    pub(crate) tools: &'c Tools,
+    pub(crate) close: Close<'c>,
+    /// Every planned file's place, sorted by file ([`encode_places`]).
+    pub(crate) places: &'c [(Name, blaze_engine::pages::FilePlace)],
+    /// The printed lines' key and bytes; empty bytes when the record is already held.
+    pub(crate) lines: (Key, &'c [u8]),
+    /// The sweep's leaf rows, the pointer's seal's second part.
+    pub(crate) leaves: &'c crate::sweep::Rows<'c>,
+    pub(crate) journal: &'c crate::journal_sweep::Taken<'c>,
+    /// The records the answer keeps beside its rows' own (member listings, head listings,
+    /// typed records): named by its index so they live while it does.
+    pub(crate) beside: &'c [Key],
+}
+
+/// What [`save_rows`] wrote.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowsStored {
+    pub(crate) pointer: Key,
+    pub(crate) root: Key,
+    pub(crate) places: Key,
+    pub(crate) written: RowsWritten,
+    pub(crate) saved: RowsSaved,
+}
+
+/// The rows answer saved (D5, docs/v2/plan/design/request-rows-spill.md): the request's commit
+/// ([`RowsFolded::commit`]) written through the store ([`write_effects`]: its segments, then its
+/// root, pinned under the names [`root_names`] gives `save.name`), then the places record and
+/// the lines, then the pointer sealed last and pinned under `save.name` and its journal's name,
+/// with the answer's index (`{name}.answer`) naming the places, the lines and every record kept
+/// beside. All are visible at the store's one commit after the answer, which the caller makes; a
+/// crash before it leaves the last pointer and everything it names as they were.
+pub(crate) fn save_rows<'m, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    folded: &RowsFolded<'_, '_>,
+    save: &RowsSave<'_>,
+    alloc: Alloc<'_>,
+    frame: &Frame,
+) -> Result<RowsStored, CliError> {
+    let (effects, written) = folded.commit(&save.close, Plant::None, alloc).map_err(EngineError::from)?;
+    let names = root_names(save.name, save.tools, &save.close.tree, frame);
+    let mut sink = StoreSink { cx, store: &mut *store, lent, toolchain: save.toolchain };
+    let saved = write_effects(&mut sink, &names, &effects, alloc).map_err(crate::engine_answer::reach_error)?;
+    let root = root_key(effects.root());
+    let (places, place_bytes) = encode_places(save.places, frame);
+    store.put_local(cx, places, &place_bytes)?;
+    if !save.lines.1.is_empty() {
+        store.put_local(cx, save.lines.0, save.lines.1)?;
+    }
+    let leaves = crate::sweep::Leaves::bytes_in(save.leaves, frame)?;
+    let (pointer, sealed) = seal_rows_pointer(root, places, save.tools, save.journal, &leaves, frame)?;
+    store.put_local(cx, pointer, &sealed)?;
+    let mut direct: blaze_own::Vec<blaze_cas::Key, &Frame> = blaze_own::Vec::with_capacity_in(3 + save.beside.len(), frame);
+    direct.push(blaze_cas::Key(root.0));
+    direct.push(blaze_cas::Key(places.0));
+    direct.push(blaze_cas::Key(save.lines.0.0));
+    direct.extend(save.beside.iter().map(|key| blaze_cas::Key(key.0)));
+    let index = lent.index_beside(blaze_cas::Key(pointer.0), &direct).map_err(crate::store::PlaceError::from)?;
+    let answer_name = bstd::mem::format_in!(frame, "{}.{}", save.name, crate::engine_answer::ANSWER_ROOT);
+    lent.root_through(answer_name.as_str(), &[index], blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
+    store.pin(save.name, &[pointer])?;
+    store.pin(crate::journal_checkpoint::name(save.name, frame).as_str(), &[pointer])?;
+    Ok(RowsStored { pointer, root, places, written, saved })
+}
+
+/// The rows answer's pointer pinned under `name`, read in place: `None` when nothing is pinned
+/// there, the stated path ([`crate::engine_answer::Unreadable`]) when what is cannot be read.
+pub(crate) fn load_rows_pointer<'m, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'m, '_, D, S>, name: &str) -> Result<Option<Result<RowsPointer<'m>, crate::engine_answer::Unreadable>>, CliError> {
+    use crate::engine_answer::Unreadable;
+    let Some(keys) = store.named(name)? else { return Ok(None) };
+    if keys.len() != 32 {
+        return Ok(Some(Err(Unreadable::Names { bytes: keys.len() })));
+    }
+    let mut id = [0u8; 32];
+    id.copy_from_slice(keys);
+    let key = Key(ContentId(id));
+    let Some(held) = store.get(cx, key)? else { return Ok(Some(Err(Unreadable::Missing { key }))) };
+    open_rows_pointer(key, held.bytes).map(Some)
+}
+
+/// The rows answer `pointer` names: its root (by key, authenticated as its bytes'), its rows read
+/// in place, and its places record. A record the store does not hold, or bytes that are not
+/// their form, are the stated path ([`RowsUnreadable`]).
+pub(crate) fn load_rows_answer<'m: 'a, 'a, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    pointer: &RowsPointer<'m>,
+    alloc: SharedAlloc<'a>,
+) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, AVec<'a, (Name, blaze_engine::pages::FilePlace)>), RowsUnreadable>, CliError> {
+    let Some(held) = store.get(cx, pointer.root)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.root })) };
+    let bytes: &'m [u8] = held.bytes;
+    let root = match RowsRoot::open(pointer.root, bytes) {
+        Ok(root) => root,
+        Err(why) => return Ok(Err(why)),
+    };
+    let rows = match load_rows(cx, store, &root, alloc)? {
+        Ok(rows) => rows,
+        Err(why) => return Ok(Err(why)),
+    };
+    let Some(held) = store.get(cx, pointer.places)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.places })) };
+    let places = match decode_places(held.bytes, Alloc::from(alloc)) {
+        Ok(places) => places,
+        Err(why) => return Ok(Err(RowsUnreadable::Places(why))),
+    };
+    Ok(Ok((root, rows, places)))
 }
