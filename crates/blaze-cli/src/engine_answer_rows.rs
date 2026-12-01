@@ -1943,6 +1943,8 @@ pub(crate) trait RowHeaders: Sync {
     /// `plan_digest`: each planned task's name, key, phase and source); `None` when it holds no
     /// plan of `file`. A file whose digest equals today's plan's is not edited.
     fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError>;
+    /// Every file the stored answer holds a plan of, of `kind`, sorted by name.
+    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -1986,6 +1988,12 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
 
     fn file_plan_digest(&self, file: Name, _tools: &Tools, _alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
         Ok(self.root.files.get(&file).copied().flatten())
+    }
+
+    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+        let mut out = AVec::new_in(alloc);
+        out.extend(self.root.files.keys().copied().filter(|file| file.kind == kind));
+        Ok(out)
     }
 }
 
@@ -2044,5 +2052,16 @@ impl RowHeaders for RowsAnswer<'_> {
         }
         plans.sort_unstable_by_key(|plan| plan.name);
         Ok(Some(blaze_engine::pages::plan_digest(file, &plans, tools, alloc)))
+    }
+    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+        let mut out = AVec::new_in(alloc);
+        for task in self.view().files(alloc).map_err(LastError::Answer)?.iter() {
+            let name = self.name(*task).ok_or(LastError::NoName { what: "a planned file", id: task.0 })?;
+            if name.kind == kind {
+                out.push(name);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
     }
 }

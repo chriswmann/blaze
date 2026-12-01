@@ -471,7 +471,7 @@ pub(crate) fn decide_ready(forced: Option<Driver>, refused: ReadyRefused) -> Res
 /// [`PhasesWhy::ScriptRead`]), so the choice is made before the ready setup, the reach, the
 /// outlining and the wake run.
 pub(crate) fn wakes_script(
-    stored: &Stored<'_>,
+    stored: &dyn crate::engine_answer_rows::RowHeaders,
     followed: &crate::sweep::Followed<'_>,
     tools: &blaze_engine::Tools,
     alloc: blaze_own::SharedAlloc<'_>,
@@ -481,28 +481,23 @@ pub(crate) fn wakes_script(
     for (one, answer, _) in given_planned.iter() {
         let name = one.name;
         let unchanged = stored
-            .root
-            .files
-            .get(&name)
-            .copied()
-            .flatten()
+            .file_plan_digest(name, tools, alloc)
+            .map_err(blaze_engine::EngineError::from)?
             .is_some_and(|was| was == blaze_engine::pages::plan_digest(name, core::slice::from_ref(one), tools, alloc));
         if unchanged {
             continue;
         }
         let now = [(crate::engine_tasks::WHOLE, *answer)];
-        if let Some(row) = page_for(stored, name, blaze_engine::Ask::Row)?.and_then(|page| page.row(name)) {
-            moved_cells(name, row.defines(), &now, &mut moved);
-        } else {
-            moved_cells(name, core::iter::empty(), &now, &mut moved);
+        match stored.row_defines(name, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)? {
+            Some(defines) => moved_cells(name, defines.iter().copied(), &now, &mut moved),
+            None => moved_cells(name, core::iter::empty(), &now, &mut moved),
         }
     }
-    for &file in stored.root.files.keys() {
-        if file.kind == blaze_drive::Kind::Given
-            && given_planned.binary_search_by_key(&file, |(one, _, _)| one.name).is_err()
-            && let Some(row) = page_for(stored, file, blaze_engine::Ask::Row)?.and_then(|page| page.row(file))
+    for &file in stored.planned_files(blaze_drive::Kind::Given, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)?.iter() {
+        if given_planned.binary_search_by_key(&file, |(one, _, _)| one.name).is_err()
+            && let Some(defines) = stored.row_defines(file, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)?
         {
-            moved_cells(file, row.defines(), &[], &mut moved);
+            moved_cells(file, defines.iter().copied(), &[], &mut moved);
         }
     }
     if moved.is_empty() {
@@ -513,10 +508,8 @@ pub(crate) fn wakes_script(
     for item in moved.iter() {
         // No readers page for the cell's slot: the stored answer holds no reader of it, so it
         // wakes no script (a page the root names but the store lacks is the `?`'s error).
-        let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&item.id), blaze_engine::Ask::Readers)? else {
-            continue;
-        };
-        scripts.extend(page.readers(&item.id).filter(|name| name.kind == blaze_drive::Kind::Script));
+        let readers = stored.cell_readers(item.id, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)?;
+        scripts.extend(readers.iter().copied().filter(|name| name.kind == blaze_drive::Kind::Script));
     }
     if scripts.is_empty() {
         return Ok(false);
@@ -528,10 +521,10 @@ pub(crate) fn wakes_script(
         // no keyed part) and counts it (`Forward::no_row`, the `wake:` line's "woken with no
         // row") when the ready path this answer chooses runs. Skipped here as there, so this
         // short-circuit and the wake decide alike; it is said on that line, not dropped.
-        let Some(row) = page_for(stored, script, blaze_engine::Ask::Row)?.and_then(|page| page.row(script)) else {
+        let Some(reads) = stored.row_reads(script, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)? else {
             continue;
         };
-        for (read, digest) in row.reads() {
+        for &(read, digest) in reads.iter() {
             if let Ok(at) = moved.binary_search_by(|one| one.id.cmp(&read))
                 && let Some(entry) = moved.get(at)
                 && entry.now != digest
