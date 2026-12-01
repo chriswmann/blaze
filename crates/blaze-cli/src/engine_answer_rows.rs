@@ -1644,3 +1644,70 @@ impl Answered for RowsFolded<'_, '_> {
         Ok(out)
     }
 }
+
+/// The domain of a places record's key: the digest of its bytes.
+const PLACES_DOMAIN: &str = "blaze-cli engine answer places";
+/// A places record's magic.
+const PLACES_MAGIC: &[u8; 4] = b"BPL1";
+/// One place: the file's name, its unit's name (each a kind byte and a 32-byte subject), its
+/// edition byte and its flags.
+const PLACE_BYTES: usize = 33 + 33 + 2;
+
+/// Every planned file's place (blaze-engine pages.rs `FilePlace`), sorted by file, as one record
+/// the rows answer's pointer names (D5: the page root carried them; the rows root has no field
+/// for them, docs/v2/plan/design/request-rows-spill.md). `places` is sorted and each file once.
+pub(crate) fn encode_places<'f>(places: &[(Name, blaze_engine::pages::FilePlace)], frame: &'f Frame) -> (Key, blaze_own::Vec<u8, &'f Frame>) {
+    let mut bytes = blaze_own::Vec::with_capacity_in(8 + places.len() * PLACE_BYTES, frame);
+    bytes.extend_from_slice(PLACES_MAGIC);
+    bytes.extend_from_slice(&len32(places.len()).to_le_bytes());
+    for (file, place) in places.iter() {
+        bytes.push(file.kind as u8);
+        bytes.extend_from_slice(&file.subject.0);
+        bytes.push(place.unit.kind as u8);
+        bytes.extend_from_slice(&place.unit.subject.0);
+        bytes.push(place.edition);
+        bytes.push(place.flags);
+    }
+    (Key(ContentId::of(PLACES_DOMAIN, &bytes)), bytes)
+}
+
+/// Why a places record does not read: the answer is unreadable and the request answers in full.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PlacesUnreadable {
+    /// Not this form's magic, or shorter than its count says.
+    Form { bytes: usize },
+    /// A name's kind byte names no kind.
+    Kind { found: u8 },
+    /// Not sorted by file, or a file twice.
+    Order { at: u32 },
+}
+
+/// The places [`encode_places`] wrote, sorted by file as written; the order checked.
+pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Result<blaze_own::AVec<'a, (Name, blaze_engine::pages::FilePlace)>, PlacesUnreadable> {
+    let form = PlacesUnreadable::Form { bytes: bytes.len() };
+    let (head, rest) = bytes.split_at_checked(8).ok_or(form)?;
+    if &head[..4] != PLACES_MAGIC {
+        return Err(form);
+    }
+    let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let count = usize::try_from(count).map_err(|_| form)?;
+    if rest.len() != count.checked_mul(PLACE_BYTES).ok_or(form)? {
+        return Err(form);
+    }
+    let name = |at: &[u8]| -> Result<Name, PlacesUnreadable> {
+        let kind = blaze_drive::Kind::from_u8(at[0]).ok_or(PlacesUnreadable::Kind { found: at[0] })?;
+        let mut subject = [0u8; 32];
+        subject.copy_from_slice(&at[1..33]);
+        Ok(Name { kind, subject: ContentId(subject) })
+    };
+    let mut out = blaze_own::AVec::with_capacity_in(count, alloc);
+    for (at, one) in rest.chunks_exact(PLACE_BYTES).enumerate() {
+        let file = name(&one[..33])?;
+        let place = blaze_engine::pages::FilePlace { unit: name(&one[33..66])?, edition: one[66], flags: one[67] };
+        if out.last().is_some_and(|(last, _): &(Name, _)| *last >= file) {
+            return Err(PlacesUnreadable::Order { at: len32(at) });
+        }
+        out.push((file, place));
+    }
+    Ok(out)
+}

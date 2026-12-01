@@ -836,3 +836,29 @@ fn a_cut_write_leaves_a_whole_answer() {
         "control: the root put first pins a root whose segment is not put at some cut"
     );
 }
+
+/// PLACES: every planned file's place, which the page root carried and the rows answer keeps in
+/// a record of its own (D5), reads back as written, under the key of its bytes. The control: a
+/// record whose files are out of order (a writer that skipped the sort) is refused by name, not
+/// read as another answer's places.
+#[test]
+fn a_places_record_reads_back_as_written_and_refuses_disorder() {
+    use blaze_engine::pages::FilePlace;
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a frame");
+    let heap = blaze_own::testing::heap();
+    let file = |byte: u8| Name { kind: Kind::FileItems, subject: ContentId([byte; 32]) };
+    let unit = Name { kind: Kind::FileItems, subject: ContentId([9; 32]) };
+    let places = [(file(1), FilePlace { unit, edition: 3, flags: 1 }), (file(2), FilePlace { unit: file(1), edition: 0, flags: 4 })];
+    let (key, bytes) = crate::engine_answer_rows::encode_places(&places, &frame);
+    let read = crate::engine_answer_rows::decode_places(&bytes, heap.alloc()).expect("the places read");
+    assert_eq!(&read[..], &places[..], "the places read back as written");
+    assert_eq!(key, crate::engine_answer_rows::encode_places(&read, &frame).0, "equal places, one key");
+
+    let swapped = [places[1], places[0]];
+    let (_, disordered) = crate::engine_answer_rows::encode_places(&swapped, &frame);
+    assert_eq!(
+        crate::engine_answer_rows::decode_places(&disordered, heap.alloc()),
+        Err(crate::engine_answer_rows::PlacesUnreadable::Order { at: 1 }),
+        "control: files out of order are refused, naming where"
+    );
+}
