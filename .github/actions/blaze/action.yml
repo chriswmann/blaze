@@ -81,18 +81,14 @@ runs:
         echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
         mkdir -p "$blaze_home/v2"
 
-    # The shelf crates/blaze-toolchain/PINNED names, kept by its id: the cut is deterministic, so
-    # a hit is the same bytes.
+    # The shelf crates/blaze-toolchain/PINNED names, cut on every run: a few seconds, and the only
+    # check that PINNED is what this tree cuts. A shelf cached under PINNED's own id would be
+    # restored for a stale pin and skip that check (2026-12-01: a bstd edit moved the cut to
+    # 782af9d1.. while PINNED still named 02108eb9.., and CI stayed green).
     - id: shelf-key
       shell: bash
       run: echo "pinned=$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)" >> "$GITHUB_OUTPUT"
-    - id: shelf
-      uses: actions/cache@v6
-      with:
-        path: ~/.blaze/v2/toolchain
-        key: toolchain-x64-${{ steps.shelf-key.outputs.pinned }}
     - name: cut the pinned toolchain shelf (x86_64 Linux and wasm64)
-      if: steps.shelf.outputs.cache-hit != 'true'
       shell: bash
       env:
         PINNED: ${{ steps.shelf-key.outputs.pinned }}
