@@ -111,8 +111,10 @@ unreadable, reported and answered in full (rule 26).
 1. Done: `check`'s engine, view and finished answer are named once (engine_check.rs `CheckLast`,
    `CheckEngine`, `CheckView`). The tail asks the finished answer through `Answered`, held equal
    for both forms by engine_answer_columns_tests.rs.
-2. The pointer's new form, and the save: `RowsFolded::commit`, `write_effects`, the places record,
-   then the pointer sealed last, in the store's one commit.
+2. Done: the pointer's new form (engine_answer_rows.rs `seal_rows_pointer`, `open_rows_pointer`,
+   `BER1`), the places record (`encode_places`), and the save (`save_rows`) with its loaders
+   (`load_rows_pointer`, `load_rows_answer`), each tested with a control. Not yet called by
+   `check`; the answer bases (`keep_base`, `keep_toolchain_base`) are not ported yet.
 3. The start: the pointer, `load_rows`, the places record; `CheckLast` set to `RowsAnswer`.
 4. Every `Stored` reader ported to `LastAnswer`: the standing read-back (`Kept::stood`),
    `PagedHeads`, the scripts', the names', the shelf's, `blaze run` and `blaze test`
