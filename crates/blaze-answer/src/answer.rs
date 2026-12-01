@@ -408,6 +408,25 @@ impl<'a> AnswerView<'a> {
         summed(SegmentKind::Plans, &self.plans, file.0, alloc)
     }
 
+    /// The files whose plan lists a task, ascending: every plans run's keys, each kept when its
+    /// entries sum to a task or more ([`AnswerView::file_tasks`]). O(files a run names) searches,
+    /// for a reader that must see every planned file (blaze-cli's ready driver's `Given` files).
+    pub fn files<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, TaskId>, AnswerError> {
+        let mut keys: AVec<'m, u32> = Vec::new_in(alloc);
+        for (_, run) in self.plans.iter() {
+            keys.extend(run.keys());
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut out = Vec::new_in(alloc);
+        for key in keys.iter() {
+            if !self.file_tasks(TaskId(*key), alloc)?.is_empty() {
+                out.push(TaskId(*key));
+            }
+        }
+        Ok(out)
+    }
+
     /// The tasks whose row made findings or failed, ascending: every findings run, summed.
     pub fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, TaskId>, AnswerError> {
         summed(SegmentKind::Findings, &self.findings, 0, alloc)

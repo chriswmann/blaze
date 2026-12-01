@@ -954,6 +954,11 @@ impl<'a> RunView<'a> {
         u32_at(self.bytes, RUN_HEAD + 4 * j)
     }
 
+    /// The keys this run has entries under, ascending (a run's cells; a plans run's files).
+    pub(crate) fn keys(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.k).map(|j| self.cell(j))
+    }
+
     /// The entries of `cell` in this run, by task.
     pub(crate) fn of(&self, cell: CellNo) -> impl Iterator<Item = (TaskId, i32)> + '_ {
         let range = match self.k > 0 && self.cell(0) <= cell.0 && cell.0 <= self.cell(self.k - 1) {

@@ -490,6 +490,9 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
         let want = model.plan(t);
         oracle(plan == want, || format!("{at}: plan of file {t}: {plan:?}, the model's {want:?}"))?;
     }
+    let files: StdVec<u32> = view.files(alloc()).map_err(refused("the planned files"))?.iter().map(|task| task.0).collect();
+    let want: StdVec<u32> = (0..model.tasks.len() as u32).filter(|t| !model.plan(*t).is_empty()).collect();
+    oracle(files == want, || format!("{at}: planned files {files:?}, the model's {want:?}"))?;
     let findings: StdVec<u32> = view.with_findings(alloc()).map_err(refused("the rows with findings"))?.iter().map(|task| task.0).collect();
     let want = model.with_findings();
     oracle(findings == want, || format!("{at}: rows with findings {findings:?}, the model's {want:?}"))?;
