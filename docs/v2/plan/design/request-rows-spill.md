@@ -100,6 +100,25 @@ What blaze-cli asks the page form (`engine_answer::Stored`, `StoredPages`) or th
 | owed tasks, findings, a file's plan (`owed_tasks`, `with_findings`, `by_file`) | engine_check.rs, wasm64_compile.rs | `owed`, `with_findings`, `file_tasks` |
 | the root and its radix records (`Stored::root`, `get_radix_record`) | engine_answer.rs `save`, engine_ready_edit.rs | the rows root (`load_root`, `RowsFolded::commit`) |
 
+**D5's steps (the sealed pointer stays the answer's entry):** the pointer (engine_answer.rs
+`Pointer`) keeps its lines, facts, tools digest, sweep leaves and journal cursor, so the certificate,
+the journal and the bases are unchanged. Its `root` names the rows root (engine_answer_rows.rs
+`RowsRoot`) instead of the page root. Its header-shard index goes (`LastAnswer::row` finds a row's
+facts by binary search). A new `places` key names one record of every file's `FilePlace`, sorted,
+which the page root carried. The pointer's form version moves, so an older home's answer is
+unreadable, reported and answered in full (rule 26).
+
+1. Done: `check`'s engine, view and finished answer are named once (engine_check.rs `CheckLast`,
+   `CheckEngine`, `CheckView`). The tail asks the finished answer through `Answered`, held equal
+   for both forms by engine_answer_columns_tests.rs.
+2. The pointer's new form, and the save: `RowsFolded::commit`, `write_effects`, the places record,
+   then the pointer sealed last, in the store's one commit.
+3. The start: the pointer, `load_rows`, the places record; `CheckLast` set to `RowsAnswer`.
+4. Every `Stored` reader ported to `LastAnswer`: the standing read-back (`Kept::stood`),
+   `PagedHeads`, the scripts', the names', the shelf's, `blaze run` and `blaze test`
+   (engine_run_answer.rs), and the ready driver (engine_ready_edit.rs).
+5. pages.rs, `Stored`, `PagesAnswer`, the header shards and the page writer deleted.
+
 The port: each consumer takes `&impl LastAnswer` (or the row facts it needs), then `check` loads
 `RowsAnswer` (`load_root`, `load_rows`) and saves through `RowsFolded::commit`. Last, pages.rs,
 `Stored`, `PagesAnswer` and the page writer go (rule 24). `blaze run` and `blaze test`
