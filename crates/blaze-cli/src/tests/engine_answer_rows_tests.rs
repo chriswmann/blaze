@@ -862,3 +862,32 @@ fn a_places_record_reads_back_as_written_and_refuses_disorder() {
         "control: files out of order are refused, naming where"
     );
 }
+
+/// POINTER: the rows answer's sealed pointer (D5) opens to the rows root, the places record and
+/// the tools it was sealed with, and its journal's places and leaves as written. The control: a
+/// page-form pointer (`BEL9`) is an older form, refused, never read as a rows answer's.
+#[test]
+fn a_rows_pointer_opens_to_what_it_sealed_and_refuses_the_page_form() {
+    use bstd::io::{Io, Limits, SimWorld};
+    let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
+    let fs = io.need_fs().expect("filesystem");
+    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let clock = io.need_clock().expect("clock");
+    let frame = cx.frame();
+    let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+    let leaves = crate::sweep::Leaves::bytes_in(&crate::sweep::Rows::new_in(frame), frame).expect("the leaves");
+    let tools = tools();
+    let (root, places) = (Key(ContentId([7; 32])), Key(ContentId([8; 32])));
+    let (key, sealed) = crate::engine_answer_rows::seal_rows_pointer(root, places, &tools, &journal, &leaves, frame).expect("the seal");
+    let opened = crate::engine_answer_rows::open_rows_pointer(key, &sealed).expect("the open").expect("a rows pointer");
+    assert_eq!((opened.key, opened.root, opened.places), (key, root, places));
+    assert_eq!(opened.tools, crate::engine_answer::tools_digest(&tools), "the tools it was sealed under");
+
+    // The same fields under the page form's magic, sealed whole: only the form refuses it.
+    let mut page_form = crate::engine_answer::POINTER_MAGIC.to_vec();
+    page_form.extend_from_slice(&[0u8; 96]);
+    let page_sealed = crate::seal::seal(&page_form, &leaves, frame).expect("the seal");
+    let refused = crate::engine_answer_rows::open_rows_pointer(key, &page_sealed).expect("the open");
+    assert!(matches!(refused, Err(crate::engine_answer::Unreadable::Older)), "control: the page form's pointer is an older form, not a rows pointer");
+}

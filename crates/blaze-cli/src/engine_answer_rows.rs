@@ -970,6 +970,8 @@ pub(crate) struct RowsWritten {
     pub(crate) retired: u64,
     /// Cells moved by the generation rule alone: a row put saw another digest than the end's.
     pub(crate) stale_moves: u64,
+    /// The facts the root's summary holds: what the certificate prints.
+    pub(crate) facts: Facts,
 }
 
 impl<'w, 'a> RowsFolded<'w, 'a> {
@@ -1049,6 +1051,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
         let owed = self.work.owed_tasks.len().checked_add(self.work.owed_cells.len()).and_then(|n| u32::try_from(n).ok())
             .ok_or(AnswerError::Cap { what: "obligations in a certificate", cap: u64::from(u32::MAX) })?;
         let facts = Facts { files: counts.files, printed: close.printed, findings: counts.findings, owed };
+        written.facts = facts;
         let effects = NextAnswer::finish(next, &close.tree, &summary(&facts), &close.lines)?;
         Ok((effects, written))
     }
@@ -1710,4 +1713,73 @@ pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Re
         out.push((file, place));
     }
     Ok(out)
+}
+
+/// The rows answer's pointer's form inside its seal (D5): the magic, the rows root's key, the
+/// places record's key ([`encode_places`]), the tools' digest (engine_answer.rs `tools_digest`:
+/// the certificate stands only under equal tools), then the journal's places, of their own
+/// length. The sweep's leaf table is the seal's second part, as in the page form's pointer. The
+/// lines record's key and the certificate's facts are the root's (its summary), read with it.
+pub(crate) const ROWS_POINTER_MAGIC: &[u8; 4] = b"BER1";
+const ROWS_POINTER_BYTES: usize = 4 + 32 + 32 + 32;
+const ROWS_POINTER_DOMAIN: &str = "blaze-cli engine-check rows pointer";
+
+/// What the rows answer's pointer names ([`ROWS_POINTER_MAGIC`]).
+pub(crate) struct RowsPointer<'m> {
+    /// The sealed pointer's own key: what a journal checkpoint extends.
+    pub(crate) key: Key,
+    pub(crate) root: Key,
+    pub(crate) places: Key,
+    pub(crate) tools: ContentId,
+    pub(crate) leaves: crate::sweep::Leaves<'m>,
+    pub(crate) journal: crate::journal_sweep::Stored<'m>,
+}
+
+/// The sealed bytes of a rows answer's pointer and their key.
+pub(crate) fn seal_rows_pointer<'f>(
+    root: Key,
+    places: Key,
+    tools: &Tools,
+    journal: &crate::journal_sweep::Taken<'_>,
+    leaves: &[u8],
+    frame: &'f Frame,
+) -> Result<(Key, blaze_own::Vec<u8, &'f Frame>), CliError> {
+    let mut pointer: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(ROWS_POINTER_BYTES, frame);
+    pointer.extend_from_slice(ROWS_POINTER_MAGIC);
+    pointer.extend_from_slice(&root.0.0);
+    pointer.extend_from_slice(&places.0.0);
+    pointer.extend_from_slice(&crate::engine_answer::tools_digest(tools).0);
+    journal.encode(&mut pointer);
+    let sealed = crate::seal::seal(&pointer, leaves, frame)?;
+    Ok((Key(ContentId::of(ROWS_POINTER_DOMAIN, &sealed)), sealed))
+}
+
+/// A rows answer's pointer from its sealed bytes (`first`, the key they were read under); an
+/// older form, a torn seal, or a short form is [`crate::engine_answer::Unreadable`], and the
+/// request answers in full (rule 26).
+pub(crate) fn open_rows_pointer(first: Key, sealed: &[u8]) -> Result<Result<RowsPointer<'_>, crate::engine_answer::Unreadable>, CliError> {
+    use crate::engine_answer::Unreadable;
+    if !sealed.starts_with(crate::seal::SEAL_MAGIC) {
+        return Ok(Err(Unreadable::Older));
+    }
+    let (pointer, leaves) = match crate::seal::open(sealed, crate::seal::Plant::None) {
+        Ok(opened) => opened,
+        Err(torn) => return Ok(Err(Unreadable::Torn(torn))),
+    };
+    if pointer.len() < ROWS_POINTER_BYTES || !pointer.starts_with(ROWS_POINTER_MAGIC) {
+        return Ok(Err(Unreadable::Older));
+    }
+    let Some(journal) = crate::journal_sweep::Stored::of(&pointer[ROWS_POINTER_BYTES..]) else {
+        return Ok(Err(Unreadable::Older));
+    };
+    let (leaves, older) = crate::sweep::Leaves::of(leaves)?;
+    if older.is_some() {
+        return Ok(Err(Unreadable::Older));
+    }
+    let key_at = |at: usize| {
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&pointer[at..at + 32]);
+        id
+    };
+    Ok(Ok(RowsPointer { key: first, root: Key(ContentId(key_at(4))), places: Key(ContentId(key_at(36))), tools: ContentId(key_at(68)), leaves, journal }))
 }
