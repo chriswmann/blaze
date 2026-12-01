@@ -800,7 +800,7 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
     use blaze_engine::pages::FilePlace;
     let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
     let world = World::first();
-    let (stored, outs) = with_store(&io, |cx, store, opts, lent| {
+    let (stored, (outs, plans)) = with_store(&io, |cx, store, opts, lent| {
         let frame = cx.frame();
         let heap = heap_of(&io);
         let fs = io.need_fs().expect("files");
@@ -832,7 +832,20 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             defines.extend(ours.defines.iter().copied());
             outs.push((*name, ours.out, reads, defines));
         }
-        (stored, outs)
+        // Each file's plan as this request made it, and its digest (pages.rs `plan_digest`).
+        let mut plans: AVec<'static, (Name, ContentId)> = Vec::new_in(heap.alloc());
+        for (file, plan) in finished.answer.work().by_file.iter() {
+            let Some(plan) = plan else { continue };
+            let mut planned: SVec<'static, Planned> = SVec::new_in(heap.shared());
+            for name in plan.iter() {
+                let row = finished.answer.work().rows.get(name).and_then(Option::as_ref).expect("a planned task's row this request");
+                planned.push(Planned { name: *name, phase: row.phase, source: row.source, file: *file });
+            }
+            planned.sort_unstable_by_key(|one| one.name);
+            plans.push((*file, blaze_engine::pages::plan_digest(*file, &planned, &tools(), heap.shared())));
+        }
+        assert!(!plans.is_empty(), "the world plans a file");
+        (stored, (outs, plans))
     });
     // The store's commit made the pins visible: a second command reads the name.
     with_store(&io, |cx, store, opts, _| {
@@ -860,6 +873,9 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             // What the page form's header gave: the facts and the row's record key, in place.
             let (facts, record) = rows.header(*name).expect("a header reads").expect("a header");
             assert_eq!((facts.out, record), (*out, record_of(name)), "{name:?}'s header: its out and the record its commit was given");
+        }
+        for (file, digest) in plans.iter() {
+            assert_eq!(rows.file_plan_digest(*file, &tools(), opts.heap.shared()).expect("a plan reads"), Some(*digest), "{file:?}'s plan digest, rebuilt from the rows form's plan and rows");
         }
         assert_eq!(rows.header(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("a header reads"), None, "a name with no row has no header");
         let unput = crate::engine_answer_rows::RowsPointer { places: Key(ContentId([6; 32])), ..pointer };

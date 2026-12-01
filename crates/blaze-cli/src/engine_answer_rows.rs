@@ -1939,6 +1939,10 @@ pub(crate) trait RowHeaders: Sync {
     fn row_reads<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (CellId, ContentId)>>, LastError>;
     /// `name`'s row's defines, sorted by cell, each with its digest; `None` for no row.
     fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError>;
+    /// The digest of `file`'s plan as the stored answer holds it (blaze-engine pages.rs
+    /// `plan_digest`: each planned task's name, key, phase and source); `None` when it holds no
+    /// plan of `file`. A file whose digest equals today's plan's is not edited.
+    fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -1978,6 +1982,10 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
             out.extend(row.defines());
             out
         }))
+    }
+
+    fn file_plan_digest(&self, file: Name, _tools: &Tools, _alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
+        Ok(self.root.files.get(&file).copied().flatten())
     }
 }
 
@@ -2021,5 +2029,20 @@ impl RowHeaders for RowsAnswer<'_> {
         }
         out.sort_unstable_by_key(|(cell, _)| *cell);
         Ok(Some(out))
+    }
+    fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
+        let Some(at) = self.task(&file) else { return Ok(None) };
+        let tasks = self.file_tasks(at, Alloc::from(alloc))?;
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+        let mut plans: Vec<Planned, SharedAlloc<'_>> = Vec::with_capacity_in(tasks.len(), alloc);
+        for task in tasks.iter() {
+            let name = self.name(*task).ok_or(LastError::NoName { what: "a task a file's plan lists", id: 0 })?;
+            let row = self.row(*task)?.ok_or(LastError::NoName { what: "a planned task's row", id: 0 })?;
+            plans.push(Planned { name, phase: row.phase, source: row.source, file });
+        }
+        plans.sort_unstable_by_key(|plan| plan.name);
+        Ok(Some(blaze_engine::pages::plan_digest(file, &plans, tools, alloc)))
     }
 }
