@@ -356,6 +356,16 @@ impl Iterator for RowDefines<'_> {
 }
 
 impl<'a> RowsAnswer<'a> {
+    /// `name`'s row's facts and the store key of the record its last entry made (the row's cold
+    /// `record`; `None` when it is the zero key: a plan never made), or `None` for no row: what
+    /// the page form's header gave (engine_answer.rs `Stored::header`), read in place (D5).
+    pub(crate) fn header(&self, name: Name) -> Result<Option<(blaze_engine::RowFacts, Option<Key>)>, LastError> {
+        let Some(task) = self.task(&name) else { return Ok(None) };
+        let Some(facts) = self.row(task)?.as_ref().and_then(blaze_engine::RowFacts::of_last) else { return Ok(None) };
+        let record = self.view().row(task).map(|row| row.record()).filter(|key| *key != Key::default());
+        Ok(Some((facts, record)))
+    }
+
     /// Open children of an authenticated root, reusing the checked directory and summary.
     pub(crate) fn open<F: FnMut(&SegmentRef) -> Option<&'a [u8]>>(root: &RowsRoot<'a>, fetch: F, plant: Plant, alloc: SharedAlloc<'a>) -> Result<RowsAnswer<'a>, RowsUnreadable> {
         let view = AnswerView::from_root(root.directory, fetch, plant, alloc).map_err(|why| RowsUnreadable::Answer(why.into()))?;

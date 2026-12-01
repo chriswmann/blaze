@@ -841,7 +841,11 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             let task = rows.task(name).unwrap_or_else(|| panic!("{name:?}, entered, has a stored row"));
             let row = rows.row(task).expect("a row reads").expect("a row");
             assert_eq!(row.out, *out, "{name:?}'s out as the request made it");
+            // What the page form's header gave: the facts and the row's record key, in place.
+            let (facts, record) = rows.header(*name).expect("a header reads").expect("a header");
+            assert_eq!((facts.out, record), (*out, record_of(name)), "{name:?}'s header: its out and the record its commit was given");
         }
+        assert_eq!(rows.header(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("a header reads"), None, "a name with no row has no header");
         let unput = crate::engine_answer_rows::RowsPointer { places: Key(ContentId([6; 32])), ..pointer };
         match crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &unput, opts.heap.shared()).expect("the store reads") {
             Err(crate::engine_answer_rows::RowsUnreadable::Missing { key }) => assert_eq!(key, Key(ContentId([6; 32])), "control: the unput places record is named"),
