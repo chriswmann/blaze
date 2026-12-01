@@ -5597,7 +5597,7 @@ fn checking<'f, 's: 'f>(
             }
         }
         Err(start) => match (stored.as_ref(), woke, entering) {
-            (Some(last), Some(woke), Some(entering)) => ready_drive(rq, start, &files, (woken.as_slice(), entering, woke, entering_tasks.as_slice(), given_answers.as_slice()), last, &mut store, &mut *read, &mut records, last_lines.as_ref(), ready_plant).map(Drove::Ready),
+            (Some(last), Some(woke), Some(entering)) => ready_drive(rq, start, &files, (woken.as_slice(), entering, woke, entering_tasks.as_slice(), given_answers.as_slice()), crate::engine_answer_rows::StoredAnswer::of_pages(last), &mut store, &mut *read, &mut records, last_lines.as_ref(), ready_plant).map(Drove::Ready),
             _ => Err(EngineCheckError::ReadyRefused(crate::engine_ready_edit::ReadyRefused::Root(crate::engine_ready_edit::PhasesWhy::NoAnswer)).into()),
         },
     };
@@ -8772,7 +8772,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // before the setup's reads (piece B2: the reads are chosen from them), never a scan of the
     // checkout's plan.
     (names, entering, woke, tasks, given_answers): (&[Name], crate::engine_ready_edit::Entering<'_>, crate::engine_ready_edit::Woke, &[Task], &[(Name, blaze_ids::ContentId)]),
-    stored: &crate::engine_answer::Stored<'_>,
+    stored: crate::engine_answer_rows::StoredAnswer<'_, '_>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,
@@ -8813,7 +8813,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // row at all is still refused by name, and a standing row naming no record is this
     // request's error below.
     let names_missing: bstd::sync::PublishOnce<crate::engine_names::StoodRefused> = bstd::sync::PublishOnce::new();
-    let names_stood = crate::engine_names::Stood { pages: stored, missing: &names_missing };
+    let names_stood = crate::engine_names::Stood { pages: stored.rows, missing: &names_missing };
     share_names_trees(rq);
     let names_inputs = rq.names.as_ref().map(|stage| crate::engine_names::NamesInputs::stood(stage, names_stood));
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
@@ -8821,7 +8821,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // The crates' impl tables, each read from its stored row on a body's first probe of it
     // (engine_shelf_pages.rs), never every crate's before the bodies run (`complete`, the phase
     // path's: rule 78, the same tables either way).
-    let stored_shelf = crate::engine_shelf_pages::StoredShelf::new(stored, stored.snapshot(), heap);
+    let stored_shelf = crate::engine_shelf_pages::StoredShelf::new(stored.rows, stored.snapshot, heap);
     rq.bodies.heads_failed = crate::engine_head_notes::Failed::of(&*rq.heads, last_lines, heap.alloc())?;
     let seed_root = crate::engine_seeds::root_name(tools, frame);
     let seed_tool = crate::engine_seeds::tool_of(tools);
@@ -8843,7 +8843,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
                 // Every crate's names row read by need (piece C): one page per crate of the list
                 // before was 1206 asks on tempo for the handful a body's heads name.
                 let crates = crate::engine_seeds::crates_unasked(&list);
-                let paged = crate::engine_seeds::PagedHeads::new(stored, files, paged_plant, heap);
+                let paged = crate::engine_seeds::PagedHeads::new(stored.rows, files, paged_plant, heap);
                 Some(crate::engine_seeds::RequestTable::paged(cx, &mut *store, paged, (crates, inputs.keys()), &seed_root, seed_tool, heap)?)
             }
             None => None,
@@ -8895,8 +8895,8 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     }
     // A head task row the paged table could not take, or a stored page a run could not read, is
     // the request's error (rule 3), as the built table stops at its making.
-    if let Some(error) = StoredPages::refusal(stored) {
-        return Err(crate::engine_answer::page_error(error));
+    if let Some(error) = stored.rows.refusal() {
+        return Err(EngineError::from(error).into());
     }
     // A standing names row that names no record (`NamesInputs::stood`): as the phase path's
     // marks refuse it (`MissingRecord`), never a crate taken as having no names.
@@ -8929,8 +8929,8 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // The merge asks a crate's names row by need (engine_seeds.rs `CrateNames::ByNeed`): a row
     // first read there that does not read, or names no record, refuses the request as one read
     // during the drive does, before anything is committed (rule 3).
-    if let Some(error) = StoredPages::refusal(stored) {
-        return Err(crate::engine_answer::page_error(error));
+    if let Some(error) = stored.rows.refusal() {
+        return Err(EngineError::from(error).into());
     }
     if let Some(&refused) = names_missing.get() {
         return Err(refused.error());
