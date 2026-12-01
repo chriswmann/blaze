@@ -1857,7 +1857,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
     discovered: &crate::engine_units::Discovered<'f>,
     outlined: &[Outlined<'a>],
     followed: Option<&sweep::Followed<'_>>,
-    stored: &crate::engine_answer::Stored<'s>,
+    stored: &dyn crate::engine_answer_rows::RowHeaders,
     start: &Answer<'r>,
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
     tools: &blaze_engine::Tools,
@@ -1877,8 +1877,8 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
     let Some(graph_pub) = discovered.get(Name::unit_graph()) else { return Ok(None) };
     let Ok(graph_made) = &graph_pub.made else { return Ok(None) };
     let graph_standing = stored
-        .header(Name::unit_graph())
-        .map_err(crate::engine_answer::page_error)?
+        .row_header(Name::unit_graph())
+        .map_err(EngineError::from)?
         .is_some_and(|h| {
             h.facts.key == tools.key(Name::unit_graph(), &graph_pub.source)
                 && h.facts.out == graph_made.out
@@ -1916,7 +1916,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
     let mut sig_finding_files: SSet<'_, Name> = SSet::new_in(alloc);
     if let Some(lines) = last_lines {
         for &(name, _) in lines.blocks_of(Kind::Signature) {
-            if let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? {
+            if let Some(header) = stored.row_header(name).map_err(EngineError::from)? {
                 sig_finding_files.insert(header.facts.file);
             }
         }
@@ -1970,12 +1970,12 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         Aux(Name),
     }
 
-    struct Checker<'c, 'a, 'f, 's, 'r> {
+    struct Checker<'c, 'a, 'f, 'r> {
         scoped: &'c ScopedUnits,
         world: &'c crate::names::Names<'f>,
         discovered: &'c crate::engine_units::Discovered<'f>,
         outlined: &'c [Outlined<'a>],
-        stored: &'c crate::engine_answer::Stored<'s>,
+        stored: &'c dyn crate::engine_answer_rows::RowHeaders,
         start: &'c Answer<'r>,
         tools: &'c blaze_engine::Tools,
         sig_finding_files: &'c SSet<'a, Name>,
@@ -1991,11 +1991,11 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         alloc: SharedAlloc<'a>,
     }
 
-    impl<'a> Checker<'_, 'a, '_, '_, '_> {
+    impl<'a> Checker<'_, 'a, '_, '_> {
         fn unit_stands(&self, name: Name) -> Result<bool, CliError> {
             let Some(pub_one) = self.discovered.get(name) else { return Ok(false) };
             let Ok(made) = &pub_one.made else { return Ok(false) };
-            let Some(h) = self.stored.header(name).map_err(crate::engine_answer::page_error)? else {
+            let Some(h) = self.stored.row_header(name).map_err(EngineError::from)? else {
                 return Ok(false);
             };
             Ok(h.facts.key == self.tools.key(name, &pub_one.source)
@@ -2018,7 +2018,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
             let Some(one) = self.outlined.get(at) else {
                 return Ok(false);
             };
-            let Some(h) = self.stored.header(file).map_err(crate::engine_answer::page_error)? else {
+            let Some(h) = self.stored.row_header(file).map_err(EngineError::from)? else {
                 return Ok(false);
             };
             if h.facts.failed || self.start.owed_tasks.contains_key(&file) {
@@ -2052,14 +2052,11 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         }
 
         fn stored_reads(&self, name: Name) -> Result<Option<SVec<'a, (CellId, blaze_ids::ContentId)>>, CliError> {
-            let Some(page) = self.stored.page(name).map_err(crate::engine_answer::page_error)? else {
-                return Ok(None);
-            };
-            let Some(row) = page.row(name) else {
+            let Some(read) = self.stored.row_reads(name, blaze_own::Alloc::from(self.alloc)).map_err(EngineError::from)? else {
                 return Ok(None);
             };
             let mut reads = SVec::new_in(self.alloc);
-            reads.extend(row.reads());
+            reads.extend(read.iter().copied());
             Ok(Some(reads))
         }
 
@@ -2098,7 +2095,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
                     if self.start.owed_tasks.contains_key(&name) {
                         return Ok(false);
                     }
-                    let Some(header) = self.stored.header(name).map_err(crate::engine_answer::page_error)? else {
+                    let Some(header) = self.stored.row_header(name).map_err(EngineError::from)? else {
                         return Ok(false);
                     };
                     if header.facts.key != self.tools.key(name, &source) || header.facts.failed || header.facts.findings != 0 {
@@ -2139,7 +2136,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
                     if self.start.owed_tasks.contains_key(&scope_name) {
                         return Ok(false);
                     }
-                    let Some(header) = self.stored.header(scope_name).map_err(crate::engine_answer::page_error)? else {
+                    let Some(header) = self.stored.row_header(scope_name).map_err(EngineError::from)? else {
                         return Ok(false);
                     };
                     let is_strict = self.scoped.allows(at);
