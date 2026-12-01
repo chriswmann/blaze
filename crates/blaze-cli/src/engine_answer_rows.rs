@@ -1925,6 +1925,9 @@ pub(crate) struct RowHeader {
 /// form by its type alone (D5, docs/v2/plan/design/request-rows-spill.md).
 pub(crate) trait RowHeaders: Sync {
     fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError>;
+    /// The first read the form refused and kept rather than returned (the page form's workers'
+    /// infallible queries, `StoredPages::refusal`); `None` for a form that returns every error.
+    fn refusal(&self) -> Option<LastError>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -1932,10 +1935,18 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
         let header = blaze_engine::StoredPages::header(self, name).map_err(LastError::Pages)?;
         Ok(header.map(|header| RowHeader { facts: header.facts, record: header.record }))
     }
+
+    fn refusal(&self) -> Option<LastError> {
+        blaze_engine::StoredPages::refusal(self).map(LastError::Pages)
+    }
 }
 
 impl RowHeaders for RowsAnswer<'_> {
     fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError> {
         Ok(self.header(name)?.map(|(facts, record)| RowHeader { facts, record }))
+    }
+
+    fn refusal(&self) -> Option<LastError> {
+        None
     }
 }

@@ -407,3 +407,7 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   smoke, and the fix in the Scripts/Names admission (`one_phase`); (2) the smoke gives each
   project a fresh `HOME` holding only the toolchain shelf, or blaze has one named variable for
   the home, which the smoke sets.
+
+## 2026-12-01 — blaze-cli's unit tests on x86_64: 11 fail before any D5 change, and a peer test hangs
+- **Observed**: at `b74a7da33`, `cargo test -p blaze-cli --bin blaze -- --skip peer::` (4 cores, 15 GB) fails 11 tests, the same 11 after this session's D5 steps: `path_text_tests::a_path_not_utf8_names_the_file_and_the_site`, `engine_bases_worktrees_tests::toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_change` (a names record its page lists is not a drive record), two `engine_check_tests` and five `engine_ready_edit_tests` (a Scripts row owed after a no-op, so no certificate and no ready driver), `engine_head_notes_tests::a_head_stopped_by_an_unresolved_path_names_the_path_and_its_module`, `engine_heads_once_tests::incremental_heads_opens_only_active_member_scopes_and_wakes_moved_readers`. Without `--skip peer::` the binary aborts: `blaze-peer-segz-loopback` runs past its deadline (rule 18). Run in parallel, the suite is also OOM-killed on 15 GB.
+- **Request**: trace the owed Scripts row on x86_64 first (it alone fails seven); give the peer loopback test a bound that fails the test, not the process; add the 11 to `harness/known-failures.toml` until fixed.

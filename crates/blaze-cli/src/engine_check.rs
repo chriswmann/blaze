@@ -4805,7 +4805,7 @@ fn checking<'f, 's: 'f>(
             let Some(followed) = followed_kept.as_ref() else { return Err(without("the sweep of the stored answer's leaves")) };
             let Some(lines) = last_lines.as_ref() else { return Err(without("the last lines record")) };
             let pre_start = last_stored.answer();
-            let pre_records = RecordKeys { base: Some(last_stored as &dyn StoredPages), changes: SMap::new_in(alloc) };
+            let pre_records = RecordKeys { base: Some(last_stored as &dyn crate::engine_answer_rows::RowHeaders), changes: SMap::new_in(alloc) };
             let setup = match ready_setup(cx, root, &stamps, stood, followed, last, lines, last_stored, &pre_start, &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
                 Ok(setup) => setup,
                 Err(why) => return Ok(Err(why)),
@@ -4960,7 +4960,7 @@ fn checking<'f, 's: 'f>(
     }
 
     let start = stored.as_ref().map_or_else(|| Answer::new_in(request), |source| source.answer());
-    let mut records = RecordKeys { base: stored.as_ref().map(|one| one as &dyn StoredPages), changes: SMap::new_in(request) };
+    let mut records = RecordKeys { base: stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders), changes: SMap::new_in(request) };
     let mut setup = match ready_preflight {
         Some(pre) => pre,
         None => own_frame(|| -> Result<blaze_own::Box<CheckedSetup<'_, '_>, blaze_own::Alloc<'static>>, CliError> {
@@ -8391,7 +8391,7 @@ fn read_needed<'h>(
     let deferred = deferred.as_slice();
 
     enum ReadErr {
-        Pages(blaze_engine::pages::PagesError),
+        Unread(blaze_engine::last::LastError),
         MissingRecord(Name),
         OutlineBack(crate::engine_store::OutlineBack),
         Snapshot(blaze_cas::plain::SnapshotError),
@@ -8400,7 +8400,7 @@ fn read_needed<'h>(
     impl ReadErr {
         fn into_cli(self) -> CliError {
             match self {
-                ReadErr::Pages(error) => crate::engine_answer::page_error(error),
+                ReadErr::Unread(error) => EngineError::from(error).into(),
                 ReadErr::MissingRecord(name) => EngineCheckError::MissingRecord { name }.into(),
                 ReadErr::OutlineBack(why) => EngineCheckError::OutlineBack(why).into(),
                 ReadErr::Snapshot(error) => crate::store::PlaceError::Snapshot(error).into(),
@@ -8508,8 +8508,8 @@ fn read_needed<'h>(
                                 out.push(ReadOut::NeedOutline { at, close });
                                 continue;
                             }
-                            Err(StoodErr::Pages(error)) => {
-                                out.push(ReadOut::Err(ReadErr::Pages(error)));
+                            Err(StoodErr::Unread(error)) => {
+                                out.push(ReadOut::Err(ReadErr::Unread(error)));
                                 continue;
                             }
                             Err(StoodErr::MissingRecord(name)) => {
@@ -9902,7 +9902,7 @@ fn plan<'h, 'm>(
         let mut stopped = None;
         if let Some(stored) = kept.stored && wave.len() >= 8 && workers.get() > 1 {
             enum StandingErr {
-                Pages(blaze_engine::pages::PagesError),
+                Unread(blaze_engine::last::LastError),
                 MissingRecord(Name),
                 OutlineBack(crate::engine_store::OutlineBack),
                 Snapshot(blaze_cas::plain::SnapshotError),
@@ -9911,7 +9911,7 @@ fn plan<'h, 'm>(
             impl StandingErr {
                 fn into_cli(self) -> CliError {
                     match self {
-                        StandingErr::Pages(error) => crate::engine_answer::page_error(error),
+                        StandingErr::Unread(error) => EngineError::from(error).into(),
                         StandingErr::MissingRecord(name) => EngineCheckError::MissingRecord { name }.into(),
                         StandingErr::OutlineBack(why) => EngineCheckError::OutlineBack(why).into(),
                         StandingErr::Snapshot(error) => crate::store::PlaceError::Snapshot(error).into(),
@@ -9945,8 +9945,8 @@ fn plan<'h, 'm>(
                                 out.push(StandingOut::NeedOutline { known });
                                 continue;
                             }
-                            Err(StoodErr::Pages(error)) => {
-                                out.push(StandingOut::Err(StandingErr::Pages(error)));
+                            Err(StoodErr::Unread(error)) => {
+                                out.push(StandingOut::Err(StandingErr::Unread(error)));
                                 continue;
                             }
                             Err(StoodErr::MissingRecord(name)) => {
@@ -10264,7 +10264,7 @@ impl<'a> crate::engine_units::StoredUnits<'a> for AnswerUnits<'_, '_, 'a> {
 /// Changes to the task payload column. An entered task producing no payload shadows its
 /// previous key just as a replacement payload does.
 struct RecordKeys<'a> {
-    base: Option<&'a dyn StoredPages>,
+    base: Option<&'a dyn crate::engine_answer_rows::RowHeaders>,
     changes: SMap<'a, Name, Option<blaze_drive::Key>>,
 }
 
@@ -10281,7 +10281,7 @@ impl RecordKeys<'_> {
         // so before any read: D187) answers from the row's own page, never a shard. Reading the
         // row's page here on the phase path read a page a row on top of the 128 shards (tempo's
         // edit: 141 pages became 19,096, 2.0 GB mapped).
-        Ok(base.header(name).map_err(crate::engine_answer::page_error)?.and_then(|header| header.record))
+        Ok(base.row_header(name).map_err(EngineError::from)?.and_then(|header| header.record))
     }
 
     /// The stages accept an infallible callback. Return any stored-page refusal before
@@ -10306,7 +10306,7 @@ impl RecordKeys<'_> {
         // own error came of it (an early return dropped `result` unread).
         let refusal = match refused.into_inner() {
             Some(error) => Some(error),
-            None => self.base.and_then(StoredPages::refusal).map(crate::engine_answer::page_error),
+            None => self.base.and_then(|base| base.refusal()).map(|why| EngineError::from(why).into()),
         };
         if let Some(error) = refusal {
             if let Err(also) = result {
@@ -10342,12 +10342,13 @@ fn slot_of(slots: &[(&str, sweep::Probed)], want: &Want<'_>) -> Option<sweep::Pr
 }
 
 enum StoodErr {
-    Pages(blaze_engine::pages::PagesError),
+    /// The stored answer did not read the row's header (either form, `RowHeaders`).
+    Unread(blaze_engine::last::LastError),
     MissingRecord(Name),
 }
 
 fn stood_from_stored(
-    stored: &crate::engine_answer::Stored<'_>,
+    stored: &dyn crate::engine_answer_rows::RowHeaders,
     tools: &blaze_engine::Tools,
     read: &core::sync::atomic::AtomicU32,
     want: &Want<'_>,
@@ -10357,7 +10358,7 @@ fn stood_from_stored(
         return Ok(None);
     }
     read.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let Some(header) = stored.header(want.name).map_err(StoodErr::Pages)? else {
+    let Some(header) = stored.row_header(want.name).map_err(StoodErr::Unread)? else {
         return Ok(None);
     };
     let row = header.facts;
@@ -10386,7 +10387,7 @@ impl Kept<'_, '_, '_> {
     fn stood(&self, want: &Want<'_>, probed: sweep::Probed) -> Result<Option<(blaze_drive::Key, blaze_ids::ContentId, blaze_ids::ContentId)>, CliError> {
         if let Some(stored) = self.stored {
             return stood_from_stored(stored, self.tools, &self.read, want, probed).map_err(|error| match error {
-                StoodErr::Pages(error) => crate::engine_answer::page_error(error),
+                StoodErr::Unread(error) => EngineError::from(error).into(),
                 StoodErr::MissingRecord(name) => EngineCheckError::MissingRecord { name }.into(),
             });
         }
