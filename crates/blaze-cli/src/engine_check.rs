@@ -10532,6 +10532,8 @@ enum Stopped {
     Unread(Unread),
     /// The file's slot is not UTF-8: `valid` of its `len` bytes are.
     PathNotUtf8 { valid: usize, len: usize },
+    /// The file's scratch frame ([`outline_one`]) could not be reserved.
+    NoScratch,
 }
 
 impl Stopped {
@@ -10539,6 +10541,7 @@ impl Stopped {
         match self {
             Stopped::Unread(error) => error.into(),
             Stopped::PathNotUtf8 { valid, len } => EngineCheckError::PathNotUtf8 { name: Some(want.name), valid, len, at: "outline_one" }.into(),
+            Stopped::NoScratch => CliError::Text { what: "a file's outline scratch frame (TASK_FRAME) could not be reserved (engine_check.rs `outline_one`)" },
         }
     }
 }
@@ -10554,10 +10557,24 @@ pub(crate) fn absent_module_out() -> blaze_ids::ContentId {
     blaze_ids::ContentId::of(ABSENT_MODULE_DOMAIN, b"")
 }
 
-/// One file probed and outlined, on a worker, in its task's frame; the record in `alloc`.
-/// `known`: the slot as the sweep found it today, so it is not probed again. `lints`: the rule
-/// set the request runs (lints.rs `of_root`), for which the outline lists its lint units.
+/// One file probed and outlined, in a scratch frame of its own freed when it returns; the
+/// record in `alloc`. `known`: the slot as the sweep found it today, so it is not probed again.
+/// `lints`: the rule set the request runs (lints.rs `of_root`), for which the outline lists its
+/// lint units.
+///
+/// The frame is the file's, never its caller's: one worker outlines every file inline on the
+/// command's context ([`ready_setup`], [`plan`]), whose frame no file's end resets, so reading
+/// each file into it filled it (`blaze check crates/blaze-emit --workers 1`, 2026-12-01: "arena
+/// a file the walk opened: 136539 more bytes would pass its limit" at bstd's rt.rs).
 fn outline_one<'h>(cx: &Cx, root: &Dir<ReadWrite>, stamps: &FromMeta, want: &Want<'_>, known: Option<sweep::Probed>, lints: Option<blaze_lint::RuleSet>, alloc: SharedAlloc<'h>) -> Result<(Outlined<'h>, sweep::Probed), Stopped> {
+    match cx.scratch(TASK_FRAME, |cx| outline_one_in(cx, root, stamps, want, known, lints, alloc)) {
+        Ok(outlined) => outlined,
+        Err(_) => Err(Stopped::NoScratch),
+    }
+}
+
+/// [`outline_one`]'s work, in `cx`'s frame.
+fn outline_one_in<'h>(cx: &Cx, root: &Dir<ReadWrite>, stamps: &FromMeta, want: &Want<'_>, known: Option<sweep::Probed>, lints: Option<blaze_lint::RuleSet>, alloc: SharedAlloc<'h>) -> Result<(Outlined<'h>, sweep::Probed), Stopped> {
     let scratch = cx.frame();
     let slot = core::str::from_utf8(&want.slot).map_err(|why| Stopped::PathNotUtf8 { valid: why.valid_up_to(), len: want.slot.len() })?;
     let probed = match known {
@@ -10638,6 +10655,7 @@ pub(crate) fn outline_found<'h>(cx: &Cx, root: &Dir<ReadWrite>, stamps: &FromMet
         Err(Stopped::Unread(error)) => Err(error),
         // `want.slot` is the bytes of `found.slot`, a `&str`, copied above.
         Err(Stopped::PathNotUtf8 { .. }) => unreachable!("outline_found: the slot was copied from a `&str`, so it is UTF-8"),
+        Err(Stopped::NoScratch) => Err(Unread::Text("a found file's outline scratch frame (TASK_FRAME) could not be reserved (engine_check.rs `outline_one`)")),
     }
 }
 
