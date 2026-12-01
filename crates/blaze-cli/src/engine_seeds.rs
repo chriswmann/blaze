@@ -648,10 +648,10 @@ pub(crate) enum PagedPlant {
 /// On-demand head entries: a head task's row is served from a small sorted in-memory `overlay`
 /// of `Signature` tasks that ran in `Stage::Heads` during this request (empty on the ready path),
 /// and on miss read where the stored answer keeps it, on the first ask (blaze-engine
-/// `StoredPages::header`, from the row's own page). A stored row is planned today when its file
+/// `RowHeaders::row_header`: either stored form's header). A stored row is planned today when its file
 /// is not edited (the file's plan digest stands) or an edited file's plan lists it.
 pub(crate) struct PagedHeads<'p> {
-    pages: &'p dyn blaze_engine::StoredPages,
+    pages: &'p dyn crate::engine_answer_rows::RowHeaders,
     /// Today's plan of each edited file (the engine's `Edit`), a deleted one's empty.
     files: &'p [(Name, &'p [Planned])],
     /// Sorted overlay of `Signature` rows updated by `Stage::Heads` during this request.
@@ -663,14 +663,14 @@ pub(crate) struct PagedHeads<'p> {
 }
 
 impl<'p> PagedHeads<'p> {
-    pub(crate) fn new(pages: &'p dyn blaze_engine::StoredPages, files: &'p [(Name, &'p [Planned])], plant: PagedPlant, heap: &'static blaze_own::Heap) -> PagedHeads<'p> {
+    pub(crate) fn new(pages: &'p dyn crate::engine_answer_rows::RowHeaders, files: &'p [(Name, &'p [Planned])], plant: PagedPlant, heap: &'static blaze_own::Heap) -> PagedHeads<'p> {
         Self::with_overlay(pages, files, blaze_own::Vec::new_in(heap.shared()), plant, heap)
     }
 
     /// [`Self::new`] with a sorted in-memory `overlay` of `Signature` rows produced in
     /// `Stage::Heads` this request, checked before paging from `pages`.
     pub(crate) fn with_overlay(
-        pages: &'p dyn blaze_engine::StoredPages,
+        pages: &'p dyn crate::engine_answer_rows::RowHeaders,
         files: &'p [(Name, &'p [Planned])],
         overlay: blaze_own::Vec<(Name, HeadEntry), SharedAlloc<'static>>,
         plant: PagedPlant,
@@ -713,7 +713,7 @@ impl<'p> PagedHeads<'p> {
         if let Some(&(_, entry)) = self.overlay.binary_search_by_key(&name, |(one, _)| *one).ok().and_then(|at| self.overlay.get(at)) {
             return entry;
         }
-        let header = match self.pages.header(name) {
+        let header = match self.pages.row_header(name) {
             Ok(Some(header)) => header,
             Ok(None) => return HeadEntry::None,
             // The page's error is kept by the stored answer (its `refusal`), the request's error

@@ -5387,12 +5387,12 @@ fn checking<'f, 's: 'f>(
             owed.extend(entering_tasks.iter().map(|task| task.planned.file).filter(|file| file.kind == Kind::FileItems));
             owed.sort_unstable();
             owed.dedup();
-            let names_missing: bstd::sync::PublishOnce<Name> = bstd::sync::PublishOnce::new();
+            let names_missing: bstd::sync::PublishOnce<crate::engine_names::StoodRefused> = bstd::sync::PublishOnce::new();
             let inputs = crate::engine_names::NamesInputs::stood(stage, crate::engine_names::Stood { pages: last, missing: &names_missing });
             let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
             let closed = bodies.ready_reads(cx, &mut store, graph, inputs, scoped, body_tool, &moved, outlined, ready_plant, frame, g)?;
-            if let Some(&name) = names_missing.get() {
-                return Err(EngineCheckError::MissingRecord { name }.into());
+            if let Some(&refused) = names_missing.get() {
+                return Err(refused.error());
             }
             let kept = Kept { slots: &[], answer: &start, records: &records, stored: Some(last), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
             // The planted control (engine_ready_edit.rs `CommitPlant::ReadsNoVisitedTree`).
@@ -8810,7 +8810,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // need (engine_names.rs `NamesInputs::stood`), never taken as missing: a crate with no names
     // row at all is still refused by name, and a standing row naming no record is this
     // request's error below.
-    let names_missing: bstd::sync::PublishOnce<Name> = bstd::sync::PublishOnce::new();
+    let names_missing: bstd::sync::PublishOnce<crate::engine_names::StoodRefused> = bstd::sync::PublishOnce::new();
     let names_stood = crate::engine_names::Stood { pages: stored, missing: &names_missing };
     share_names_trees(rq);
     let names_inputs = rq.names.as_ref().map(|stage| crate::engine_names::NamesInputs::stood(stage, names_stood));
@@ -8898,8 +8898,8 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     }
     // A standing names row that names no record (`NamesInputs::stood`): as the phase path's
     // marks refuse it (`MissingRecord`), never a crate taken as having no names.
-    if let Some(&name) = names_missing.get() {
-        return Err(EngineCheckError::MissingRecord { name }.into());
+    if let Some(&refused) = names_missing.get() {
+        return Err(refused.error());
     }
     if let Some(what) = request_heads.as_ref().and_then(|table| table.fault()) {
         return Err(CliError::Text { what });
@@ -8930,8 +8930,8 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     if let Some(error) = StoredPages::refusal(stored) {
         return Err(crate::engine_answer::page_error(error));
     }
-    if let Some(&name) = names_missing.get() {
-        return Err(EngineCheckError::MissingRecord { name }.into());
+    if let Some(&refused) = names_missing.get() {
+        return Err(refused.error());
     }
     // The entered tasks' records, as their phases put them.
     let mut entered: SVec<'r, Name> = SVec::with_capacity_in(finished.entered.len(), alloc);

@@ -1910,3 +1910,32 @@ pub(crate) fn load_rows_answer<'m: 'a, 'a, D: Driver, S: Sharing>(
     };
     Ok(Ok((root, rows, places)))
 }
+
+/// A row's header as either stored form gives it: its facts and the store key of the record its
+/// last entry made (`None`: a plan never made).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RowHeader {
+    pub(crate) facts: blaze_engine::RowFacts,
+    pub(crate) record: Option<Key>,
+}
+
+/// The one question the planners and the standing read-backs ask of the stored answer: a row's
+/// header by name. The page form (engine_answer.rs `Stored`, through its header index) and the
+/// rows form ([`RowsAnswer::header`], in place) answer it alike, so a caller ports to the rows
+/// form by its type alone (D5, docs/v2/plan/design/request-rows-spill.md).
+pub(crate) trait RowHeaders: Sync {
+    fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError>;
+}
+
+impl RowHeaders for crate::engine_answer::Stored<'_> {
+    fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError> {
+        let header = blaze_engine::StoredPages::header(self, name).map_err(LastError::Pages)?;
+        Ok(header.map(|header| RowHeader { facts: header.facts, record: header.record }))
+    }
+}
+
+impl RowHeaders for RowsAnswer<'_> {
+    fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError> {
+        Ok(self.header(name)?.map(|(facts, record)| RowHeader { facts, record }))
+    }
+}

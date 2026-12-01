@@ -1040,11 +1040,10 @@ pub(crate) fn ready_dep_probe_mismatch(
     cx: &Cx,
     script_source: impl Fn(ContentId) -> Result<ContentId, crate::names::ScriptClosure>,
     store: &mut dyn crate::store::Store<'_>,
-    stored: &crate::engine_answer::Stored<'_>,
+    stored: &dyn crate::engine_answer_rows::RowHeaders,
     graph_source: ContentId,
     planned: &PlannedDepProbes<'_>,
 ) -> Result<Option<Name>, CliError> {
-    use blaze_engine::StoredPages as _;
     for (subject, _) in planned.script_modules.iter() {
         let name = crate::script_modules::name(*subject);
         let closure_source = match script_source(*subject) {
@@ -1053,7 +1052,7 @@ pub(crate) fn ready_dep_probe_mismatch(
             Err(why) => return Err(crate::engine_check::EngineCheckError::ScriptClosure(why).into()),
         };
         let today_source = script_module_task_source(closure_source, *subject, planned.script_modules.as_slice());
-        let header = stored.header(name).map_err(crate::engine_answer::page_error)?;
+        let header = stored.row_header(name).map_err(blaze_engine::EngineError::from)?;
         if header.is_none_or(|h| h.facts.source != today_source) {
             return Ok(Some(name));
         }
@@ -1061,7 +1060,7 @@ pub(crate) fn ready_dep_probe_mismatch(
     let empty_files = crate::macro_files::empty_closure_digest();
     for (subject, entry) in planned.proc_macros.iter() {
         let name = Name::new(Kind::MacroModule, *subject);
-        let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
+        let Some(header) = stored.row_header(name).map_err(blaze_engine::EngineError::from)? else {
             return Ok(Some(name));
         };
         let today_tag = entry.source_hex();

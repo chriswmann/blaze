@@ -1094,8 +1094,28 @@ pub(crate) enum NamesFrom<'h> {
 /// refuses the request by it (rule 3), as it reads the pages' own refusal (`StoredPages::refusal`).
 #[derive(Clone, Copy)]
 pub(crate) struct Stood<'h> {
-    pub(crate) pages: &'h dyn blaze_engine::StoredPages,
-    pub(crate) missing: &'h bstd::sync::PublishOnce<Name>,
+    pub(crate) pages: &'h dyn crate::engine_answer_rows::RowHeaders,
+    pub(crate) missing: &'h bstd::sync::PublishOnce<StoodRefused>,
+}
+
+/// Why a standing names row was not read as an input ([`Stood::input`]), kept for the caller to
+/// refuse the request by (rule 3), never read as "no names".
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StoodRefused {
+    /// The row stands, is neither failed nor a `Given`, and names no record: a damaged answer.
+    NoRecord(Name),
+    /// The stored answer did not read the row's header.
+    Unread(Name, blaze_engine::last::LastError),
+}
+
+impl StoodRefused {
+    /// The request's error for it.
+    pub(crate) fn error(self) -> crate::CliError {
+        match self {
+            StoodRefused::NoRecord(name) => crate::engine_check::EngineCheckError::MissingRecord { name }.into(),
+            StoodRefused::Unread(_, why) => blaze_engine::EngineError::from(why).into(),
+        }
+    }
 }
 
 impl Stood<'_> {
@@ -1107,14 +1127,21 @@ impl Stood<'_> {
     pub(crate) fn input(&self, name: Name) -> Result<Input, bool> {
         // A page that does not read is kept as the pages' refusal (engine_answer.rs `page_at`),
         // which the caller raises after the setup.
-        let Ok(Some(header)) = blaze_engine::StoredPages::header(self.pages, name) else { return Err(false) };
+        let header = match self.pages.row_header(name) {
+            Ok(Some(header)) => header,
+            Ok(None) => return Err(false),
+            Err(why) => {
+                let _ = self.missing.set(StoodRefused::Unread(name, why));
+                return Err(false);
+            }
+        };
         if header.facts.failed || header.facts.out == work::failed_out() || name.kind == Kind::Given {
             return Err(true);
         }
         match header.record {
             Some(at) => Ok(Input { name, at, out: header.facts.out }),
             None => {
-                let _ = self.missing.set(name);
+                let _ = self.missing.set(StoodRefused::NoRecord(name));
                 Err(false)
             }
         }
