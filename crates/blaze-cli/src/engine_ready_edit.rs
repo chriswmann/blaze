@@ -753,7 +753,7 @@ impl core::fmt::Display for Woke {
 pub(crate) fn wake<'a>(
     cx: &bstd::Cx,
     store: &mut dyn crate::store::Store<'_>,
-    stored: &Stored<'_>,
+    stored: &dyn crate::engine_answer_rows::RowHeaders,
     tools: &blaze_engine::Tools,
     outlined: &[crate::engine_tasks::Outlined<'_>],
     given: &[(Name, ContentId)],
@@ -770,8 +770,8 @@ pub(crate) fn wake<'a>(
         // any woken `Script` task is refused by `admit` with `PhasesWhy::ScriptRead`).
         if file.kind == blaze_drive::Kind::Given {
             if group.is_empty() {
-                if let Some(row) = page_for(stored, file, blaze_engine::Ask::Row)?.and_then(|page| page.row(file)) {
-                    moved_cells(file, row.defines(), &[], &mut moved);
+                if let Some(defines) = stored.row_defines(file, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)? {
+                    moved_cells(file, defines.iter().copied(), &[], &mut moved);
                 }
                 continue;
             }
@@ -785,10 +785,9 @@ pub(crate) fn wake<'a>(
                     what: "a moved `Given` task with no planned checkout read answer (engine_ready_edit.rs `wake`)",
                 })?;
             let now = [(crate::engine_tasks::WHOLE, answer)];
-            if let Some(row) = page_for(stored, file, blaze_engine::Ask::Row)?.and_then(|page| page.row(file)) {
-                moved_cells(file, row.defines(), &now, &mut moved);
-            } else {
-                moved_cells(file, core::iter::empty(), &now, &mut moved);
+            match stored.row_defines(file, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)? {
+                Some(defines) => moved_cells(file, defines.iter().copied(), &now, &mut moved),
+                None => moved_cells(file, core::iter::empty(), &now, &mut moved),
             }
             woken.push((file, Woken::Keyed));
             continue;
@@ -804,11 +803,11 @@ pub(crate) fn wake<'a>(
         // 1. Today's row of the file, by the `FileItems` kind's own code.
         let task = blaze_engine::Task { planned: *planned, key: tools.key(file, &planned.source) };
         let today = crate::engine_tasks::Tasks { outlined }.outline(&task, alloc);
-        let row_page = page_for(stored, file, blaze_engine::Ask::Row)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose outline row's page the stored answer does not hold (engine_ready_edit.rs `wake`)" })?;
-        let row = row_page.row(file).ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file with no outline row in the stored answer (engine_ready_edit.rs `wake`)" })?;
+        let header = stored.row_header(file).map_err(blaze_engine::EngineError::from)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file with no outline row in the stored answer (engine_ready_edit.rs `wake`)" })?;
+        let defines = stored.row_defines(file, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file with no outline row in the stored answer (engine_ready_edit.rs `wake`)" })?;
         // 2. Its cells and its parts against the stored row's and record's.
-        moved_cells(file, row.defines(), &today.defines, &mut moved);
-        let record_key = row_page.record(file).ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose stored outline row names no record (engine_ready_edit.rs `wake`)" })?;
+        moved_cells(file, defines.iter().copied(), &today.defines, &mut moved);
+        let record_key = header.record.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose stored outline row names no record (engine_ready_edit.rs `wake`)" })?;
         let held = store.get(cx, record_key)?.ok_or(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(EngineCheckError::OutlineBack)?;
         let new_parts: &[Part] = match &outlined[at].made {
