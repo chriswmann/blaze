@@ -116,6 +116,14 @@ unreadable, reported and answered in full (rule 26).
    (`load_rows_pointer`, `load_rows_answer`), each tested with a control. Not yet called by
    `check`; the answer bases (`keep_base`, `keep_toolchain_base`) are not ported yet.
 3. The start: the pointer, `load_rows`, the places record; `CheckLast` set to `RowsAnswer`.
+   The stored answer's questions are one trait both forms answer, `RowHeaders`
+   (engine_answer_rows.rs): `row_header`, `cell_readers`, `row_reads`, `row_defines`,
+   `file_plan_digest`, `refusal`. Ported to it so far: the names' standing inputs, `PagedHeads`,
+   the scripts' dep-probe check, `RecordKeys`, `stood_from_stored`, and the ready driver's
+   `readers`, `forward`, `entering_tasks` and `wake`. Still on `Stored`: `wakes_script` (the page
+   root's Given files), `ready_setup`, the shelf (`StoredShelf`'s record bytes), `Kept`'s
+   snapshot reads, engine_check.rs's graph and certificate read-backs (about lines 1400 to 2900),
+   `blaze run` and `blaze test` (engine_run_answer.rs), and the bases.
 4. Every `Stored` reader ported to `LastAnswer`: the standing read-back (`Kept::stood`),
    `PagedHeads`, the scripts', the names', the shelf's, `blaze run` and `blaze test`
    (engine_run_answer.rs), and the ready driver (engine_ready_edit.rs).
