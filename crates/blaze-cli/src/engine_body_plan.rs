@@ -47,7 +47,9 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
 use blaze_drive::view::{MemberView, UnitView, ViewKey, ViewPlan, at_view};
 use blaze_drive::{Kind, Locate, Name};
-use blaze_engine::{CellId, Task, View};
+use blaze_engine::{CellId, Task};
+
+use crate::engine_check::CheckView as View;
 use blaze_ids::ContentId;
 use blaze_own::{AVec, Vec};
 use blaze_scope::names_cells::{NameCell, Section};

@@ -47,7 +47,9 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_core::SharedSet;
-use blaze_engine::{Buffer, CellDigests, CellId, Done, Phase, Planned, SVec, Stage, Stands, Task, View};
+use blaze_engine::{Buffer, CellDigests, CellId, Done, Phase, Planned, SVec, Stage, Stands, Task};
+
+use crate::engine_check::CheckView as View;
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet};

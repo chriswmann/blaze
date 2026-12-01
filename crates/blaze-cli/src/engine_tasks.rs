@@ -11,7 +11,9 @@
 
 use blaze_drive::cells::Cell;
 use blaze_drive::{Name, Why};
-use blaze_engine::{Buffer, CellId, Done, SVec, Stage, Task, View};
+use blaze_engine::{Buffer, CellId, Done, SVec, Stage, Task};
+
+use crate::engine_check::CheckView as View;
 use blaze_ids::ContentId;
 use blaze_own::SharedAlloc;
 use bstd::cx::Cx;

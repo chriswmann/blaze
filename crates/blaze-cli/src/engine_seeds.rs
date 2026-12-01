@@ -59,7 +59,9 @@ use blaze_core::Driver;
 use blaze_drive::cells::Cell;
 use blaze_drive::record::Stored;
 use blaze_drive::{Key, Kind, Name, Tool};
-use blaze_engine::{CellId, Planned, Stage, Tools, View};
+use blaze_engine::{CellId, Planned, Stage, Tools};
+
+use crate::engine_check::CheckView as View;
 use blaze_ids::ContentId;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::item_shown::ItemShown;

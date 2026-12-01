@@ -83,7 +83,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
-use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task, View};
+use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task};
+
+use crate::engine_check::CheckView as View;
 use blaze_ids::ContentId;
 use blaze_ladder::front2::buckets::{ImplShelf, file_impl_rows_chunk, finish_impl_tables, framed, impl_tables_name, impl_tables_out, impl_tables_task};
 use blaze_ladder::front2::by_origin;

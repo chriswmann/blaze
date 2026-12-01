@@ -738,7 +738,7 @@ impl<'f> NamesStage<'f> {
         cx: &Cx,
         store: &mut dyn crate::store::Store<'r>,
         read: &mut EngineRecords<'r>,
-        view: blaze_engine::View<'_, '_>,
+        view: crate::engine_check::CheckView<'_, '_>,
         handles: &Handles<'_, 'f>,
         tasks: &[EngineTask],
         buffer: &mut Buffer<'a>,
@@ -1766,7 +1766,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
     #[expect(clippy::too_many_arguments, reason = "one worker scope and the request's store, names, and timing handles")]
     pub(crate) fn submit<'r: 'j, 'f: 'j>(
         &mut self, scope: &'j bstd::task::Scope<'j>, cx: &Cx, stage: &mut NamesStage<'f>,
-        store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, view: blaze_engine::View<'_, '_>,
+        store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, view: crate::engine_check::CheckView<'_, '_>,
         handles: &Handles<'j, 'f>, task: EngineTask, alloc: SharedAlloc<'a>, frame: &'f Frame,
         waiter: &'j blaze_core::wait::Parker, runnable_scripts: usize,
     ) -> Result<(), CliError> {

@@ -6748,7 +6748,7 @@ const _: () = assert!(core::mem::size_of::<Drive<'static, 'static, 'static, 'sta
 #[expect(clippy::too_many_arguments, reason = "drive handles, each named")]
 fn drive<'d, 'f, 'r, 's, 'w, 'm>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
-    engine: &mut Engine<'r, Everything>,
+    engine: &mut CheckEngine<'r>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,
@@ -6823,7 +6823,7 @@ fn stop_point(rq: &Drive<'_, '_, '_, '_, '_>) -> Result<(), CliError> {
 #[expect(clippy::too_many_arguments, reason = "phase handles, each named")]
 fn one_phase<'d, 'f, 'r, 's, 'w, 'm, 'l>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
-    engine: &mut Engine<'r, Everything>,
+    engine: &mut CheckEngine<'r>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,
@@ -6975,7 +6975,7 @@ where
 #[inline(never)]
 fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
-    engine: &mut Engine<'r, Everything>,
+    engine: &mut CheckEngine<'r>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,
@@ -7384,7 +7384,7 @@ fn outline_copy<'r>(one: &Outlined<'_>, alloc: SharedAlloc<'r>) -> Result<Outlin
 #[expect(clippy::too_many_arguments, reason = "stage dispatch handles, each named")]
 fn run_stage<'d, 'f, 'r, 's, 'w, 'm, 'p, 'l>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
-    engine: &mut Engine<'r, Everything>,
+    engine: &mut CheckEngine<'r>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &RecordKeys<'_>,
@@ -7588,7 +7588,7 @@ fn lint_priors<'a>(
 
 /// An Outlines phase: its tasks on the pool's workers, each timed on its worker.
 #[inline(never)]
-fn outlines_phase<'r>(rq: &mut Drive<'_, '_, 'r, '_, '_>, engine: &Engine<'r, Everything>, entered: &[Task]) -> Result<(), CliError> {
+fn outlines_phase<'r>(rq: &mut Drive<'_, '_, 'r, '_, '_>, engine: &CheckEngine<'r>, entered: &[Task]) -> Result<(), CliError> {
     #[cfg(test)]
     stack_probe::at("outlines_phase");
     let (alloc, outlined) = (rq.alloc, rq.outlined);
@@ -7676,7 +7676,7 @@ fn build_shelf_superseded<'f>(
 #[inline(never)]
 fn build_heads_overlay(
     changes: &SMap<'_, Name, Option<blaze_drive::Key>>,
-    view: &blaze_engine::View<'_, '_>,
+    view: &CheckView<'_, '_>,
     heap: &'static blaze_own::Heap,
 ) -> Result<blaze_own::Vec<(Name, crate::engine_seeds::HeadEntry), SharedAlloc<'static>>, CliError> {
     let mut overlay = blaze_own::Vec::new_in(heap.shared());
@@ -7715,7 +7715,7 @@ fn share_names_trees(rq: &mut Drive<'_, '_, '_, '_, '_>) {
 #[expect(clippy::too_many_arguments, reason = "bodies phase handles, each named")]
 fn bodies_phase<'r, 'm, 'p>(
     rq: &mut Drive<'_, '_, 'r, '_, '_>,
-    engine: &Engine<'r, Everything>,
+    engine: &CheckEngine<'r>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &RecordKeys<'_>,
@@ -7864,7 +7864,18 @@ impl<'r> Driving<'r> {
 /// The phase path's engine, boxed on the process heap and made in a call of its own: 3.2 KiB
 /// by value (wave-1119 t59 type sizes), it and its moves (the `?` of its making, `driving`,
 /// `drove`, the drive's `map`) sat in [`checking`]'s frame under every stage (rule 54).
-type BoxedEngine<'r> = blaze_own::Box<Engine<'r, Everything>, blaze_own::Alloc<'static>>;
+type BoxedEngine<'r> = blaze_own::Box<CheckEngine<'r>, blaze_own::Alloc<'static>>;
+
+/// The last answer `check`'s engine reads (blaze-engine last.rs's seam): the one type parameter
+/// D5 switches from the page form loaded whole to the rows form read in place
+/// (docs/v2/plan/design/request-rows-spill.md).
+pub(crate) type CheckLast<'r> = Answer<'r>;
+
+/// `check`'s phase-path engine over [`CheckLast`].
+pub(crate) type CheckEngine<'r> = Engine<'r, Everything, CheckLast<'r>>;
+
+/// What a stage's tasks read of [`CheckEngine`] (blaze-engine `View`), over [`CheckLast`].
+pub(crate) type CheckView<'e, 'a> = blaze_engine::View<'e, 'a, CheckLast<'a>>;
 
 /// What the drive left for [`checking`]'s tail: the phase path's engine, to be finished, or
 /// the ready drive's finished answer.
@@ -9029,7 +9040,7 @@ fn ready_put<'m>(
 #[expect(clippy::too_many_arguments, reason = "heads phase handles, each named")]
 fn heads_phase<'r, 'm, 'p, 'l>(
     rq: &mut Drive<'_, '_, 'r, '_, '_>,
-    engine: &Engine<'r, Everything>,
+    engine: &CheckEngine<'r>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     entered: &[Task],
@@ -9064,7 +9075,7 @@ fn heads_phase<'r, 'm, 'p, 'l>(
 #[expect(clippy::too_many_arguments, reason = "put phase handles, each named")]
 fn put_phase<'m>(
     rq: &mut Drive<'_, '_, '_, '_, '_>,
-    engine: &Engine<'_, Everything>,
+    engine: &CheckEngine<'_>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,

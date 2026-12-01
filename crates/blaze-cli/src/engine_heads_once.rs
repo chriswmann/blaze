@@ -96,7 +96,9 @@ use std::sync::OnceLock;
 
 use blaze_cas::plain::Snapshot;
 use blaze_drive::{Key, Name};
-use blaze_engine::{CellId, Stage, Task, View};
+use blaze_engine::{CellId, Stage, Task};
+
+use crate::engine_check::CheckView as View;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_ladder::front2::consts::ConstFail;
