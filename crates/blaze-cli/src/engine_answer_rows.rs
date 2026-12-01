@@ -2065,3 +2065,23 @@ impl RowHeaders for RowsAnswer<'_> {
         Ok(out)
     }
 }
+
+/// The stored answer as the read-backs hold it, in either form (D5): its rows' questions
+/// ([`RowHeaders`]) and the store's snapshot its rows' records are read from in place.
+#[derive(Clone, Copy)]
+pub(crate) struct StoredAnswer<'k, 's> {
+    pub(crate) rows: &'k dyn RowHeaders,
+    pub(crate) snapshot: &'s blaze_cas::plain::Snapshot<SharedAlloc<'s>>,
+}
+
+impl<'k, 's> StoredAnswer<'k, 's> {
+    /// The page form's.
+    pub(crate) fn of_pages(stored: &'k crate::engine_answer::Stored<'s>) -> StoredAnswer<'k, 's> {
+        StoredAnswer { rows: stored, snapshot: stored.snapshot() }
+    }
+
+    /// The record under `key`, in place in the snapshot.
+    pub(crate) fn snapshot_record(&self, key: Key) -> Result<Option<&'s [u8]>, blaze_cas::plain::SnapshotError> {
+        Ok(crate::store::plain_place::snapshot_get(self.snapshot, key)?.map(|held| held.bytes))
+    }
+}

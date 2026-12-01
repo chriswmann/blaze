@@ -5069,7 +5069,7 @@ fn checking<'f, 's: 'f>(
                 world.keep_script_closures(digests).map_err(EngineCheckError::ScriptClosure)?;
             }
             phases.mark_cx(cx, discovered.cause.phase(), frame);
-            let kept = Kept { slots: &today_slots, answer: &start, records: &records, stored: stored.as_ref(), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
+            let kept = Kept { slots: &today_slots, answer: &start, records: &records, stored: stored.as_ref().map(crate::engine_answer_rows::StoredAnswer::of_pages), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
             let mut found_last: SVec<'_, (Name, blaze_engine::pages::FilePlace)> = SVec::new_in(alloc);
             if let Some(last) = last_root {
                 found_last.extend(last.places.iter().filter(|(_, place)| place.flags & PLACE_FOUND != 0).map(|(file, place)| (*file, *place)));
@@ -5394,7 +5394,7 @@ fn checking<'f, 's: 'f>(
             if let Some(&refused) = names_missing.get() {
                 return Err(refused.error());
             }
-            let kept = Kept { slots: &[], answer: &start, records: &records, stored: Some(last), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
+            let kept = Kept { slots: &[], answer: &start, records: &records, stored: Some(crate::engine_answer_rows::StoredAnswer::of_pages(last)), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
             // The planted control (engine_ready_edit.rs `CommitPlant::ReadsNoVisitedTree`).
             let raw_closed_empty = closed.is_empty();
             let closed: &[Name] = match ready_plant {
@@ -8095,7 +8095,7 @@ fn ready_setup<'f, 'h, 'a>(
     let mut deferred: SVec<'h, u32> = SVec::new_in(alloc);
     let mut slots = 0u32;
     let mut files = Files::default();
-    let kept = Kept { slots: &[], answer: start, records, stored: Some(stored), tools, read: core::sync::atomic::AtomicU32::new(0) };
+    let kept = Kept { slots: &[], answer: start, records, stored: Some(crate::engine_answer_rows::StoredAnswer::of_pages(stored)), tools, read: core::sync::atomic::AtomicU32::new(0) };
     for (at, leaf) in followed.now.rows.iter().enumerate() {
         let slot = followed.now.path(leaf);
         // Script/data read rows (`by_script`) are appended by `scripts.script_rows` in the tail
@@ -8504,7 +8504,7 @@ fn read_needed<'h>(
                             out.push(ReadOut::NeedOutline { at, close });
                             continue;
                         };
-                        let standing = match stood_from_stored(stored, tools, read, want, probed) {
+                        let standing = match stood_from_stored(stored.rows, tools, read, want, probed) {
                             Ok(Some(one)) => one,
                             Ok(None) => {
                                 out.push(ReadOut::NeedOutline { at, close });
@@ -9941,7 +9941,7 @@ fn plan<'h, 'm>(
                             out.push(StandingOut::NeedOutline { known: None });
                             continue;
                         };
-                        let standing = match stood_from_stored(stored, tools, read, want, probed) {
+                        let standing = match stood_from_stored(stored.rows, tools, read, want, probed) {
                             Ok(Some(one)) => one,
                             Ok(None) => {
                                 out.push(StandingOut::NeedOutline { known });
@@ -10327,7 +10327,7 @@ pub(crate) struct Kept<'k, 'a, 's> {
     records: &'k RecordKeys<'a>,
     /// The open stored answer (when `answer` and `records` read directly from it with no overlay),
     /// enabling a single header lookup per file and lock-free parallel standing read-backs.
-    stored: Option<&'k crate::engine_answer::Stored<'s>>,
+    stored: Option<crate::engine_answer_rows::StoredAnswer<'k, 's>>,
     /// Today's tools: an outline row stands only under its key from today's outliner
     /// ([`Kept::stood`]): the stored answer is read under other tools too (engine_answer.rs
     /// "THE TOOLS").
@@ -10388,7 +10388,7 @@ impl Kept<'_, '_, '_> {
     /// A standing outline's record key, source with edition and source with placement.
     fn stood(&self, want: &Want<'_>, probed: sweep::Probed) -> Result<Option<(blaze_drive::Key, blaze_ids::ContentId, blaze_ids::ContentId)>, CliError> {
         if let Some(stored) = self.stored {
-            return stood_from_stored(stored, self.tools, &self.read, want, probed).map_err(|error| match error {
+            return stood_from_stored(stored.rows, self.tools, &self.read, want, probed).map_err(|error| match error {
                 StoodErr::Unread(error) => EngineError::from(error).into(),
                 StoodErr::MissingRecord(name) => EngineCheckError::MissingRecord { name }.into(),
             });
