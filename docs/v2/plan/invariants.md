@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-302 invariants, 45 refinements, 12 reference models.
-By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
+279 invariants, 48 refinements, 11 reference models.
+By level: 230 tested, 81 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -26,16 +26,21 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`the_report_does_not_depend_on_the_lock_order`** *tested* (`crates/blaze-audit/src/tests.rs`): the report, as JSON and as text, does not depend on the order of the lock's packages.
   Controls: `a_caret_that_keeps_only_the_major`.
 
+### blaze-build-script
+
+- **`the_status_after_a_change_is_the_whole_status`** *tested* (`crates/blaze-build-script/src/git_tests.rs`): after any steps (edits, reverts, creates, deletes, renames, ignore rules, stages, commits, a journal overflow), the status made from the previous answer and the journal's changed paths is the whole status computed afresh; it is computed whole only for a reason the model sees, and asks nothing of a path the journal did not name.
+  Controls: `the_status_after_a_change_is_the_whole_status`.
+
 ### blaze-cas
 
 - **`the_shared_arena_reads_every_put_before_the_take_and_a_kill_keeps_whole_commits`** *simulated* (`crates/blaze-cas/src/plain/arena_tests.rs`): under `Visibility::InArena`, every snapshot reads exactly what was put before its take, the `Lent` reads every put (an own one in place), and a kill at any point leaves a prefix of whole commits whose every record reads its exact bytes.
-  Controls: `a_snapshot_that_sees_a_later_put`, `a_run_published_before_its_bytes`, `an_open_that_keeps_a_root_with_a_hole`.
+  Controls: `every_arena_plant`, `an_open_that_keeps_a_root_with_a_hole`.
 - **`a_thousand_commands_keep_what_roots_reach_wait_on_no_cleanup_and_hold_twice_the_live_bytes`** *simulated* (`crates/blaze-cas/src/plain/cleanup_tests.rs`): concurrent commands folding cleanup slices without a lock keep every record reached by an unexpired root, never wait on cleanup, expire dead holders' leases, and keep segment bytes bounded. Prints `cleanup: 1000 commands, 3 at a time: S slices folded into commits, 0 waits on cleanup, C records carried forward under a slice, 0 refused; segments B bytes for L live (ratio X, N segments); every rooted record read back; the dead holder's lease and records gone; the short root gone`.
   Controls: `a_skipped_root_a_lease_that_never_expires_and_cleanup_under_the_lock`.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
 - **`a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes`** *simulated* (`crates/blaze-cas/src/plain/snapshot_tests.rs`): through commits, compactions that replace the segments a live snapshot lists, process deaths and power cuts (one inside a commit), every key committed before a snapshot reads its exact bytes through it and every other key is absent; a new snapshot after a commit and a compaction reads everything committed.
-  Controls: `a_snapshot_that_sees_an_uncommitted_put`, `a_lookup_by_the_short_prefix`, `a_snapshot_over_a_lazy_store`.
+  Controls: `every_snapshot_plant`.
 - **`two_writers_and_power_cuts_keep_every_committed_record_or_say_so`** *simulated* (`crates/blaze-cas/src/plain/tests.rs`): two writers interleaved over three namespaces, power cut anywhere, effects failing: every committed record reads back byte for byte under its namespace or is reported lost by name; nothing put and not committed is half there; nothing never put is found; no lookup finds a record of a namespace it did not ask; nothing corrupt is returned.
   Controls: `a_skipped_directory_sync`, `an_append_to_a_lost_log`, `a_skipped_segment_sync`, `a_lookup_that_ignores_the_namespace`, `a_flip_before_the_sync`, `an_index_off_by_one`, `a_flip_on_a_stale_base`, `a_mark_cleared_in_the_flip_that_sets_it`, `a_segment_of_an_earlier_boot_read_unchecked`, `a_full_check_made_twice_in_one_boot`, `a_seal_before_its_barrier`, `a_segment_marked_scrubbed_before_its_walk_ends`, `a_lane_commit_flipped_before_its_bytes_are_durable`.
 - **`a_traced_scenario_is_the_untraced_one`** *simulated* (`crates/blaze-cas/src/plain/tests.rs`): the trace only observes. A traced scenario is the untraced one: for each case (the regression seeds above, and cuts early, late and none, with and without injected failures, plain and durable) both return the same result and hand their stores the same number of completions.
@@ -47,6 +52,8 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 
 - **`worker_order_preserves_answer_bytes`** *tested* (`crates/blaze-cli/src/engine_answer_rows.rs`): rows-answer bytes are independent of worker completion arrival order.
   Controls: `arrival_order_ids`.
+- **`a_gc_never_removes_a_live_or_unread_run_entry`** *tested* (`crates/blaze-cli/src/gc_tests.rs`): a gc of `v2/runs/` interleaved with runs starting, writing their `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid probes answering unknown, never removes a live run's file; removes a dead or unowned run's file only past its keep age, and a summary only expired or ranked past the newest `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts each failed call once in `AuxSummary::unread`; and ends within five calls per listed file. The controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the line before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and an unread entry not counted (`runs_unread`). Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
+  Controls: `a_gc_never_removes_a_live_or_unread_run_entry`.
 - **`a_replaced_binary_is_dead_and_an_installed_one_lives`** *tested* (`crates/blaze-cli/src/roster/tests.rs`): binary liveness is determined by build id and last-run window, never by path alone. A rebuild that replaces the running binary's file makes its entry dead at once (`Replaced`), while an installed second binary (`blaze-old`) that ran within the window stays live; a missing binary is `Gone` and one past the window `Stale`. Expected: `test roster::tests::a_replaced_binary_is_dead_and_an_installed_one_lives ... ok`
   Controls: `liveness_by_path_only`.
 - **`a_crash_at_any_point_reads_whole_old_whole_new_or_absent`** *tested* (`crates/blaze-cli/src/seal.rs`): a sealed pointer record interrupted or torn at any point reads back whole old, whole new, or absent, and never accepts bytes whose header check fails.
@@ -55,8 +62,8 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_sweep_that_takes_its_own_folder`, `a_sweep_blind_to_the_last_use`, `a_legacy_removal_that_takes_the_tag`.
 - **`a_publish_stopped_anywhere_leaves_the_old_set_whole_or_the_new`** *tested* (`crates/blaze-cli/src/store/published_e2e_tests.rs`): publishing a set interrupted at any point leaves either the old published set whole or the new one, never writing a head before its payloads.
   Controls: `a_publish_that_writes_its_head_first`.
-- **`a_take_stopped_anywhere_leaves_no_root_or_the_whole_set_and_the_next_command_finishes_it`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): taking a published set verifies every record digest, never names the root before the set is whole, and leaves either no root or the whole set after any interruption.
-  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`.
+- **`a_take_stopped_anywhere_leaves_no_root_or_the_whole_set_and_the_next_command_finishes_it`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): taking a published set verifies every record digest, maps existing segments before fetching the prefix (surviving interleaved concurrent generation flips, compaction, grace-window expiry, and unlinks), never names the root before the set is whole, and leaves either no root or the whole set after any interruption or sync failure.
+  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`, `a_take_that_maps_after_prefix`.
 - **`the_sweep_follows_what_was_read_and_nothing_else`** *tested* (`crates/blaze-cli/src/sweep.rs`): the sweep checks every file, manifest, absent probe, and directory listing recorded in the leaf table without trusting racy timestamps.
   Controls: `a_racy_stamp_trusted`, `a_forgotten_absent_probe`.
 - **`every_acknowledged_row_payload_is_reachable_after_a_cut`** *tested* (`crates/blaze-cli/src/tests/engine_answer_rows_tests.rs`): every acknowledged row payload and carried payload is pinned and reachable after a cut at any point of a rows-answer write.
@@ -95,14 +102,18 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_short_write_not_continued`, `an_errno_mapped_to_the_wrong_error`.
 - **`drawn_resume`** *simulated* (`crates/blaze-core/src/fsevents.rs`): an FSEvents journal resume from a saved place tells nothing from before the command's flush and every change under the watched directory after it. A case the tape draws, beside the three the real side runs too: writes of the judged names, the first `seen` of them before the place; told, those under `src` written after it. Run on the model alone (each real run waits on fseventsd's store, seconds), and on the same runner as the fixed cases.
   Controls: `a_resume_that_tells_the_chunk_before_its_place`, `a_place_taken_before_the_last_write_was_heard`.
+- **`run_handle_table_dst`** *simulated* (`crates/blaze-core/src/handle.rs`): across arbitrary interleaved opens, reads, closes, and task cancellations over 4 concurrent tasks, every live handle resolves to its exact value, every closed or reclaimed handle is rejected as stale, sibling tasks' handles are never disturbed on cancellation, and a normal exit with unclosed handles fails with `LeakedHandles`.
+  Controls: `generation_wraparound`, `reclaim_touching_reused_slot`.
 - **`no_hand_back_is_missed_where_it_is_run`** *proved* (`crates/blaze-core/lean/BlazeCore/Handoff.lean`) (`crates/blaze-core/src/handoff/tests.rs`): no hand-back is missed, in the weak memory; [`no_hand_back_is_missed`] holds on drawn schedules, picks and flags, reached with both orders of the two swaps.
   Controls: `a_flag_swapped_relaxed`.
 - **`the_turn_loop_never_waits_behind_a_stalled_holder`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): with the state published through an atomic, a stalled holder never holds up a turn, every turn reads the latest state, and every wait among the workers is recorded once, behind the holder it waited for.
-  Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
+  Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`, `a_contended_locks_record_names_its_holder_and_its_wait`.
 - **`analyze_is_the_same_for_every_order_of_the_rows`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): analyze's answer is the same for every order of the snapshot's rows. The rows in a drawn order give what they give sorted by thread, and that answer is the deadlock from its least thread, then the convoy whose oldest is thread 2, the lesser of the two queued at the same instant.
-  Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
+  Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`, `a_contended_locks_record_names_its_holder_and_its_wait`.
 - **`a_convoys_oldest_is_the_same_whatever_order_its_rows_came_in`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): a convoy's oldest wait does not depend on the order its rows were taken in (rule 25). Two waiters that began at one instant, given in either order, name the lower thread. The control is in the assertion's other half: the two orders are different inputs (the first rows differ), so a tie broken by arrival would name two different threads.
-  Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
+  Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`, `a_contended_locks_record_names_its_holder_and_its_wait`.
+- **`run_durability_dst`** *simulated* (`crates/blaze-core/src/request/tests.rs`): every committed `AtomicWrite` survives any subsequent `Sim::crash()` intact (byte-for-byte equal to the committed payload), and every failed or crashed uncommitted write leaves either the previous durable payload or absent—never torn bytes, and zero leaked handles on normal exit.
+  Controls: `unflushed_rename_on_crash`.
 - **`a_crash_keeps_no_write_made_after_a_barrier_without_what_the_barrier_covers`** *simulated* (`crates/blaze-core/src/sim.rs`): what a barrier covers is ordered before every write asked for after it completed. A commit record appended only after its data's barrier never survives a crash that lost or tore the data it names, though nothing was synced: on every seed, at every crash point.
   Controls: `a_commit_ordered_by_a_write_back`, `a_rename_kept_without_the_bytes_its_barrier_ordered`.
 - **`a_rename_after_a_barrier_keeps_the_bytes_it_orders`** *simulated* (`crates/blaze-core/src/sim.rs`): a barrier orders what it covers before every write asked for after it completed, a change of a name included ([`Effect::Barrier`]: "the bytes ordered before the name"). So a table written beside its name, barriered and renamed over it, none of it synced, is after any crash the old table or the whole new one under its name, never a tear: on every seed. Both outcomes are reached, or the test judged nothing. Prints `test sim::tests::a_rename_after_a_barrier_keeps_the_bytes_it_orders ... ok`.
@@ -212,6 +223,11 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`round_trip_is_the_identity`** *tested* (`crates/blaze-h2/src/tests/hpack_props.rs`): HPACK encode followed by decode is the identity across arbitrary header lists and dynamic table resizes, and encoder and decoder dynamic tables stay identical after every block.
   Controls: `an_eviction_off_by_one`.
 
+### blaze-hex
+
+- **`property_round_trip`** *tested* (`crates/blaze-hex/src/tests.rs`): encoding matches `{:02x}` and decoding reads it back, in either case.
+  Controls: `swapped_nibbles`.
+
 ### blaze-http
 
 - **`every_request_ends_once_by_its_deadline_with_the_servers_bytes`** *simulated* (`crates/blaze-http/src/driver/tests.rs`): every request ends in exactly one outcome, within its deadline on the virtual clock; one the server answered and that is done delivers exactly the bytes the server sent; with no fault drawn, every answered request is done and the one never answered fails by its timeout.
@@ -266,6 +282,11 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`an_untrusted_machine_files_everything_locally`** *simulated* (`crates/blaze-keyed/src/tests.rs`): on a machine that is no trusted writer every package is filed in the machine's own namespace, whatever its origin: a fully local private build names no shared namespace. On a trusted writer, registry and toolchain packages are public and the rest the organisation's.
   Controls: `a_manifest_key_that_leaves_out_late_inputs`, `a_dropped_read`, `a_dropped_absence`, `a_shared_cache_hit_that_does_not_replay_its_reads`, `a_made_fact_not_asked`, `a_dictionary_that_misses_a_fact`, `a_maker_settled_after_its_reader`, `an_overcommitted_pool`, `a_manifest_filed_before_its_records`, `a_stale_resident_entry`, `a_lookup_under_a_held_mark`, `a_late_table_of_another_unit`, `a_body_of_a_unit_not_asked`, `a_demanded_makers_fact_answered_absent`, `a_demanded_makers_rows_filed_in_its_unit`, `a_run_before_its_units_lookups`, `a_cold_run_before_the_request_is_quiet`, `kept_rows_trusting_a_mark_after_a_kill`, `a_kept_manifest_filed_again_with_no_row_moved`, `a_place_before_the_kept_manifest`, `a_certified_answer_that_does_not_place`, `an_image_named_by_its_content`, `a_plan_kept_after_a_layout_it_read_moved`, `code_found_after_a_body_it_took_in_moved`, `a_link_step_not_given_a_row_that_moved`, `a_demanded_body_not_rerun_when_its_text_moved`, `a_plan_served_a_body_made_before_its_text_moved`, `a_span_table_found_after_its_files_bases_moved`, `a_link_step_skipped_when_only_span_tables_moved`.
 
+### blaze-kit
+
+- **`timer_wheel_matches_a_list_of_deadlines`** *tested* (`crates/blaze-kit/src/tests/heaps.rs`): a timer wheel agrees with a list of deadlines through any inserts, cancels and advances, at any scale of ticks: what it fires, cancels, counts and contains is the list's, and it leaks nothing.
+  Controls: `a_cascade_that_skips_slots`.
+
 ### blaze-launch
 
 - **`no_schedule_breaks_what_observe_promises`** *simulated* (`crates/blaze-launch/src/tests/observe.rs`): under every interleaving of the control thread and program threads, observe stubs keep observed slots on their stubs, publish body words before stubs, and never execute stale or inlined observed callees.
@@ -288,6 +309,11 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`mpsc_ring_delivers_whole_events_with_exact_drop_accounting`** *tested* (`crates/blaze-launch-rt/src/telemetry.rs`): the lock-free MPSC telemetry ring delivers whole events without tearing or out-of-turn reads and accounts for every dropped event exactly.
   Controls: `skip_turn_check`.
 
+### blaze-machine
+
+- **`run_task_frame_dma_dst`** *tested* (`crates/blaze-machine/src/tests.rs`): a `TaskFrame` arena is NEVER reset while any submitted or cancelled DMA buffer remains in flight; once every `DmaTicket` drains, reset succeeds cleanly.
+  Controls: `short_send_mishandling`, `skipped_close_on_error`, `frame_reset_with_in_flight_dma`.
+
 ### blaze-mem
 
 - **`frames_after_a_build_hold_at_most_the_warm_shelf_a_worker`** *tested* (`crates/blaze-mem/src/tests.rs`): once a build's tasks have all ended, the frame memory each of its worker threads still holds is at most [`frame::WARM`], whatever the tasks held, however they nested and in whatever order they ran; nothing else of the frames outlives them. What does outlive a build is a named owner's (here a [`Frame`] of the test's, standing for a cache), and its bytes are its own count, unchanged by the tasks. A build-shaped run: four workers, each a seeded sequence of tasks of the sizes a build's are, nested up to three deep, then one of twice the bound. The control: the same reading sees the memory while it is held (each worker's measured peak is at least its largest task's scratch, far past the bound), so a bound that holds after is not a reading that sees nothing. The directed case: twelve tasks nested, each holding a span of 8 MiB at once, more spans than a shelf keeps and 96 MiB together; the thread still ends within the bound.
@@ -302,6 +328,8 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 
 - **`a_crash_or_failure_anywhere_keeps_each_record_whole_or_absent`** *simulated* (`crates/blaze-proc-macro/src/record_tests.rs`): after any crash or I/O failure during proc-macro expansion persistence, every record read back is whole and sealed or absent.
   Controls: `a_read_that_skips_the_seal`.
+- **`a_link_out_of_the_served_tree_is_refused`** *tested* (`crates/blaze-proc-macro/src/script_sandbox/escape_tests.rs`): a link out of the served tree is refused and one inside it is served; with the prefix check removed, a file outside is served and the oracle names it.
+  Controls: `a_link_out_of_the_served_tree_is_refused`, `the_checkout_root_is_resolved_once_with_no_environment`.
 - **`a_crash_or_failure_anywhere_keeps_each_table_whole_or_absent`** *tested* (`crates/blaze-proc-macro/src/table_tests.rs`): under power cuts, failures, and concurrent writers, every opened proc-macro results table is sealed and whole or absent, and never published before its bytes are whole.
   Controls: `a_read_that_skips_the_tables_seal`, `a_name_given_before_the_bytes_are_whole`.
 
@@ -406,6 +434,11 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`print_then_parse_is_the_values_cut`** *tested* (`crates/blaze-sim/src/tests/text.rs`): `parse(print(values))` is `values` with its trailing zeros cut.
   Controls: `a_print_that_writes_a_lone_zero_as_a_run`.
 
+### blaze-solve
+
+- **`canonical_keys_are_equal_exactly_up_to_renaming`** *tested* (`crates/blaze-solve/src/tests/canon_keys.rs`): `Canon::term`'s keys of two terms are equal exactly when the terms are equal up to a one-to-one renaming of their inference variables. Prints `blaze-sim: <this file>:<line>: 400 cases, <n> choices`.
+  Controls: `a_canon_not_cleared_between_forms`.
+
 ### blaze-sql
 
 - **`a_compared_parameter_takes_its_columns_type`** *tested* (`crates/blaze-sql/src/tests/infer.rs`): a parameter compared with a column takes the column's storage and Rust type (its newtype, not the plain type), non-null for `=` and nullable for `is`.
@@ -453,8 +486,6 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `pointer_loop_miss`.
 - **`property_dotenv_round_trip`** *tested* (`crates/blaze-std/src/dotenv.rs`): dotenv formatting and parsing round-trip arbitrary keys and escaped values without loss.
   Controls: `skipped_escapes`.
-- **`property_hex_round_trip`** *tested* (`crates/blaze-std/src/hex.rs`): hex encoding and decoding round-trip arbitrary byte slices exactly.
-  Controls: `swapped_nibbles`.
 - **`property_escape_round_trip_and_sanitizer_never_leaks_xss`** *tested* (`crates/blaze-std/src/html.rs`): HTML entity escaping round-trips arbitrary UTF-8 and `sanitize_html_in` never emits `<script`, `onerror=`, or `javascript:`.
   Controls: `bypassed_javascript_url_check`.
 - **`property_lz4_round_trip_and_hostile_bytes_never_panic`** *tested* (`crates/blaze-std/src/lz4.rs`): LZ4 raw blocks and v1.6.4 frames round-trip with verified XXH32 checksums and hostile bytes never panic.
@@ -583,6 +614,11 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`a_scope_is_its_bindings_in_any_order`** *tested* (`crates/blaze-surface/src/tests/scope_records.rs`): a scope's bytes are a function of its bindings, not of their order, and each binding is found by its namespace and name.
   Controls: `an_unsorted_scope`.
 
+### blaze-toml
+
+- **`the_round_trip_and_the_edit_hold`** *tested* (`crates/blaze-toml/src/tests.rs`): read(write(v)) == v for documents, and setting a new key at the root inserts only its own bytes and reads back as the value with that key.
+  Controls: `every_round_trip_plant_is_caught_by_its_invariant`.
+
 ### blaze-trace
 
 - **`spans_nest_as_the_thread_entered_them`** *simulated* (`crates/blaze-trace/src/tests.rs`): a span or event is inside the span the thread entered last and has not left, in its time and by its parent; `parent: None` is a root.
@@ -629,6 +665,32 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`a_full_fixed_builder_panics_naming_its_size`** *tested* (`crates/const-ast/src/tests.rs`): a fixed builder never writes past its arrays, and says how many they hold.
   Controls: `a_size_off_by_one`.
 
+### harness
+
+- **`every_event_reaches_the_newest_live_listener_or_is_refused`** *tested* (`crates/harness/harness/src/ui_feed.rs`): every event reaches the newest live listener of its REPL, or is refused naming its cell, and no other listener gets it.
+  Controls: `a_hang_up_that_forgets_the_newer_listener`.
+
+### harness-browser
+
+- **`seeded_plans_pass`** *tested* (`crates/harness/harness-browser/src/cdp_ids/dst.rs`): a connection gets only answers to requests it sent, each with its own id and its own request's result, each at most once; once the run settles every live connection has had one answer or one error for each request; a browser's answer is never refused as crossed.
+  Controls: `a_dropped_connections_ids_freed_at_once`.
+- **`the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture`** *tested* (`crates/harness/harness-browser/src/slots/tests.rs`): the host never writes a slot the app shows, holds pending, has a frame queued for, or the newest picture; every latch names a frame the core knows; and once the page stops changing and the app keeps drawing, the app shows the newest content of the newest ring.
+  Controls: `the_old_neither_latched_nor_newest_rule`, `a_latch_that_frees_frames_sent_after_it`, `a_dropped_paint_never_asked_again`.
+
+### harness-chat-library
+
+- **`a_failed_source_does_not_hide_other_chats_or_serve_stale_text`** *tested* (`crates/harness/harness-chat-library/src/index/tests.rs`): one unreadable source is reported and loses its old searchable contents, while other source updates commit and remain searchable. The schedule chooses which source fails; all IO is injected.
+  Controls: `a_failed_source_answered_from_stale_text`, `a_removed_source_kept_in_the_index`.
+- **`incremental_refresh_and_reopen_equal_a_fresh_index`** *tested* (`crates/harness/harness-chat-library/src/index/tests.rs`): a committed source replacement is visible exactly once, a failed transaction changes nothing, disappeared sources leave no matches, and restoring a committed SQLite image returns exactly the same sessions and rankings as a fresh index of the source snapshot. SQLite's transaction/serialization boundary is trusted; this simulation tests our replacement/deletion decisions without filesystem, sleeps or an OS process.
+  Controls: `a_failed_source_answered_from_stale_text`, `a_removed_source_kept_in_the_index`.
+
+### harness-native
+
+- **`cues_after`** *tested* (`crates/harness/harness-native/src/app/emotion.rs`): only entering a distinct negative state signals; repeating a mood, including with a new reason, is silent.
+  Controls: `a_sound_on_every_negative_report`.
+- **`completion_tracks_sessions_through_navigation_and_disappearance`** *tested* (`crates/harness/harness-native/src/audio/completion.rs`): only an observed busy-to-idle transition of the same present session emits a cue; pane changes, first snapshots, repeated snapshots and disappearance do not. Concurrent endings coalesce with failure priority.
+  Controls: `focus_based_completion`.
+
 ### parser
 
 - **`every_written_form_reads_back_with_its_range`** *tested* (`crates/parser/src/unescape/tests.rs`): every valid Rust escape sequence and line continuation unescapes back to its written value with its exact byte range.
@@ -658,84 +720,6 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_remove_forgotten`.
 - **`macro_written_bodies_resolve_by_their_marks`** *tested* (`crates/blaze-ladder/tests/front2_token_mark_bodies.rs`): macro-written item bodies resolve paths by their tokens' hygiene marks identically over solved names and over stored records. (i) and (ii) over the solved names, then over the records of the same solve. Prints `front2_token_mark_bodies names: in_body: clean; by_item: clean; by_item_stmt: clean`, the same line for `records`, and `test macro_written_bodies_resolve_by_their_marks ... ok`.
   Controls: `the_callers_measure_and_the_module_input`.
-- **`attached_db_is_typed`** *tested* (`crates/blaze-memo/tests/additions.rs`): `with_attached_db::<D>` is the attached database exactly when it is a `D`, and nothing outside `attach`.
-  Controls: `a_copy_and_a_leak`.
-- **`parts_getter_notes_no_fact`** *tested* (`crates/blaze-memo/tests/additions.rs`): a `parts` input's getter lists no fact (its accessors list item facts); a plain input's getter lists its one fact (the control: the cause, `parts`, removed).
-  Controls: `a_copy_and_a_leak`.
-- **`key_outside_closure_panics_naming_it`** *tested* (`crates/blaze-memo/tests/additions.rs`): a key homed at an arena that names an arena outside the home's declared closure panics, naming the key; the planted bug (`MarkOutsideClosure`) lets it through, and the oracle sees no panic.
-  Controls: `a_copy_and_a_leak`.
-- **`a_key_may_name_an_open_arena_and_its_home_drops_with_it`** *tested* (`crates/blaze-memo/tests/additions.rs`): a key homed at an arena may name an open arena outside its declared closure (a source root's files, which a crate reaches through a `#[path]` module only once it runs), and its entry borrows the open arena: a change of the open arena drops the home. The control: the same key with arena 1 not open is refused ([`key_outside_closure_panics_naming_it`]), as it is here.
-  Controls: `a_copy_and_a_leak`.
-- **`an_open_arenas_entry_that_reads_a_crates_arena_panics`** *tested* (`crates/blaze-memo/tests/additions.rs`): an entry homed at an open arena (its key names only inputs no crate owns) that reads an arena neither open nor in its declared closure panics, naming the open arena: its key is missing the crate. The control: the same read of an open arena is accepted.
-  Controls: `a_copy_and_a_leak`.
-- **`borrow_of_a_higher_index_panics`** *tested* (`crates/blaze-memo/tests/additions.rs`): a declared borrow's index is below its dependent's (index = 1 + topological position); one above panics.
-  Controls: `a_copy_and_a_leak`.
-- **`image_serves_only_what_still_holds`** *tested* (`crates/blaze-memo/tests/additions.rs`): a record found under its key is served exactly when every digest its read list names holds now (checked once), and then nothing runs; a moved digest runs the query. The planted bug (`ImageSkipsVerify`) serves the stale record, which the oracle catches.
-  Controls: `a_copy_and_a_leak`.
-- **`sealed_is_not_changed`** *tested* (`crates/blaze-memo/tests/additions.rs`): `changed` is false exactly for sealed arenas; a sealed arena with an unsealed dependency is refused (the control: the same with the seal removed is accepted); and a sealed arena named changed is dropped with every arena that borrows it, and nothing else (2026-11-14: it was refused, and base-db started a new session instead).
-  Controls: `a_copy_and_a_leak`.
-- **`epoch_moves_every_snapshot`** *tested* (`crates/blaze-memo/tests/additions.rs`): each snapshot's epoch is new and greater than its predecessor's.
-  Controls: `a_copy_and_a_leak`.
-- **`owns_value_drops_with_its_arena`** *tested* (`crates/blaze-memo/tests/additions.rs`): an `owns` value is dropped once, when its arena is, and not while a snapshot carries the arena (the control: the cause, the drop of the arena, removed).
-  Controls: `a_copy_and_a_leak`.
-- **`owns_fixpoint_drops_each_round_once_with_its_arena`** *tested* (`crates/blaze-memo/tests/additions.rs`): an `owns` fixpoint keeps every round's value where it was placed until its arena drops: nothing is dropped while the snapshot lives (a reference handed out in round one, the initial value, still reads), each value made is dropped exactly once after, and the values settled are the last round's. The rounds kept are counted.
-  Controls: `a_copy_and_a_leak`.
-- **`a_run_is_a_frame_of_its_querys_tag`** *tested* (`crates/blaze-memo/tests/additions.rs`): a query's body runs in a task frame of its tag (`Tag::Query` without `mem_tag`), so it may allocate through `frame::current`, and the bytes it takes count under its own tag. No other test of this binary runs under `Fuzz` or `Link`.
-  Controls: `a_copy_and_a_leak`.
-- **`each_fixpoint_round_is_its_own_frame`** *tested* (`crates/blaze-memo/tests/additions.rs`): each round of a fixpoint is its own frame, begun empty, so a round's scratch is freed before the next and never read by it.
-  Controls: `a_copy_and_a_leak`.
-- **`keep_owned_drops_with_its_arena`** *tested* (`crates/blaze-memo/tests/additions.rs`): a value kept with `keep_owned` is dropped exactly once, when its arena is, and not while a snapshot holds or carries the arena.
-  Controls: `a_copy_and_a_leak`.
-- **`arenas_drop_downstream_first`** *tested* (`crates/blaze-memo/tests/additions.rs`): a snapshot releases its arenas downstream first (`memo::Slots`), so a drop list runs while every arena of a lower index (what its values may borrow from: the session, the dependencies) is alive. A drop in index order reads 123.
-  Controls: `a_copy_and_a_leak`.
-- **`kept_reference_drops_with_the_borrowed_arena`** *tested* (`crates/blaze-memo/tests/additions.rs`): a kept value holding a reference into a borrowed arena is dropped with that arena (its home is). The planted bug (`IgnoreBorrows`) carries the home, which the oracle catches.
-  Controls: `a_copy_and_a_leak`.
-- **`boundary_lists_one_row_and_keeps_its_own`** *tested* (`crates/blaze-memo/tests/additions.rs`): a boundary query asked under a recorder, hit or run, adds exactly one `Read::Query` row naming its entry to the asker's list and none of its own rows (the firewall); the asker's own input reads are listed as before. The planted bug (`BoundaryLeaks`) flattens the boundary, which the oracle catches.
-  Controls: `a_copy_and_a_leak`.
-- **`untracked_read_is_never_filed`** *tested* (`crates/blaze-memo/tests/additions.rs`): an untracked read is listed as such, and an imaged query whose list holds one is never filed (the control: `doubled`, the same without the read, is filed).
-  Controls: `a_copy_and_a_leak`.
-- **`run_log_and_entries`** *tested* (`crates/blaze-memo/tests/additions.rs`): the log lists each run once, in order, and a hit adds none; `entries` counts an arena's entries of a query, and none once the arena is dropped and made again.
-  Controls: `a_copy_and_a_leak`.
-- **`a_run_names_its_query_key_and_arena`** *tested* (`crates/blaze-memo/tests/additions.rs`): a logged run names its query and key typed (`Ran::is`) and its home arena (the controls: another key and another query are not it; a value of another type than the query's argument tuple is refused by name, not answered `false`).
-  Controls: `a_copy_and_a_leak`.
-- **`in_arena_inverts_arena_and_local`** *tested* (`crates/blaze-memo/tests/additions.rs`): `Gid::in_arena` is the inverse of `arena` and `local`, the spill bit kept, and the id it gives reads what the original reads; `Gid::for_test` makes an id of arena 1 without a memo (the controls: another local is another id).
-  Controls: `a_copy_and_a_leak`.
-- **`unrecorded_reads_reach_no_list`** *tested* (`crates/blaze-memo/tests/additions.rs`): nothing read under `unrecorded`, run or hit, reaches the list of a recorder around it, and a recorder inside it still gives its own rows (the control: the same read without `unrecorded` is listed).
-  Controls: `a_copy_and_a_leak`.
-- **`each_run_is_completed_and_told`** *tested* (`crates/blaze-memo/tests/additions.rs`): each run that returns grows `completed` and is told to the one hook, on its thread; a second hook is refused (the control: a hit is no run, and is told to no one).
-  Controls: `a_copy_and_a_leak`.
-- **`a_spent_generation_is_refused_naming_the_arena`** *tested* (`crates/blaze-memo/tests/additions.rs`): an arena index is made at most `MAX_GENERATION + 1` times in an id space; a drop that would make it once more is refused by `Memo::next`, naming the arena, never a wrapped generation (the control: every remake up to the last generation succeeds).
-  Controls: `a_copy_and_a_leak`.
-- **`a_new_session_after_a_sealed_arenas_write_never_hands_out_an_earlier_id`** *tested* (`crates/blaze-memo/tests/additions.rs`): within one database's id space an `ArenaId` handed out names one making for ever: over 96 commits and three new sessions (each what base-db starts when it cannot carry), no arena, carried, remade by a commit or made by a new session, takes an id an earlier arena had, so no `Gid` of a later making equals one of an earlier making, and a cache outside the memo keyed by them is never answered by another arena's memory. The control (the cause put back): with `Plant::SessionRestartsIds` the first new session makes the session arena at generation 0 again, and the oracle names the id handed out twice.
-  Controls: `a_copy_and_a_leak`.
-- **`a_new_session_of_a_spent_index_is_refused_naming_its_last_making`** *tested* (`crates/blaze-memo/tests/additions.rs`): an index's last generation in an id space is its last in every session of the database: once an arena is made at `MAX_GENERATION`, a new session of the database (`Memo::next_session`) is refused naming that making, as `Memo::next` refuses its drop, and never makes the index again at generation 0 in the same space; only a new id space (`Memo::builder`) makes it again. The control: one generation before the last, the new session is made and its arena takes the last generation.
-  Controls: `a_copy_and_a_leak`.
-- **`try_from_gid_checks_every_word`** *tested* (`crates/blaze-memo/tests/additions.rs`): `try_from_gid` is `Some` exactly for an id naming a live entry of its own kind in the snapshot, and `None` (never a panic) for an id of another interned kind, an input's id, a local past the arena's entries, a spill index naming nothing, and an id of an arena dropped and made again (the old generation's). The control: the unchecked path (`from_gid` and a getter) panics on the dropped arena's id, so the check is what keeps the reader whole, and the same fields interned again in the new snapshot are found.
-  Controls: `a_copy_and_a_leak`.
-- **`a_print_of_an_id_is_bounded`** *tested* (`crates/blaze-memo/tests/additions.rs`): an interned id's `Debug` names its kind and id and prints its fields one level deep (an id inside a field, through any container, as its kind and id alone), each field cut at `FIELD_CAP` bytes, and an input's `Debug` names its kind and id and none of its fields (they are its value, not what it is): so a key 12 levels deep with fan-out 4 (a full print of 4^12 leaves) prints in a few hundred bytes and an input with a megabyte of text in a few tens. The control: the recursive print, the old `Debug`, grows by the fan-out each level, so at depth 12 it would be millions of bytes.
-  Controls: `a_copy_and_a_leak`.
-- **`a_plain_key_answers_at_the_live_session_across_commits`** *tested* (`crates/blaze-memo/tests/additions.rs`): a query keyed by plain data (a `u32`, a key whose `Home` names nothing) is homed at the asking snapshot's own session arena, at whatever generation it holds, so it answers the same before and after two commits that drop and remake the session. What stopped before: hir-ty homed such keys at `ArenaId::SESSION`, a constant of generation 0, and after the first commit every such ask panicked `arena 0.0 is dead`; no code can write that now (`ArenaId` has no public constant or constructor). The control (the cause put back): a key naming the first snapshot's session arena, an id of generation 0 held across the commits, is refused as dead by name.
-  Controls: `a_copy_and_a_leak`.
-- **`a_run_log_row_renders_its_key_only_when_read`** *tested* (`crates/blaze-memo/tests/additions.rs`): a logged run formats nothing when it starts (a run starts with no database attached); its row keeps the query and the key typed, is found by `Ran::is` without text, and is written as text only when read, inside `attach`. The controls: read outside `attach`, the key refuses to print (so the row did hold the key unformatted, and the asserts above are what made it print); and the cause put back, a log that formats the key at the run's start (`Plant::LogFormatsEagerly`), panics in the ask itself.
-  Controls: `a_copy_and_a_leak`.
-- **`an_ask_appends_one_row_whatever_the_entry_read`** *tested* (`crates/blaze-memo/tests/reads.rs`): a run that asks N entries whose flat lists hold M rows each appends N rows to its list (and its own ask one to its asker's), never N×M; the recorded flat list still holds all N×M. Counted by `Counts::rows_replayed`.
-  Controls: `a_flatten_that_skips_a_callee_reached_twice`, `an_ask_that_copies_the_flat_list`, `a_member_without_its_cycles_list`.
-- **`a_fixpoints_members_flatten_to_one_set`** *tested* (`crates/blaze-memo/tests/reads.rs`): every member of a settled fixpoint flattens to the same set as its head, the facts the whole component read in any round (a member's value is a function of its head's provisional value, so it depends on all of them).
-  Controls: `a_flatten_that_skips_a_callee_reached_twice`, `an_ask_that_copies_the_flat_list`, `a_member_without_its_cycles_list`.
-- **`each_row_names_its_innermost_reader`** *tested* (`crates/blaze-memo/tests/reads.rs`): `record_readers` gives `record`'s rows for the same run, each named by the innermost query whose run read it, never by an asker above it, with its path of asks from the work (work, `outer`, `inner`, ...).
-  Controls: `a_flatten_that_skips_a_callee_reached_twice`, `an_ask_that_copies_the_flat_list`, `a_member_without_its_cycles_list`.
-- **`a_sealed_arena_drops_with_every_arena_that_declared_or_read_it`** *tested* (`crates/blaze-memo/tests/sealed.rs`): whatever the seals, the edits and when `Memo::next` is called (between asks, or while V's run is paused on the old snapshot before or after it reads R), the arenas `next` drops are exactly the closure of the edited one over the declared borrows (S of R, U of S) and the reads made in the snapshot that owned the reader (V of R, though V declared only the session): a sealed arena goes as any other, with every arena that borrows it. Then, with the old snapshot dropped and its arenas freed, every answer is the fresh evaluator's, every interned id V kept passes `try_from_gid`, every recorded list is the evaluator's facts, and a carried V's id of a dropped R is refused by name. The dropped set is checked before anything kept is read, so a missed borrow fails here and is never a read of freed memory.
-  Controls: `a_sealed_arena_skipping_its_borrows`, `ignored_borrows_of_a_sealed_arena`.
-- **`a_carried_v_holding_a_dead_sealed_id_is_refused_by_name`** *tested* (`crates/blaze-memo/tests/sealed.rs`): V holds R's crate id in its input (made with it; base-db hands out crate ids with no read) and never read R; R, sealed, is edited and V carried. A later ask of V that uses the id is refused by a panic naming the dead arena (`arena 1.0 is dead`), never answered from the rows of R's next making. The control (the cause removed): V asked before the edit read R, so it is dropped with R and the same later ask is answered.
-  Controls: `a_sealed_arena_skipping_its_borrows`, `ignored_borrows_of_a_sealed_arena`.
-- **`every_interleaving_answers_as_the_evaluator`** *simulated* (`crates/blaze-memo/tests/sim.rs`): under every simulated interleaving of workers, commits, claims, and snapshots, memoized queries answer identically to the reference evaluator without stale carries, duplicate runs, or dead-id lookups.
-  Controls: `a_held_key_taken_for_the_askers_own`, `a_carried_changed_arena`, `a_carried_dependent`, `a_hit_that_does_not_replay`, `a_check_on_a_hit`, `a_member_run_twice`, `a_reader_that_looks_up_a_dead_id`.
-- **`a_reader_that_closes_early_ends_the_command_quietly`** *tested* (`crates/blaze-report/tests/closed_pipe.rs`): a command that writes through `blaze_report::out` to a pipe whose reader closed ends with status 141 and says nothing on stderr.
-  Controls: `a_print_that_panics_on_a_closed_pipe`.
-- **`the_region_fits_and_leaves_nothing_behind`** *tested* (`crates/blaze-screen/tests/properties.rs`): on a terminal of any size the live region fits (never taller than the terminal less a row, never wider than it less a column), every frame leaves exactly the lines that stay and the region with no stale row, a resize in the middle included, and the last frame leaves the lines that stay alone, the cursor shown and the progress report cleared.
-  Controls: `a_region_taller_than_the_terminal`, `a_row_wider_than_the_terminal`, `a_region_left_at_the_end`, `rows_left_by_a_resize`, `a_terminals_frame_sent_to_a_pipe`.
-- **`a_pipe_is_written_no_escape`** *tested* (`crates/blaze-screen/tests/properties.rs`): what is written to a pipe holds no escape byte and no carriage return.
-  Controls: `a_region_taller_than_the_terminal`, `a_row_wider_than_the_terminal`, `a_region_left_at_the_end`, `rows_left_by_a_resize`, `a_terminals_frame_sent_to_a_pipe`.
 
 ## Refinements
 
@@ -778,6 +762,13 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`ahead_behind_matches_reference_model`** *tested* (`crates/blaze-git/src/tests.rs`): ahead/behind computed by [`StatusMachine`] (both via `CGPH` commit-graph and via loose objects) equals [`ref_ahead_behind`] on every random DAG including merges.
   Controls: `skip_merge_second_parent`, `skip_racy_hash_check`, `skip_conflict_count`, `skip_staged_diff`, `ignore_negation`.
 
+### blaze-hash
+
+- **`frame_map_matches_a_btree_map`** *tested* (`crates/blaze-hash/src/frame_map.rs`): `FrameMap` matches a `BTreeMap` on the tree's hasher and on one that crowds every key into two groups with one tag, and never calls the arena back.
+  Controls: `a_removal_that_leaves_a_full_group_empty`, `a_clone_that_leaves_the_dead_slots_out`, `an_entry_that_misses_a_held_key`.
+- **`frame_map_entries_match_a_btree_map`** *tested* (`crates/blaze-hash/src/frame_map.rs`): the entry API matches `BTreeMap`'s on a hasher that crowds keys together.
+  Controls: `a_removal_that_leaves_a_full_group_empty`, `a_clone_that_leaves_the_dead_slots_out`, `an_entry_that_misses_a_held_key`.
+
 ### blaze-ids
 
 - **`a_keyed_set_kept_by_edits_is_the_set_made_whole`** *tested* (`crates/blaze-ids/src/keyed.rs`): after any sequence of sets and removals, the root kept by hashing only the edited entries' paths is the root of the same entries hashed whole, and so are the nodes kept.
@@ -792,8 +783,6 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 
 - **`delta_column_round_trips`** *tested* (`crates/blaze-kit/src/tests/codec.rs`): delta columns, LEB128 codecs, and `Dict` match their specifications and reference lists without dropping bytes or reusing codes.
   Controls: `a_dropped_last_byte`, `a_reused_code`.
-- **`heap4_matches_a_sorted_vec`** *tested* (`crates/blaze-kit/src/tests/heaps.rs`): `Heap4` matches a sorted `Vec` and `TimerWheel` matches a list of deadlines under any sequence of operations.
-  Controls: `a_sift_that_skips_the_fourth_child`, `a_cascade_that_skips_slots`.
 - **`inline_vec_matches_a_vec`** *tested* (`crates/blaze-kit/src/tests/inline_vec.rs`): `InlineVec` matches `Vec` under any sequence of operations including spilling from inline to heap storage.
   Controls: `a_spill_that_drops_the_last`.
 - **`static_search_matches_partition_point`** *tested* (`crates/blaze-kit/src/tests/search.rs`): `StaticSearch` returns the exact index `partition_point` returns on every sorted key slice and probe.
@@ -836,6 +825,14 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 
 - **`vec_matches_std`** *tested* (`crates/blaze-own/src/tests.rs`): blaze-own collections match std collections under random operation sequences, free every allocation with its matching layout, and run every drop on truncate, retain, clone, growth, and merge.
   Controls: `truncate_forgetting_drops`, `retain_forgetting_drops`, `a_clone_that_skips_the_count`, `growth_that_keeps_the_wrap`, `growth_that_skips_a_column`, `a_merge_that_forgets_a_child`.
+- **`frame_vec_matches_std`** *tested* (`crates/blaze-own/src/tests/arena.rs`): `FrameVec`'s insert, remove, retain, dedup, extend, drain, sorted insert, resize, owning iterator, clone, append, split, replace_range, spare capacity, extend_from_within and freeze match std's `Vec`, run every drop once, and never call the arena back.
+  Controls: `a_remove_that_swaps`, `a_replace_range_that_appends`, `an_extension_without_the_top_check`, `a_truncate_that_cuts_nothing`, `a_string_extend_that_trusts_the_hint`, `a_deque_growth_that_keeps_the_wrap`, `a_deque_extend_that_wraps_to_the_front`, `a_pop_row_that_keeps_its_items`, `a_sorted_insert_that_appends`.
+- **`two_vectors_in_two_arenas_grow_in_place_only_at_the_top`** *tested* (`crates/blaze-own/src/tests/arena.rs`): growth is in place exactly for the newest block of the arena grown through.
+  Controls: `a_remove_that_swaps`, `a_replace_range_that_appends`, `an_extension_without_the_top_check`, `a_truncate_that_cuts_nothing`, `a_string_extend_that_trusts_the_hint`, `a_deque_growth_that_keeps_the_wrap`, `a_deque_extend_that_wraps_to_the_front`, `a_pop_row_that_keeps_its_items`, `a_sorted_insert_that_appends`.
+- **`frame_string_matches_std`** *tested* (`crates/blaze-own/src/tests/arena.rs`): `FrameString` matches std's `String` (multibyte text, cuts at boundaries, a `sink`'s writes, `extend` of chars, `&char`s and `&str`s past their size hints, a clone into this arena and another) and never calls the arena back.
+  Controls: `a_remove_that_swaps`, `a_replace_range_that_appends`, `an_extension_without_the_top_check`, `a_truncate_that_cuts_nothing`, `a_string_extend_that_trusts_the_hint`, `a_deque_growth_that_keeps_the_wrap`, `a_deque_extend_that_wraps_to_the_front`, `a_pop_row_that_keeps_its_items`, `a_sorted_insert_that_appends`.
+- **`frame_deque_matches_std`** *tested* (`crates/blaze-own/src/tests/arena.rs`): `FrameDeque` matches std's `VecDeque` through wraps and growth (an `extend` across the wrap, and one that grows part way), runs every drop once, and never calls the arena back.
+  Controls: `a_remove_that_swaps`, `a_replace_range_that_appends`, `an_extension_without_the_top_check`, `a_truncate_that_cuts_nothing`, `a_string_extend_that_trusts_the_hint`, `a_deque_growth_that_keeps_the_wrap`, `a_deque_extend_that_wraps_to_the_front`, `a_pop_row_that_keeps_its_items`, `a_sorted_insert_that_appends`.
 - **`vec_matches_std_through_a_handle`** *tested* (`crates/blaze-own/src/tests/handle.rs`): blaze-own collections through an `Alloc` handle match std collections and grow in place when the underlying allocator supports it.
   Controls: `a_handle_whose_grow_allocates`.
 - **`heap4_matches_a_sorted_vec`** *tested* (`crates/blaze-own/src/tests/heap4.rs`): `Heap4` matches a sorted `Vec` under random operations and frees every allocation through the counting allocator.
@@ -902,12 +899,12 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_hash_of_file_positions`.
 - **`skipping_bodies_outlines_as_parsing_them`** *tested* (`crates/blaze-file-items/tests/outline.rs`): skipping `fn` bodies changes no entry, attribute or hash, on the fixtures, drawn files, and every file of library/core.
   Controls: `a_hash_of_file_positions`.
-- **`flat_lists_are_the_eager_lists`** *tested* (`crates/blaze-memo/tests/reads.rs`): over random DAGs of queries with boundaries, hits and re-asks, the flat list of every entry (an ordinary query's through `record`, a boundary's behind its row) equals the list the eager algorithm gives, the reference model `eager`.
-  Controls: `a_flatten_that_skips_a_callee_reached_twice`, `an_ask_that_copies_the_flat_list`, `a_member_without_its_cycles_list`.
-- **`resident_refines_the_reference`** *tested* (`crates/blaze-memo/tests/resident.rs`): `Resident` answers every get identically to blaze-keyed's reference `Resident` and tracks the exact same `resident_bytes` across keeps, arena drops, and request ends.
-  Controls: `a_stale_entry`.
 
 ## Reference models
+
+### blaze-cli
+
+- **`Home`** (`crates/blaze-cli/src/gc_tests.rs`): the runs of a home, the virtual clock, and whether a viewer holds its lock (it changes only between gcs: the sweep reads it once, at its start).
 
 ### blaze-core
 
@@ -933,11 +930,6 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
 ### tests
 
 - **`Model`** (`crates/blaze-id/tests/identity.rs`): a list of pairs, at most one per key.
-- **`eager`** (`crates/blaze-memo/tests/reads.rs`): the eager lists blaze-memo kept before 2026-11-14. An entry's list is what its run read, one row for each boundary it asked, and the whole list of every other query it asked, merged.
-
-### vt
-
-- **`Vt`** (`crates/blaze-screen/tests/vt/mod.rs`): a terminal that takes the encoder's sequences and no other, keeps rows with their wraps, reflows them when resized, never moves its cursor above its top row, and erases a row only when told to: what the screen's properties read a terminal's state from.
 
 ## Claims
 
@@ -946,7 +938,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-4343 claims. By level: 28 none, 4 unverified, 354 obligation, 3901 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
+4746 claims. By level: 28 none, 4 unverified, 378 obligation, 4280 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -959,36 +951,35 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-c | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-cas | 0 | 0 | 1 | 0 | 0 | 2 | 0 | 0 |
 | blaze-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
-| blaze-core | 0 | 0 | 38 | 0 | 0 | 0 | 0 | 16 |
+| blaze-core | 0 | 0 | 39 | 0 | 0 | 0 | 0 | 16 |
 | blaze-expand | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-format-core | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | blaze-graph | 0 | 0 | 14 | 8 | 0 | 0 | 0 | 1 |
-| blaze-hash | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| blaze-hash | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ids | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
 | blaze-inproc | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
-| blaze-kit | 5 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
+| blaze-kit | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ladder | 1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-launch-rt | 0 | 0 | 23 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-mem | 0 | 0 | 26 | 0 | 0 | 0 | 0 | 0 |
-| blaze-memo | 0 | 0 | 10 | 0 | 0 | 0 | 0 | 0 |
-| blaze-own | 18 | 0 | 51 | 8 | 16 | 0 | 0 | 0 |
-| blaze-pg | 0 | 0 | 0 | 188 | 0 | 0 | 0 | 0 |
+| blaze-own | 18 | 0 | 59 | 135 | 16 | 0 | 0 | 0 |
+| blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-radix | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | blaze-scope | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sha256 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-shapes | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| blaze-sim | 0 | 0 | 0 | 543 | 0 | 0 | 0 | 0 |
+| blaze-sim | 0 | 0 | 0 | 554 | 0 | 0 | 0 | 0 |
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
-| blaze-std | 0 | 0 | 19 | 1274 | 0 | 0 | 0 | 0 |
-| blaze-store-check | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 0 |
+| blaze-std | 0 | 0 | 19 | 1452 | 0 | 0 | 0 | 0 |
+| blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 4 | 86 | 1615 | 0 | 0 | 0 | 0 |
-| blaze-text | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 4 | 86 | 1681 | 0 | 0 | 0 | 0 |
+| blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 0 | 0 | 58 | 0 | 0 | 0 | 0 |
 | consts | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
@@ -996,6 +987,12 @@ A checked attribute and an obligation are counted, not listed.
 | derives | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | extensions | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
 | gpu | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| harness-native-api | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| harness-native-ecs | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| harness-native-flecs | 0 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
+| hyperion-ecs | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | intern | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | orders | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | parser | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
@@ -1014,8 +1011,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`atomics::parks_once#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function parks_once holds of the park and unpark it translates (an AtomicU32 token word: two compare-exchanges, a futex wait loop, a swap and a wake): for every schedule of the two threads and every pick of the world's, no run ends with the unpark returned and the park asleep; where both returned the token was taken and the word is empty, or a timed park left first and the token is still there; and an untimed park returns only with a token. Proved over the program points the translator names (park.at_n, park_loop.loop_0.at_n, unpark.at_1), with no model text copied. Evidence: Lean atomics.parks_once.spec.proof.
 - **`atomics::pokes_count#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function pokes_count holds of its model: a trait's provided methods, translated at their implementor, on a shared word: two pokes of a zeroed word return 1 and leave 2. Evidence: Lean atomics.pokes_count.spec.proof.
 - **`atomics::two_adds_make_two#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function two_adds_make_two holds of its model, a program over shared cells: two SeqCst fetch_add(1) on a new AtomicU32 and then a load give 2 (the first theorem whose model is a Threads.Prog, by evaluation). Evidence: Lean atomics.two_adds_make_two.spec.proof.
-- **`blaze-cas::plain::snapshot::Snapshot#1`** *simulated* evidenced (`crates/blaze-cas/src/plain/snapshot.rs:186`): Every key committed before the take reads its exact bytes for as long as the snapshot lives; every other key is absent. Evidence: `tests::a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes`.
-- **`blaze-cas::plain::snapshot::Snapshot#2`** *simulated* evidenced (`crates/blaze-cas/src/plain/snapshot.rs:189`): Read from many threads at once, it answers as from one. Evidence: `tests::a_snapshot_is_read_from_eight_threads_at_once`.
+- **`blaze-cas::plain::snapshot::Snapshot#1`** *simulated* evidenced (`crates/blaze-cas/src/plain/snapshot.rs:188`): Every key committed before the take reads its exact bytes for as long as the snapshot lives; every other key is absent. Evidence: `tests::a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes`.
+- **`blaze-cas::plain::snapshot::Snapshot#2`** *simulated* evidenced (`crates/blaze-cas/src/plain/snapshot.rs:191`): Read from many threads at once, it answers as from one. Evidence: `tests::a_snapshot_is_read_from_eight_threads_at_once`.
 - **`blaze-core::busy::next_is_bounded#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from blaze-core's theorem function next_is_bounded holds of its model: for every number of tries and every time waited, busy::next does not panic and its wait is positive, at most the cap and at most what is left of the bound (so the waits of an exec that met ETXTBSY end, on the bound exactly). Evidence: Lean blaze_core.busy.next_is_bounded.spec.proof.
 - **`blaze-core::busy::next_is_the_doubling_schedule#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from blaze-core's theorem function next_is_the_doubling_schedule holds of its model: for every number of tries and every time waited, busy::next (one shift) gives the wait of busy::doubling (the loop that doubles and caps), which returns. Evidence: Lean blaze_core.busy.next_is_the_doubling_schedule.spec.proof.
 - **`blaze-core::handoff::no_hand_back_is_missed#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the theorem function no_hand_back_is_missed holds of the models of the real Wake::wake and Wake::drain in the weak-memory world (Prog.valueWeak): a sender's relaxed store of its slot and its wake, the driver's drain and its relaxed read of the slot, as two threads on every schedule and with every value each read may see under its ordering: where both returned, the driver saw the slot or the sender was told to wake it. The first theorem of blaze's code against weak memory. Evidence: Lean blaze_core.handoff.no_hand_back_is_missed.spec.proof.
@@ -1055,9 +1052,9 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-own::disjoint_ranges::DisjointRanges#1`** *tested* evidenced (`crates/blaze-own/src/disjoint_ranges.rs:15`): Every entry `(start, end)` satisfies `start <= end`. Evidence: `tests::try_from_sorted_disjoint_validates_invariants`.
 - **`blaze-own::disjoint_ranges::DisjointRanges#2`** *tested* evidenced (`crates/blaze-own/src/disjoint_ranges.rs:16`): Every adjacent pair `(s0, e0), (s1, e1)` satisfies `e0 < s1` (strictly ascending and disjoint). Evidence: `tests::try_from_sorted_disjoint_validates_invariants`.
 - **`blaze-own::disjoint_ranges::DisjointRanges#3`** *none* none (`crates/blaze-own/src/disjoint_ranges.rs:18`): Zero allocation, `#![no_std]`, zero `unsafe`.
-- **`blaze-own::frame_vec::RawParts#1`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:192`): For zero-sized `T`: `cap == I::MAX`, `ptr` is dangling and aligned, and nothing is ever allocated. Evidence: `tests::frame_vec_zst_and_small_index_overflow`.
-- **`blaze-own::frame_vec::RawParts#2`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:194`): For non-ZST `T` with `cap == 0`: `len == 0`, `ptr` is dangling and aligned, and nothing is allocated. Evidence: `tests::layout_sizes_and_niches`.
-- **`blaze-own::frame_vec::RawParts#3`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:196`): Otherwise `ptr` points to a block allocated by the matching branded allocator/arena for `Layout::array::<T>(cap.to_usize())`, `len <= cap`, and slots `0..len` hold initialized `T`s. Evidence: `tests::unmanaged_vec_every_failure_preserves_contents_and_zero_leaks`.
+- **`blaze-own::frame_vec::RawParts#1`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:193`): For zero-sized `T`: `cap == I::MAX`, `ptr` is dangling and aligned, and nothing is ever allocated. Evidence: `tests::frame_vec_zst_and_small_index_overflow`.
+- **`blaze-own::frame_vec::RawParts#2`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:195`): For non-ZST `T` with `cap == 0`: `len == 0`, `ptr` is dangling and aligned, and nothing is allocated. Evidence: `tests::layout_sizes_and_niches`.
+- **`blaze-own::frame_vec::RawParts#3`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:197`): Otherwise `ptr` points to a block allocated by the matching branded allocator/arena for `Layout::array::<T>(cap.to_usize())`, `len <= cap`, and slots `0..len` hold initialized `T`s. Evidence: `tests::unmanaged_vec_every_failure_preserves_contents_and_zero_leaks`.
 - **`blaze-own::raw::RawBuf#1`** *none* none (`crates/blaze-own/src/raw.rs:19`): `T` sized 0: `cap` is `usize::MAX` and nothing is ever allocated; `ptr` is dangling, aligned.
 - **`blaze-own::raw::RawBuf#2`** *none* none (`crates/blaze-own/src/raw.rs:21`): `cap` 0: `ptr` is dangling, aligned, and nothing is allocated.
 - **`blaze-own::raw::RawBuf#3`** *none* none (`crates/blaze-own/src/raw.rs:22`): Otherwise `ptr` is a block `alloc` returned for `Layout::array::<T>(cap)` (at least that size; the excess is not used), which this value frees when dropped.
@@ -1065,19 +1062,19 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-own::rc::Rc#1`** *none* none (`crates/blaze-own/src/rc.rs:45`): As `Arc`'s: `ptr` is a block of `alloc` (or an equivalent clone) for `Layout::for_value` of it, whose `strong` count includes this owner.
 - **`blaze-own::soa::Soa#1`** *none* none (`crates/blaze-own/src/soa.rs:461`): `base` is a block of `alloc` for `Soa::layout(cap)` when `cap != 0` and rows are not sized 0, else dangling aligned to `C::ALIGN`; column `field` starts at `base + C::PREFIX[field] * cap`; rows `0..len` of every column hold values; `len <= cap`; `cap` is `usize::MAX` when rows are sized 0.
 - **`blaze-own::sorted::SortedMap#1`** *none* none (`crates/blaze-own/src/sorted.rs:31`): The keys are strictly increasing.
-- **`blaze-own::sorted::SortedSet#1`** *none* none (`crates/blaze-own/src/sorted.rs:574`): The values are strictly increasing.
+- **`blaze-own::sorted::SortedSet#1`** *none* none (`crates/blaze-own/src/sorted.rs:609`): The values are strictly increasing.
 - **`blaze-own::thin_arc::ThinArc#1`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:115`): For every public constructor of `ThinArc`, `ptr` points to a live block allocated by `alloc` with `block_layout::<H, T, A>(len)`, with full-block provenance; its `HeaderPrefix`, `alloc`, `header`, and `len` trailing `T` values at `data_offset::<H, T, A>()` are initialized, and `strong` accounts for this handle (or is immortal). Evidence: `tests::drop_counts_no_leaks_no_double_drops`.
 - **`blaze-own::thin_arc::ThinArc#2`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:119`): For the private empty-string sentinel used exclusively by [`ThinStr`], `ptr` points to [`EMPTY_STR`] (`strong == u32::MAX`, `len == 0`) and only `HeaderPrefix` is ever read. Evidence: `tests::thin_str_roundtrip_eq_hash_and_empty_zero_alloc`.
 - **`blaze-own::thin_vec::ThinVec#1`** *tested* evidenced (`crates/blaze-own/src/thin_vec.rs:85`): When `header().cap == 0`, `ptr` points to [`EMPTY_HEADER`] (`len == 0`) and nothing is allocated; [`EMPTY_HEADER`] is never mutated. Evidence: `tests::empty_thin_vec_does_zero_allocations`.
 - **`blaze-own::thin_vec::ThinVec#2`** *tested* evidenced (`crates/blaze-own/src/thin_vec.rs:87`): When `header().cap > 0`, `ptr` points to a mutable heap block allocated by `alloc` with `block_layout::<T>(cap)`, with full-block provenance; `len <= cap`, and the first `len` slots starting at `data_offset::<T>()` hold initialized `T` values. Evidence: `tests::size_and_niche`.
-- **`blaze-own::vec::Drain#1`** *none* none (`crates/blaze-own/src/vec.rs:1250`): The vector's length is the range's start; slots `front..back` hold the values not yet given out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves down to the length.
-- **`blaze-own::vec::IntoIter#1`** *none* none (`crates/blaze-own/src/vec.rs:1162`): Slots `front..back` of `buf` hold the values not yet given out.
+- **`blaze-own::vec::Drain#1`** *none* none (`crates/blaze-own/src/vec.rs:1342`): The vector's length is the range's start; slots `front..back` hold the values not yet given out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves down to the length.
+- **`blaze-own::vec::IntoIter#1`** *none* none (`crates/blaze-own/src/vec.rs:1254`): Slots `front..back` of `buf` hold the values not yet given out.
 - **`blaze-own::vec::Vec#1`** *none* none (`crates/blaze-own/src/vec.rs:36`): The first `len` slots of `buf` hold values; `len <= buf.capacity()`.
 - **`blaze-shapes::hunts_find_the_hit#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function hunts_find_the_hit holds of its model: a loop that returns, or breaks with, a field its match arm bound gives the Rust's values on the inputs it names. Evidence: Lean blaze_shapes.hunts_find_the_hit.spec.proof.
-- **`blaze-sqlite::CText#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:470`): `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one constructor.
-- **`blaze-sqlite::Connection#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:386`): `Connection::db` is an open `sqlite3` handle from when the connection is made until its drop, which alone closes it. Upheld by `Connection::open_named`, the one constructor, and `Connection::drop`.
-- **`blaze-sqlite::Raw#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:458`): `Raw::stmt` is a live statement prepared on `Raw::connection`, finalized by the raw's drop and by nothing else. Upheld by `Raw::prepare`, the one constructor, and `Raw::drop`.
-- **`blaze-sqlite::Text#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:92`): `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which appends a whole `str`.
+- **`blaze-sqlite::CText#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:469`): `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one constructor.
+- **`blaze-sqlite::Connection#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:385`): `Connection::db` is an open `sqlite3` handle from when the connection is made until its drop, which alone closes it. Upheld by `Connection::open_named`, the one constructor, and `Connection::drop`.
+- **`blaze-sqlite::Raw#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:457`): `Raw::stmt` is a live statement prepared on `Raw::connection`, finalized by the raw's drop and by nothing else. Upheld by `Raw::prepare`, the one constructor, and `Raw::drop`.
+- **`blaze-sqlite::Text#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:91`): `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which appends a whole `str`.
 - **`blaze-sys::linux::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/linux/mem.rs:136`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
 - **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:310`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
 - **`blaze-sys::posix::io::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:168`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.

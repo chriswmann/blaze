@@ -19,6 +19,7 @@ crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); n
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-facts	UNKNOWN: D119 rule 9's one question interface for the evaluator and the builder; neither blaze-consteval nor blaze-build names it, and no switch row opens it
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
+crates/blaze-lint-defs	the registry of rustc's lints and blaze's tool lints that scripts/src/bin/lint_table.rs writes and the gate's `lint table` row checks; no crate depends on it yet
 crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
 crates/blaze-parquet	UNKNOWN: the profile's tables as Parquet for DuckDB; named only by blaze-squeeze's dev-dependencies, no profile writer uses it
@@ -32,6 +33,7 @@ crates/blaze-squeeze	measurement: examples/squeeze.rs measures cold-storage sche
 crates/blaze-ui-wasm	UNKNOWN: wasm32 cdylib leaf over blaze-ui::WorkbenchApp; no build script or page in the tree names it
 crates/blaze-v2-proof	test support: named only by blaze-format's dev-dependencies (the old invalidation oracle's shared helpers)
 crates/const-ast	UNKNOWN: typed syntax views for const macros (docs/future/const-macros.md stage 2, #1441), a future design with no user
+crates/harness/harness-native-shaders	the Rust port of the harness renderer's Slang shaders (docs/future/gpu/shaders.md), named only by harness-native-render's dev-dependencies, whose shader_port.rs checks it against the renderer's structs
 crates/rustc_abi	UNKNOWN: rustc's rustc_abi at the pinned toolchain; only vendor/rustc_type_ir names it, and no member reaches that fork
 crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)
 crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen, blaze-graph)

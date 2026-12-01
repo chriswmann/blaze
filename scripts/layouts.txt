@@ -25,6 +25,8 @@ crates/blaze-build-script/src/git.rs	MOST_FORMAT	none
 crates/blaze-build-script/src/git.rs	VERSION	none
 crates/blaze-build-script/src/metadata_ask.rs	FORMAT_VERSION	none
 crates/blaze-build-script/src/outputs.rs	LAYOUT	none
+crates/blaze-bzip2/src/decode.rs	BLOCK_MAGIC	not persisted: bzip2's block marker, fixed by the format it decodes
+crates/blaze-bzip2/src/decode.rs	END_MAGIC	not persisted: bzip2's end-of-stream marker, fixed by the format it decodes
 crates/blaze-cad-field/src/tape.rs	MAGIC	none
 crates/blaze-cad-field/src/tape.rs	SCHEMA	none
 crates/blaze-cad-mesh/src/contour.rs	CONTOUR_SCHEMA	none
@@ -62,7 +64,10 @@ crates/blaze-cli/src/engine_script_reads.rs	COVERAGE_MAGIC	none
 crates/blaze-cli/src/graph_payload.rs	MAGIC	none
 crates/blaze-cli/src/journal_checkpoint.rs	MAGIC	none
 crates/blaze-cli/src/layout.rs	LAYOUT	test previous_layout_without_daemon_folder_is_handled
+crates/blaze-cli/src/main.rs	BLAZE_VERSION	not persisted: the release's version, printed by `blaze --version`
 crates/blaze-cli/src/names/sections.rs	MAGIC	none
+crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_MAGIC	not persisted: the native proc-macro harness's pipe protocol, between two processes of one build
+crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_PROTO_VERSION	not persisted: the native proc-macro harness's pipe protocol, between two processes of one build
 crates/blaze-cli/src/roster.rs	MAGIC	none
 crates/blaze-cli/src/roster.rs	VERSION	none
 crates/blaze-cli/src/run_ids.rs	TABLE_MAGIC	none
@@ -85,7 +90,7 @@ crates/blaze-cli/src/test_cache.rs	VERIFIED_MAGIC	none
 crates/blaze-cli/src/test_cache.rs	VERIFIED_VERSION	test decode_verified_refuses_previous_v1_layout
 crates/blaze-cli/src/wasm64_compile.rs	WASM64_LAYOUT_PASSES	not persisted: maximum loop pass count for checkout manifest layout
 crates/blaze-code/src/datum.rs	DATUM_MAGIC	none
-crates/blaze-code/src/record.rs	MAGIC	none
+crates/blaze-code/src/record.rs	MAGIC	test a_previous_layout_is_refused_by_its_form
 crates/blaze-cunit/src/index.rs	INDEX_MAGIC	none
 crates/blaze-drive/src/answers.rs	LAST_MAGIC	none
 crates/blaze-drive/src/answers.rs	PAGE_MAGIC	none
@@ -160,6 +165,8 @@ crates/blaze-launch/src/telemetry.rs	VERSION	not persisted: shared-memory ring f
 crates/blaze-launch/src/wire.rs	SCHEMA	not persisted: the launcher's messages
 crates/blaze-launch/src/wire/run.rs	RUN_SCHEMA	none
 crates/blaze-lint/src/engine.rs	FORMAT_MACROS	none
+crates/blaze-lint/src/rules/discarded_error.rs	CONVERSION	not persisted: a finding kind's index within the running lint
+crates/blaze-lint/src/rules/discarded_error.rs	CONVERSIONS	not persisted: the call names the lint matches
 crates/blaze-lir/src/legalize/mod.rs	VERSION	none
 crates/blaze-lir/src/lib.rs	VERSION	none
 crates/blaze-lir/src/persist.rs	SCHEMA	none
@@ -309,14 +316,14 @@ crates/const-ast/src/kinds.rs	FORMAT_ARGS_ARG	not persisted: a syntax kind's num
 crates/const-ast/src/kinds.rs	FORMAT_ARGS_EXPR	not persisted: a syntax kind's number
 crates/harness/harness-chat-library/src/index.rs	SCHEMA	none
 crates/harness/harness-chat-library/src/source.rs	MAGIC	none
-crates/harness/harness-chat-library/src/source/parser.rs	MAGIC	none
 crates/harness/harness-native-render/src/gpu.rs	PIXEL_FORMAT	not persisted: a GPU pixel format
 crates/harness/harness-native-render/src/paint.rs	LAYOUTS_KEPT	not persisted: a cache's size
 crates/harness/harness-native/src/app/stats.rs	LAYOUT	not persisted: a stat's name
 crates/harness/harness-native/src/world_api.rs	SCHEMA	not persisted: the world socket's messages
 crates/harness/harness-proto/src/lib.rs	SCHEMA	none
 crates/harness/harness-proto/src/log.rs	MAGIC	none
-crates/harness/harness-vt/src/lib.rs	GHOSTTY_VERSION_FALLBACK	not persisted: a Ghostty release
+crates/harness/harness-vt/src/lib.rs	GHOSTTY_VERSION	not persisted: the terminal version the emulator reports to programs
+crates/harness/harness-vt/src/lib.rs	XTVERSION	not persisted: the XTVERSION reply the emulator sends
 crates/harness/harness/src/archive.rs	SCHEMA	none
 crates/harness/harness/src/db.rs	SCHEMA	none
 crates/syntax-tree/src/flat/image.rs	IMAGE_LAYOUT	none

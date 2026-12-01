@@ -171,6 +171,17 @@ fn alignments_round_trip_and_older_forms_are_refused() {
     assert_eq!(CodeView::read(&older).err(), Some(DecodeError::Older { form: *b"bzcode09" }));
 }
 
+/// A record of the previous layout (`bzcode09`, before the architecture byte) is refused
+/// naming its form, never read as this one (scripts/layouts.txt's test for `MAGIC`).
+#[test]
+fn a_previous_layout_is_refused_by_its_form() {
+    let inline = Inline::<65536>::new();
+    let erased = Erased::new(&inline);
+    let mut older = aligned(6, 6, erased.handle()).expect("seals");
+    older[..8].copy_from_slice(b"bzcode09");
+    assert!(matches!(CodeView::read(&older), Err(DecodeError::Older { form }) if form == *b"bzcode09"));
+}
+
 fn view_arch(bytes: &[u8]) -> crate::Arch {
     CodeView::read(bytes).expect("reads back").arch()
 }

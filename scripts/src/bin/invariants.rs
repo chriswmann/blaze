@@ -23,8 +23,9 @@ A statement is a doc comment on the item that states or checks it, opening with 
 and running to the end of the doc comment. It is the doc comment's first line, so the words in the
 middle of other prose are not a statement. An invariant or a refinement is proved only with a
 control beside it: a test in the same file named `the_oracle_catches_<the planted bug>`, which
-plants a bug and requires the oracle to find it (rule dst-not-review: a green test with a blind
-oracle proves nothing).
+plants a bug and requires the oracle to find it, or a test that calls `blaze_sim::controls`, which
+runs every planted bug of its `Plant` enum (rule dst-not-review: a green test with a blind oracle
+proves nothing).
 
     blaze run -q -p scripts --bin invariants -- '{"command": "check"}'
     blaze run -q -p scripts --bin invariants -- '{"command": "write"}'
@@ -234,9 +235,22 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
     let mut controls: Vec<String> = Vec::new();
     let lines = splitlines(text);
     let mut i = 0;
+    // The function a line is in, for a body that calls `blaze_sim::controls`.
+    let mut in_fn: Option<&str> = None;
     while i < lines.len() {
         if let Some(control) = p.control.captures(lines[i]) {
             controls.push(control[1].to_owned());
+        }
+        if let Some(item) = p.item.captures(lines[i]).filter(|_| lines[i].contains("fn ")) {
+            in_fn = item.get(1).map(|m| m.as_str());
+        }
+        // `blaze_sim::controls` runs the clean case and then every planted bug of its `Plant`
+        // enum, each required to be found: the test that calls it is a control too.
+        if lines[i].contains("blaze_sim::controls(")
+            && let Some(name) = in_fn
+            && !controls.iter().any(|c| c == name)
+        {
+            controls.push(name.to_owned());
         }
         let opened = p.open.captures(lines[i]);
         let Some(opened) = opened.filter(|_| !(i > 0 && p.doc.is_match(lines[i - 1]))) else {
@@ -872,6 +886,9 @@ fn selftest(p: &Patterns) {
     expect(entries[0].statement == "a read hands back the bytes put, whatever the faults.", &entries[0].statement);
     expect(entries[0].id() == "blaze-cas::reads_hand_back_what_was_put", &entries[0].id());
     expect(controls == ["the_oracle_catches_a_failed_load_kept"], &format!("{controls:?}"));
+    let planted = "/// The invariant: a gc keeps every live entry.\n#[test]\nfn a_gc_keeps_live_entries() {\n    blaze_sim::controls(Config::cases(96), life);\n}\n";
+    let (_, planted_controls) = scanned(p, "crates/blaze-cli/src/gc_tests.rs", planted);
+    expect(planted_controls == ["a_gc_keeps_live_entries"], &format!("a `blaze_sim::controls` test is a control: {planted_controls:?}"));
     let in_file = |its: Vec<String>| BTreeMap::from([("crates/blaze-cas/src/pool/tests.rs".to_owned(), its)]);
     let found =
         Found { entries: entries.clone(), controls: in_file(controls.clone()), claims: vec![], tests: BTreeMap::new() };

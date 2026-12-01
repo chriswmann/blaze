@@ -288,7 +288,9 @@ fn each_binding(view: &View<'_>, from: usize, to: usize, mut found: impl FnMut(u
         let keyword = matches!(word, "mut" | "ref" | "box" | "_" | "true" | "false" | "in" | "if" | "let" | "self" | "crate" | "super");
         let head = view.punct(k + 1, b'(') || view.punct(k + 1, b'{') || view.punct(k + 1, b'!') || view.colons(k + 1);
         let segment = k > 0 && view.colons(k.wrapping_sub(2)) && view.touching(k - 1);
-        let field = view.punct(k + 1, b':') && !view.colons(k + 1);
+        // `name: pattern` inside the pattern; a `:` at the pattern's end (`to`) is its type's,
+        // as a parameter's `a: Alloc<'_>` or a `let x: T`, and the name before it binds.
+        let field = view.punct(k + 1, b':') && !view.colons(k + 1) && k + 1 < to;
         if lower && !keyword && !head && !segment && !field {
             found(k);
         }
