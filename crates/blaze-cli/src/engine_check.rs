@@ -7628,7 +7628,7 @@ struct StoredShelfOverlay<'p, 'a, 's> {
 impl<'p, 'a: 'p, 's> StoredShelfOverlay<'p, 'a, 's> {
     fn new(stored: &'p crate::engine_answer::Stored<'a>, superseded: &'s [Name], heap: &'static blaze_own::Heap) -> StoredShelfOverlay<'p, 'a, 's> {
         StoredShelfOverlay {
-            stored: crate::engine_shelf_pages::StoredShelf::new(stored, heap),
+            stored: crate::engine_shelf_pages::StoredShelf::new(stored, stored.snapshot(), heap),
             superseded,
         }
     }
@@ -8819,7 +8819,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // The crates' impl tables, each read from its stored row on a body's first probe of it
     // (engine_shelf_pages.rs), never every crate's before the bodies run (`complete`, the phase
     // path's: rule 78, the same tables either way).
-    let stored_shelf = crate::engine_shelf_pages::StoredShelf::new(stored, heap);
+    let stored_shelf = crate::engine_shelf_pages::StoredShelf::new(stored, stored.snapshot(), heap);
     rq.bodies.heads_failed = crate::engine_head_notes::Failed::of(&*rq.heads, last_lines, heap.alloc())?;
     let seed_root = crate::engine_seeds::root_name(tools, frame);
     let seed_tool = crate::engine_seeds::tool_of(tools);

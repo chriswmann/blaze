@@ -1232,6 +1232,11 @@ impl<'a> Stored<'a> {
 
     /// The record under `key` in this answer's snapshot, in place, under the store's proof (the
     /// one check of its segment, rule 74): what a row of the answer names, read for the request.
+    /// The store's snapshot the answer is read from: what a record its rows name is read in.
+    pub(crate) fn snapshot(&self) -> &'a Snapshot<SharedAlloc<'a>> {
+        self.snapshot
+    }
+
     pub(crate) fn record_bytes(&self, key: Key) -> Result<Option<&'a [u8]>, blaze_cas::plain::SnapshotError> {
         Ok(crate::store::plain_place::snapshot_get(self.snapshot, key)?.map(|held| held.bytes))
     }

@@ -20,12 +20,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use blaze_drive::record::Stored as Record;
-use blaze_engine::StoredPages;
 use blaze_id::CrateItemKey;
 use blaze_ladder::front2::buckets::{ShelfError, ShelfSource, check_framed, impl_tables_name};
 use blaze_own::SharedAlloc;
 
-use crate::engine_answer::Stored;
 
 /// Why engine_shelf_pages.rs drops an error on purpose ([`bstd::error::ignored`]).
 #[derive(Clone, Copy)]
@@ -51,7 +49,7 @@ impl bstd::error::Why for Ignore {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ShelfFault {
     /// The stored answer's page holding the crate's `ImplBucket` row could not be read.
-    RowPage { krate: CrateItemKey, why: blaze_engine::pages::PagesError },
+    RowPage { krate: CrateItemKey, why: blaze_engine::last::LastError },
     /// A standing `ImplBucket` row has no record key (pages.rs `records`).
     NoRecordKey { krate: CrateItemKey },
     /// The record the answer names is not in the store's snapshot.
@@ -97,7 +95,10 @@ enum Found {
 
 /// The ready path's [`ShelfSource`]: each crate's Heads record found from its stored row, once.
 pub(crate) struct StoredShelf<'p, 'a> {
-    stored: &'p Stored<'a>,
+    /// The stored answer's rows, either form's (D5).
+    stored: &'p dyn crate::engine_answer_rows::RowHeaders,
+    /// The store's snapshot the rows' records are read from in place.
+    snapshot: &'a blaze_cas::plain::Snapshot<SharedAlloc<'a>>,
     found: blaze_core::SharedMap<CrateItemKey, Found, SharedAlloc<'static>>,
     /// The crates whose tables were read (the profile's count beside `complete`'s).
     read: AtomicU32,
@@ -105,9 +106,10 @@ pub(crate) struct StoredShelf<'p, 'a> {
 }
 
 impl<'p, 'a: 'p> StoredShelf<'p, 'a> {
-    pub(crate) fn new(stored: &'p Stored<'a>, heap: &'static blaze_own::Heap) -> StoredShelf<'p, 'a> {
+    pub(crate) fn new(stored: &'p dyn crate::engine_answer_rows::RowHeaders, snapshot: &'a blaze_cas::plain::Snapshot<SharedAlloc<'a>>, heap: &'static blaze_own::Heap) -> StoredShelf<'p, 'a> {
         StoredShelf {
             stored,
+            snapshot,
             found: blaze_core::SharedMap::new_in("engine.impl tables found on the stored answer's pages", heap.shared()),
             read: AtomicU32::new(0),
             fault: bstd::sync::PublishOnce::new(),
@@ -136,7 +138,7 @@ impl<'p, 'a: 'p> StoredShelf<'p, 'a> {
     /// The payload of `krate`'s record under `key`, in place in the snapshot; a record that
     /// cannot be read is the request's fault ([`StoredShelf::fault`]) and no tables.
     fn payload(&self, krate: CrateItemKey, key: blaze_drive::Key) -> Option<&'a [u8]> {
-        let bytes: &'a [u8] = match self.stored.record_bytes(key) {
+        let bytes: &'a [u8] = match crate::store::plain_place::snapshot_get(self.snapshot, key).map(|held| held.map(|held| held.bytes)) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 let _none = self.faulted(ShelfFault::Missing { krate, key });
@@ -164,7 +166,7 @@ impl<'p, 'a: 'p> StoredShelf<'p, 'a> {
     /// record's key, once its payload has passed the frame check.
     fn find(&self, krate: CrateItemKey) -> Found {
         let name = impl_tables_name(krate);
-        let header = match StoredPages::header(self.stored, name) {
+        let header = match self.stored.row_header(name) {
             Ok(Some(header)) => header,
             Ok(None) => return Found::None,
             // The stored answer keeps it as its `refusal` too: the request's error after the drive.
