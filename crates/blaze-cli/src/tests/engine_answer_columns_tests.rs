@@ -19,7 +19,7 @@ use blaze_ids::ContentId;
 use blaze_own::{AVec, SharedAlloc, Vec};
 
 use crate::engine_answer::{Facts, Printed};
-use crate::engine_answer_rows::{Close, Counts, RowPayload, RowsAnswer, RowsNext, RowsWritten, StoreSink, load_root, load_rows, root_names, summary, write_effects};
+use crate::engine_answer_rows::{Answered, Close, Counts, RowPayload, RowsAnswer, RowsNext, RowsWritten, StoreSink, load_root, load_rows, root_names, summary, write_effects};
 
 use super::engine_answer_rows_tests::{Asked, CELL, Memory, Recording, ask, cell_of, digest, file_name, task_name, tools, universe, with_store};
 
@@ -504,6 +504,27 @@ struct Ran {
     touched: Touched,
     written: RowsWritten,
     entered: AVec<'static, Name>,
+    /// What the rows form's finished answer says to the tail ([`Answered`]): the rows with
+    /// findings, and each entered row's facts but its serial (the forms' serials differ by the
+    /// generation rule by design).
+    answered: (AVec<'static, Name>, AVec<'static, (Name, Option<FactsSaid>)>),
+}
+
+/// A row's facts as both forms must say them alike: all but the serial.
+type FactsSaid = (Key, ContentId, Name, Phase, u32, bool, bool);
+
+fn facts_said(facts: Option<blaze_engine::RowFacts>) -> Option<FactsSaid> {
+    facts.map(|f| (f.key, f.out, f.file, f.phase, f.findings, f.inline, f.failed))
+}
+
+/// What `answer` says to the tail of the rows with findings and of each of `names`' rows.
+fn answered<A: Answered>(answer: &A, names: &[Name], alloc: blaze_own::Alloc<'static>) -> (AVec<'static, Name>, AVec<'static, (Name, Option<FactsSaid>)>) {
+    let findings = answer.with_findings_in(alloc).expect("the rows with findings read");
+    let mut facts = Vec::new_in(alloc);
+    for name in names.iter() {
+        facts.push((*name, facts_said(answer.row_facts(*name).expect("a row's facts read"))));
+    }
+    (findings, facts)
 }
 
 /// HISTORY: thirty requests of one file (signatures toggled and toggled back, bodies made new,
@@ -640,10 +661,19 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
             write_effects(&mut StoreSink { cx, store: &mut *store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("the store takes the writes");
             let mut entered: AVec<'static, Name> = Vec::new_in(alloc);
             entered.extend(finished.entered.iter().copied());
-            Ran { extras: compared.extras, gen_owed: compared.gen_owed, touched: finished.touched, written, entered }
+            let answered = answered(&finished.answer, &entered, alloc);
+            Ran { extras: compared.extras, gen_owed: compared.gen_owed, touched: finished.touched, written, entered, answered }
         });
         let ours = request(&world, Handed::Whole, core::mem::replace(&mut memory, Answer::new_in(shared)), shared, blaze_engine::Plant::None);
         memory = ours.answer;
+        // The tail's questions ([`Answered`]) answered alike by both forms' finished answers,
+        // when both forms' tasks took their cells alike (a padded control differs by design,
+        // and `compare` names it).
+        if how == Handed::Whole {
+            let (mem_findings, mem_facts) = answered(&memory, &ran.entered, alloc);
+            assert_eq!(&ran.answered.0[..], &mem_findings[..], "request {r}: the rows with findings differ between the forms");
+            assert_eq!(&ran.answered.1[..], &mem_facts[..], "request {r}: an entered row's facts differ between the forms");
+        }
         let mut mem_entered: AVec<'_, Name> = Vec::new_in(alloc);
         mem_entered.extend(ours.entered.iter().copied());
         mem_entered.sort_unstable();

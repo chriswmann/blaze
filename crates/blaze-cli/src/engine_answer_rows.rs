@@ -1546,3 +1546,101 @@ impl LastAnswer for PagesAnswer<'_, '_> {
         self.counters.get()
     }
 }
+
+/// What `check`'s tail asks of a finished request's answer, whichever form it is in: a row's
+/// facts, the rows with findings, and the reverse index's edits this request made. The page
+/// form's `Answer` (its work folded over its base) and the rows form's [`RowsFolded`] (the last
+/// answer read in place under the request's [`Work`]) answer them alike, so the tail is written
+/// once (D5, docs/v2/plan/design/request-rows-spill.md).
+pub(crate) trait Answered {
+    /// `name`'s row as the request ends: this request's, else the last answer's; `None` when it
+    /// has none (taken out, owed and never made, or never there).
+    fn row_facts(&self, name: Name) -> Result<Option<blaze_engine::RowFacts>, LastError>;
+    /// The rows with findings (or failed) as the request ends, sorted by name.
+    fn with_findings_in<'m>(&self, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, LastError>;
+    /// Whether this request removed any reader of a cell `kind` defines; `true` when it cannot
+    /// say (no request's edits are held).
+    fn any_reader_removed_of(&self, kind: blaze_drive::Kind) -> bool;
+    /// Whether this request removed a reader of `cell`; `true` when it cannot say.
+    fn reader_removed(&self, cell: CellId) -> bool;
+    /// `cell`'s readers as the request ends.
+    fn readers_now<'m>(&self, cell: CellId, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, LastError>;
+}
+
+impl Answered for Answer<'_> {
+    fn row_facts(&self, name: Name) -> Result<Option<blaze_engine::RowFacts>, LastError> {
+        Answer::row_facts(self, name)
+    }
+
+    fn with_findings_in<'m>(&self, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, LastError> {
+        let mut out = blaze_own::AVec::with_capacity_in(self.with_findings.len(), alloc);
+        out.extend(self.with_findings.iter().copied());
+        Ok(out)
+    }
+
+    fn any_reader_removed_of(&self, kind: blaze_drive::Kind) -> bool {
+        Answer::any_reader_removed_of(self, kind)
+    }
+
+    fn reader_removed(&self, cell: CellId) -> bool {
+        Answer::reader_removed(self, cell)
+    }
+
+    fn readers_now<'m>(&self, cell: CellId, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, LastError> {
+        LastAnswer::readers(self, cell, alloc)
+    }
+}
+
+impl Answered for RowsFolded<'_, '_> {
+    fn row_facts(&self, name: Name) -> Result<Option<blaze_engine::RowFacts>, LastError> {
+        if let Some(slot) = self.work.rows.get(&name) {
+            return Ok(slot.as_ref().map(blaze_engine::RowFacts::of));
+        }
+        let Some(task) = self.last.task(&name) else { return Ok(None) };
+        Ok(self.last.row(task)?.as_ref().and_then(blaze_engine::RowFacts::of_last))
+    }
+
+    fn with_findings_in<'m>(&self, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, LastError> {
+        let mut out = blaze_own::AVec::new_in(alloc);
+        for (task, _) in self.last.with_findings(alloc)?.iter() {
+            let name = self.last.name(*task).ok_or(LastError::NoName { what: "a task with findings", id: 0 })?;
+            if !self.work.findings.contains_key(&name) {
+                out.push(name);
+            }
+        }
+        out.extend(self.work.findings.iter().filter(|(_, with)| **with).map(|(name, _)| *name));
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    fn any_reader_removed_of(&self, kind: blaze_drive::Kind) -> bool {
+        self.work.readers.any_removed_of(kind)
+    }
+
+    fn reader_removed(&self, cell: CellId) -> bool {
+        self.work.readers.edits_of(cell).is_some_and(|delta| delta.iter().any(|(_, added)| !added))
+    }
+
+    fn readers_now<'m>(&self, cell: CellId, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, LastError> {
+        let mut out: blaze_own::AVec<'m, Name> = blaze_own::AVec::new_in(alloc);
+        if let Some(at) = self.last.cell(&cell) {
+            for task in self.last.readers(at, alloc)?.iter() {
+                out.push(self.last.name(*task).ok_or(LastError::NoName { what: "a cell's reader", id: 0 })?);
+            }
+        }
+        // By name, so the request's edits are each one search; the dense ids' order is not it.
+        out.sort_unstable();
+        if let Some(delta) = self.work.readers.edits_of(cell) {
+            for (reader, added) in delta.iter() {
+                match (added, out.binary_search(&reader)) {
+                    (true, Err(at)) => out.insert(at, reader),
+                    (false, Ok(at)) => {
+                        out.remove(at);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(out)
+    }
+}

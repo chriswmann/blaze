@@ -36,6 +36,7 @@ use bstd::out::Out;
 use bstd::path::Path;
 use bstd::task::Class;
 
+use crate::engine_answer_rows::Answered;
 use crate::engine_names::{Handles, NamesStage, first_stop, keep_first};
 use crate::engine_scripts::ScriptsStage;
 use crate::engine_pool::{Workers, WorkersOpts};
@@ -5728,13 +5729,13 @@ fn checking<'f, 's: 'f>(
         // one, so a read no row makes any more would be followed forever (rule 18). One lookup
         // of the cell's readers a followed or fresh read (its readers page).
         let refused = core::cell::Cell::new(None);
-        let followed_all_kept = !finished.answer.any_reader_removed_of(Kind::Given);
+        let followed_all_kept = !Answered::any_reader_removed_of(&finished.answer, Kind::Given);
         scripts.script_rows(followed_kept.as_ref().map(|followed| &followed.now), bodies.data_files(), followed_all_kept, |name, from_followed| {
             let cell = CellId { of: name, cell: WHOLE };
-            if from_followed && !finished.answer.reader_removed(cell) {
+            if from_followed && !Answered::reader_removed(&finished.answer, cell) {
                 return true;
             }
-            match blaze_engine::LastAnswer::readers(&finished.answer, cell, blaze_own::Alloc::from(alloc)) {
+            match Answered::readers_now(&finished.answer, cell, blaze_own::Alloc::from(alloc)) {
                 Ok(readers) => readers.iter().any(|reader| *reader != name),
                 Err(error) => {
                     refused.set(Some(error));
@@ -6131,7 +6132,8 @@ fn lines_of<'a, 'f>(
     // stage not whole as a body entered now would (`bodies.whole()`). Read here, over the rows
     // with findings alone (a clean body has none), so O(rows with findings).
     let mut standing_bodies_whole = true;
-    for name in finished.answer.with_findings.iter() {
+    let with_findings = Answered::with_findings_in(&finished.answer, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
+    for name in with_findings.iter() {
         if !entered_now.contains(name) {
             match last_lines.and_then(|last| last.block(*name)) {
                 Some(block) => {
@@ -6150,7 +6152,7 @@ fn lines_of<'a, 'f>(
                             lines.keep_split_rule(*name, block, crate::unused_deps::UNUSED_DEPENDENCY, false).map_err(EngineCheckError::Lines)?;
                         }
                         blaze_drive::Kind::BodyCheck if refresh_standing_view => {
-                            let file = finished.answer.row_facts(*name).map_err(EngineError::from)?.map(|row| row.file);
+                            let file = Answered::row_facts(&finished.answer, *name).map_err(EngineError::from)?.map(|row| row.file);
                             match file.map(|file| bodies.standing_view(*name, outlined, file, frame)).transpose()? {
                                 Some(Some(Some((base, row_at, units)))) => {
                                     let body = strip_leading_view(block).map_err(EngineCheckError::Lines)?;
@@ -6364,7 +6366,7 @@ fn print_answer<'m, 'f, 'a>(
     if unprinted > 0 {
         // The first by its kind and its file's path (the row's file: an outline's name).
         let first = if let Some(name) = first_unprinted {
-            let file = finished.answer.row_facts(name).map_err(EngineError::from)?.map(|row| row.file);
+            let file = Answered::row_facts(&finished.answer, name).map_err(EngineError::from)?.map(|row| row.file);
             let path = file.and_then(|file| outlined.binary_search_by(|one| one.name.cmp(&file)).ok()).map_or("?", |at| core::str::from_utf8(&outlined[at].path).unwrap_or("?"));
             Some((name.kind, path))
         } else {

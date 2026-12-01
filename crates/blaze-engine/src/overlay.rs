@@ -112,7 +112,7 @@ pub struct RowFacts {
 }
 
 impl RowFacts {
-    pub(crate) fn of(row: &Row<'_>) -> RowFacts {
+    pub fn of(row: &Row<'_>) -> RowFacts {
         RowFacts {
             key: row.key,
             phase: row.phase,
@@ -127,7 +127,7 @@ impl RowFacts {
     }
 
     /// The last answer's row, or `None` for one owed and never made ([`Flags::UNMADE`]).
-    fn of_last(row: &LastRow) -> Option<RowFacts> {
+    pub fn of_last(row: &LastRow) -> Option<RowFacts> {
         let has = |flag: u8| row.flags.0 & flag != 0;
         if has(Flags::UNMADE) {
             return None;
