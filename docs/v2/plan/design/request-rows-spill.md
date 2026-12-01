@@ -1,0 +1,83 @@
+---
+status: plan
+summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Not built."
+date: 2026-12-01
+---
+# A request's rows spilled to segments as its phases end
+
+## What and why
+
+A cold `blaze check` of blaze on a 16 GB machine is killed by the kernel (agents/feature-requests.md,
+2026-11-30, traced 2026-12-01). Every byte that kills it is in the request arena (`Api`, blaze-cli
+engine_phase_mem.rs `RequestMem`), and every byte there lives until the request ends:
+
+| What the request keeps | Measured (`blaze check crates/blaze-emit --workers 1`, cold, 4 cores) |
+|---|---|
+| blaze-engine's per-cell tables: `Work.cells`, `Overlay.stale`, `Engine.moved`, filled by each merge | about 4.5 GB at the end of Names (every cell is new on a cold check, so each is in all three) |
+| the Heads stage's `run_items` | about 1.3 GB |
+| a body's row: `Row.reads` as `(CellId, ContentId)`, about 72 B a read with `by_cell` | 132,046 B a body (floor the same), 1,793 reads a body: about 35 GB over 267,565 bodies |
+
+No function's size causes it (synthetic single functions of 1,000 statements check in under 1.1 s
+and 330 MB). The design already says what a row costs at rest: runtime.md, "The answer's stored
+form", has a row's reads as cell ids at 4 B or less, its stand decided by generation, and the reverse
+index as sorted signed runs. blaze-answer builds that form. The request does not use it until its
+end, and `check` does not use it at all yet (D5).
+
+## The design
+
+1. **D5 first.** `check` runs `Engine<RowsAnswer>` (blaze-cli engine_answer_rows.rs, built and held
+   equal to the in-memory form by engine_answer_columns_tests.rs). The last answer is read in place,
+   never loaded whole. The page form and its `Answer` load are deleted (rule 24).
+2. **A phase's fold.** When a phase's records are committed (engine_check.rs `put_phase`), the engine
+   folds that phase's part of the working set into an interim layer: blaze-answer segments of kind
+   rows, run and cells, built with the request's `Commit`. Those are the phase's rows, its reader
+   edits and the cells it moved. The segments are put in the store like any record (mapped, the page
+   cache their only cache, rule 51). `Work.rows`, the reader edits and the three cell tables then
+   drop what was folded.
+3. **The overlay reads the layers.** The overlay (overlay.rs) answers a row, a read, a cell's digest
+   and a cell's readers from, in order: this phase's working set, the interim layers newest first,
+   then the last answer. The order is the one shadowing rule the answer already has (newest
+   segment first).
+4. **Generations inside a request.** An interim row keeps no seen digest. It stands by a
+   request-local sequence: the merges are numbered, and a moved cell carries the number it last
+   moved at. A row merged at `s` is stale for a cell that moved after `s`. A row already stale when
+   merged (`Generations::row`'s rule, applied at the merge) is put at `s - 1`.
+5. **The request's end.** The final commit merges the interim layers into the next answer's segments.
+   Each row's serial is the request's when it stands by step 4, else the one before. The interim
+   segments become unreachable and are reclaimed with the store's other unpinned keys.
+
+**What changes for a program: nothing.** A cell that moved and then moved back within one request
+now leaves a folded reader stale where digests would have kept it standing. That reader is entered
+again: more work, never another answer. The history simulation states it.
+
+**Losing alternative:** compact the in-memory read lists (two 4 B ids a read). That is smaller, but
+it still holds every row and cell for the whole request: about 6 GB of read lists, plus the cell
+tables and the reverse index, for blaze alone.
+
+## Cost budget
+
+- A read at rest: at most 4 B (blaze-answer's reads column), against about 72 B now.
+- A phase's fold: linear in the rows and cells that phase made, written once. The no-op and one-edit
+  requests fold almost nothing. The no-op stays within 10% of its time before the change.
+- Peak request arena on the cold blaze check: at most the largest phase in flight plus the
+  dictionaries. Target: `blaze check .` cold under 12 GB on 4 cores and 16 GB.
+
+## How it is proven (rule 43)
+
+- **The history simulation** (blaze-engine sim.rs) runs every request with folding after every phase,
+  and also with no folding. It holds the answers equal to the in-memory form's: the same rows,
+  outs, findings, owed sets and readers. Tasks entered may only rise, and only by moved-back cells.
+- **Planted bugs**, each caught by that oracle:
+  - a fold that drops a reader edit;
+  - an interim row put at `s` when it was already stale;
+  - a lookup that reads the last answer before the interim layers.
+- **Crash:** a request killed after a phase's fold leaves the last answer's root as it was. The
+  interim segments are unpinned: the cut test (engine_answer_rows_tests.rs) cuts at every write.
+- **The measurement:** the cold check of blaze on 4 cores, quoting the request arena's peak and the
+  footprint before and after, from the profile (rule 16).
+
+## Order of work
+
+1. D5: `Engine<RowsAnswer>` in `check`; the page form deleted; answers equal on the fixtures.
+2. The interim layer in blaze-engine's overlay, with its simulation and the three plants.
+3. The fold at `put_phase` in blaze-cli; the measurement.
