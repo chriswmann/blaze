@@ -3788,10 +3788,10 @@ pub(crate) fn emit_sota_x64<'a>(
                         x64::cmovcc(&mut code, true, Cc::O, R10, R11);
                     } else {
                         let rb = load_gpr(&mut code, b, R11)?;
-                        let sext = |code: &mut Vec<u8, Alloc<'a>>, d: XReg, s: XReg| match bits {
-                            8 => x64::movsx_b(code, d, s),
-                            16 => x64::movsx_w(code, d, s),
-                            _ => x64::movsxd(code, d, s),
+                        let sext = |out: &mut Vec<u8, Alloc<'a>>, d: XReg, s: XReg| match bits {
+                            8 => x64::movsx_b(out, d, s),
+                            16 => x64::movsx_w(out, d, s),
+                            _ => x64::movsxd(out, d, s),
                         };
                         sext(&mut code, R10, R10);
                         sext(&mut code, R11, rb);
@@ -4142,10 +4142,10 @@ pub(crate) fn emit_sota_x64<'a>(
                             x64::mov_rr(&mut code, true, RCX, R10);
                             let signed = matches!(kind, AtomicRmw::Max | AtomicRmw::Min);
                             // A narrow signed bound compares sign-extended (held zero-extended).
-                            let sext = |code: &mut Vec<u8, Alloc<'a>>, d: XReg, s: XReg| match w {
-                                8 => x64::movsx_b(code, d, s),
-                                16 => x64::movsx_w(code, d, s),
-                                _ => x64::mov_rr(code, true, d, s),
+                            let sext = |out: &mut Vec<u8, Alloc<'a>>, d: XReg, s: XReg| match w {
+                                8 => x64::movsx_b(out, d, s),
+                                16 => x64::movsx_w(out, d, s),
+                                _ => x64::mov_rr(out, true, d, s),
                             };
                             if signed && w < 32 {
                                 sext(&mut code, RCX, RCX);
@@ -4208,15 +4208,15 @@ pub(crate) fn emit_sota_x64<'a>(
                         x64::mov_imm64(&mut code, RCX, 0);
                         let mut fixes: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
                         // Sets rcx where the jump just before it is not taken.
-                        let flag_unless = |code: &mut Vec<u8, Alloc<'a>>, fixes: &mut Vec<usize, Alloc<'a>>, cc: Cc| {
-                            let skip = x64::jcc_rel32(code, cc);
-                            x64::mov_imm64(code, RCX, 1);
+                        let flag_unless = |out: &mut Vec<u8, Alloc<'a>>, fixes: &mut Vec<usize, Alloc<'a>>, cc: Cc| {
+                            let skip = x64::jcc_rel32(out, cc);
+                            x64::mov_imm64(out, RCX, 1);
                             fixes.push(skip);
                         };
-                        let land = |code: &mut Vec<u8, Alloc<'a>>, fixes: &mut Vec<usize, Alloc<'a>>| {
-                            let here = code.len();
+                        let land = |out: &mut Vec<u8, Alloc<'a>>, fixes: &mut Vec<usize, Alloc<'a>>| {
+                            let here = out.len();
                             for &f in fixes.iter() {
-                                patch_rel32(code, f, here);
+                                patch_rel32(out, f, here);
                             }
                             fixes.clear();
                         };
@@ -4294,10 +4294,10 @@ pub(crate) fn emit_sota_x64<'a>(
                     }
                     let rb = load_gpr(&mut code, b, R11)?;
                     let signed = matches!(op, Op::SaddOverflow | Op::SsubOverflow | Op::SmulOverflow);
-                    let alu = |code: &mut Vec<u8, Alloc<'a>>, w64: bool, src: XReg| match op {
-                        Op::UaddOverflow | Op::SaddOverflow => x64::alu_rr(code, w64, 0x01, R10, src),
-                        Op::UsubOverflow | Op::SsubOverflow => x64::alu_rr(code, w64, 0x29, R10, src),
-                        _ => x64::imul_rr(code, w64, R10, src),
+                    let alu = |out: &mut Vec<u8, Alloc<'a>>, w64: bool, src: XReg| match op {
+                        Op::UaddOverflow | Op::SaddOverflow => x64::alu_rr(out, w64, 0x01, R10, src),
+                        Op::UsubOverflow | Op::SsubOverflow => x64::alu_rr(out, w64, 0x29, R10, src),
+                        _ => x64::imul_rr(out, w64, R10, src),
                     };
                     match (w, signed, op) {
                         (64, false, Op::UmulOverflow) => {
@@ -4343,9 +4343,9 @@ pub(crate) fn emit_sota_x64<'a>(
                         (8 | 16, true, _) => {
                             // Sign-extended operands, done in 64 bits: exact, and out of range iff
                             // the result differs from its own low `w` bits sign-extended.
-                            let ext = |code: &mut Vec<u8, Alloc<'a>>, d: XReg, s: XReg| match w {
-                                8 => x64::movsx_b(code, d, s),
-                                _ => x64::movsx_w(code, d, s),
+                            let ext = |out: &mut Vec<u8, Alloc<'a>>, d: XReg, s: XReg| match w {
+                                8 => x64::movsx_b(out, d, s),
+                                _ => x64::movsx_w(out, d, s),
                             };
                             ext(&mut code, R10, R10);
                             ext(&mut code, R11, rb);
