@@ -85,6 +85,26 @@ tables and the reverse index, for blaze alone.
 - **The measurement:** the cold check of blaze on 4 cores, quoting the request arena's peak and the
   footprint before and after, from the profile (rule 16).
 
+## D5's inventory (2026-12-01)
+
+What blaze-cli asks the page form (`engine_answer::Stored`, `StoredPages`) or the in-memory
+`blaze_engine::Answer` loaded from it, and the `LastAnswer` question that answers it instead:
+
+| Asked | Where | In the rows form |
+|---|---|---|
+| a row's facts (`Stored::header`, `Answer::row_facts`) | engine_check.rs (12), engine_scripts.rs, engine_seeds.rs `PagedHeads`, engine_names.rs, engine_shelf_pages.rs, engine_run_answer.rs | `LastAnswer::row` (`LastRow`) |
+| a cell's readers (`page_for(readers_slot)`) | engine_check.rs (4), engine_ready_edit.rs `readers`, `forward` | `LastAnswer::readers` |
+| a row's reads and defines (`page`) | engine_check.rs, engine_ready_edit.rs `page` | `LastAnswer::reads`, `defines` |
+| a body's reads still holding (`Answer::observations`, `BodyReads`) | engine_run_answer.rs (`blaze run`, `blaze test`) | `LastAnswer::stands` (by generation) |
+| a cell's digest (`Answer::cell`) | engine_run_answer.rs | `LastAnswer::digest` |
+| owed tasks, findings, a file's plan (`owed_tasks`, `with_findings`, `by_file`) | engine_check.rs, wasm64_compile.rs | `owed`, `with_findings`, `file_tasks` |
+| the root and its radix records (`Stored::root`, `get_radix_record`) | engine_answer.rs `save`, engine_ready_edit.rs | the rows root (`load_root`, `RowsFolded::commit`) |
+
+The port: each consumer takes `&impl LastAnswer` (or the row facts it needs), then `check` loads
+`RowsAnswer` (`load_root`, `load_rows`) and saves through `RowsFolded::commit`. Last, pages.rs,
+`Stored`, `PagesAnswer` and the page writer go (rule 24). `blaze run` and `blaze test`
+(engine_run_answer.rs) read the same answer, so they switch in the same batch.
+
 ## Order of work
 
 1. D5: `Engine<RowsAnswer>` in `check`; the page form deleted; answers equal on the fixtures.
