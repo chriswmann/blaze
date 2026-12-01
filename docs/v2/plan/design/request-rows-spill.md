@@ -50,6 +50,15 @@ end, and `check` does not use it at all yet (D5).
 now leaves a folded reader stale where digests would have kept it standing. That reader is entered
 again: more work, never another answer. The history simulation states it.
 
+**Open alternative, to decide before step 1:** a checkpoint over the page form, with no D5. At a
+phase's end, the request's work so far is saved as pages over the stored base (engine_answer.rs
+`save`'s `encode_changes_radix`, without the pointer or lines), and the engine is re-based on
+`Answer { stored: the new pages, work: None }`. Request-wide state (moved cells, stale counts,
+planned and pending tasks, the reverse-index edits) is kept, and the next phase's work starts
+empty. The page form keeps seen digests, so no semantics change. The costs: a read at rest is 81 B
+on disk rather than 4 B, and the `Kept` a save takes (causes, record keys, file places) must exist
+mid-request. Neither D5 nor the page form's deletion is needed first.
+
 **Losing alternative:** compact the in-memory read lists (two 4 B ids a read). That is smaller, but
 it still holds every row and cell for the whole request: about 6 GB of read lists, plus the cell
 tables and the reverse index, for blaze alone.
