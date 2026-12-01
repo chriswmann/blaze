@@ -837,7 +837,7 @@ pub(crate) fn wake<'a>(
     woke.woken = woken.len();
     // 4. Each woken task's read list, forward.
     let mut entering: SVec<'a, (Name, Woken)> = SVec::new_in(alloc);
-    woke.forward = forward(stored, &moved, &woken, &mut entering, |_| {})?;
+    woke.forward = forward(stored, &moved, &woken, &mut entering, blaze_own::Alloc::from(alloc), |_| {})?;
     let mut names: SVec<'a, Name> = SVec::with_capacity_in(entering.len(), alloc);
     names.extend(entering.iter().map(|(name, _)| *name));
     names.sort_unstable();
@@ -855,7 +855,7 @@ pub(crate) fn wake<'a>(
 /// neither is no task, as the phase path's plan holds none of it: an inline row (no file's plan
 /// lists it), or a row of an edited file whose plan today no longer lists it (its row goes).
 pub(crate) fn entering_tasks<'a>(
-    stored: &Stored<'_>,
+    stored: &dyn crate::engine_answer_rows::RowHeaders,
     tools: &blaze_engine::Tools,
     files: &[(Name, &[blaze_engine::Planned])],
     names: &[Name],
@@ -872,7 +872,7 @@ pub(crate) fn entering_tasks<'a>(
         if tasks[..edited].binary_search_by_key(&name, |task| task.planned.name).is_ok() {
             continue;
         }
-        let Some(row) = page_for(stored, name, blaze_engine::Ask::Row)?.and_then(|page| page.row(name)) else { continue };
+        let Some(row) = stored.row_header(name).map_err(blaze_engine::EngineError::from)? else { continue };
         let facts = row.facts;
         if facts.inline || files.iter().any(|(file, _)| *file == facts.file) {
             continue;
@@ -898,10 +898,10 @@ pub(crate) struct Forward {
 /// Step 4: of `woken` (sorted, each name once), the tasks that enter, appended to `entering`:
 /// a keyed one always; a reader when one of its reads of a `moved` cell (sorted by id) saw
 /// another digest than today's. `each_read` sees every read scanned (the dry run's grain count).
-pub(crate) fn forward(stored: &Stored<'_>, moved: &[Moved], woken: &[(Name, Woken)], entering: &mut SVec<'_, (Name, Woken)>, mut each_read: impl FnMut(CellId)) -> Result<Forward, CliError> {
+pub(crate) fn forward(stored: &dyn crate::engine_answer_rows::RowHeaders, moved: &[Moved], woken: &[(Name, Woken)], entering: &mut SVec<'_, (Name, Woken)>, alloc: blaze_own::Alloc<'_>, mut each_read: impl FnMut(CellId)) -> Result<Forward, CliError> {
     let mut count = Forward::default();
     for &(name, why) in woken {
-        let Some(row) = page_for(stored, name, blaze_engine::Ask::Row)?.and_then(|page| page.row(name)) else {
+        let Some(reads) = stored.row_reads(name, alloc).map_err(blaze_engine::EngineError::from)? else {
             count.no_row += 1;
             if why == Woken::Keyed {
                 entering.push((name, why));
@@ -909,7 +909,7 @@ pub(crate) fn forward(stored: &Stored<'_>, moved: &[Moved], woken: &[(Name, Woke
             continue;
         };
         let mut enters = why == Woken::Keyed;
-        for (read, digest) in row.reads() {
+        for &(read, digest) in reads.iter() {
             count.scanned += 1;
             each_read(read);
             if let Ok(at) = moved.binary_search_by(|moved| moved.id.cmp(&read)) {

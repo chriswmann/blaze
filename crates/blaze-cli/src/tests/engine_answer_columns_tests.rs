@@ -823,10 +823,14 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             beside: &[],
         };
         let stored = crate::engine_answer_rows::save_rows(cx, &mut *store, lent, &finished.answer, &save, heap.alloc(), frame).expect("the save");
-        let mut outs: AVec<'static, (Name, ContentId)> = Vec::new_in(heap.alloc());
+        let mut outs: AVec<'static, (Name, ContentId, AVec<'static, (CellId, ContentId)>, AVec<'static, (Cell, ContentId)>)> = Vec::new_in(heap.alloc());
         for name in finished.entered.iter() {
             let ours = finished.answer.work().rows.get(name).and_then(Option::as_ref).expect("its row this request");
-            outs.push((*name, ours.out));
+            let mut reads = Vec::new_in(heap.alloc());
+            reads.extend(ours.reads.iter().copied());
+            let mut defines = Vec::new_in(heap.alloc());
+            defines.extend(ours.defines.iter().copied());
+            outs.push((*name, ours.out, reads, defines));
         }
         (stored, outs)
     });
@@ -837,10 +841,22 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
         assert_eq!((pointer.key, pointer.root, pointer.places), (stored.pointer, stored.root, stored.places));
         let (_, rows, read_places) = crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &pointer, opts.heap.shared()).expect("the store reads").expect("the answer reads");
         assert_eq!(&read_places[..], &places[..], "the places as given");
-        for (name, out) in outs.iter() {
+        use crate::engine_answer_rows::RowHeaders as _;
+        let alloc = blaze_own::Alloc::from(opts.heap.shared());
+        for (name, out, reads, defines) in outs.iter() {
             let task = rows.task(name).unwrap_or_else(|| panic!("{name:?}, entered, has a stored row"));
             let row = rows.row(task).expect("a row reads").expect("a row");
             assert_eq!(row.out, *out, "{name:?}'s out as the request made it");
+            // A first request's rows all saw what each cell holds as it ends: what the rows form
+            // gives as each read's seen digest, and each define's.
+            let read_back = rows.row_reads(*name, alloc).expect("its reads read").expect("its reads");
+            assert_eq!(&read_back[..], &reads[..], "{name:?}'s reads, in order, with what it saw");
+            let defined = rows.row_defines(*name, alloc).expect("its defines read").expect("its defines");
+            assert_eq!(&defined[..], &defines[..], "{name:?}'s defines, sorted, with their digests");
+            for (cell, _) in reads.iter() {
+                let readers = rows.cell_readers(*cell, alloc).expect("its readers read");
+                assert!(readers.binary_search(name).is_ok(), "{name:?} is among {cell:?}'s readers");
+            }
             // What the page form's header gave: the facts and the row's record key, in place.
             let (facts, record) = rows.header(*name).expect("a header reads").expect("a header");
             assert_eq!((facts.out, record), (*out, record_of(name)), "{name:?}'s header: its out and the record its commit was given");

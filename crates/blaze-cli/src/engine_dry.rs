@@ -366,7 +366,7 @@ impl<'d, 'a> Dry<'d, 'a> {
         let (t, before) = (phases.now(), stored.pages_read_line());
         let mut entering: SVec<'a, (Name, Woken)> = Vec::new_in(alloc);
         let mut grain = Grain::default();
-        let edit::Forward { scanned, on_moved, no_row } = edit::forward(stored, &moved, &woken, &mut entering, |read| grain.count(read))?;
+        let edit::Forward { scanned, on_moved, no_row } = edit::forward(stored, &moved, &woken, &mut entering, blaze_own::Alloc::from(alloc), |read| grain.count(read))?;
         let check_step = Step::across(before, stored.pages_read_line(), phases.since(t));
         phases.mark_in("engine-dry: 4. the woken tasks' read lists checked forward", frame);
         // The Ready path's scope: just the entering names (`forward` leaves them sorted, once).

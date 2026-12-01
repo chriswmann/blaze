@@ -1932,6 +1932,13 @@ pub(crate) trait RowHeaders: Sync {
     /// section of the cell's own page (pages.rs `readers_slot`), the rows form's reverse-index
     /// runs (`LastAnswer::readers`).
     fn cell_readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
+    /// `name`'s row's reads in read order, each with the digest the row saw; `None` for no row.
+    /// The rows form keeps no seen digest: a row standing in a settled answer saw what each cell
+    /// holds there (the generation rule), and the ready driver serves no answer that owes a task
+    /// or a cell (engine_ready_edit.rs `choose_driver`), so it reads each cell's stored content.
+    fn row_reads<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (CellId, ContentId)>>, LastError>;
+    /// `name`'s row's defines, sorted by cell, each with its digest; `None` for no row.
+    fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -1954,6 +1961,24 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
         out.dedup();
         Ok(out)
     }
+
+    fn row_reads<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (CellId, ContentId)>>, LastError> {
+        let page = blaze_engine::StoredPages::page_for(self, name, blaze_engine::Ask::Row).map_err(LastError::Pages)?;
+        Ok(page.and_then(|page| page.row(name)).map(|row| {
+            let mut out = AVec::new_in(alloc);
+            out.extend(row.reads());
+            out
+        }))
+    }
+
+    fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError> {
+        let page = blaze_engine::StoredPages::page_for(self, name, blaze_engine::Ask::Row).map_err(LastError::Pages)?;
+        Ok(page.and_then(|page| page.row(name)).map(|row| {
+            let mut out = AVec::new_in(alloc);
+            out.extend(row.defines());
+            out
+        }))
+    }
 }
 
 impl RowHeaders for RowsAnswer<'_> {
@@ -1974,5 +1999,27 @@ impl RowHeaders for RowsAnswer<'_> {
         out.sort_unstable();
         out.dedup();
         Ok(out)
+    }
+    fn row_reads<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (CellId, ContentId)>>, LastError> {
+        let Some(task) = self.task(&name) else { return Ok(None) };
+        let Some(reads) = self.reads(task) else { return Ok(None) };
+        let mut out = AVec::new_in(alloc);
+        for cell in reads {
+            let id = self.cell_id(cell).ok_or(LastError::NoName { what: "a cell a row reads", id: 0 })?;
+            out.push((id, self.content(cell)));
+        }
+        Ok(Some(out))
+    }
+
+    fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError> {
+        let Some(task) = self.task(&name) else { return Ok(None) };
+        let Some(defines) = self.defines(task) else { return Ok(None) };
+        let mut out = AVec::new_in(alloc);
+        for (cell, _) in defines {
+            let id = self.cell_id(cell).ok_or(LastError::NoName { what: "a cell a row defines", id: 0 })?;
+            out.push((id.cell, self.content(cell)));
+        }
+        out.sort_unstable_by_key(|(cell, _)| *cell);
+        Ok(Some(out))
     }
 }
