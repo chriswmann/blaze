@@ -357,7 +357,7 @@ impl<'d, 'a> Dry<'d, 'a> {
 
         // 3. READERS of each moved cell, from the cell's own page (pages.rs `readers_slot`).
         let (t, before) = (phases.now(), stored.pages_read_line());
-        let counted = edit::readers(stored, &moved, &mut woken)?;
+        let counted = edit::readers(stored, &moved, &mut woken, blaze_own::Alloc::from(alloc))?;
         let (reader_entries, largest) = (counted.entries, (counted.largest, counted.largest_at));
         let readers_step = Step::across(before, stored.pages_read_line(), phases.since(t));
         phases.mark_in("engine-dry: 3. the moved cells' readers", frame);

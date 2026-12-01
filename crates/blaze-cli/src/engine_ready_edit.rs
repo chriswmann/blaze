@@ -701,11 +701,11 @@ pub(crate) struct ReaderCount {
 /// Step 3: every reader of each `moved` cell, from the readers section of the cell's own page
 /// (blaze-engine pages.rs `readers_slot`), appended to `woken` as [`Woken::Reader`]; then
 /// `woken` sorted by name, each name once (its keyed entry kept).
-pub(crate) fn readers(stored: &Stored<'_>, moved: &[Moved], woken: &mut SVec<'_, (Name, Woken)>) -> Result<ReaderCount, CliError> {
+pub(crate) fn readers(stored: &dyn crate::engine_answer_rows::RowHeaders, moved: &[Moved], woken: &mut SVec<'_, (Name, Woken)>, alloc: blaze_own::Alloc<'_>) -> Result<ReaderCount, CliError> {
     let mut count = ReaderCount::default();
     for moved in moved {
-        let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&moved.id), blaze_engine::Ask::Readers)? else { continue };
-        let readers = page.readers(&moved.id);
+        let readers = stored.cell_readers(moved.id, alloc).map_err(blaze_engine::EngineError::from)?;
+        let readers = readers.iter().copied();
         count.entries += readers.len();
         if readers.len() > count.largest {
             count.largest = readers.len();
@@ -833,7 +833,7 @@ pub(crate) fn wake<'a>(
     moved.sort_unstable_by_key(|one| one.id);
     woke.moved = moved.len();
     // 3. The moved cells' readers (sorts `woken` by name, each once, its keyed entry kept).
-    woke.readers = readers(stored, &moved, &mut woken)?;
+    woke.readers = readers(stored, &moved, &mut woken, blaze_own::Alloc::from(alloc))?;
     woke.woken = woken.len();
     // 4. Each woken task's read list, forward.
     let mut entering: SVec<'a, (Name, Woken)> = SVec::new_in(alloc);

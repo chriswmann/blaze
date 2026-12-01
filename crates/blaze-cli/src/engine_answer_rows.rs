@@ -1928,6 +1928,10 @@ pub(crate) trait RowHeaders: Sync {
     /// The first read the form refused and kept rather than returned (the page form's workers'
     /// infallible queries, `StoredPages::refusal`); `None` for a form that returns every error.
     fn refusal(&self) -> Option<LastError>;
+    /// `cell`'s readers in the stored answer, sorted by name, each once: the page form's readers
+    /// section of the cell's own page (pages.rs `readers_slot`), the rows form's reverse-index
+    /// runs (`LastAnswer::readers`).
+    fn cell_readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -1939,6 +1943,17 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
     fn refusal(&self) -> Option<LastError> {
         blaze_engine::StoredPages::refusal(self).map(LastError::Pages)
     }
+
+    fn cell_readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+        let mut out = AVec::new_in(alloc);
+        let page = blaze_engine::StoredPages::page_for(self, blaze_engine::pages::readers_slot(&cell), blaze_engine::Ask::Readers).map_err(LastError::Pages)?;
+        if let Some(page) = page {
+            out.extend(page.readers(&cell));
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
 }
 
 impl RowHeaders for RowsAnswer<'_> {
@@ -1948,5 +1963,16 @@ impl RowHeaders for RowsAnswer<'_> {
 
     fn refusal(&self) -> Option<LastError> {
         None
+    }
+
+    fn cell_readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+        let mut out = AVec::new_in(alloc);
+        let Some(at) = self.cell(&cell) else { return Ok(out) };
+        for task in self.readers(at, alloc)?.iter() {
+            out.push(self.name(*task).ok_or(LastError::NoName { what: "a cell's reader", id: 0 })?);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
     }
 }
