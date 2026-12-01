@@ -5586,14 +5586,14 @@ fn checking<'f, 's: 'f>(
         Ok((mut engine, why)) => {
             if opts.status.every.is_none() && live.is_none() {
                 match crate::engine_status::watch_signals(cx, Some(host), root, err, clock, board, || {
-                    drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref(), &files)
+                    drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref().map(crate::engine_answer_rows::StoredAnswer::of_pages), &files)
                 }) {
                     Ok(Ok(())) => Ok(Drove::Phases(engine, why)),
                     Ok(Err(error)) => Err(error),
                     Err(error) => Err(EngineCheckError::Watcher(error).into()),
                 }
             } else {
-                drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref(), &files).map(|()| Drove::Phases(engine, why))
+                drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref().map(crate::engine_answer_rows::StoredAnswer::of_pages), &files).map(|()| Drove::Phases(engine, why))
             }
         }
         Err(start) => match (stored.as_ref(), woke, entering) {
@@ -6756,7 +6756,7 @@ fn drive<'d, 'f, 'r, 's, 'w, 'm>(
     records: &mut RecordKeys<'_>,
     pipeline: &mut crate::engine_scripts::Pipeline<'s, 'r>,
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
-    stored: Option<&crate::engine_answer::Stored<'_>>,
+    stored: Option<crate::engine_answer_rows::StoredAnswer<'_, '_>>,
     files: &[(Name, &[Planned])],
 ) -> Result<(), CliError>
 where
@@ -6831,7 +6831,7 @@ fn one_phase<'d, 'f, 'r, 's, 'w, 'm, 'l>(
     records: &mut RecordKeys<'_>,
     pipeline: &mut crate::engine_scripts::Pipeline<'s, 'r>,
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
-    stored: Option<&crate::engine_answer::Stored<'_>>,
+    stored: Option<crate::engine_answer_rows::StoredAnswer<'_, '_>>,
     files: &[(Name, &[Planned])],
     heads_snap: &'l core::cell::OnceCell<crate::store::SharedSnapshot>,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
@@ -7392,7 +7392,7 @@ fn run_stage<'d, 'f, 'r, 's, 'w, 'm, 'p, 'l>(
     records: &RecordKeys<'_>,
     pipeline: &mut crate::engine_scripts::Pipeline<'s, 'r>,
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
-    stored: Option<&crate::engine_answer::Stored<'_>>,
+    stored: Option<crate::engine_answer_rows::StoredAnswer<'_, '_>>,
     files: &[(Name, &[Planned])],
     phase: &mut Phase,
     mixed: Option<Task>,
@@ -7626,9 +7626,9 @@ struct StoredShelfOverlay<'p, 'a, 's> {
 }
 
 impl<'p, 'a: 'p, 's> StoredShelfOverlay<'p, 'a, 's> {
-    fn new(stored: &'p crate::engine_answer::Stored<'a>, superseded: &'s [Name], heap: &'static blaze_own::Heap) -> StoredShelfOverlay<'p, 'a, 's> {
+    fn new(stored: crate::engine_answer_rows::StoredAnswer<'p, 'a>, superseded: &'s [Name], heap: &'static blaze_own::Heap) -> StoredShelfOverlay<'p, 'a, 's> {
         StoredShelfOverlay {
-            stored: crate::engine_shelf_pages::StoredShelf::new(stored, stored.snapshot(), heap),
+            stored: crate::engine_shelf_pages::StoredShelf::new(stored.rows, stored.snapshot, heap),
             superseded,
         }
     }
@@ -7722,7 +7722,7 @@ fn bodies_phase<'r, 'm, 'p>(
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &RecordKeys<'_>,
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
-    stored: Option<&crate::engine_answer::Stored<'_>>,
+    stored: Option<crate::engine_answer_rows::StoredAnswer<'_, '_>>,
     files: &[(Name, &[Planned])],
     entered: &[Task],
     at_phase: SharedAlloc<'p>,
@@ -7768,7 +7768,7 @@ fn bodies_phase<'r, 'm, 'p>(
                 Some(stored) => {
                     let crates = crate::engine_seeds::crates_unasked(&list);
                     let overlay = build_heads_overlay(&records.changes, &engine.view(), heap)?;
-                    let paged = crate::engine_seeds::PagedHeads::with_overlay(stored, files, overlay, crate::engine_seeds::PagedPlant::None, heap);
+                    let paged = crate::engine_seeds::PagedHeads::with_overlay(stored.rows, files, overlay, crate::engine_seeds::PagedPlant::None, heap);
                     let inputs = crate::engine_names::NamesInputs::ran(stage);
                     Some(crate::engine_seeds::RequestTable::paged(cx, &mut *store, paged, (crates, inputs.keys()), &seed_root, seed_tool, heap)?)
                 }
@@ -7818,8 +7818,8 @@ fn bodies_phase<'r, 'm, 'p>(
     let paged_source = stored_shelf.as_ref().map(|shelf| shelf as &dyn blaze_ladder::front2::buckets::ShelfSource);
     let facts = rq.bodies.run_phase(cx, &mut *store, &mut *read, &handles, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, frame, request_heads.as_ref(), listings, paged_source, at_phase)?;
     if let Some(stored) = lazy_shelf_stored.or(lazy_heads_stored) {
-        if let Some(error) = StoredPages::refusal(stored) {
-            return Err(crate::engine_answer::page_error(error));
+        if let Some(error) = stored.rows.refusal().map(EngineError::from) {
+            return Err(error.into());
         }
         if let Some(what) = request_heads.as_ref().and_then(|table| table.fault()) {
             return Err(CliError::Text { what });
