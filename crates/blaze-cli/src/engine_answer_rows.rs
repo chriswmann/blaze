@@ -1664,16 +1664,24 @@ impl Answered for RowsFolded<'_, '_> {
 /// The domain of a places record's key: the digest of its bytes.
 const PLACES_DOMAIN: &str = "blaze-cli engine answer places";
 /// A places record's magic.
-const PLACES_MAGIC: &[u8; 4] = b"BPL1";
+const PLACES_MAGIC: &[u8; 4] = b"BPL2";
 /// One place: the file's name, its unit's name (each a kind byte and a 32-byte subject), its
 /// edition byte and its flags.
 const PLACE_BYTES: usize = 33 + 33 + 2;
+/// One name: its kind byte and its 32-byte subject.
+const NAME_BYTES: usize = 33;
 
-/// Every planned file's place (blaze-engine pages.rs `FilePlace`), sorted by file, as one record
-/// the rows answer's pointer names (D5: the page root carried them; the rows root has no field
-/// for them, docs/v2/plan/design/request-rows-spill.md). `places` is sorted and each file once.
-pub(crate) fn encode_places<'f>(places: &[(Name, blaze_engine::pages::FilePlace)], frame: &'f Frame) -> (Key, blaze_own::Vec<u8, &'f Frame>) {
-    let mut bytes = blaze_own::Vec::with_capacity_in(8 + places.len() * PLACE_BYTES, frame);
+/// What the page root carried beside its rows and the rows root has no field for (D5,
+/// docs/v2/plan/design/request-rows-spill.md), as one record the rows answer's pointer names:
+/// every planned file's place (blaze-engine pages.rs `FilePlace`), sorted by file, then the
+/// units stage's rows' names (the page root's `units`), sorted. Each name once in its list.
+///
+/// ```text
+/// "BPL2" | places u32 | place [places] (file 33 B | unit 33 B | edition u8 | flags u8)
+///        | units u32 | unit [units] 33 B
+/// ```
+pub(crate) fn encode_places<'f>(places: &[(Name, blaze_engine::pages::FilePlace)], units: &[Name], frame: &'f Frame) -> (Key, blaze_own::Vec<u8, &'f Frame>) {
+    let mut bytes = blaze_own::Vec::with_capacity_in(12 + places.len() * PLACE_BYTES + units.len() * NAME_BYTES, frame);
     bytes.extend_from_slice(PLACES_MAGIC);
     bytes.extend_from_slice(&len32(places.len()).to_le_bytes());
     for (file, place) in places.iter() {
@@ -1684,30 +1692,47 @@ pub(crate) fn encode_places<'f>(places: &[(Name, blaze_engine::pages::FilePlace)
         bytes.push(place.edition);
         bytes.push(place.flags);
     }
+    bytes.extend_from_slice(&len32(units.len()).to_le_bytes());
+    for unit in units.iter() {
+        bytes.push(unit.kind as u8);
+        bytes.extend_from_slice(&unit.subject.0);
+    }
     (Key(ContentId::of(PLACES_DOMAIN, &bytes)), bytes)
 }
 
 /// Why a places record does not read: the answer is unreadable and the request answers in full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PlacesUnreadable {
-    /// Not this form's magic, or shorter than its count says.
+    /// Not this form's magic, or not the length its counts say.
     Form { bytes: usize },
     /// A name's kind byte names no kind.
     Kind { found: u8 },
-    /// Not sorted by file, or a file twice.
-    Order { at: u32 },
+    /// A list not sorted, or a name twice in it (`units`: the units list).
+    Order { at: u32, units: bool },
 }
 
-/// The places [`encode_places`] wrote, sorted by file as written; the order checked.
-pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Result<blaze_own::AVec<'a, (Name, blaze_engine::pages::FilePlace)>, PlacesUnreadable> {
+/// What [`encode_places`] wrote: the places sorted by file, then the units' names sorted; each
+/// list's order checked.
+pub(crate) struct Places<'a> {
+    pub(crate) places: blaze_own::AVec<'a, (Name, blaze_engine::pages::FilePlace)>,
+    pub(crate) units: blaze_own::AVec<'a, Name>,
+}
+
+/// The record [`encode_places`] wrote, read back.
+pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Result<Places<'a>, PlacesUnreadable> {
     let form = PlacesUnreadable::Form { bytes: bytes.len() };
-    let (head, rest) = bytes.split_at_checked(8).ok_or(form)?;
-    if &head[..4] != PLACES_MAGIC {
+    let count_at = |at: usize| -> Result<usize, PlacesUnreadable> {
+        let word = bytes.get(at..at + 4).ok_or(form)?;
+        usize::try_from(u32::from_le_bytes([word[0], word[1], word[2], word[3]])).map_err(|_| form)
+    };
+    if bytes.get(..4) != Some(&PLACES_MAGIC[..]) {
         return Err(form);
     }
-    let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-    let count = usize::try_from(count).map_err(|_| form)?;
-    if rest.len() != count.checked_mul(PLACE_BYTES).ok_or(form)? {
+    let places_n = count_at(4)?;
+    let places_end = places_n.checked_mul(PLACE_BYTES).and_then(|n| n.checked_add(8)).ok_or(form)?;
+    let units_n = count_at(places_end)?;
+    let units_at = places_end + 4;
+    if bytes.len() != units_n.checked_mul(NAME_BYTES).and_then(|n| n.checked_add(units_at)).ok_or(form)? {
         return Err(form);
     }
     let name = |at: &[u8]| -> Result<Name, PlacesUnreadable> {
@@ -1716,16 +1741,24 @@ pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Re
         subject.copy_from_slice(&at[1..33]);
         Ok(Name { kind, subject: ContentId(subject) })
     };
-    let mut out = blaze_own::AVec::with_capacity_in(count, alloc);
-    for (at, one) in rest.chunks_exact(PLACE_BYTES).enumerate() {
+    let mut places = blaze_own::AVec::with_capacity_in(places_n, alloc);
+    for (at, one) in bytes[8..places_end].chunks_exact(PLACE_BYTES).enumerate() {
         let file = name(&one[..33])?;
         let place = blaze_engine::pages::FilePlace { unit: name(&one[33..66])?, edition: one[66], flags: one[67] };
-        if out.last().is_some_and(|(last, _): &(Name, _)| *last >= file) {
-            return Err(PlacesUnreadable::Order { at: len32(at) });
+        if places.last().is_some_and(|(last, _): &(Name, _)| *last >= file) {
+            return Err(PlacesUnreadable::Order { at: len32(at), units: false });
         }
-        out.push((file, place));
+        places.push((file, place));
     }
-    Ok(out)
+    let mut units = blaze_own::AVec::with_capacity_in(units_n, alloc);
+    for (at, one) in bytes[units_at..].chunks_exact(NAME_BYTES).enumerate() {
+        let unit = name(one)?;
+        if units.last().is_some_and(|last: &Name| *last >= unit) {
+            return Err(PlacesUnreadable::Order { at: len32(at), units: true });
+        }
+        units.push(unit);
+    }
+    Ok(Places { places, units })
 }
 
 /// The rows answer's pointer's form inside its seal (D5): the magic, the rows root's key, the
@@ -1807,6 +1840,8 @@ pub(crate) struct RowsSave<'c> {
     pub(crate) close: Close<'c>,
     /// Every planned file's place, sorted by file ([`encode_places`]).
     pub(crate) places: &'c [(Name, blaze_engine::pages::FilePlace)],
+    /// The units stage's rows' names, sorted ([`encode_places`]).
+    pub(crate) units: &'c [Name],
     /// The printed lines' key and bytes; empty bytes when the record is already held.
     pub(crate) lines: (Key, &'c [u8]),
     /// The sweep's leaf rows, the pointer's seal's second part.
@@ -1848,7 +1883,7 @@ pub(crate) fn save_rows<'m, D: Driver, S: Sharing>(
     let mut sink = StoreSink { cx, store: &mut *store, lent, toolchain: save.toolchain };
     let saved = write_effects(&mut sink, &names, &effects, alloc).map_err(crate::engine_answer::reach_error)?;
     let root = root_key(effects.root());
-    let (places, place_bytes) = encode_places(save.places, frame);
+    let (places, place_bytes) = encode_places(save.places, save.units, frame);
     store.put_local(cx, places, &place_bytes)?;
     if !save.lines.1.is_empty() {
         store.put_local(cx, save.lines.0, save.lines.1)?;
@@ -1892,7 +1927,7 @@ pub(crate) fn load_rows_answer<'m: 'a, 'a, D: Driver, S: Sharing>(
     store: &mut CommandStore<'m, '_, D, S>,
     pointer: &RowsPointer<'m>,
     alloc: SharedAlloc<'a>,
-) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, AVec<'a, (Name, blaze_engine::pages::FilePlace)>), RowsUnreadable>, CliError> {
+) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, Places<'a>), RowsUnreadable>, CliError> {
     let Some(held) = store.get(cx, pointer.root)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.root })) };
     let bytes: &'m [u8] = held.bytes;
     let root = match RowsRoot::open(pointer.root, bytes) {

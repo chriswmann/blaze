@@ -817,6 +817,7 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             tools: &tools(),
             close: close(&world),
             places: &places,
+            units: &[Name::units()],
             lines,
             leaves: &leaves,
             journal: &journal,
@@ -853,7 +854,8 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
         let pointer = crate::engine_answer_rows::load_rows_pointer(cx, &mut *store, "engine.saved").expect("the store reads").expect("a pointer pinned").expect("the pointer reads");
         assert_eq!((pointer.key, pointer.root, pointer.places), (stored.pointer, stored.root, stored.places));
         let (_, rows, read_places) = crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &pointer, opts.heap.shared()).expect("the store reads").expect("the answer reads");
-        assert_eq!(&read_places[..], &places[..], "the places as given");
+        assert_eq!(&read_places.places[..], &places[..], "the places as given");
+        assert_eq!(&read_places.units[..], &[Name::units()][..], "the units' names as given");
         use crate::engine_answer_rows::RowHeaders as _;
         let alloc = blaze_own::Alloc::from(opts.heap.shared());
         for (name, out, reads, defines) in outs.iter() {

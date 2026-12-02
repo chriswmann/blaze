@@ -849,17 +849,25 @@ fn a_places_record_reads_back_as_written_and_refuses_disorder() {
     let file = |byte: u8| Name { kind: Kind::FileItems, subject: ContentId([byte; 32]) };
     let unit = Name { kind: Kind::FileItems, subject: ContentId([9; 32]) };
     let places = [(file(1), FilePlace { unit, edition: 3, flags: 1 }), (file(2), FilePlace { unit: file(1), edition: 0, flags: 4 })];
-    let (key, bytes) = crate::engine_answer_rows::encode_places(&places, &frame);
+    let units = [Name { kind: Kind::Units, subject: ContentId([3; 32]) }, Name { kind: Kind::UnitGraph, subject: ContentId([4; 32]) }];
+    let (key, bytes) = crate::engine_answer_rows::encode_places(&places, &units, &frame);
     let read = crate::engine_answer_rows::decode_places(&bytes, heap.alloc()).expect("the places read");
-    assert_eq!(&read[..], &places[..], "the places read back as written");
-    assert_eq!(key, crate::engine_answer_rows::encode_places(&read, &frame).0, "equal places, one key");
+    assert_eq!(&read.places[..], &places[..], "the places read back as written");
+    assert_eq!(&read.units[..], &units[..], "the units' names read back as written");
+    assert_eq!(key, crate::engine_answer_rows::encode_places(&read.places, &read.units, &frame).0, "equal places, one key");
 
     let swapped = [places[1], places[0]];
-    let (_, disordered) = crate::engine_answer_rows::encode_places(&swapped, &frame);
+    let (_, disordered) = crate::engine_answer_rows::encode_places(&swapped, &units, &frame);
     assert_eq!(
-        crate::engine_answer_rows::decode_places(&disordered, heap.alloc()),
-        Err(crate::engine_answer_rows::PlacesUnreadable::Order { at: 1 }),
+        crate::engine_answer_rows::decode_places(&disordered, heap.alloc()).err(),
+        Some(crate::engine_answer_rows::PlacesUnreadable::Order { at: 1, units: false }),
         "control: files out of order are refused, naming where"
+    );
+    let (_, units_disordered) = crate::engine_answer_rows::encode_places(&places, &[units[1], units[0]], &frame);
+    assert_eq!(
+        crate::engine_answer_rows::decode_places(&units_disordered, heap.alloc()).err(),
+        Some(crate::engine_answer_rows::PlacesUnreadable::Order { at: 1, units: true }),
+        "control: units out of order are refused, naming where"
     );
 }
 
