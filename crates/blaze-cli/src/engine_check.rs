@@ -1425,7 +1425,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
     let graph_key = {
         let snapshot = store.snapshot_in(alloc)?;
         let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-        let Some(header) = stored.header(Name::unit_graph()).map_err(crate::engine_answer::page_error)? else {
+        let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(&stored, Name::unit_graph()).map_err(EngineError::from)? else {
             return Ok(Skipped("whole-lines cert skipped: no unit_graph header"));
         };
         let Some(key) = header.record else {
@@ -1733,7 +1733,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                 }
             }
             Kind::Lint => {
-                let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
+                let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(&stored, name).map_err(EngineError::from)? else {
                     return Ok(Skipped("whole-lines cert skipped: Lint missing header"));
                 };
                 let surface = CellId { of: header.facts.file, cell: crate::engine_tasks::SURFACE };
@@ -4835,7 +4835,7 @@ fn checking<'f, 's: 'f>(
                 frame,
             )?;
             if !ready_dep_probes.proc_macros.is_empty() || !ready_dep_probes.script_modules.is_empty() {
-                let Some(graph_header) = last_stored.header(Name::unit_graph()).map_err(crate::engine_answer::page_error)? else {
+                let Some(graph_header) = crate::engine_answer_rows::RowHeaders::row_header(last_stored, Name::unit_graph()).map_err(EngineError::from)? else {
                     return Ok(Err(ReadyRefused::NoRow { name: Name::unit_graph() }));
                 };
                 let graph_source = graph_header.facts.source;
@@ -5302,7 +5302,7 @@ fn checking<'f, 's: 'f>(
                 // `Stored::header(name)` probe per planned Scripts/Names task.
                 let (row, record) = match stored.as_ref() {
                     Some(last) if records.changes.is_empty() => {
-                        let Some(header) = last.header(name).map_err(crate::engine_answer::page_error)? else { continue };
+                        let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(last, name).map_err(EngineError::from)? else { continue };
                         (header.facts, header.record)
                     }
                     _ => {
