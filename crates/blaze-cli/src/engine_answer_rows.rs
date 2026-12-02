@@ -1980,6 +1980,9 @@ pub(crate) trait RowHeaders: Sync {
     fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError>;
     /// Every file the stored answer holds a plan of, of `kind`, sorted by name.
     fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
+    /// `name`'s whole row as the planner reads it (the units stage's read-back, engine_units.rs
+    /// `StoredUnits::row`); `None` for no row.
+    fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -2029,6 +2032,10 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
         let mut out = AVec::new_in(alloc);
         out.extend(self.root.files.keys().copied().filter(|file| file.kind == kind));
         Ok(out)
+    }
+
+    fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError> {
+        crate::engine_answer::Stored::planner_row(self, name, alloc).map_err(|why| EngineError::from(LastError::Pages(why)))
     }
 }
 
@@ -2098,6 +2105,27 @@ impl RowHeaders for RowsAnswer<'_> {
         }
         out.sort_unstable();
         Ok(out)
+    }
+    fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError> {
+        let Some((facts, _)) = self.header(name)? else { return Ok(None) };
+        let reads = RowHeaders::row_reads(self, name, Alloc::from(alloc))?.unwrap_or_else(|| AVec::new_in(Alloc::from(alloc)));
+        let defines = RowHeaders::row_defines(self, name, Alloc::from(alloc))?.unwrap_or_else(|| AVec::new_in(Alloc::from(alloc)));
+        let reads = Vec::from_slice_in(&reads, alloc);
+        let by_cell = blaze_engine::engine::by_cell(name, &reads, alloc)?;
+        Ok(Some(Row {
+            key: facts.key,
+            phase: facts.phase,
+            file: facts.file,
+            source: facts.source,
+            out: facts.out,
+            serial: facts.serial,
+            defines: Vec::from_slice_in(&defines, alloc),
+            reads,
+            by_cell,
+            findings: facts.findings,
+            inline: facts.inline,
+            failed: facts.failed,
+        }))
     }
 }
 

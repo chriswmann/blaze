@@ -4996,7 +4996,7 @@ fn checking<'f, 's: 'f>(
             }
             phases.mark_cx(cx, "plan (the graph's inputs: the profile's panic, the target's and the host's cfg)", frame);
             let mut discovered = {
-                let answer_units = AnswerUnits { stored: stored.as_ref(), records: &records, alloc: request };
+                let answer_units = AnswerUnits { stored: stored.as_ref().map(|one| (one as &dyn crate::engine_answer_rows::RowHeaders, &one.root.units[..])), records: &records, alloc: request };
                 let back = crate::engine_units::Back::new(&answer_units);
                 crate::engine_units::discover(cx, root, &mut store, &mut laid_here, units, tools, &back, stood, &env, board, frame)?
             };
@@ -10232,7 +10232,8 @@ pub(crate) const fn found_bit(test: bool) -> u8 {
 /// The stored answer's units-stage rows as the units stage reads them: one header row at a time,
 /// as it asks (engine_units.rs `StoredUnits`), never the whole stage up front.
 struct AnswerUnits<'s, 'k, 'a> {
-    stored: Option<&'s crate::engine_answer::Stored<'a>>,
+    /// The stored answer's rows (either form, D5) and its units stage's rows' names.
+    stored: Option<(&'s dyn crate::engine_answer_rows::RowHeaders, &'s [Name])>,
     /// Its own lifetime: the record keys borrow the stored answer for less than the answer's
     /// own `'a` (one lifetime for both asked the borrow to outlive the value it borrows).
     records: &'s RecordKeys<'k>,
@@ -10241,15 +10242,15 @@ struct AnswerUnits<'s, 'k, 'a> {
 
 impl<'a> crate::engine_units::StoredUnits<'a> for AnswerUnits<'_, '_, 'a> {
     fn names(&self) -> &[Name] {
-        self.stored.map_or(&[][..], |stored| &stored.root.units[..])
+        self.stored.map_or(&[][..], |(_, units)| units)
     }
 
     fn row(&self, name: Name) -> Result<Option<blaze_engine::Row<'a>>, CliError> {
-        let Some(stored) = self.stored else { return Ok(None) };
-        let row = stored.planner_row(name, self.alloc).map_err(crate::engine_answer::page_error)?;
+        let Some((stored, units)) = self.stored else { return Ok(None) };
+        let row = stored.planner_row(name, self.alloc)?;
         // A row the answer's directory lists and its headers do not hold is a damaged answer
         // (rule 3), as the eager read refused it.
-        if row.is_none() && stored.root.units.contains(&name) {
+        if row.is_none() && units.iter().any(|unit| *unit == name) {
             return Err(EngineCheckError::MissingIndexedRow { name }.into());
         }
         Ok(row)

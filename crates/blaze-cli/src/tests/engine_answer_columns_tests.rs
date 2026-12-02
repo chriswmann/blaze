@@ -868,6 +868,12 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             assert_eq!(&read_back[..], &reads[..], "{name:?}'s reads, in order, with what it saw");
             let defined = rows.row_defines(*name, alloc).expect("its defines read").expect("its defines");
             assert_eq!(&defined[..], &defines[..], "{name:?}'s defines, sorted, with their digests");
+            // The whole row as the planner reads it back: its facts, reads, defines, and the
+            // reads' cell order (`by_cell`).
+            let planned = rows.planner_row(*name, opts.heap.shared()).expect("its row reads").expect("its row");
+            assert_eq!((planned.out, &planned.reads[..], &planned.defines[..]), (*out, &reads[..], &defines[..]), "{name:?}'s planner row");
+            let by_cell = blaze_engine::engine::by_cell(*name, &reads, opts.heap.shared()).expect("by cell");
+            assert_eq!(&planned.by_cell[..], &by_cell[..], "{name:?}'s reads by cell");
             for (cell, _) in reads.iter() {
                 let readers = rows.cell_readers(*cell, alloc).expect("its readers read");
                 assert!(readers.binary_search(name).is_ok(), "{name:?} is among {cell:?}'s readers");
