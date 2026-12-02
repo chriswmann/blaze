@@ -1714,12 +1714,12 @@ pub(crate) enum PlacesUnreadable {
 /// What [`encode_places`] wrote: the places sorted by file, then the units' names sorted; each
 /// list's order checked.
 pub(crate) struct Places<'a> {
-    pub(crate) places: blaze_own::AVec<'a, (Name, blaze_engine::pages::FilePlace)>,
-    pub(crate) units: blaze_own::AVec<'a, Name>,
+    pub(crate) places: blaze_own::Vec<(Name, blaze_engine::pages::FilePlace), SharedAlloc<'a>>,
+    pub(crate) units: blaze_own::Vec<Name, SharedAlloc<'a>>,
 }
 
 /// The record [`encode_places`] wrote, read back.
-pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Result<Places<'a>, PlacesUnreadable> {
+pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: SharedAlloc<'a>) -> Result<Places<'a>, PlacesUnreadable> {
     let form = PlacesUnreadable::Form { bytes: bytes.len() };
     let count_at = |at: usize| -> Result<usize, PlacesUnreadable> {
         let word = bytes.get(at..at + 4).ok_or(form)?;
@@ -1741,7 +1741,7 @@ pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Re
         subject.copy_from_slice(&at[1..33]);
         Ok(Name { kind, subject: ContentId(subject) })
     };
-    let mut places = blaze_own::AVec::with_capacity_in(places_n, alloc);
+    let mut places = blaze_own::Vec::with_capacity_in(places_n, alloc);
     for (at, one) in bytes[8..places_end].chunks_exact(PLACE_BYTES).enumerate() {
         let file = name(&one[..33])?;
         let place = blaze_engine::pages::FilePlace { unit: name(&one[33..66])?, edition: one[66], flags: one[67] };
@@ -1750,7 +1750,7 @@ pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: blaze_own::Alloc<'a>) -> Re
         }
         places.push((file, place));
     }
-    let mut units = blaze_own::AVec::with_capacity_in(units_n, alloc);
+    let mut units = blaze_own::Vec::with_capacity_in(units_n, alloc);
     for (at, one) in bytes[units_at..].chunks_exact(NAME_BYTES).enumerate() {
         let unit = name(one)?;
         if units.last().is_some_and(|last: &Name| *last >= unit) {
@@ -1939,7 +1939,7 @@ pub(crate) fn load_rows_answer<'m: 'a, 'a, D: Driver, S: Sharing>(
         Err(why) => return Ok(Err(why)),
     };
     let Some(held) = store.get(cx, pointer.places)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.places })) };
-    let places = match decode_places(held.bytes, Alloc::from(alloc)) {
+    let places = match decode_places(held.bytes, alloc) {
         Ok(places) => places,
         Err(why) => return Ok(Err(RowsUnreadable::Places(why))),
     };
@@ -1983,6 +1983,11 @@ pub(crate) trait RowHeaders: Sync {
     /// `name`'s whole row as the planner reads it (the units stage's read-back, engine_units.rs
     /// `StoredUnits::row`); `None` for no row.
     fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError>;
+    /// What `id` holds in the stored answer; `None` when the answer holds no such cell.
+    fn cell_digest(&self, id: CellId) -> Result<Option<ContentId>, LastError>;
+    /// `file`'s place as the stored answer keeps it (the page root's places, the rows answer's
+    /// places record); `None` for a file it holds no place of.
+    fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -2037,11 +2042,27 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
     fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError> {
         crate::engine_answer::Stored::planner_row(self, name, alloc).map_err(|why| EngineError::from(LastError::Pages(why)))
     }
+
+    fn cell_digest(&self, id: CellId) -> Result<Option<ContentId>, LastError> {
+        let page = blaze_engine::StoredPages::page_for(self, id.of, blaze_engine::Ask::Cell(id.cell)).map_err(LastError::Pages)?;
+        Ok(page.and_then(|page| page.cell(&id)).map(|(digest, _)| digest))
+    }
+
+    fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace> {
+        self.root.places.get(&file).copied()
+    }
 }
 
-impl RowHeaders for RowsAnswer<'_> {
+/// The rows form as a stored answer (D5): its rows read in place and its places record.
+#[derive(Clone, Copy)]
+pub(crate) struct RowsHeld<'r, 'a> {
+    pub(crate) rows: &'r RowsAnswer<'a>,
+    pub(crate) places: &'r Places<'a>,
+}
+
+impl RowHeaders for RowsHeld<'_, '_> {
     fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError> {
-        Ok(self.header(name)?.map(|(facts, record)| RowHeader { facts, record }))
+        Ok(self.rows.header(name)?.map(|(facts, record)| RowHeader { facts, record }))
     }
 
     fn refusal(&self) -> Option<LastError> {
@@ -2050,46 +2071,46 @@ impl RowHeaders for RowsAnswer<'_> {
 
     fn cell_readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
         let mut out = AVec::new_in(alloc);
-        let Some(at) = self.cell(&cell) else { return Ok(out) };
-        for task in self.readers(at, alloc)?.iter() {
-            out.push(self.name(*task).ok_or(LastError::NoName { what: "a cell's reader", id: 0 })?);
+        let Some(at) = self.rows.cell(&cell) else { return Ok(out) };
+        for task in self.rows.readers(at, alloc)?.iter() {
+            out.push(self.rows.name(*task).ok_or(LastError::NoName { what: "a cell's reader", id: 0 })?);
         }
         out.sort_unstable();
         out.dedup();
         Ok(out)
     }
     fn row_reads<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (CellId, ContentId)>>, LastError> {
-        let Some(task) = self.task(&name) else { return Ok(None) };
-        let Some(reads) = self.reads(task) else { return Ok(None) };
+        let Some(task) = self.rows.task(&name) else { return Ok(None) };
+        let Some(reads) = self.rows.reads(task) else { return Ok(None) };
         let mut out = AVec::new_in(alloc);
         for cell in reads {
-            let id = self.cell_id(cell).ok_or(LastError::NoName { what: "a cell a row reads", id: 0 })?;
-            out.push((id, self.content(cell)));
+            let id = self.rows.cell_id(cell).ok_or(LastError::NoName { what: "a cell a row reads", id: 0 })?;
+            out.push((id, self.rows.content(cell)));
         }
         Ok(Some(out))
     }
 
     fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError> {
-        let Some(task) = self.task(&name) else { return Ok(None) };
-        let Some(defines) = self.defines(task) else { return Ok(None) };
+        let Some(task) = self.rows.task(&name) else { return Ok(None) };
+        let Some(defines) = self.rows.defines(task) else { return Ok(None) };
         let mut out = AVec::new_in(alloc);
         for (cell, _) in defines {
-            let id = self.cell_id(cell).ok_or(LastError::NoName { what: "a cell a row defines", id: 0 })?;
-            out.push((id.cell, self.content(cell)));
+            let id = self.rows.cell_id(cell).ok_or(LastError::NoName { what: "a cell a row defines", id: 0 })?;
+            out.push((id.cell, self.rows.content(cell)));
         }
         out.sort_unstable_by_key(|(cell, _)| *cell);
         Ok(Some(out))
     }
     fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
-        let Some(at) = self.task(&file) else { return Ok(None) };
-        let tasks = self.file_tasks(at, Alloc::from(alloc))?;
+        let Some(at) = self.rows.task(&file) else { return Ok(None) };
+        let tasks = self.rows.file_tasks(at, Alloc::from(alloc))?;
         if tasks.is_empty() {
             return Ok(None);
         }
         let mut plans: Vec<Planned, SharedAlloc<'_>> = Vec::with_capacity_in(tasks.len(), alloc);
         for task in tasks.iter() {
-            let name = self.name(*task).ok_or(LastError::NoName { what: "a task a file's plan lists", id: 0 })?;
-            let row = self.row(*task)?.ok_or(LastError::NoName { what: "a planned task's row", id: 0 })?;
+            let name = self.rows.name(*task).ok_or(LastError::NoName { what: "a task a file's plan lists", id: 0 })?;
+            let row = self.rows.row(*task)?.ok_or(LastError::NoName { what: "a planned task's row", id: 0 })?;
             plans.push(Planned { name, phase: row.phase, source: row.source, file });
         }
         plans.sort_unstable_by_key(|plan| plan.name);
@@ -2097,8 +2118,8 @@ impl RowHeaders for RowsAnswer<'_> {
     }
     fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
         let mut out = AVec::new_in(alloc);
-        for task in self.view().files(alloc).map_err(LastError::Answer)?.iter() {
-            let name = self.name(*task).ok_or(LastError::NoName { what: "a planned file", id: task.0 })?;
+        for task in self.rows.view().files(alloc).map_err(LastError::Answer)?.iter() {
+            let name = self.rows.name(*task).ok_or(LastError::NoName { what: "a planned file", id: task.0 })?;
             if name.kind == kind {
                 out.push(name);
             }
@@ -2107,7 +2128,7 @@ impl RowHeaders for RowsAnswer<'_> {
         Ok(out)
     }
     fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError> {
-        let Some((facts, _)) = self.header(name)? else { return Ok(None) };
+        let Some((facts, _)) = self.rows.header(name)? else { return Ok(None) };
         let reads = RowHeaders::row_reads(self, name, Alloc::from(alloc))?.unwrap_or_else(|| AVec::new_in(Alloc::from(alloc)));
         let defines = RowHeaders::row_defines(self, name, Alloc::from(alloc))?.unwrap_or_else(|| AVec::new_in(Alloc::from(alloc)));
         let reads = Vec::from_slice_in(&reads, alloc);
@@ -2126,6 +2147,14 @@ impl RowHeaders for RowsAnswer<'_> {
             inline: facts.inline,
             failed: facts.failed,
         }))
+    }
+    fn cell_digest(&self, id: CellId) -> Result<Option<ContentId>, LastError> {
+        Ok(self.rows.cell(&id).map(|cell| self.rows.content(cell)))
+    }
+
+    fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace> {
+        let at = self.places.places.binary_search_by(|(one, _)| one.cmp(&file)).ok()?;
+        self.places.places.get(at).map(|(_, place)| *place)
     }
 }
 

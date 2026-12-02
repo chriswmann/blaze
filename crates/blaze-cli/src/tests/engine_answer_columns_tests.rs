@@ -856,26 +856,33 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
         let (_, rows, read_places) = crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &pointer, opts.heap.shared()).expect("the store reads").expect("the answer reads");
         assert_eq!(&read_places.places[..], &places[..], "the places as given");
         assert_eq!(&read_places.units[..], &[Name::units()][..], "the units' names as given");
+        {
+            use crate::engine_answer_rows::RowHeaders as _;
+            let held = crate::engine_answer_rows::RowsHeld { rows: &rows, places: &read_places };
+            assert_eq!(held.place(file_name()), Some(places[0].1), "a file's place, from the places record");
+            assert_eq!(held.place(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }), None, "a file it holds no place of");
+        }
         use crate::engine_answer_rows::RowHeaders as _;
         let alloc = blaze_own::Alloc::from(opts.heap.shared());
+        let held = crate::engine_answer_rows::RowsHeld { rows: &rows, places: &read_places };
         for (name, out, reads, defines) in outs.iter() {
             let task = rows.task(name).unwrap_or_else(|| panic!("{name:?}, entered, has a stored row"));
             let row = rows.row(task).expect("a row reads").expect("a row");
             assert_eq!(row.out, *out, "{name:?}'s out as the request made it");
             // A first request's rows all saw what each cell holds as it ends: what the rows form
             // gives as each read's seen digest, and each define's.
-            let read_back = rows.row_reads(*name, alloc).expect("its reads read").expect("its reads");
+            let read_back = held.row_reads(*name, alloc).expect("its reads read").expect("its reads");
             assert_eq!(&read_back[..], &reads[..], "{name:?}'s reads, in order, with what it saw");
-            let defined = rows.row_defines(*name, alloc).expect("its defines read").expect("its defines");
+            let defined = held.row_defines(*name, alloc).expect("its defines read").expect("its defines");
             assert_eq!(&defined[..], &defines[..], "{name:?}'s defines, sorted, with their digests");
             // The whole row as the planner reads it back: its facts, reads, defines, and the
             // reads' cell order (`by_cell`).
-            let planned = rows.planner_row(*name, opts.heap.shared()).expect("its row reads").expect("its row");
+            let planned = held.planner_row(*name, opts.heap.shared()).expect("its row reads").expect("its row");
             assert_eq!((planned.out, &planned.reads[..], &planned.defines[..]), (*out, &reads[..], &defines[..]), "{name:?}'s planner row");
             let by_cell = blaze_engine::engine::by_cell(*name, &reads, opts.heap.shared()).expect("by cell");
             assert_eq!(&planned.by_cell[..], &by_cell[..], "{name:?}'s reads by cell");
             for (cell, _) in reads.iter() {
-                let readers = rows.cell_readers(*cell, alloc).expect("its readers read");
+                let readers = held.cell_readers(*cell, alloc).expect("its readers read");
                 assert!(readers.binary_search(name).is_ok(), "{name:?} is among {cell:?}'s readers");
             }
             // What the page form's header gave: the facts and the row's record key, in place.
@@ -883,7 +890,7 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             assert_eq!((facts.out, record), (*out, record_of(name)), "{name:?}'s header: its out and the record its commit was given");
         }
         for (file, digest) in plans.iter() {
-            assert_eq!(rows.file_plan_digest(*file, &tools(), opts.heap.shared()).expect("a plan reads"), Some(*digest), "{file:?}'s plan digest, rebuilt from the rows form's plan and rows");
+            assert_eq!(held.file_plan_digest(*file, &tools(), opts.heap.shared()).expect("a plan reads"), Some(*digest), "{file:?}'s plan digest, rebuilt from the rows form's plan and rows");
         }
         assert_eq!(rows.header(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("a header reads"), None, "a name with no row has no header");
         let unput = crate::engine_answer_rows::RowsPointer { places: Key(ContentId([6; 32])), ..pointer };
