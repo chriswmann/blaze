@@ -4710,12 +4710,11 @@ fn checking<'f, 's: 'f>(
         }
         _ => None,
     };
-    let last_root = stored.as_ref().map(|source| source.root);
-    let last_serial = last_root.map_or(0, |root| root.serial.0);
+    let last_serial = stored.as_ref().map_or(0, |one| crate::engine_answer_rows::RowHeaders::serial(one));
     if pointer.is_some() {
         phases.mark_cx(cx, "stored answer read", frame);
     }
-    let read_from_last = last_root.is_some();
+    let read_from_last = stored.is_some();
 
     // 1. Plan: the units stage, then the files, then the crates; on the ready path
     // ([`ready_setup`]) none of them: the graph's row and list, the outlines read back by their
@@ -4784,13 +4783,13 @@ fn checking<'f, 's: 'f>(
             // `lines`, a changed leaf and so a sweep): one missing here is this function's bug.
             let without = |fact: &'static str| -> CliError { EngineCheckError::WakeWithout { fact }.into() };
             let Some(stood) = stood.as_ref() else { return Err(without("the sweep's proof that no layout row moved")) };
-            let Some(last) = last_root else { return Err(without("the stored answer's root")) };
+            let Some(last) = stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders) else { return Err(without("the stored answer's root")) };
             let Some(last_stored) = stored.as_ref() else { return Err(without("the stored answer's snapshot")) };
             let Some(followed) = followed_kept.as_ref() else { return Err(without("the sweep of the stored answer's leaves")) };
             let Some(lines) = last_lines.as_ref() else { return Err(without("the last lines record")) };
             let pre_start = last_stored.answer();
             let pre_records = RecordKeys { base: Some(last_stored as &dyn crate::engine_answer_rows::RowHeaders), changes: SMap::new_in(alloc) };
-            let setup = match ready_setup(cx, root, &stamps, stood, followed, &last.places, lines, last_stored, &pre_start, &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
+            let setup = match ready_setup(cx, root, &stamps, stood, followed, lines, last_stored, &pre_start, &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
                 Ok(setup) => setup,
                 Err(why) => return Ok(Err(why)),
             };
@@ -4841,7 +4840,11 @@ fn checking<'f, 's: 'f>(
             let graph = Some(graph);
             let plan_list = names.as_ref().and_then(|stage| stage.names.as_ref()).map(|world| world.list());
             let mut found_places: SVec<'_, (Name, blaze_engine::pages::FilePlace)> = SVec::new_in(alloc);
-            found_places.extend(last.places.iter().filter(|(_, place)| place.flags & PLACE_FOUND != 0).map(|(file, place)| (*file, *place)));
+            last.each_place(&mut |file, place| {
+                if place.flags & PLACE_FOUND != 0 {
+                    found_places.push((file, place));
+                }
+            });
             found_places.sort_unstable_by_key(|(file, _)| *file);
             let found_units = match plan_list {
                 Some(list) if !found_places.is_empty() => crate::engine_body_plan::found_units(list, scoped.as_ref(), heap.alloc()),
@@ -4866,13 +4869,13 @@ fn checking<'f, 's: 'f>(
             let mut pre_files: SVec<'_, (Name, &[Planned])> = SVec::new_in(alloc);
             for group in planned.chunk_by(|a, b| a.file == b.file) {
                 let file = group[0].file;
-                if last.files.get(&file).copied().flatten().is_some_and(|was| was == blaze_engine::pages::plan_digest(file, group, &tools, alloc)) {
+                if last.file_plan_digest(file, &tools, alloc).map_err(EngineError::from)?.is_some_and(|was| was == blaze_engine::pages::plan_digest(file, group, &tools, alloc)) {
                     continue;
                 }
                 pre_files.push((file, group));
             }
-            for &file in last.files.keys() {
-                if file.kind == Kind::Given && given_answers.binary_search_by_key(&file, |(name, _)| *name).is_err() {
+            for &file in last.planned_files(Some(Kind::Given), blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?.iter() {
+                if given_answers.binary_search_by_key(&file, |(name, _)| *name).is_err() {
                     pre_files.push((file, &[]));
                 }
             }
@@ -5055,8 +5058,12 @@ fn checking<'f, 's: 'f>(
             phases.mark_cx(cx, discovered.cause.phase(), frame);
             let kept = Kept { slots: &today_slots, answer: &start, records: &records, stored: stored.as_ref().map(crate::engine_answer_rows::StoredAnswer::of_pages), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
             let mut found_last: SVec<'_, (Name, blaze_engine::pages::FilePlace)> = SVec::new_in(alloc);
-            if let Some(last) = last_root {
-                found_last.extend(last.places.iter().filter(|(_, place)| place.flags & PLACE_FOUND != 0).map(|(file, place)| (*file, *place)));
+            if let Some(last) = stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders) {
+                last.each_place(&mut |file, place| {
+                    if place.flags & PLACE_FOUND != 0 {
+                        found_last.push((file, place));
+                    }
+                });
             }
             let scoped = discovered.names.as_ref().and_then(|world| ScopedUnits::of(check_scope, world.list(), heap.alloc()));
             let (outlined, probes, file_counts, mut skipped, mut file_places) = {
@@ -5236,7 +5243,7 @@ fn checking<'f, 's: 'f>(
     heads.head_sources = head_sources;
     let planned_now: &SVec<'_, Planned> = &planned;
     // The edit's files and each phase's count, in a frame of their own ([`own_frame`]).
-    let (files, phase_counts) = own_frame(|| {
+    let (files, phase_counts) = own_frame(|| -> Result<_, CliError> {
         let mut files: SVec<'_, (Name, &[Planned])> = SVec::new_in(alloc);
         let mut today: SSet<'_, Name> = SSet::new_in(alloc);
         let mut phase_counts = SMap::new_in(alloc);
@@ -5247,7 +5254,7 @@ fn checking<'f, 's: 'f>(
                 let count = phase_counts.entry(task.phase).or_insert(0u32);
                 *count = count.saturating_add(1);
             }
-            if last_root.and_then(|root| root.files.get(&file)).copied().flatten()
+            if stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders).map(|rows| rows.file_plan_digest(file, &tools, alloc)).transpose().map_err(EngineError::from)?.flatten()
                 .is_some_and(|last| last == blaze_engine::pages::plan_digest(file, group, &tools, alloc))
             {
                 continue;
@@ -5258,25 +5265,27 @@ fn checking<'f, 's: 'f>(
         // now): in the edit with no tasks, so its rows go and their cells move to absent. The phase
         // path's alone: the ready path plans the edited files only, and `choose_driver` woke it because no
         // file was added or removed (engine_ready_edit.rs `PhasesWhy::FileAddedOrRemoved`).
-        if let Some(root) = last_root {
+        if let Some(root) = stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders) {
             let whole_plan = matches!(chosen, crate::engine_ready_edit::Chosen::Phases(_));
-            for file in root.files.keys() {
+            let planned_files = root.planned_files(None, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
+            for file in planned_files.iter() {
                 if (whole_plan || file.kind == Kind::Given) && !today.contains(file) {
                     files.push((*file, &[]));
                 }
             }
-            if whole_plan && !root.owed_tasks.is_empty() {
+            let owed_tasks = root.owed_tasks(blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
+            if whole_plan && !owed_tasks.is_empty() {
                 let mut retired_owed_files: SSet<'_, Name> = SSet::new_in(alloc);
-                for planned in root.owed_tasks.values() {
+                for planned in owed_tasks.iter() {
                     let file = planned.file;
-                    if !today.contains(&file) && !root.files.contains_key(&file) && retired_owed_files.insert(file) {
+                    if !today.contains(&file) && planned_files.binary_search(&file).is_err() && retired_owed_files.insert(file) {
                         files.push((file, &[]));
                     }
                 }
             }
         }
-        (files, phase_counts)
-    });
+        Ok((files, phase_counts))
+    })?;
     // Restore the producer marks the current plan can consume. Only a build script needs its
     // old read list, to order this request's checkout reads and script runs. In a frame of its
     // own ([`own_frame`]): its rows' `?` results are not the stages'.
@@ -5387,7 +5396,7 @@ fn checking<'f, 's: 'f>(
             };
             let need_unread_names = !raw_closed_empty
                 || matches!(ready_plant, crate::engine_ready_edit::CommitPlant::ReadsNoVisitedTree);
-            let unread = match (followed_kept.as_ref(), last_root) {
+            let unread = match (followed_kept.as_ref(), stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders)) {
                 (Some(followed), Some(root_dir)) => read_needed(
                     cx,
                     root,
@@ -7985,9 +7994,6 @@ fn ready_setup<'f, 'h, 'a>(
     // The sweep's proof that no layout row moved: what the setup stands on (rule 74).
     _stood: &crate::engine_units::Stood,
     followed: &sweep::Followed<'_>,
-    // Every planned file's place, as the stored answer keeps them (the page root's, or the rows
-    // answer's places record, D5).
-    stored_places: &SMap<'_, Name, blaze_engine::pages::FilePlace>,
     // The last request's lines: each skipped target's note is carried from it.
     last_lines: &crate::engine_lines::Last<'_, '_>,
     stored: &crate::engine_answer::Stored<'_>,
@@ -8051,7 +8057,7 @@ fn ready_setup<'f, 'h, 'a>(
     let mut skipped_files: SVec<'h, Name> = SVec::new_in(alloc);
     let mut external_files: SVec<'h, Name> = SVec::new_in(alloc);
     let mut unnoted = 0usize;
-    for (&file, place) in stored_places.iter() {
+    for (file, place) in { let mut all = SVec::new_in(alloc); crate::engine_answer_rows::RowHeaders::each_place(stored, &mut |file, place| all.push((file, place))); all }.into_iter() {
         let is_listed = listed.contains(&file);
         if place.unit == file && !is_listed {
             let noted = match last_lines.block(file) {
@@ -8100,7 +8106,7 @@ fn ready_setup<'f, 'h, 'a>(
             continue;
         }
         let file = Name::file(slot.as_bytes());
-        let Some(&place) = stored_places.get(&file) else { return Ok(Err(ReadyRefused::NoPlace { file })) };
+        let Some(place) = crate::engine_answer_rows::RowHeaders::place(stored, file) else { return Ok(Err(ReadyRefused::NoPlace { file })) };
         places.push((file, place));
         let mut held = SVec::new_in(alloc);
         held.extend_from_slice(slot.as_bytes());
@@ -8136,11 +8142,11 @@ fn ready_setup<'f, 'h, 'a>(
     }
     // O(1) completeness check: only scan deferred slots if the stored root has fewer places than
     // leaf slots (which never happens on a valid answer) so `ReadyRefused::NoPlace` still fires.
-    if usize::try_from(slots).unwrap_or(usize::MAX) > stored_places.len() {
+    if usize::try_from(slots).unwrap_or(usize::MAX) > crate::engine_answer_rows::RowHeaders::place_count(stored) {
         for &at in deferred.iter() {
             if let Some(leaf) = followed.now.rows.get(usize::try_from(at).unwrap_or(usize::MAX)) {
                 let file = Name::file(followed.now.path(leaf).as_bytes());
-                if !stored_places.contains_key(&file) {
+                if crate::engine_answer_rows::RowHeaders::place(stored, file).is_none() {
                     return Ok(Err(ReadyRefused::NoPlace { file }));
                 }
             }
@@ -8270,7 +8276,7 @@ fn read_needed<'h>(
     store: &mut dyn crate::store::Store<'_>,
     deferred_indices: &[u32],
     followed: &sweep::Followed<'_>,
-    last_root: &blaze_engine::pages::Root<'_>,
+    last_root: &dyn crate::engine_answer_rows::RowHeaders,
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
     (closed, owed): (&[Name], &[Name]),
     need_unread_names: bool,
@@ -8355,7 +8361,7 @@ fn read_needed<'h>(
         let Some(leaf) = followed.now.rows.get(usize::try_from(row_idx).unwrap_or(usize::MAX)) else { continue };
         let slot = followed.now.path(leaf);
         let file = Name::file(slot.as_bytes());
-        let Some(&place) = last_root.places.get(&file) else { continue };
+        let Some(place) = last_root.place(file) else { continue };
         let mut held = SVec::new_in(alloc);
         held.extend_from_slice(slot.as_bytes());
         let module = place.flags & PLACE_MODULE != 0;

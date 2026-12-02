@@ -815,7 +815,7 @@ mod tests {
         fn file_plan_digest(&self, _file: Name, _tools: &blaze_engine::Tools, _alloc: blaze_own::SharedAlloc<'_>) -> Result<Option<blaze_ids::ContentId>, blaze_engine::last::LastError> {
             Ok(None)
         }
-        fn planned_files<'m>(&self, _kind: blaze_drive::Kind, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, blaze_engine::last::LastError> {
+        fn planned_files<'m>(&self, _kind: Option<blaze_drive::Kind>, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, blaze_engine::last::LastError> {
             Ok(blaze_own::AVec::new_in(alloc))
         }
         fn planner_row<'a>(&self, _name: Name, _alloc: blaze_own::SharedAlloc<'a>) -> Result<Option<blaze_engine::Row<'a>>, blaze_engine::EngineError> {
@@ -826,6 +826,19 @@ mod tests {
         }
         fn place(&self, _file: Name) -> Option<blaze_engine::pages::FilePlace> {
             None
+        }
+        fn owed_tasks<'m>(&self, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, blaze_engine::Planned>, blaze_engine::last::LastError> {
+            Ok(blaze_own::AVec::new_in(alloc))
+        }
+        fn each_place(&self, _each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {}
+        fn place_count(&self) -> usize {
+            0
+        }
+        fn serial(&self) -> u64 {
+            0
+        }
+        fn units<'m>(&self, alloc: blaze_own::Alloc<'m>) -> blaze_own::AVec<'m, Name> {
+            blaze_own::AVec::new_in(alloc)
         }
     }
 

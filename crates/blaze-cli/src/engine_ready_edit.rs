@@ -493,7 +493,7 @@ pub(crate) fn wakes_script(
             None => moved_cells(name, core::iter::empty(), &now, &mut moved),
         }
     }
-    for &file in stored.planned_files(blaze_drive::Kind::Given, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)?.iter() {
+    for &file in stored.planned_files(Some(blaze_drive::Kind::Given), blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)?.iter() {
         if given_planned.binary_search_by_key(&file, |(one, _, _)| one.name).is_err()
             && let Some(defines) = stored.row_defines(file, blaze_own::Alloc::from(alloc)).map_err(blaze_engine::EngineError::from)?
         {

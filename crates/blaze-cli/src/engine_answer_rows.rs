@@ -1992,8 +1992,11 @@ pub(crate) trait RowHeaders: Sync {
     /// `plan_digest`: each planned task's name, key, phase and source); `None` when it holds no
     /// plan of `file`. A file whose digest equals today's plan's is not edited.
     fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError>;
-    /// Every file the stored answer holds a plan of, of `kind`, sorted by name.
-    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
+    /// Every file the stored answer holds a plan of, of `kind` (`None`: of every kind), sorted
+    /// by name.
+    fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
+    /// The tasks the stored answer owes, each as it would be planned again.
+    fn owed_tasks<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError>;
     /// `name`'s whole row as the planner reads it (the units stage's read-back, engine_units.rs
     /// `StoredUnits::row`); `None` for no row.
     fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError>;
@@ -2002,6 +2005,14 @@ pub(crate) trait RowHeaders: Sync {
     /// `file`'s place as the stored answer keeps it (the page root's places, the rows answer's
     /// places record); `None` for a file it holds no place of.
     fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace>;
+    /// Every file's place, sorted by file, each to `each`.
+    fn each_place(&self, each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace));
+    /// How many files the stored answer holds a place of.
+    fn place_count(&self) -> usize;
+    /// The request that wrote the stored answer, in its own numbering.
+    fn serial(&self) -> u64;
+    /// The units stage's rows' names, sorted.
+    fn units<'m>(&self, alloc: Alloc<'m>) -> AVec<'m, Name>;
 }
 
 impl RowHeaders for crate::engine_answer::Stored<'_> {
@@ -2047,9 +2058,9 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
         Ok(self.root.files.get(&file).copied().flatten())
     }
 
-    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+    fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
         let mut out = AVec::new_in(alloc);
-        out.extend(self.root.files.keys().copied().filter(|file| file.kind == kind));
+        out.extend(self.root.files.keys().copied().filter(|file| kind.is_none_or(|kind| file.kind == kind)));
         Ok(out)
     }
 
@@ -2064,6 +2075,33 @@ impl RowHeaders for crate::engine_answer::Stored<'_> {
 
     fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace> {
         self.root.places.get(&file).copied()
+    }
+
+    fn owed_tasks<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
+        let mut out = AVec::with_capacity_in(self.root.owed_tasks.len(), alloc);
+        out.extend(self.root.owed_tasks.values().copied());
+        Ok(out)
+    }
+
+    fn each_place(&self, each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {
+        for (&file, &place) in self.root.places.iter() {
+            each(file, place);
+        }
+    }
+
+    fn place_count(&self) -> usize {
+        self.root.places.len()
+    }
+
+    fn serial(&self) -> u64 {
+        self.root.serial.0
+    }
+
+    fn units<'m>(&self, alloc: Alloc<'m>) -> AVec<'m, Name> {
+        let mut out = AVec::with_capacity_in(self.root.units.len(), alloc);
+        out.extend(self.root.units.iter().copied());
+        out.sort_unstable();
+        out
     }
 }
 
@@ -2130,11 +2168,11 @@ impl RowHeaders for RowsHeld<'_, '_> {
         plans.sort_unstable_by_key(|plan| plan.name);
         Ok(Some(blaze_engine::pages::plan_digest(file, &plans, tools, alloc)))
     }
-    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+    fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
         let mut out = AVec::new_in(alloc);
         for task in self.rows.view().files(alloc).map_err(LastError::Answer)?.iter() {
             let name = self.rows.name(*task).ok_or(LastError::NoName { what: "a planned file", id: task.0 })?;
-            if name.kind == kind {
+            if kind.is_none_or(|kind| name.kind == kind) {
                 out.push(name);
             }
         }
@@ -2169,6 +2207,29 @@ impl RowHeaders for RowsHeld<'_, '_> {
     fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace> {
         let at = self.places.places.binary_search_by(|(one, _)| one.cmp(&file)).ok()?;
         self.places.places.get(at).map(|(_, place)| *place)
+    }
+    fn owed_tasks<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
+        LastAnswer::owed(self.rows, alloc)
+    }
+
+    fn each_place(&self, each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {
+        for &(file, place) in self.places.places.iter() {
+            each(file, place);
+        }
+    }
+
+    fn place_count(&self) -> usize {
+        self.places.places.len()
+    }
+
+    fn serial(&self) -> u64 {
+        self.rows.view().serial().0
+    }
+
+    fn units<'m>(&self, alloc: Alloc<'m>) -> AVec<'m, Name> {
+        let mut out = AVec::with_capacity_in(self.places.units.len(), alloc);
+        out.extend(self.places.units.iter().copied());
+        out
     }
 }
 
@@ -2240,9 +2301,9 @@ impl RowHeaders for Kept<'_> {
         Ok(Some(blaze_engine::pages::plan_digest(file, &plans, tools, alloc)))
     }
 
-    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+    fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
         let mut out = AVec::new_in(alloc);
-        out.extend(self.answer.by_file.keys().copied().filter(|file| file.kind == kind));
+        out.extend(self.answer.by_file.keys().copied().filter(|file| kind.is_none_or(|kind| file.kind == kind)));
         Ok(out)
     }
 
@@ -2269,5 +2330,30 @@ impl RowHeaders for Kept<'_> {
 
     fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace> {
         self.places.get(&file).copied()
+    }
+    fn owed_tasks<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
+        let mut out = AVec::new_in(alloc);
+        out.extend(self.answer.current_owed_tasks().values().copied());
+        Ok(out)
+    }
+
+    fn each_place(&self, each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {
+        for (&file, &place) in self.places.iter() {
+            each(file, place);
+        }
+    }
+
+    fn place_count(&self) -> usize {
+        self.places.len()
+    }
+
+    fn serial(&self) -> u64 {
+        self.answer.serial.0
+    }
+
+    fn units<'m>(&self, alloc: Alloc<'m>) -> AVec<'m, Name> {
+        let mut out = AVec::new_in(alloc);
+        out.extend(self.answer.rows.iter().filter(|(_, row)| row.phase.stage == Stage::Units).map(|(name, _)| *name));
+        out
     }
 }
