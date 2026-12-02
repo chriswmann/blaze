@@ -2357,3 +2357,34 @@ impl RowHeaders for Kept<'_> {
         out
     }
 }
+
+/// A rows answer opened from its keys ([`open_rows`]), owned: its root, its rows read in place
+/// and its places record. [`OpenedRows::held`] is the stored answer the readers ask
+/// ([`RowHeaders`]); [`OpenedRows::answer`] the rows the engine runs over (D5).
+pub(crate) struct OpenedRows<'m, 'a> {
+    pub(crate) root: RowsRoot<'m>,
+    pub(crate) rows: RowsAnswer<'a>,
+    pub(crate) places: Places<'a>,
+}
+
+impl<'m, 'a> OpenedRows<'m, 'a> {
+    /// The answer whose root is `root_key` and places record `places_key`, opened; the stated
+    /// path ([`RowsUnreadable`]) when it cannot be.
+    pub(crate) fn open<D: Driver, S: Sharing>(
+        cx: &Cx,
+        store: &mut CommandStore<'m, '_, D, S>,
+        root_key: Key,
+        places_key: Key,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Result<OpenedRows<'m, 'a>, RowsUnreadable>, CliError>
+    where
+        'm: 'a,
+    {
+        Ok(open_rows(cx, store, root_key, places_key, alloc)?.map(|(root, rows, places)| OpenedRows { root, rows, places }))
+    }
+
+    /// The stored answer as its readers ask it.
+    pub(crate) fn held(&self) -> RowsHeld<'_, 'a> {
+        RowsHeld { rows: &self.rows, places: &self.places }
+    }
+}
