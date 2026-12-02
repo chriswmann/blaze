@@ -1928,9 +1928,23 @@ pub(crate) fn load_rows_answer<'m: 'a, 'a, D: Driver, S: Sharing>(
     pointer: &RowsPointer<'m>,
     alloc: SharedAlloc<'a>,
 ) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, Places<'a>), RowsUnreadable>, CliError> {
-    let Some(held) = store.get(cx, pointer.root)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.root })) };
+    open_rows(cx, store, pointer.root, pointer.places, alloc)
+}
+
+/// The rows answer whose root is `root` and whose places record is `places` (what a pointer
+/// names): the root authenticated as its bytes', its rows read in place, its places read. A
+/// record the store does not hold, or bytes not of their form, are the stated path.
+pub(crate) fn open_rows<'m: 'a, 'a, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    root_key: Key,
+    places_key: Key,
+    alloc: SharedAlloc<'a>,
+) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, Places<'a>), RowsUnreadable>, CliError> {
+    let pointer = (root_key, places_key);
+    let Some(held) = store.get(cx, pointer.0)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.0 })) };
     let bytes: &'m [u8] = held.bytes;
-    let root = match RowsRoot::open(pointer.root, bytes) {
+    let root = match RowsRoot::open(pointer.0, bytes) {
         Ok(root) => root,
         Err(why) => return Ok(Err(why)),
     };
@@ -1938,7 +1952,7 @@ pub(crate) fn load_rows_answer<'m: 'a, 'a, D: Driver, S: Sharing>(
         Ok(rows) => rows,
         Err(why) => return Ok(Err(why)),
     };
-    let Some(held) = store.get(cx, pointer.places)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.places })) };
+    let Some(held) = store.get(cx, pointer.1)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.1 })) };
     let places = match decode_places(held.bytes, alloc) {
         Ok(places) => places,
         Err(why) => return Ok(Err(RowsUnreadable::Places(why))),

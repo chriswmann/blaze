@@ -1549,6 +1549,50 @@ fn pointer_at<'m, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'m, '
 
 /// Decodes a sealed pointer record `sealed` at key `first` in place (shared by [`load_pointer`]
 /// and `daemon_server.rs` when arming `KqueueVnode` directly from the open store mmap).
+/// The sealed bytes of a pointer and their key: the magic, the answer's root, the lines record's
+/// key, the [`Facts`], the tools' digest, the header index's state ([`Headers`]), then the
+/// journal's places (`journal`, which writes them), with the sweep's `leaves` as the seal's second
+/// part. The one writer of the pointer's form ([`POINTER_MAGIC`]).
+#[expect(clippy::too_many_arguments, reason = "the pointer's fields, each one value")]
+fn seal_pointer<'f>(
+    root: Key,
+    lines: Key,
+    facts: Facts,
+    tools: ContentId,
+    headers: &Headers,
+    journal: impl FnOnce(&mut blaze_own::Vec<u8, &Frame>),
+    leaves: &[u8],
+    frame: &'f Frame,
+) -> Result<(Key, blaze_own::Vec<u8, &'f Frame>), CliError> {
+    let mut pointer: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(POINTER_BYTES, frame);
+    pointer.extend_from_slice(POINTER_MAGIC);
+    pointer.extend_from_slice(&root.0.0);
+    pointer.extend_from_slice(&lines.0.0);
+    pointer.extend_from_slice(&facts.files.to_le_bytes());
+    pointer.push(facts.printed.byte());
+    pointer.extend_from_slice(&facts.findings.to_le_bytes());
+    pointer.extend_from_slice(&facts.owed.to_le_bytes());
+    pointer.extend_from_slice(&tools.0);
+    match headers {
+        Headers::Current(keys) => {
+            pointer.push(HEADERS_CURRENT);
+            pointer.extend_from_slice(&0u64.to_le_bytes());
+            for key in &keys.keys {
+                pointer.extend_from_slice(&key.0.0);
+            }
+        }
+        Headers::Absent { since } => {
+            pointer.push(HEADERS_ABSENT);
+            pointer.extend_from_slice(&since.0.to_le_bytes());
+            // No shard key: the zero key in each of the index's slots.
+            pointer.extend_from_slice(&[0u8; 32 * HeaderPages::COUNT]);
+        }
+    }
+    journal(&mut pointer);
+    let sealed = seal::seal(&pointer, leaves, frame)?;
+    Ok((Key(ContentId::of(POINTER_DOMAIN, &sealed)), sealed))
+}
+
 pub(crate) fn decode_pointer_bytes<'m>(first: Key, sealed: &'m [u8]) -> Result<Result<Pointer<'m>, Unreadable>, CliError> {
     if !sealed.starts_with(seal::SEAL_MAGIC) {
         return Ok(Err(Unreadable::Older));
@@ -2217,34 +2261,8 @@ fn save<'m, D: Driver, S: Sharing>(
         saved.puts += 1;
     }
     let leaves = Leaves::bytes_in(rows, frame)?;
-    let mut pointer: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(POINTER_BYTES, frame);
-    pointer.extend_from_slice(POINTER_MAGIC);
-    pointer.extend_from_slice(&encoded.root.0.0);
-    pointer.extend_from_slice(&lines.0.0.0);
     let facts = Facts { files: encoded.files, printed, findings: encoded.findings, owed: encoded.owed };
-    pointer.extend_from_slice(&facts.files.to_le_bytes());
-    pointer.push(facts.printed.byte());
-    pointer.extend_from_slice(&facts.findings.to_le_bytes());
-    pointer.extend_from_slice(&facts.owed.to_le_bytes());
-    pointer.extend_from_slice(&tools_digest(tools).0);
-    match &headers {
-        Headers::Current(keys) => {
-            pointer.push(HEADERS_CURRENT);
-            pointer.extend_from_slice(&0u64.to_le_bytes());
-            for key in &keys.keys {
-                pointer.extend_from_slice(&key.0.0);
-            }
-        }
-        Headers::Absent { since } => {
-            pointer.push(HEADERS_ABSENT);
-            pointer.extend_from_slice(&since.0.to_le_bytes());
-            // No shard key: the zero key in each of the index's slots.
-            pointer.extend_from_slice(&[0u8; 32 * HeaderPages::COUNT]);
-        }
-    }
-    journal.encode(&mut pointer);
-    let sealed = seal::seal(&pointer, &leaves, frame)?;
-    let key = Key(ContentId::of(POINTER_DOMAIN, &sealed));
+    let (key, sealed) = seal_pointer(encoded.root, lines.0, facts, tools_digest(tools), &headers, |out| journal.encode(out), &leaves, frame)?;
     store.put_local(cx, key, &sealed)?;
     saved.puts += 1;
     saved.pointer_key = key;
@@ -2754,32 +2772,7 @@ pub(crate) fn adopt_certified<'m, D: Driver, S: Sharing>(
     }
 
     let leaves = Leaves::bytes_in(rows, frame)?;
-    let mut ptr_bytes: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(POINTER_BYTES, frame);
-    ptr_bytes.extend_from_slice(POINTER_MAGIC);
-    ptr_bytes.extend_from_slice(&pointer.root.0.0);
-    ptr_bytes.extend_from_slice(&pointer.lines.0.0);
-    ptr_bytes.extend_from_slice(&pointer.facts.files.to_le_bytes());
-    ptr_bytes.push(pointer.facts.printed.byte());
-    ptr_bytes.extend_from_slice(&pointer.facts.findings.to_le_bytes());
-    ptr_bytes.extend_from_slice(&pointer.facts.owed.to_le_bytes());
-    ptr_bytes.extend_from_slice(&pointer.tools.0);
-    match &pointer.headers {
-        Headers::Current(keys) => {
-            ptr_bytes.push(HEADERS_CURRENT);
-            ptr_bytes.extend_from_slice(&0u64.to_le_bytes());
-            for key in &keys.keys {
-                ptr_bytes.extend_from_slice(&key.0.0);
-            }
-        }
-        Headers::Absent { since } => {
-            ptr_bytes.push(HEADERS_ABSENT);
-            ptr_bytes.extend_from_slice(&since.0.to_le_bytes());
-            ptr_bytes.extend_from_slice(&[0u8; 32 * HeaderPages::COUNT]);
-        }
-    }
-    journal.encode(&mut ptr_bytes);
-    let sealed = seal::seal(&ptr_bytes, &leaves, frame)?;
-    let new_key = Key(ContentId::of(POINTER_DOMAIN, &sealed));
+    let (new_key, sealed) = seal_pointer(pointer.root, pointer.lines, pointer.facts, pointer.tools, &pointer.headers, |out| journal.encode(out), &leaves, frame)?;
     store.put_local(cx, new_key, &sealed)?;
 
     let reach_name = bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}");
@@ -3417,34 +3410,9 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     store.put_local(cx, empty_lines_key, &empty_lines_bytes)?;
     let empty_rows = Rows::new_in(frame);
     let leaves = Leaves::bytes_in(&empty_rows, frame)?;
-    let mut pointer: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(POINTER_BYTES, frame);
-    pointer.extend_from_slice(POINTER_MAGIC);
-    pointer.extend_from_slice(&encoded.root.0.0);
-    pointer.extend_from_slice(&empty_lines_key.0.0);
     let printed = Printed { names: true, bodies_whole: false, replayable: false };
     let facts = Facts { files: encoded.files, printed, findings: encoded.findings, owed: encoded.owed };
-    pointer.extend_from_slice(&facts.files.to_le_bytes());
-    pointer.push(facts.printed.byte());
-    pointer.extend_from_slice(&facts.findings.to_le_bytes());
-    pointer.extend_from_slice(&facts.owed.to_le_bytes());
-    pointer.extend_from_slice(&tools_digest(tools).0);
-    match &headers {
-        Headers::Current(keys) => {
-            pointer.push(HEADERS_CURRENT);
-            pointer.extend_from_slice(&0u64.to_le_bytes());
-            for key in &keys.keys {
-                pointer.extend_from_slice(&key.0.0);
-            }
-        }
-        Headers::Absent { since } => {
-            pointer.push(HEADERS_ABSENT);
-            pointer.extend_from_slice(&since.0.to_le_bytes());
-            pointer.extend_from_slice(&[0u8; 32 * HeaderPages::COUNT]);
-        }
-    }
-    crate::journal_sweep::Stored::encode_units(core::iter::empty(), None, &mut pointer);
-    let sealed = seal::seal(&pointer, &leaves, frame)?;
-    let ptr_key = Key(ContentId::of(POINTER_DOMAIN, &sealed));
+    let (ptr_key, sealed) = seal_pointer(encoded.root, empty_lines_key, facts, tools_digest(tools), &headers, |out| crate::journal_sweep::Stored::encode_units(core::iter::empty(), None, out), &leaves, frame)?;
     store.put_local(cx, ptr_key, &sealed)?;
     use crate::engine_answer_rows::StoreSink;
     let mut sink = StoreSink { cx, store, lent, toolchain };
