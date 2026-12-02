@@ -1538,10 +1538,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                 None => return Ok(Skipped("whole-lines cert skipped: unknown CrateScope")),
             },
             Kind::BodyCheck => {
-                let row = stored
-                    .page(name)
-                    .map_err(crate::engine_answer::page_error)?
-                    .and_then(|page| page.row(name));
+                let row = crate::engine_answer_rows::RowHeaders::row_header(&stored, name).map_err(EngineError::from)?;
                 let Some(row) = row else {
                     // Synthetic plan/body notes live under `Kind::BodyCheck` with no engine row:
                     // the uncovered-macro-bodies note and per-file `no unit checks this file` notes.
@@ -1575,7 +1572,8 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                 };
                 let mut seen_crates = 0u32;
                 let mut any_disallowed = false;
-                for (id, _) in row.reads() {
+                let reads = crate::engine_answer_rows::RowHeaders::row_reads(&stored, name, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?.unwrap_or_else(|| blaze_own::AVec::new_in(blaze_own::Alloc::from(alloc)));
+                for &(id, _) in reads.iter() {
                     if id.of.kind == Kind::CrateScope {
                         seen_crates = seen_crates.saturating_add(1);
                         match crate_allowed.get(&id.of).copied() {
@@ -1589,12 +1587,13 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                     // A body that stopped before recording reads (e.g. `FrameUsedUp`): classify by
                     // the `CrateScope` readers of its file when all agree on scope membership.
                     let surface = CellId { of: row.facts.file, cell: crate::engine_tasks::SURFACE };
-                    let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? else {
-                        return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) missing file readers page"));
-                    };
+                    let file_readers = crate::engine_answer_rows::RowHeaders::cell_readers(&stored, surface, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
+                    if file_readers.is_empty() {
+                        return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) no file readers"));
+                    }
                     let mut file_allowed = false;
                     let mut file_disallowed = false;
-                    for reader in file_page.readers(&surface) {
+                    for &reader in file_readers.iter() {
                         if reader.kind == Kind::CrateScope {
                             match crate_allowed.get(&reader).copied() {
                                 Some(true) => file_allowed = true,
@@ -1624,8 +1623,9 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                         let mut allowed_file_count = 0usize;
                         let mut disallowed_file_count = 0usize;
                         let surface = CellId { of: row.facts.file, cell: crate::engine_tasks::SURFACE };
-                        if let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? {
-                            for reader in file_page.readers(&surface) {
+                        let file_readers = crate::engine_answer_rows::RowHeaders::cell_readers(&stored, surface, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
+                        if !file_readers.is_empty() {
+                            for &reader in file_readers.iter() {
                                 if reader.kind == Kind::CrateScope
                                     && let Some(&u) = crate_index.get(&reader)
                                     && list.member(u)
@@ -1707,15 +1707,12 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                 }
             }
             Kind::Signature | Kind::ImplBucket => {
-                let Some(page) = stored.page(name).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket missing page"));
-                };
-                let Some(row) = page.row(name) else {
+                let Some(reads) = crate::engine_answer_rows::RowHeaders::row_reads(&stored, name, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)? else {
                     return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket missing row"));
                 };
                 let mut any_allowed = false;
                 let mut any_disallowed = false;
-                for (id, _) in row.reads() {
+                for &(id, _) in reads.iter() {
                     if id.of.kind == Kind::CrateScope {
                         match crate_allowed.get(&id.of).copied() {
                             Some(true) => any_allowed = true,
@@ -1737,12 +1734,10 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                     return Ok(Skipped("whole-lines cert skipped: Lint missing header"));
                 };
                 let surface = CellId { of: header.facts.file, cell: crate::engine_tasks::SURFACE };
-                let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Lint missing file readers page"));
-                };
+                let file_readers = crate::engine_answer_rows::RowHeaders::cell_readers(&stored, surface, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
                 let mut any_allowed = false;
                 let mut any_disallowed = false;
-                for reader in file_page.readers(&surface) {
+                for &reader in file_readers.iter() {
                     if reader.kind == Kind::CrateScope {
                         match crate_allowed.get(&reader).copied() {
                             Some(true) => any_allowed = true,
@@ -1761,11 +1756,11 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
             }
             Kind::FileItems => {
                 let surface = CellId { of: name, cell: crate::engine_tasks::SURFACE };
-                let file_page = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)?;
+                let file_readers = crate::engine_answer_rows::RowHeaders::cell_readers(&stored, surface, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
                 let mut any_allowed = false;
                 let mut any_disallowed = false;
-                if let Some(file_page) = file_page {
-                    for reader in file_page.readers(&surface) {
+                {
+                    for &reader in file_readers.iter() {
                         if reader.kind == Kind::CrateScope {
                             match crate_allowed.get(&reader).copied() {
                                 Some(true) => any_allowed = true,
