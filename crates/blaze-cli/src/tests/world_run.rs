@@ -358,7 +358,7 @@ impl World {
             let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
             let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
             let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
-            let mut answer = EngineAnswer::new(&kept.answer, &kept, store);
+            let mut answer = EngineAnswer::new(&kept, store, opts.heap.shared());
             let mut scratch = BodyScratch::new(blaze_own::testing::heap().alloc());
             let facts = answer
                 .body(cx, check, TOOL, None, &mut scratch)

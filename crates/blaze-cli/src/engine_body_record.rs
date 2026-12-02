@@ -184,7 +184,7 @@ pub(crate) enum TypedReadError {
     Facts { body: Name, what: &'static str },
     /// The stored answer's page that holds the body's row, and so the key of its run facts
     /// record, was refused: `why` (engine_run_answer.rs `Records::record`).
-    FactsPage { body: Name, why: blaze_engine::pages::PagesError },
+    FactsPage { body: Name, why: blaze_engine::last::LastError },
     /// The facts name a typed record the store does not hold: a record lost, never a cue to
     /// check the body again (rule 3).
     Missing { body: Name, key: Key },
@@ -198,7 +198,7 @@ impl fmt::Display for TypedReadError {
             TypedReadError::Store { body, key, why } => write!(f, "{body:?}: its record {key:?} could not be read: {why} (rule: engine_body_record.rs)"),
             TypedReadError::Snapshot { body, key, why } => write!(f, "{body:?}: its record {key:?} could not be read from the store snapshot: {why} (rule: engine_body_record.rs)"),
             TypedReadError::Facts { body, what } => write!(f, "{body:?}: its run facts record, which names its typed record, could not be read: {what} (engine_body_facts.rs, engine_body_record.rs)"),
-            TypedReadError::FactsPage { body, why } => write!(f, "{body:?}: the stored answer's page holding its run facts record's key was refused: {why} (engine_run_answer.rs `Records::record`, engine_body_record.rs)"),
+            TypedReadError::FactsPage { body, why } => write!(f, "{body:?}: the stored answer did not read its row's run facts record key: {why} (engine_answer_rows.rs `RowHeaders::row_header`, engine_body_record.rs)"),
             TypedReadError::Missing { body, key } => write!(f, "{body:?}: its run facts name the typed record {key:?}, which the store does not hold (rule 3: engine_body_record.rs)"),
             TypedReadError::Decompress { body, key, why } => write!(f, "{body:?}: its typed record {key:?} failed BZR1 decompression: {why} (rule 21: engine_body_record.rs)"),
         }
@@ -217,7 +217,7 @@ pub(crate) struct TypedFrom<'h> {
     pub(crate) lent: &'h crate::store::CommandLent,
     /// Where each row's record is: a body's is its run facts record (engine_check.rs
     /// `Standing::records`).
-    pub(crate) records: &'h dyn crate::engine_run_answer::Records,
+    pub(crate) records: &'h dyn crate::engine_answer_rows::RowHeaders,
     /// Where each decoded `Checked` lives: the run's (rule 75).
     pub(crate) alloc: blaze_own::Alloc<'static>,
 }
@@ -295,7 +295,7 @@ pub(crate) fn put_dep_typed_if_absent<D: blaze_core::Driver>(
 /// `Send + Sync` typed-record lookup inputs shared read-only across all `CodePool` workers.
 #[derive(Clone, Copy)]
 pub(crate) struct SyncTypedFrom<'h> {
-    pub(crate) records: &'h dyn crate::engine_run_answer::Records,
+    pub(crate) records: &'h dyn crate::engine_answer_rows::RowHeaders,
     pub(crate) ids: crate::run_ids::IdsLookup<'h>,
 }
 
@@ -354,7 +354,7 @@ impl<'h> SyncTypedFrom<'h> {
 pub(crate) struct SnapshotTyped<'h> {
     cx: &'h Cx,
     snapshot: &'h crate::store::StoreSnapshot,
-    records: &'h dyn crate::engine_run_answer::Records,
+    records: &'h dyn crate::engine_answer_rows::RowHeaders,
     ids: crate::run_ids::IdsLookup<'h>,
     alloc: blaze_own::Alloc<'static>,
     pending: Option<(blaze_own::SharedAlloc<'static>, core::cell::RefCell<WorkerTypedBatch>)>,
@@ -434,7 +434,7 @@ impl StoreTyped<'_> {
 fn decode_body_source<'s>(
     cx: &Cx,
     ids: crate::run_ids::IdsLookup<'_>,
-    records: &dyn crate::engine_run_answer::Records,
+    records: &dyn crate::engine_answer_rows::RowHeaders,
     alloc: blaze_own::Alloc<'static>,
     key: blaze_typeck::ItemKey,
     mut get: impl FnMut(Name, Key) -> Result<Option<&'s [u8]>, TypedReadError>,
@@ -485,7 +485,7 @@ fn decode_body_source<'s>(
     }
     let facts_refused = |check: Name, what: &'static str| read(TypedReadError::Facts { body: check, what });
     let Some(check) = ids.check_of(key) else { return Err(TypedGap::NoRecord { key }) };
-    let Some(facts_at) = records.record(check).map_err(|why| read(TypedReadError::FactsPage { body: check, why }))? else { return Err(TypedGap::NoRecord { key }) };
+    let Some(facts_at) = records.row_header(check).map_err(|why| read(TypedReadError::FactsPage { body: check, why }))?.and_then(|header| header.record) else { return Err(TypedGap::NoRecord { key }) };
     let _cx = cx.span("engine: a body's typed record read");
     // The facts record: a plain drive record whose payload is the run facts (engine_check.rs,
     // the Bodies put), which name the typed record by its key.
@@ -795,12 +795,37 @@ mod tests {
 
     struct EmptyRecords;
 
-    impl crate::engine_run_answer::Records for EmptyRecords {
-        fn record(&self, _name: Name) -> Result<Option<blaze_drive::Key>, blaze_engine::pages::PagesError> {
+    /// A stored answer with no rows: every question answered "none".
+    impl crate::engine_answer_rows::RowHeaders for EmptyRecords {
+        fn row_header(&self, _name: Name) -> Result<Option<crate::engine_answer_rows::RowHeader>, blaze_engine::last::LastError> {
             Ok(None)
         }
-        fn skipped(&self, _file: Name) -> bool {
-            false
+        fn refusal(&self) -> Option<blaze_engine::last::LastError> {
+            None
+        }
+        fn cell_readers<'m>(&self, _cell: blaze_engine::CellId, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, blaze_engine::last::LastError> {
+            Ok(blaze_own::AVec::new_in(alloc))
+        }
+        fn row_reads<'m>(&self, _name: Name, _alloc: blaze_own::Alloc<'m>) -> Result<Option<blaze_own::AVec<'m, (blaze_engine::CellId, blaze_ids::ContentId)>>, blaze_engine::last::LastError> {
+            Ok(None)
+        }
+        fn row_defines<'m>(&self, _name: Name, _alloc: blaze_own::Alloc<'m>) -> Result<Option<blaze_own::AVec<'m, (blaze_drive::cells::Cell, blaze_ids::ContentId)>>, blaze_engine::last::LastError> {
+            Ok(None)
+        }
+        fn file_plan_digest(&self, _file: Name, _tools: &blaze_engine::Tools, _alloc: blaze_own::SharedAlloc<'_>) -> Result<Option<blaze_ids::ContentId>, blaze_engine::last::LastError> {
+            Ok(None)
+        }
+        fn planned_files<'m>(&self, _kind: blaze_drive::Kind, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, blaze_engine::last::LastError> {
+            Ok(blaze_own::AVec::new_in(alloc))
+        }
+        fn planner_row<'a>(&self, _name: Name, _alloc: blaze_own::SharedAlloc<'a>) -> Result<Option<blaze_engine::Row<'a>>, blaze_engine::EngineError> {
+            Ok(None)
+        }
+        fn cell_digest(&self, _id: blaze_engine::CellId) -> Result<Option<blaze_ids::ContentId>, blaze_engine::last::LastError> {
+            Ok(None)
+        }
+        fn place(&self, _file: Name) -> Option<blaze_engine::pages::FilePlace> {
+            None
         }
     }
 

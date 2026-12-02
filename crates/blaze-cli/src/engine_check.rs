@@ -1053,8 +1053,10 @@ pub(crate) struct Standing<'r, 'm> {
     pub(crate) lent: &'r crate::store::CommandLent,
     /// The stored rows (`Stored::answer`) and where each row's record is: E2's answer is made
     /// from them over [`Standing::store`] by [`Standing::answer`].
-    rows: &'r blaze_engine::Answer<'r>,
-    records: &'r dyn crate::engine_run_answer::Records,
+    /// The stored answer, either form (engine_answer_rows.rs `RowHeaders`).
+    rows: &'r dyn crate::engine_answer_rows::RowHeaders,
+    /// Its body reads as the run table proves them, made beside it for as long as it lives.
+    reads: &'r crate::engine_run_answer::StoredReads<'r, 'static>,
     /// The unit graph's row and each crate's names row, as the run's names reader takes them.
     pub(crate) graph: blaze_drive::Input,
     pub(crate) names: &'r dyn Fn(Name) -> Option<blaze_drive::Input>,
@@ -1155,21 +1157,27 @@ impl<'r, 'm> Standing<'r, 'm> {
     /// E2's answer (engine_run_answer.rs) over the stored rows and the store: what run_ids.rs
     /// walks for the body ids and reads each body's facts from.
     pub(crate) fn answer(&mut self) -> crate::engine_run_answer::EngineAnswer<'_, 'r, '_, 'm> {
-        crate::engine_run_answer::EngineAnswer::new(self.rows, self.records, &mut *self.store)
+        crate::engine_run_answer::EngineAnswer::new(self.rows, &mut *self.store, self.heap.shared())
     }
 
     /// The stored rows themselves, for as long as the standing answer ('r, not a borrow of
     /// `self`): run_ids.rs reads a workspace body's reads from them BY NEED at the call
     /// (`BodyReads`), while the store is lent to the names reader and the parent.
-    pub(crate) fn rows(&self) -> &'r blaze_engine::Answer<'r> {
+    pub(crate) fn rows(&self) -> &'r dyn crate::engine_answer_rows::RowHeaders {
         self.rows
+    }
+
+    /// The stored answer's body reads, for as long as the standing answer: run_ids.rs reads a
+    /// workspace body's reads BY NEED at the call (`BodyReads`).
+    pub(crate) fn reads(&self) -> &'r crate::engine_run_answer::StoredReads<'r, 'static> {
+        self.reads
     }
 
     /// Where each stored row's record is, for as long as the standing answer: the run's typing
     /// finds a body's run facts record through it (engine_body_record.rs `StoreTyped`), while
     /// the store is lent to the names reader and the parent.
-    pub(crate) fn records(&self) -> &'r dyn crate::engine_run_answer::Records {
-        self.records
+    pub(crate) fn records(&self) -> &'r dyn crate::engine_answer_rows::RowHeaders {
+        self.rows
     }
 }
 
@@ -2599,19 +2607,12 @@ pub(crate) fn open_pinned_standing<R>(
     let snapshot = store.snapshot_in(alloc)?;
     let headers = blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(0) };
     let stored = crate::engine_answer::Stored::new(&stood_root, &snapshot, &headers, blaze_engine::pages::Check::Store, alloc);
-    let rows = stored.answer();
+    let rows: &dyn crate::engine_answer_rows::RowHeaders = &stored;
+    let reads = crate::engine_run_answer::StoredReads { rows, alloc: heap.shared() };
     let refused: core::cell::Cell<Option<(Name, blaze_engine::last::LastError)>> = core::cell::Cell::new(None);
     let input = |name: Name| -> Option<blaze_drive::Input> {
-        let records: &dyn crate::engine_run_answer::Records = &stored;
-        let at = match records.record(name) {
-            Ok(at) => at?,
-            Err(why) => {
-                refused.set(Some((name, blaze_engine::last::LastError::Pages(why))));
-                return None;
-            }
-        };
-        match rows.row_facts(name) {
-            Ok(Some(row)) if !row.failed => Some(blaze_drive::Input { name, at, out: row.out }),
+        match rows.row_header(name) {
+            Ok(Some(header)) if !header.facts.failed => Some(blaze_drive::Input { name, at: header.record?, out: header.facts.out }),
             Ok(_) => None,
             Err(why) => {
                 refused.set(Some((name, why)));
@@ -2648,8 +2649,8 @@ pub(crate) fn open_pinned_standing<R>(
         root: cert,
         store: &mut store,
         lent: &opened.lent,
-        rows: &rows,
-        records: &stored,
+        rows,
+        reads: &reads,
         graph,
         names: &input,
         errors: 0,
@@ -3089,23 +3090,14 @@ fn check_and_open<R>(
             }
             _ => None,
         };
-        let rows = stored.as_ref().map(|s| s.answer());
-        // A row's input: its record (the page header's) and its out (the row's), `None` for a
-        // row that failed or has no record. A refused page is kept and stops the command after
-        // the start (rule 3), never read as "no row".
+        // A row's input: its record and its out (its header's), `None` for a row that failed
+        // or has no record. A refused read is kept and stops the command after the start (rule
+        // 3), never read as "no row".
         let refused: core::cell::Cell<Option<(Name, blaze_engine::last::LastError)>> = core::cell::Cell::new(None);
         let input = |name: Name| -> Option<blaze_drive::Input> {
-            let records: &dyn crate::engine_run_answer::Records = stored.as_ref()?;
-            let rows_ref = rows.as_ref()?;
-            let at = match records.record(name) {
-                Ok(at) => at?,
-                Err(why) => {
-                    refused.set(Some((name, blaze_engine::last::LastError::Pages(why))));
-                    return None;
-                }
-            };
-            match rows_ref.row_facts(name) {
-                Ok(Some(row)) if !row.failed => Some(blaze_drive::Input { name, at, out: row.out }),
+            let rows: &dyn crate::engine_answer_rows::RowHeaders = stored.as_ref()?;
+            match rows.row_header(name) {
+                Ok(Some(header)) if !header.facts.failed => Some(blaze_drive::Input { name, at: header.record?, out: header.facts.out }),
                 Ok(_) => None,
                 Err(why) => {
                     refused.set(Some((name, why)));
@@ -3124,15 +3116,16 @@ fn check_and_open<R>(
             lazy_sdk.resolve_on_demand(cx, home_dir, wall_ns)
         };
         let linux_sysroot_resolver = || lazy_sdk.resolve_linux_sysroot();
-        let standing = match (pointer.as_ref(), rows.as_ref(), stored.as_ref(), graph) {
-            (Some(pointer), Some(rows_ref), Some(stored_ref), Some(graph)) if refused.get().is_none() => {
-                let records: &dyn crate::engine_run_answer::Records = stored_ref;
+        let stored_reads = stored.as_ref().map(|one| crate::engine_run_answer::StoredReads { rows: one, alloc: heap.shared() });
+        let standing = match (pointer.as_ref(), stored.as_ref(), stored_reads.as_ref(), graph) {
+            (Some(pointer), Some(stored_ref), Some(reads), Some(graph)) if refused.get().is_none() => {
+                let rows_ref: &dyn crate::engine_answer_rows::RowHeaders = stored_ref;
                 Some(Standing {
                     root: pointer.root.0,
                     store: &mut store,
                     lent: &opened.lent,
                     rows: rows_ref,
-                    records,
+                    reads,
                     graph,
                     names: &input,
                     errors,
@@ -3179,7 +3172,6 @@ fn check_and_open<R>(
         let started = started?;
         // The store's one commit, after the start: the run tables and the native image it put.
         crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
-        drop(rows);
         drop(stored);
         drop(snapshot);
         drop(store);

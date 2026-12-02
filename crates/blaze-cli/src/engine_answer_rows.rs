@@ -2177,3 +2177,83 @@ impl<'k, 's> StoredAnswer<'k, 's> {
         Ok(crate::store::plain_place::snapshot_get(self.snapshot, key)?.map(|held| held.bytes))
     }
 }
+
+/// The page form's whole answer (pages.rs `Kept`, read by engine_answer.rs `load_answer`, and
+/// a request's own before it is saved) as a stored answer: its rows, its records column and its
+/// places. Its rows' reads keep the digest each saw.
+impl RowHeaders for Kept<'_> {
+    fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError> {
+        Ok(self.answer.row_facts(name)?.map(|facts| RowHeader { facts, record: self.records.get(&name).copied() }))
+    }
+
+    fn refusal(&self) -> Option<LastError> {
+        LastAnswer::refusal(&self.answer)
+    }
+
+    fn cell_readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+        let mut out = LastAnswer::readers(&self.answer, cell, alloc)?;
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    fn row_reads<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (CellId, ContentId)>>, LastError> {
+        Ok(self.answer.observations(name)?.map(|seen| {
+            let mut out = AVec::new_in(alloc);
+            out.extend(seen);
+            out
+        }))
+    }
+
+    fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError> {
+        let Some(defines) = LastAnswer::defines(&self.answer, name) else { return Ok(None) };
+        let mut out = AVec::new_in(alloc);
+        for (id, _) in defines {
+            out.push((id.cell, self.answer.cell(&id)));
+        }
+        out.sort_unstable_by_key(|(cell, _)| *cell);
+        Ok(Some(out))
+    }
+
+    fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
+        let Some(plan) = self.answer.by_file.get(&file) else { return Ok(None) };
+        let mut plans: Vec<Planned, SharedAlloc<'_>> = Vec::with_capacity_in(plan.len(), alloc);
+        for name in plan.iter() {
+            let facts = self.answer.row_facts(*name)?.ok_or(LastError::NoName { what: "a planned task's row", id: 0 })?;
+            plans.push(Planned { name: *name, phase: facts.phase, source: facts.source, file });
+        }
+        plans.sort_unstable_by_key(|plan| plan.name);
+        Ok(Some(blaze_engine::pages::plan_digest(file, &plans, tools, alloc)))
+    }
+
+    fn planned_files<'m>(&self, kind: blaze_drive::Kind, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
+        let mut out = AVec::new_in(alloc);
+        out.extend(self.answer.by_file.keys().copied().filter(|file| file.kind == kind));
+        Ok(out)
+    }
+
+    fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError> {
+        Ok(self.answer.rows.get(&name).map(|row| Row {
+            key: row.key,
+            phase: row.phase,
+            file: row.file,
+            source: row.source,
+            out: row.out,
+            serial: row.serial,
+            defines: Vec::from_slice_in(&row.defines, alloc),
+            reads: Vec::from_slice_in(&row.reads, alloc),
+            by_cell: Vec::from_slice_in(&row.by_cell, alloc),
+            findings: row.findings,
+            inline: row.inline,
+            failed: row.failed,
+        }))
+    }
+
+    fn cell_digest(&self, id: CellId) -> Result<Option<ContentId>, LastError> {
+        Ok(self.answer.has_cell(&id)?.then(|| self.answer.cell(&id)))
+    }
+
+    fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace> {
+        self.places.get(&file).copied()
+    }
+}

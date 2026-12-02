@@ -1007,7 +1007,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
         Ok(())
     }
     let most = crate::run_ids::Most::USUAL;
-    let from = crate::run_ids::ReadsFrom::new(standing.rows(), asked, most);
+    let from = crate::run_ids::ReadsFrom::new(standing.reads(), asked, most);
     let reading = |ids: RunIds<'a>| ids.reading::<crate::run_ids::Production>(from).map_err(|why| refused(RunIdsError::Unread(why)));
     if let Some(ids) = RunIds::from_record(cx, &mut *standing.store, cert, toolchain, &tools, bump).map_err(refused)? {
         save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;

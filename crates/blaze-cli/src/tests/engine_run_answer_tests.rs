@@ -51,7 +51,7 @@ fn asked<R>(io: &Io, f: impl FnOnce(&bstd::Cx, &mut EngineAnswer<'_, 'static, '_
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
         let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
-        let mut answer = EngineAnswer::new(&kept.answer, &kept, store);
+        let mut answer = EngineAnswer::new(&kept, store, opts.heap.shared());
         f(cx, &mut answer, &kept)
     })
 }
@@ -148,7 +148,7 @@ fn a_body_with_a_type_error_is_errors_and_a_clean_one_clean() {
         assert_eq!(held.checked, Checked::Clean, "a body with no finding is clean");
         assert!(!scratch.covers.is_empty(), "its facts record names the item it covers");
         // Its reads are read by need, from the rows: the row reads something, and it stands today.
-        let proof = crate::run_ids::BodyReads::proof(&kept.answer, good, crate::run_ids::Most::USUAL.reads).unwrap_or_else(|e| panic!("{e}"));
+        let proof = crate::run_ids::BodyReads::proof(&crate::engine_run_answer::StoredReads { rows: kept, alloc: blaze_own::testing::heap().shared() }, good, crate::run_ids::Most::USUAL.reads).unwrap_or_else(|e| panic!("{e}"));
         assert!(proof.reads > 0, "its row's reads are folded into its proof");
         assert_eq!(proof.read.digest, proof.today, "right after the check every read stands");
         let held = answer.body(cx, bad, TOOL, None, &mut scratch).unwrap_or_else(|e| panic!("{e}")).expect("the answer holds the failing body's row");
@@ -251,8 +251,7 @@ fn a_features_skipped_bin_is_not_walked_over_the_stored_answer() {
         let directory = crate::engine_answer::open_root(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
         let snapshot = store.snapshot_in(alloc).expect("a snapshot of the store");
         let stored = crate::engine_answer::Stored::new(&directory, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-        let rows = stored.answer();
-        let mut answer = EngineAnswer::new(&rows, &stored, store);
+        let mut answer = EngineAnswer::new(&stored, store, alloc);
         assert!(answer.skipped(extra), "the features-skipped bin's file is said skipped by the root's places");
         assert!(!answer.skipped(lib), "control: the lib's file is checked");
         assert_eq!(answer.out(unchecked), None, "the cause: the skipped bin's body has no row");
@@ -282,7 +281,6 @@ fn a_features_skipped_bin_is_not_walked_over_the_stored_answer() {
 /// refused by its verdict, and the source was not asked for it.
 #[test]
 fn a_second_command_reads_the_stored_answers_reads_in_place_by_need() {
-    use crate::engine_run_answer::Records as _;
     use crate::run_ids::{Asked, ByNeed, Most, NotRunnable, ReadsFrom, RunIds};
     use crate::store::Store as _;
     use blaze_ladder::body_ids::BodyIds as _;
@@ -298,14 +296,14 @@ fn a_second_command_reads_the_stored_answers_reads_in_place_by_need() {
         let directory = crate::engine_answer::open_root(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
         let snapshot = store.snapshot_in(alloc).expect("a snapshot of the store");
         let stored = crate::engine_answer::Stored::new(&directory, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-        let rows = stored.answer();
-        let at = stored.record(Name::unit_graph()).expect("the page reads").expect("the unit graph has a record");
+        let rows = crate::engine_run_answer::StoredReads { rows: &stored, alloc };
+        let at = crate::engine_answer_rows::RowHeaders::row_header(&stored, Name::unit_graph()).expect("the page reads").and_then(|header| header.record).expect("the unit graph has a record");
         let graph = store.get(cx, at).expect("the store reads").expect("the unit graph is stored");
         let blaze_drive::record::Stored::Whole(view) = blaze_drive::record::open(graph.bytes).expect("the unit graph's record reads") else { panic!("a whole unit graph record") };
         let list = crate::graph_payload::sections(view.payload).expect("its sections").crates().expect("its crate list reads").expect("the checkout has crates");
         let units = crate::run_ids::unit_roots(&list, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
         let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([at as u8; 32])));
-        let mut answer = EngineAnswer::new(&rows, &stored, store);
+        let mut answer = EngineAnswer::new(&stored, store, alloc);
         let walk = workspace_of(cx, &mut answer, TOOL, &units, None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
         let item_of = |check: Name| walk.bodies.iter().find(|body| body.check == check).map(|body| body.item).expect("the body is walked");
         let (good_item, bad_item) = (item_of(good), item_of(bad));
@@ -348,13 +346,14 @@ fn the_stored_rows_refuse_past_the_reads_cap_by_name() {
     let _ = super::engine_check_tests::engine_from(&io, 2, true);
     let good = body_of(b"src/lib.rs", GOOD_AND_BAD, "good");
     asked(&io, |_, _, kept| {
-        let proof = kept.answer.proof(good, Most::USUAL.reads).unwrap_or_else(|e| panic!("control: {e}"));
-        match kept.answer.proof(good, 0) {
+        let reads = crate::engine_run_answer::StoredReads { rows: kept, alloc: blaze_own::testing::heap().shared() };
+        let proof = reads.proof(good, Most::USUAL.reads).unwrap_or_else(|e| panic!("control: {e}"));
+        match reads.proof(good, 0) {
             Err(Unread::TooManyReads { check, count, most }) => assert_eq!((check, count, most), (good, proof.reads as usize, 0), "names the check, its count and the cap"),
             other => panic!("past the cap: {other:?}"),
         }
         let nowhere = Name::new(Kind::BodyCheck, ContentId([0xee; 32]));
-        assert_eq!(kept.answer.proof(nowhere, Most::USUAL.reads), Err(Unread::NoRow { check: nowhere }), "no row: a typed error");
+        assert_eq!(reads.proof(nowhere, Most::USUAL.reads), Err(Unread::NoRow { check: nowhere }), "no row: a typed error");
     });
 }
 
@@ -381,7 +380,7 @@ fn asked_with_units<R>(io: &Io, f: impl FnOnce(&bstd::Cx, &mut EngineAnswer<'_, 
         let roots = crate::run_ids::unit_roots(&list, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
         let tests = (0..blaze_world::crate_list::CrateGraph::len(&list)).filter(|&at| list.member(at)).map(|at| list.test(at));
         let units: std::vec::Vec<(UnitRoot, bool)> = roots.iter().copied().zip(tests).collect();
-        let mut answer = EngineAnswer::new(&kept.answer, &kept, store);
+        let mut answer = EngineAnswer::new(&kept, store, opts.heap.shared());
         f(cx, &mut answer, &units)
     })
 }

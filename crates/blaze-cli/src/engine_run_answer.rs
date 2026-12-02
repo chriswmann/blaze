@@ -21,103 +21,66 @@
 //!   root (`Root::places`, engine_check.rs `PLACE_SKIPPED`), so the walk does not open it.
 
 use blaze_drive::{Cell, Key, Name, Tool};
-use blaze_engine::last::{LastAnswer, LastError};
-use blaze_engine::pages::{Kept, PagesError};
 use blaze_engine::CellId;
 use blaze_ids::ContentId;
 use bstd::cx::Cx;
 
-use crate::engine_answer::Stored;
+use crate::engine_answer_rows::RowHeaders;
 use crate::engine_body_facts::Class;
 use crate::run_ids::{Answer, BodyFacts, BodyReads, BodyScratch, Checked, Missing, Proof, ProofFold, RunIdsError, Seen, Today, Unread, cell_fact, open_record};
 use crate::store::Store;
 
-/// Where the record of a row is: the key the driver put it under.
-pub(crate) trait Records: Sync {
-    /// `name`'s record key; `Ok(None)`: the row has none (or there is no row). `Err`: the stored
-    /// answer refused the page that holds it, by the page's own error (pages.rs `PagesError`).
-    fn record(&self, name: Name) -> Result<Option<Key>, PagesError>;
-
-    /// Whether the file `file`'s place carries engine_check.rs `PLACE_SKIPPED`: reached only from
-    /// a target its features skip, outlined, with no body task (run_ids.rs `Answer::skipped`).
-    fn skipped(&self, file: Name) -> bool;
-}
-
 /// Whether `place` is a features-skipped target's file (engine_check.rs `PLACE_SKIPPED`).
-fn place_skipped(place: Option<&blaze_engine::pages::FilePlace>) -> bool {
+fn place_skipped(place: Option<blaze_engine::pages::FilePlace>) -> bool {
     place.is_some_and(|place| place.flags & crate::engine_check::PLACE_SKIPPED != 0)
 }
 
-/// The answer read in place: a row's record is in the records section of its own page (the page
-/// `page_of` names), never found through a producer header shard (pages/headers.rs, D187).
-impl Records for Stored<'_> {
-    /// The page `engine_ready_edit.rs` `page` reads (an unsaid ask), its refusal returned as is.
-    fn record(&self, name: Name) -> Result<Option<Key>, PagesError> {
-        Ok(self.named_page(name, blaze_engine::Ask::Unsaid)?.and_then(|page| page.record(name)))
-    }
-
-    /// The root's place of the file (the root holds every planned file's place, D187).
-    fn skipped(&self, file: Name) -> bool {
-        place_skipped(self.root.places.get(&file))
-    }
-}
-
-/// The answer read whole: its `records` column.
-impl Records for Kept<'_> {
-    fn record(&self, name: Name) -> Result<Option<Key>, PagesError> {
-        Ok(self.records.get(&name).copied())
-    }
-
-    /// Its `places`: a decoded answer's are the root's (pages.rs `decode_at`); a request's own
-    /// hold only the files it planned, and a file not there is not said to be skipped (the walk
-    /// then refuses a body part with no row by name).
-    fn skipped(&self, file: Name) -> bool {
-        place_skipped(self.places.get(&file))
-    }
-}
-
-/// The engine's stored answer as [`Today`] and [`Answer`]: `answer` the rows (from
-/// `Stored::answer`, or the whole `Kept::answer`), `records` where each row's record is, `store`
-/// the records' bytes.
+/// The engine's stored answer as [`Today`] and [`Answer`]: `rows` the stored answer in either
+/// form (engine_answer_rows.rs `RowHeaders`: a row's facts and record key, its reads and defines,
+/// a cell's digest, a file's place), `store` the records' bytes, `alloc` a question's lists.
 pub(crate) struct EngineAnswer<'q, 'a, 's, 'm> {
-    answer: &'q blaze_engine::Answer<'a>,
-    records: &'q dyn Records,
+    rows: &'q dyn RowHeaders,
     store: &'s mut dyn Store<'m>,
+    alloc: blaze_own::SharedAlloc<'a>,
 }
 
 impl<'q, 'a, 's, 'm> EngineAnswer<'q, 'a, 's, 'm> {
-    pub(crate) fn new(answer: &'q blaze_engine::Answer<'a>, records: &'q dyn Records, store: &'s mut dyn Store<'m>) -> Self {
-        EngineAnswer { answer, records, store }
+    pub(crate) fn new(rows: &'q dyn RowHeaders, store: &'s mut dyn Store<'m>, alloc: blaze_own::SharedAlloc<'a>) -> Self {
+        EngineAnswer { rows, store, alloc }
     }
 
-    /// A page the stored answer refused while a point read answered `None`: stops the question
-    /// that asked, naming `name` (rule 3: a refused page is never read as an absent row).
+    /// A read the stored answer refused while a point read answered `None`: stops the question
+    /// that asked, naming `name` (rule 3: a refused read is never read as an absent row).
     fn refused(&self, name: Name) -> Result<(), RunIdsError<'static>> {
-        match LastAnswer::refusal(self.answer) {
+        match self.rows.refusal() {
             Some(why) => Err(RunIdsError::EngineAnswer { name, why }),
             None => Ok(()),
         }
+    }
+
+    /// `name`'s header, a refusal returned naming it.
+    fn header(&self, name: Name) -> Result<Option<crate::engine_answer_rows::RowHeader>, RunIdsError<'static>> {
+        self.rows.row_header(name).map_err(|why| RunIdsError::EngineAnswer { name, why })
     }
 }
 
 impl Today for EngineAnswer<'_, '_, '_, '_> {
     /// The row's `out`.
     fn out(&self, name: Name) -> Option<ContentId> {
-        self.answer.row_facts(name).ok().flatten().map(|row| row.out)
+        self.rows.row_header(name).ok().flatten().map(|row| row.facts.out)
     }
 
     /// The row's `defines` entry for `cell`: its digest today. `None`: no row, or it defines no
     /// such cell.
     fn cell(&self, name: Name, cell: Cell) -> Option<ContentId> {
-        let id = CellId { of: name, cell };
-        let mut defines = LastAnswer::defines(self.answer, name)?;
-        defines.any(|(defined, _)| defined == id).then(|| self.answer.cell(&id))
+        let defines = self.rows.row_defines(name, blaze_own::Alloc::from(self.alloc)).ok().flatten()?;
+        defines.iter().find(|(defined, _)| *defined == cell).map(|(_, digest)| *digest)
     }
 }
 
 impl Answer for EngineAnswer<'_, '_, '_, '_> {
     fn open(&mut self, cx: &Cx, name: Name, seen: &mut dyn FnMut(Seen<'_>) -> Result<(), RunIdsError<'static>>) -> Result<bool, RunIdsError<'static>> {
-        let record = self.records.record(name).map_err(|why| RunIdsError::EngineAnswer { name, why: LastError::Pages(why) })?;
+        let record = self.header(name)?.and_then(|header| header.record);
         let Some(at) = record else {
             // No record: no row, or a row that keeps none; a refused page is told, not skipped.
             self.refused(name)?;
@@ -127,7 +90,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
     }
 
     fn skipped(&self, file: Name) -> bool {
-        self.records.skipped(file)
+        place_skipped(self.rows.place(file))
     }
 
     fn body(
@@ -139,18 +102,15 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
         out: &mut BodyScratch<'_>,
     ) -> Result<Option<BodyFacts>, RunIdsError<'static>> {
         out.clear();
-        let row = match self.answer.row_facts(check) {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                self.refused(check)?;
-                return Ok(None);
-            }
-            Err(why) => return Err(RunIdsError::EngineAnswer { name: check, why }),
+        let Some(header) = self.header(check)? else {
+            self.refused(check)?;
+            return Ok(None);
         };
+        let row = header.facts;
         // What `WorkspaceBody` holds besides the item: the row's source is the body's entry text
         // and its file the `FileItems` that lists it.
         let held = BodyFacts { key: row.key.0, checked: Checked::Absent(Missing::NoRecord), text: row.source, file: row.file };
-        let record = self.records.record(check).map_err(|why| RunIdsError::EngineAnswer { name: check, why: LastError::Pages(why) })?;
+        let record = header.record;
         // A row with no facts record: never `Clean`.
         let Some(at) = record else { return Ok(Some(held)) };
         let bytes = self.store.get(cx, at).map_err(|why| RunIdsError::AnswerStore { name: check, why })?;
@@ -179,15 +139,12 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
     }
 
     fn checkout_dep_digest(&self, scope: Name, alloc: blaze_own::Alloc<'_>) -> Result<Option<[u8; 32]>, RunIdsError<'static>> {
-        let row = match self.answer.row_facts(scope) {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                self.refused(scope)?;
-                return Ok(None);
-            }
-            Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
+        let Some(header) = self.header(scope)? else {
+            self.refused(scope)?;
+            return Ok(None);
         };
-        let seen = match self.answer.observations(scope) {
+        let row = header.facts;
+        let seen = match self.rows.row_reads(scope, alloc) {
             Ok(Some(seen)) => seen,
             Ok(None) => {
                 self.refused(scope)?;
@@ -196,7 +153,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
         };
         let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
-        for (id, saw) in seen {
+        for &(id, saw) in seen.iter() {
             rows.push((id.of, id.cell, saw));
         }
         rows.sort_unstable();
@@ -232,12 +189,19 @@ pub(crate) fn facts_of(check: Name, payload: &[u8]) -> Result<&[u8], &'static st
 /// the check saw and the cell's digest today, folded as they stream (run_ids.rs `ProofFold`),
 /// nothing copied. A row the answer does not hold is `NoRow`, a refused page `Refused` (rule 3:
 /// never read as an absent row), more than `most` reads `TooManyReads` (rule 18).
-impl BodyReads for blaze_engine::Answer<'_> {
+/// A stored answer's body reads, in either form, as the run path proves them (`BodyReads`):
+/// each read's seen digest against what its cell holds in the answer.
+pub(crate) struct StoredReads<'r, 'a> {
+    pub(crate) rows: &'r dyn RowHeaders,
+    pub(crate) alloc: blaze_own::SharedAlloc<'a>,
+}
+
+impl BodyReads for StoredReads<'_, '_> {
     fn proof(&self, check: Name, most: u32) -> Result<Proof, Unread> {
-        let refused = |answer: &Self| LastAnswer::refusal(answer).is_some();
-        let seen = match self.observations(check) {
+        let refused = || self.rows.refusal().is_some();
+        let seen = match self.rows.row_reads(check, blaze_own::Alloc::from(self.alloc)) {
             Ok(Some(seen)) => seen,
-            Ok(None) if refused(self) => return Err(Unread::Refused { check }),
+            Ok(None) if refused() => return Err(Unread::Refused { check }),
             Ok(None) => return Err(Unread::NoRow { check }),
             Err(_) => return Err(Unread::Refused { check }),
         };
@@ -246,11 +210,14 @@ impl BodyReads for blaze_engine::Answer<'_> {
             return Err(Unread::TooManyReads { check, count, most });
         }
         let mut fold = ProofFold::new(check);
-        for (id, saw) in seen {
-            fold.read(&cell_fact(id.of, id.cell), &saw, &self.cell(&id));
+        for &(id, saw) in seen.iter() {
+            let now = match self.rows.cell_digest(id) {
+                Ok(now) => now.unwrap_or(blaze_drive::key::ABSENT),
+                Err(_) => return Err(Unread::Refused { check }),
+            };
+            fold.read(&cell_fact(id.of, id.cell), &saw, &now);
         }
-        // A page refused while a digest was read answered `ABSENT` for it: never folded as one.
-        if refused(self) {
+        if refused() {
             return Err(Unread::Refused { check });
         }
         Ok(fold.finish())
