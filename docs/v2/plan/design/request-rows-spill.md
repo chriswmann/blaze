@@ -130,6 +130,23 @@ unreadable, reported and answered in full (rule 26).
    the root's opening (`load_pointer`, `open_root`, `Stored::new`), the start's in-memory
    `Answer` (`Stored::answer`), the tail's save, the bases, engine_why.rs, engine_script_reads.rs
    and engine_dry.rs.
+   Since 2026-12-02 the planners in `checking` also take the places, plans, owed tasks, units
+   and serial through `RowHeaders`, and `OpenedRows` (engine_answer_rows.rs) owns an opened rows
+   answer. What the switch commit still does, in one change (the engine over the rows form leaves
+   no in-memory answer for the page writer):
+   - `Pointer.headers` becomes `places: Key` (form `BER1`); `seal_pointer` writes it.
+   - Each `open_root` + `Stored::new` in `checking`, the certificate paths
+     (`filter_whole_lines_for_scope`, the pinned and scoped starts, `try_test_selection_from_stored`)
+     becomes `OpenedRows::open(pointer.root, pointer.places)` with the store's snapshot
+     (`StoredAnswer { rows: &opened.held(), snapshot }`).
+   - `CheckLast` becomes `RowsAnswer`: the start and the ready path's `pre_start` are a second
+     `RowsAnswer` over the same segments; `Kept.answer` goes (with no stored answer nothing stands).
+   - The tail's `save_edit` and `save_changes` become `save_rows`, its `Saved` and `StoredKeys`
+     the rows save's counts.
+   - The bases (`keep_base`, `adopt_certified`, `open_named_base`, `keep_toolchain_base`,
+     `load_toolchain_base`) pin a rows answer's root names under the base's name; the toolchain
+     base is a rows commit of the toolchain rows alone.
+   - engine_why.rs, engine_script_reads.rs and engine_dry.rs open the rows answer.
 4. Every `Stored` reader ported to `LastAnswer`: the standing read-back (`Kept::stood`),
    `PagedHeads`, the scripts', the names', the shelf's, `blaze run` and `blaze test`
    (engine_run_answer.rs), and the ready driver (engine_ready_edit.rs).
