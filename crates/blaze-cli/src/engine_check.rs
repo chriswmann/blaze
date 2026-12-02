@@ -2415,7 +2415,7 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
     cx: &Cx,
     store: &mut crate::store::CommandStore<'_, '_, D, S>,
     stored: &dyn crate::engine_answer_rows::RowHeaders,
-    stood_root: &blaze_engine::pages::Root<'_>,
+    alloc: SharedAlloc<'_>,
     cert: blaze_ids::ContentId,
     checkout: &str,
     scope: CheckScope<'_>,
@@ -2443,7 +2443,7 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
             }
         }
     }
-    for &name in stood_root.files.keys() {
+    for &name in stored.planned_files(None, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?.iter() {
         if name.kind != Kind::MacroModule {
             continue;
         }
@@ -2638,7 +2638,7 @@ pub(crate) fn open_pinned_standing<R>(
         cx,
         &mut store,
         &stored,
-        &stood_root,
+        alloc,
         cert,
         place.checkout,
         scope,
@@ -4986,7 +4986,8 @@ fn checking<'f, 's: 'f>(
             }
             phases.mark_cx(cx, "plan (the graph's inputs: the profile's panic, the target's and the host's cfg)", frame);
             let mut discovered = {
-                let answer_units = AnswerUnits { stored: stored.as_ref().map(|one| (one as &dyn crate::engine_answer_rows::RowHeaders, &one.root.units[..])), records: &records, alloc: request };
+                let stored_units = stored.as_ref().map(|one| crate::engine_answer_rows::RowHeaders::units(one, blaze_own::Alloc::from(request)));
+                let answer_units = AnswerUnits { stored: stored.as_ref().zip(stored_units.as_ref()).map(|(one, units)| (one as &dyn crate::engine_answer_rows::RowHeaders, &units[..])), records: &records, alloc: request };
                 let back = crate::engine_units::Back::new(&answer_units);
                 crate::engine_units::discover(cx, root, &mut store, &mut laid_here, units, tools, &back, stood, &env, board, frame)?
             };
