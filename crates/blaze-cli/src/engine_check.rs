@@ -2411,7 +2411,7 @@ fn open_abs_dir(cx: &Cx, fs: &bstd::fs::Fs, abs: &str) -> Result<Dir<ReadWrite>,
 pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sharing>(
     cx: &Cx,
     store: &mut crate::store::CommandStore<'_, '_, D, S>,
-    stored: &crate::engine_answer::Stored<'_>,
+    stored: &dyn crate::engine_answer_rows::RowHeaders,
     stood_root: &blaze_engine::pages::Root<'_>,
     cert: blaze_ids::ContentId,
     checkout: &str,
@@ -2444,7 +2444,7 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
         if name.kind != Kind::MacroModule {
             continue;
         }
-        let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
+        let Some(header) = stored.row_header(name).map_err(EngineError::from)? else {
             return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::HeaderMissing }
             .into());
         };
