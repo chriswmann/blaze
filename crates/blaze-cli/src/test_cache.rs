@@ -102,7 +102,7 @@ pub(crate) struct EngineAnswer<'r> {
 impl EngineAnswer<'_> {
     /// `file`'s plan digest: the stored answer's, `None` for a file it plans nothing of.
     fn plan_digest(&self, file: blaze_drive::Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
-        self.rows.file_plan_digest(file, self.tools, self.scratch)
+        self.rows.file_plan_digest(file, self.scratch)
     }
 }
 

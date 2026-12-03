@@ -57,7 +57,7 @@ pub(super) fn stored_file(io: &Io, path: &str) -> FileSaid {
 fn planned(held: &crate::engine_answer_rows::RowsHeld<'_, '_>, file: Name, alloc: blaze_own::SharedAlloc<'_>) -> Option<Option<blaze_ids::ContentId>> {
     use crate::engine_answer_rows::RowHeaders as _;
     let tools = blaze_engine::Tools(core::array::from_fn(|at| blaze_drive::Tool(blaze_ids::ContentId([at as u8; 32]))));
-    held.file_plan_digest(file, &tools, alloc).expect("the plan reads").map(Some)
+    held.file_plan_digest(file, alloc).expect("the plan reads").map(Some)
 }
 
 /// The place with the found flags masked: the one difference a found file's may have.

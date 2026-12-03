@@ -895,7 +895,7 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             assert_eq!((facts.out, record), (*out, record_of(name)), "{name:?}'s header: its out and the record its commit was given");
         }
         for (file, digest) in plans.iter() {
-            assert_eq!(held.file_plan_digest(*file, &tools(), opts.heap.shared()).expect("a plan reads"), Some(*digest), "{file:?}'s plan digest, rebuilt from the rows form's plan and rows");
+            assert_eq!(held.file_plan_digest(*file, opts.heap.shared()).expect("a plan reads"), Some(*digest), "{file:?}'s plan digest, rebuilt from the rows form's plan and rows");
         }
         assert_eq!(rows.header(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("a header reads"), None, "a name with no row has no header");
         // The control: a root never put is the stated path, naming its key, not an empty answer.

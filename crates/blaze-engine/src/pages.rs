@@ -95,7 +95,7 @@ mod view;
 mod changes;
 mod headers;
 pub use headers::{Header, HeaderPages, HeaderShardBuilt, HeaderShardJob, Headers, HeadersPlant, IndexedHeaders, Writer};
-pub use changes::{PageBuilt, PageJob, encode_changes, encode_changes_radix, plan_digest};
+pub use changes::{PageBuilt, PageJob, StoredMember, encode_changes, encode_changes_radix, plan_digest, stored_plan_digest};
 pub use view::{StoredDefines, StoredNames, StoredReads, StoredRow, VerifiedPage};
 
 /// A page's form. A page of another form is never read: it is a [`PagesError::Magic`]. `BEP3`

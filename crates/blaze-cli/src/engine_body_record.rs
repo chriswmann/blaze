@@ -812,7 +812,7 @@ mod tests {
         fn row_defines<'m>(&self, _name: Name, _alloc: blaze_own::Alloc<'m>) -> Result<Option<blaze_own::AVec<'m, (blaze_drive::cells::Cell, blaze_ids::ContentId)>>, blaze_engine::last::LastError> {
             Ok(None)
         }
-        fn file_plan_digest(&self, _file: Name, _tools: &blaze_engine::Tools, _alloc: blaze_own::SharedAlloc<'_>) -> Result<Option<blaze_ids::ContentId>, blaze_engine::last::LastError> {
+        fn file_plan_digest(&self, _file: Name, _alloc: blaze_own::SharedAlloc<'_>) -> Result<Option<blaze_ids::ContentId>, blaze_engine::last::LastError> {
             Ok(None)
         }
         fn planned_files<'m>(&self, _kind: Option<blaze_drive::Kind>, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, Name>, blaze_engine::last::LastError> {

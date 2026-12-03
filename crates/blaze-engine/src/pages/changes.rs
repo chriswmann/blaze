@@ -51,6 +51,25 @@ pub fn plan_digest(file: Name, plans: &[Planned], tools: &crate::Tools, alloc: S
     file_digest(&bytes)
 }
 
+/// One stored member of a file's plan, as [`stored_plan_digest`] reads it: its name, and its
+/// row's key, phase and source when the row stands for this file (`None`: owed, absent, or
+/// another file's).
+pub type StoredMember = (Name, Option<(Key, Phase, ContentId)>);
+
+/// The digest [`plan_digest`] is compared with, made from the stored members' own keys (the
+/// tools that wrote them, never today's): `None` when any member does not stand, so the file
+/// is planned again. `members` sorted by name.
+pub fn stored_plan_digest(file: Name, members: &[StoredMember], alloc: SharedAlloc<'_>) -> Option<ContentId> {
+    let mut bytes = Vec::with_capacity_in(NAME + 4 + FILE_MEMBER * members.len(), alloc);
+    put_name(&mut bytes, file);
+    put_u32(&mut bytes, members.len());
+    for (name, claim) in members {
+        let (key, phase, source) = (*claim)?;
+        put_member(&mut bytes, *name, Some(Claim { key, phase, source }));
+    }
+    Some(file_digest(&bytes))
+}
+
 
 fn file_shard_of(file: Name) -> usize {
     usize::from(file.subject.0[0] >> 4)

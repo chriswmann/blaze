@@ -478,7 +478,7 @@ pub(crate) fn wakes_script(
     for (one, answer, _) in given_planned.iter() {
         let name = one.name;
         let unchanged = stored
-            .file_plan_digest(name, tools, alloc)
+            .file_plan_digest(name, alloc)
             .map_err(blaze_engine::EngineError::from)?
             .is_some_and(|was| was == blaze_engine::pages::plan_digest(name, core::slice::from_ref(one), tools, alloc));
         if unchanged {

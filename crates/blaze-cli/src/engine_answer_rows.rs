@@ -2023,9 +2023,11 @@ pub(crate) trait RowHeaders: Sync {
     /// `name`'s row's defines, sorted by cell, each with its digest; `None` for no row.
     fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError>;
     /// The digest of `file`'s plan as the stored answer holds it (blaze-engine pages.rs
-    /// `plan_digest`: each planned task's name, key, phase and source); `None` when it holds no
-    /// plan of `file`. A file whose digest equals today's plan's is not edited.
-    fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError>;
+    /// `stored_plan_digest`: each planned task's name and its row's stored key, phase and source,
+    /// so a row written under other tools differs from today's `plan_digest`); `None` when it
+    /// holds no plan of `file` or a member does not stand (owed, absent, another file's). A file
+    /// whose digest equals today's plan's is not edited.
+    fn file_plan_digest(&self, file: Name, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError>;
     /// Every file the stored answer holds a plan of, of `kind` (`None`: of every kind), sorted
     /// by name.
     fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
@@ -2099,20 +2101,23 @@ impl RowHeaders for RowsHeld<'_, '_> {
         out.sort_unstable_by_key(|(cell, _)| *cell);
         Ok(Some(out))
     }
-    fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
+    fn file_plan_digest(&self, file: Name, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
         let Some(at) = self.rows.task(&file) else { return Ok(None) };
         let tasks = self.rows.file_tasks(at, Alloc::from(alloc))?;
         if tasks.is_empty() {
             return Ok(None);
         }
-        let mut plans: Vec<Planned, SharedAlloc<'_>> = Vec::with_capacity_in(tasks.len(), alloc);
+        let mut members: Vec<blaze_engine::pages::StoredMember, SharedAlloc<'_>> = Vec::with_capacity_in(tasks.len(), alloc);
         for task in tasks.iter() {
             let name = self.rows.name(*task).ok_or(LastError::NoName { what: "a task a file's plan lists", id: 0 })?;
-            let row = self.rows.row(*task)?.ok_or(LastError::NoName { what: "a planned task's row", id: 0 })?;
-            plans.push(Planned { name, phase: row.phase, source: row.source, file });
+            let claim = match self.rows.row(*task)? {
+                Some(row) if row.file == file && !self.rows.view().is_owed(*task) => Some((row.key, row.phase, row.source)),
+                _ => None,
+            };
+            members.push((name, claim));
         }
-        plans.sort_unstable_by_key(|plan| plan.name);
-        Ok(Some(blaze_engine::pages::plan_digest(file, &plans, tools, alloc)))
+        members.sort_unstable_by_key(|(name, _)| *name);
+        Ok(blaze_engine::pages::stored_plan_digest(file, &members, alloc))
     }
     fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
         let mut out = AVec::new_in(alloc);
@@ -2240,15 +2245,18 @@ impl RowHeaders for Kept<'_> {
         Ok(Some(out))
     }
 
-    fn file_plan_digest(&self, file: Name, tools: &Tools, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
+    fn file_plan_digest(&self, file: Name, alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
         let Some(plan) = self.answer.by_file.get(&file) else { return Ok(None) };
-        let mut plans: Vec<Planned, SharedAlloc<'_>> = Vec::with_capacity_in(plan.len(), alloc);
+        let mut members: Vec<blaze_engine::pages::StoredMember, SharedAlloc<'_>> = Vec::with_capacity_in(plan.len(), alloc);
         for name in plan.iter() {
-            let facts = self.answer.row_facts(*name)?.ok_or(LastError::NoName { what: "a planned task's row", id: 0 })?;
-            plans.push(Planned { name: *name, phase: facts.phase, source: facts.source, file });
+            let claim = match self.answer.row_facts(*name)? {
+                Some(facts) if facts.file == file && !self.answer.owed_tasks.contains_key(name) => Some((facts.key, facts.phase, facts.source)),
+                _ => None,
+            };
+            members.push((*name, claim));
         }
-        plans.sort_unstable_by_key(|plan| plan.name);
-        Ok(Some(blaze_engine::pages::plan_digest(file, &plans, tools, alloc)))
+        members.sort_unstable_by_key(|(name, _)| *name);
+        Ok(blaze_engine::pages::stored_plan_digest(file, &members, alloc))
     }
 
     fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {

@@ -4819,7 +4819,7 @@ fn checking<'f, 's: 'f>(
             let mut pre_files: SVec<'_, (Name, &[Planned])> = SVec::new_in(alloc);
             for group in planned.chunk_by(|a, b| a.file == b.file) {
                 let file = group[0].file;
-                if last.file_plan_digest(file, &tools, alloc).map_err(EngineError::from)?.is_some_and(|was| was == blaze_engine::pages::plan_digest(file, group, &tools, alloc)) {
+                if last.file_plan_digest(file, alloc).map_err(EngineError::from)?.is_some_and(|was| was == blaze_engine::pages::plan_digest(file, group, &tools, alloc)) {
                     continue;
                 }
                 pre_files.push((file, group));
@@ -5212,7 +5212,7 @@ fn checking<'f, 's: 'f>(
                 let count = phase_counts.entry(task.phase).or_insert(0u32);
                 *count = count.saturating_add(1);
             }
-            if stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders).map(|rows| rows.file_plan_digest(file, &tools, alloc)).transpose().map_err(EngineError::from)?.flatten()
+            if stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders).map(|rows| rows.file_plan_digest(file, alloc)).transpose().map_err(EngineError::from)?.flatten()
                 .is_some_and(|last| last == blaze_engine::pages::plan_digest(file, group, &tools, alloc))
             {
                 continue;
