@@ -16,6 +16,12 @@
   <a href="#learn-more">Docs</a>
 </p>
 
+> [!NOTE]
+> **This is an independent ex-fork of [indexable-inc/blaze](https://github.com/indexable-inc/blaze),
+> targeting Linux on x86-64.** It is no longer a GitHub fork. Upstream builds for arm64 (macOS on
+> Apple silicon, Linux AArch64); this repository ports blaze to x86-64. Report problems with this
+> version on [this repository's issues](https://github.com/chriswmann/blaze/issues), not upstream's.
+
 ## Install
 
 ```sh
@@ -65,7 +71,7 @@ under it and no daemon. After an edit it compiles only the functions you changed
   `#![feature(...)]` code build. Your toolchain and CI stay the final word
   ([why](docs/toolchain.md)).
 - **It's young.** Keep `cargo check` or your CI as the final word, and
-  [tell us](https://github.com/indexable-inc/blaze/issues) when something differs from cargo.
+  [tell us](https://github.com/chriswmann/blaze/issues) when something differs from cargo.
 
 All the details: [what works and what doesn't yet](docs/usage.md#what-works-and-what-doesnt-yet).
 
