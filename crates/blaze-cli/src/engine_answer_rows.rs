@@ -363,6 +363,78 @@ pub(crate) struct RowsAnswer<'a> {
     plans: u64,
     findings: u64,
     counters: Counters,
+    /// The rows asked of this answer by kind ([`RowsAnswer::asked`]): the profile's `stored
+    /// answer rows asked` line.
+    asked: Asked<'a>,
+}
+
+/// A request's rows asked of a rows answer by kind: each kind's asks (repeats included) and its
+/// distinct tasks, one bit a task id so a repeat is told apart without a map (rule 18: sized
+/// by the answer's dictionary, fixed when opened).
+struct Asked<'a> {
+    asks: [AtomicU64; blaze_drive::key::KINDS],
+    distinct: [AtomicU64; blaze_drive::key::KINDS],
+    seen: Vec<AtomicU64, SharedAlloc<'a>>,
+}
+
+impl<'a> Asked<'a> {
+    fn new_in(tasks: u32, alloc: SharedAlloc<'a>) -> Asked<'a> {
+        let words = usize::try_from(tasks.div_ceil(64)).unwrap_or(usize::MAX);
+        let mut seen = Vec::with_capacity_in(words, alloc);
+        seen.extend((0..words).map(|_| AtomicU64::new(0)));
+        Asked { asks: core::array::from_fn(|_| AtomicU64::new(0)), distinct: core::array::from_fn(|_| AtomicU64::new(0)), seen }
+    }
+
+    fn ask(&self, task: TaskId, kind: blaze_drive::Kind) {
+        let at = kind.index();
+        Counters::add(&self.asks[at], 1);
+        let (word, bit) = (usize::try_from(task.0 / 64).unwrap_or(usize::MAX), 1u64 << (task.0 % 64));
+        if let Some(word) = self.seen.get(word)
+            && word.fetch_or(bit, Ordering::Relaxed) & bit == 0
+        {
+            Counters::add(&self.distinct[at], 1);
+        }
+    }
+
+    fn get(&self) -> AskedByKind {
+        AskedByKind { asks: core::array::from_fn(|at| self.asks[at].load(Ordering::Relaxed)), distinct: core::array::from_fn(|at| self.distinct[at].load(Ordering::Relaxed)) }
+    }
+}
+
+/// The rows a request asked of its stored answer, by kind: each kind's asks and distinct tasks
+/// ([`RowsAnswer::asked`]); two answers' (the engine's and the readers') add.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct AskedByKind {
+    pub(crate) asks: [u64; blaze_drive::key::KINDS],
+    pub(crate) distinct: [u64; blaze_drive::key::KINDS],
+}
+
+impl Default for AskedByKind {
+    fn default() -> AskedByKind {
+        AskedByKind { asks: [0; blaze_drive::key::KINDS], distinct: [0; blaze_drive::key::KINDS] }
+    }
+}
+
+impl core::ops::Add for AskedByKind {
+    type Output = AskedByKind;
+    fn add(self, other: AskedByKind) -> AskedByKind {
+        AskedByKind { asks: core::array::from_fn(|at| self.asks[at] + other.asks[at]), distinct: core::array::from_fn(|at| self.distinct[at] + other.distinct[at]) }
+    }
+}
+
+/// `rows asked N (M distinct): Kind asks/distinct ...`: the profile's `stored answer` line.
+impl fmt::Display for AskedByKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (asks, distinct): (u64, u64) = (self.asks.iter().sum(), self.distinct.iter().sum());
+        write!(f, "rows asked {asks} ({distinct} distinct):")?;
+        for kind in blaze_drive::Kind::ALL {
+            let at = kind.index();
+            if self.asks[at] > 0 {
+                write!(f, " {kind:?} {}/{}", self.asks[at], self.distinct[at])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A rows answer's reads of one row, in read order, each counted as walked.
@@ -420,14 +492,15 @@ impl<'a> RowsAnswer<'a> {
         let bytes = len64(root.directory.byte_len()) + segments.iter().map(|one| one.len).sum::<u64>();
         let (rows_segments, cells_segments, dicts, runs) = (count(SegmentKind::Rows), count(SegmentKind::Cells), count(SegmentKind::Dict), count(SegmentKind::Run));
         let (plans, findings) = (count(SegmentKind::Plans), count(SegmentKind::Findings));
-        Ok(RowsAnswer { view, facts: root.facts, bytes, rows_segments, cells_segments, dicts, runs, plans, findings, counters: Counters::default() })
+        let asked = Asked::new_in(view.tasks(), alloc);
+        Ok(RowsAnswer { view, facts: root.facts, bytes, rows_segments, cells_segments, dicts, runs, plans, findings, counters: Counters::default(), asked })
     }
 
     /// No answer yet (a first request, or one the store could not read): no row, no segment,
     /// serial 0.
     pub(crate) fn empty(alloc: SharedAlloc<'a>) -> RowsAnswer<'a> {
         let view = AnswerView::empty(Plant::None, alloc);
-        RowsAnswer { view, facts: Facts::default(), bytes: 0, rows_segments: 0, cells_segments: 0, dicts: 0, runs: 0, plans: 0, findings: 0, counters: Counters::default() }
+        RowsAnswer { view, facts: Facts::default(), bytes: 0, rows_segments: 0, cells_segments: 0, dicts: 0, runs: 0, plans: 0, findings: 0, counters: Counters::default(), asked: Asked::new_in(0, alloc) }
     }
 
     /// The view: what the next request's [`RowsNext`] is made over.
@@ -450,8 +523,16 @@ impl<'a> RowsAnswer<'a> {
         self.bytes
     }
 
+    /// The rows asked of this answer so far, by kind.
+    pub(crate) fn asked(&self) -> AskedByKind {
+        self.asked.get()
+    }
+
     fn row_view(&self, task: TaskId) -> Option<RowView<'_>> {
         Counters::add(&self.counters.rows, 1);
+        if let Some(name) = self.view.name(task) {
+            self.asked.ask(task, name.kind);
+        }
         Counters::add(&self.counters.bytes, self.rows_segments * PROBE_BYTES + ROW_BYTES);
         self.view.row(task)
     }
@@ -1846,6 +1927,8 @@ pub(crate) struct StoredKeys {
     pub(crate) changed: (u64, u64),
     /// What this request read of the last answer: the engine's and the readers' asks together.
     pub(crate) touched: blaze_engine::Touched,
+    /// The rows it asked, by kind (the engine's and the readers' together).
+    pub(crate) asked: AskedByKind,
 }
 
 /// The profile's `answer keys:` line: what two drivers' runs of one edit are compared by.
@@ -1859,8 +1942,8 @@ impl fmt::Display for StoredKeys {
 }
 
 impl StoredKeys {
-    pub(crate) fn of(stored: &RowsStored, touched: blaze_engine::Touched) -> StoredKeys {
-        StoredKeys { root: stored.root, segments: (stored.saved.segments, stored.saved.new_segments), changed: (stored.written.put, stored.written.retired), touched }
+    pub(crate) fn of(stored: &RowsStored, touched: blaze_engine::Touched, asked: AskedByKind) -> StoredKeys {
+        StoredKeys { root: stored.root, segments: (stored.saved.segments, stored.saved.new_segments), changed: (stored.written.put, stored.written.retired), touched, asked }
     }
 }
 
@@ -2391,6 +2474,16 @@ pub(crate) fn kept_of<'a>(opened: &OpenedRows<'_, '_>, alloc: SharedAlloc<'a>) -
         }
         if !row.inline {
             kept.answer.by_file.entry(row.file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(name);
+        }
+        // Each cell the row defines, with its content and the request it moved in (the rows
+        // form holds content only for defined cells: a read of a cell no row defines is ABSENT).
+        if let Some(task) = opened.rows.task(&name)
+            && let Some(defines) = opened.rows.defines(task)
+        {
+            for (cell, _) in defines {
+                let id = opened.rows.cell_id(cell).expect("a defined cell has an id");
+                kept.answer.cells.insert(id, (opened.rows.content(cell), blaze_engine::Gen(opened.rows.view().moved(cell).0)));
+            }
         }
         kept.answer.rows.insert(name, row);
     }

@@ -5826,7 +5826,8 @@ fn checking<'f, 's: 'f>(
             let readers = last.as_ref().map_or_else(blaze_engine::Touched::default, |opened| opened.rows.touched());
             blaze_engine::Touched { rows: engine.rows + readers.rows, reads: engine.reads + readers.reads, readers: engine.readers + readers.readers, bytes: engine.bytes + readers.bytes }
         };
-        let stored_keys = crate::engine_answer_rows::StoredKeys::of(&saved, touched);
+        let asked = finished.answer.last().asked() + last.as_ref().map_or_else(crate::engine_answer_rows::AskedByKind::default, |opened| opened.rows.asked());
+        let stored_keys = crate::engine_answer_rows::StoredKeys::of(&saved, touched, asked);
         // Pin or O(1)-renew `<answer_root>.grains` and `<answer_root>.members`: skip rewriting the
         // 32-byte root record when this checkout's own root already names the exact same key, and
         // re-pin the standing key from `aux_read_root` on scoped `own_whole` / `OtherCheckout` runs.
@@ -5938,6 +5939,7 @@ fn checking<'f, 's: 'f>(
             // phases ran (engine_ready_edit.rs `PhasesWhy`).
             let _ = writeln!(text, "{driver_line}");
             let _ = writeln!(text, "{stored_keys}");
+            let _ = writeln!(text, "stored answer {}", stored_keys.asked);
             let _ = writeln!(text, "files: {} outline(s) read back from the store (file not read), {} outlined (file read), {} probed by the planner", file_counts.read_back, file_counts.outlined, file_counts.probed);
             let _ = writeln!(text, "{sweep_counts}");
             let _ = writeln!(text, "{journal_counts}");
