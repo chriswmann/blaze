@@ -5725,8 +5725,16 @@ fn checking<'f, 's: 'f>(
         };
         // Each planned file's place (blaze-engine pages.rs `FilePlace`), the same on both
         // drivers, then the found files' places as the names left them ([`serve_found`]): a
-        // dropped file keeps none.
+        // dropped file keeps none. The ready edit plans only the files it woke, so its places
+        // start from the stored answer's (the phase path plans every file and starts empty).
         let mut places: SMap<'_, Name, blaze_engine::pages::FilePlace> = SMap::new_in(alloc);
+        if woke.is_some()
+            && let Some(last) = stored.as_ref()
+        {
+            crate::engine_answer_rows::RowHeaders::each_place(last, &mut |file, place| {
+                places.insert(file, place);
+            });
+        }
         places.extend(file_places.iter().copied());
         if let Some(served) = serving.served.get() {
             for (file, place) in served.places.iter() {
