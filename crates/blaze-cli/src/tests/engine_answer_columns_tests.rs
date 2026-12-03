@@ -23,6 +23,9 @@ use crate::engine_answer_rows::{Answered, Close, Counts, RowPayload, RowsAnswer,
 
 use super::engine_answer_rows_tests::{Asked, CELL, Memory, Recording, ask, cell_of, digest, file_name, task_name, tools, universe, with_store};
 
+/// A root's places record key where the test keeps no places.
+const NO_PLACES: Key = Key(ContentId([0; 32]));
+
 /// The heap the tests' options hand the command (engine_check_tests.rs `opts`).
 fn heap_of(io: &Io) -> &'static blaze_own::Heap {
     super::engine_check_tests::opts(io, 2, false).heap
@@ -77,7 +80,7 @@ fn each_column_costs_its_answer() {
     next.owe_cells([10u32, 20, 30].into_iter().map(|i| (cell_of(i), Serial(1)))).expect("the owed cells are given");
     let counts = next.counts();
     let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: counts.findings, owed: 8 };
-    let effects = NextAnswer::finish(next, &tree, &summary(&facts), &LinesKey([0; 32])).expect("the commit");
+    let effects = NextAnswer::finish(next, &tree, &summary(&facts, NO_PLACES), &LinesKey([0; 32])).expect("the commit");
     let mut sink = Recording::default();
     match write_effects(&mut sink, &names, &effects, alloc) {
         Ok(_) => {}
@@ -157,7 +160,7 @@ fn an_owed_row_keeps_its_serial() {
         }
         let counts = next.counts();
         let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: counts.findings, owed: u32::from(moved) };
-        let effects = NextAnswer::finish(next, &tree, &summary(&facts), &LinesKey([0; 32])).expect("the commit");
+        let effects = NextAnswer::finish(next, &tree, &summary(&facts, NO_PLACES), &LinesKey([0; 32])).expect("the commit");
         let mut sink = Recording::default();
         match write_effects(&mut sink, &names, &effects, alloc) {
             Ok(_) => {}
@@ -388,10 +391,10 @@ fn a_changed_row_requires_a_payload_decision() {
     let task = body(5);
     let missing = |name: &Name| if *name == task { None } else { record_of(name).map(RowPayload::Stored) };
     let close = Close { records: &missing, ..close(&world) };
-    assert!(matches!(finished.answer.commit(&close, Plant::None, heap.alloc()), Err(blaze_engine::last::LastError::RowPayload { task: refused }) if refused == task));
+    assert!(matches!(finished.answer.commit(&close, NO_PLACES, Plant::None, heap.alloc()), Err(blaze_engine::last::LastError::RowPayload { task: refused }) if refused == task));
     let recordless = |name: &Name| if *name == task { Some(RowPayload::NoPayload) } else { record_of(name).map(RowPayload::Stored) };
     let close = Close { records: &recordless, ..close };
-    let (effects, _) = finished.answer.commit(&close, Plant::None, heap.alloc()).expect("a body with an explicit recordless result can be published");
+    let (effects, _) = finished.answer.commit(&close, NO_PLACES, Plant::None, heap.alloc()).expect("a body with an explicit recordless result can be published");
     let opened = AnswerView::open(effects.root(), |child| effects.writes().iter().find_map(|write| match write {
         blaze_answer::Write::Segment { at, bytes } if at == child => Some(bytes.as_slice()),
         _ => None,
@@ -657,7 +660,7 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
                 }
             };
             let finished = request(&world, if first { Handed::Whole } else { how }, last, opts.heap.shared(), plant);
-            let (effects, written) = finished.answer.commit(&close(&world), Plant::None, alloc).expect("the rows commit");
+            let (effects, written) = finished.answer.commit(&close(&world), NO_PLACES, Plant::None, alloc).expect("the rows commit");
             write_effects(&mut StoreSink { cx, store: &mut *store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("the store takes the writes");
             let mut entered: AVec<'static, Name> = Vec::new_in(alloc);
             entered.extend(finished.entered.iter().copied());
@@ -737,7 +740,7 @@ fn a_cut_commit_leaves_the_last_answer_whole() {
     let names = root_names("ws", &tools(), &first_world.tree(), cx.frame());
     let ops_of = |world: &World, last: RowsAnswer<'_>| -> Recording {
         let finished = request(world, Handed::Whole, last, shared, blaze_engine::Plant::None);
-        let (effects, _) = finished.answer.commit(&close(world), Plant::None, alloc).expect("the rows commit");
+        let (effects, _) = finished.answer.commit(&close(world), NO_PLACES, Plant::None, alloc).expect("the rows commit");
         let mut sink = Recording::default();
         match write_effects(&mut sink, &names, &effects, alloc) {
             Ok(_) => {}
@@ -792,9 +795,9 @@ fn a_cut_commit_leaves_the_last_answer_whole() {
 
 /// SAVE: a request's rows answer saved as `check` will save it (D5, `save_rows`: the commit's
 /// segments and root, the places record, the lines, the pointer sealed last) reads back from
-/// the name alone: the pointer, the root its commit wrote, its rows (every entered row there,
-/// with its out), and the places as given. The control: a pointer whose places record was never
-/// put is the stated path, naming the record, not an answer with no places.
+/// the name alone: the pointer, the root its commit wrote (naming the places record), its rows
+/// (every entered row there, with its out), and the places as given. The control: a root that
+/// was never put is the stated path, naming the record, not an empty answer.
 #[test]
 fn a_saved_rows_answer_reads_back_from_its_name() {
     use blaze_engine::pages::FilePlace;
@@ -851,20 +854,22 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
     // The store's commit made the pins visible: a second command reads the name.
     with_store(&io, |cx, store, opts, _| {
         let places = [(file_name(), FilePlace { unit: file_name(), edition: 3, flags: 1 })];
-        let pointer = crate::engine_answer_rows::load_rows_pointer(cx, &mut *store, "engine.saved").expect("the store reads").expect("a pointer pinned").expect("the pointer reads");
-        assert_eq!((pointer.key, pointer.root, pointer.places), (stored.pointer, stored.root, stored.places));
-        let (_, rows, read_places) = crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &pointer, opts.heap.shared()).expect("the store reads").expect("the answer reads");
+        let pointer = crate::engine_answer::load_pointer(cx, &mut *store, "engine.saved").expect("the store reads").expect("a pointer pinned").expect("the pointer reads");
+        assert_eq!((pointer.key, pointer.root), (stored.pointer, stored.root));
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, &mut *store, pointer.root, opts.heap.shared()).expect("the store reads").expect("the answer reads");
+        assert_eq!(opened.root.places(), stored.places, "the root names the places record the save put");
+        let (rows, read_places) = (&opened.rows, &opened.places);
         assert_eq!(&read_places.places[..], &places[..], "the places as given");
         assert_eq!(&read_places.units[..], &[Name::units()][..], "the units' names as given");
         {
             use crate::engine_answer_rows::RowHeaders as _;
-            let held = crate::engine_answer_rows::RowsHeld { rows: &rows, places: &read_places };
+            let held = crate::engine_answer_rows::RowsHeld { rows, places: read_places };
             assert_eq!(held.place(file_name()), Some(places[0].1), "a file's place, from the places record");
             assert_eq!(held.place(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }), None, "a file it holds no place of");
         }
         use crate::engine_answer_rows::RowHeaders as _;
         let alloc = blaze_own::Alloc::from(opts.heap.shared());
-        let held = crate::engine_answer_rows::RowsHeld { rows: &rows, places: &read_places };
+        let held = crate::engine_answer_rows::RowsHeld { rows, places: read_places };
         for (name, out, reads, defines) in outs.iter() {
             let task = rows.task(name).unwrap_or_else(|| panic!("{name:?}, entered, has a stored row"));
             let row = rows.row(task).expect("a row reads").expect("a row");
@@ -893,11 +898,12 @@ fn a_saved_rows_answer_reads_back_from_its_name() {
             assert_eq!(held.file_plan_digest(*file, &tools(), opts.heap.shared()).expect("a plan reads"), Some(*digest), "{file:?}'s plan digest, rebuilt from the rows form's plan and rows");
         }
         assert_eq!(rows.header(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("a header reads"), None, "a name with no row has no header");
-        let unput = crate::engine_answer_rows::RowsPointer { places: Key(ContentId([6; 32])), ..pointer };
-        match crate::engine_answer_rows::load_rows_answer(cx, &mut *store, &unput, opts.heap.shared()).expect("the store reads") {
-            Err(crate::engine_answer_rows::RowsUnreadable::Missing { key }) => assert_eq!(key, Key(ContentId([6; 32])), "control: the unput places record is named"),
-            Err(other) => panic!("control: an unput places record is Missing, not {other:?}"),
-            Ok(_) => panic!("control: a pointer whose places record was never put does not read"),
+        // The control: a root never put is the stated path, naming its key, not an empty answer.
+        let unput = Key(ContentId([6; 32]));
+        match crate::engine_answer_rows::OpenedRows::open(cx, &mut *store, unput, opts.heap.shared()).expect("the store reads") {
+            Err(crate::engine_answer_rows::RowsUnreadable::Missing { key }) => assert_eq!(key, unput, "control: the unput root is named"),
+            Err(other) => panic!("control: an unput root is Missing, not {other:?}"),
+            Ok(_) => panic!("control: a root that was never put does not read"),
         }
     });
 }

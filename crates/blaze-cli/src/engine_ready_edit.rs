@@ -26,12 +26,10 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Name};
 use blaze_drive::{Locate, Part};
-use blaze_engine::pages::VerifiedPage;
 use blaze_engine::{CellId, SVec};
 use blaze_ids::ContentId;
 
 use crate::CliError;
-use crate::engine_answer::Stored;
 
 /// Every task the outlined files plan, onto `into`: each file's outline, its bodies (none for a
 /// file of a skipped target only, `skipped` sorted), its heads (when the crates' names are
@@ -76,16 +74,15 @@ impl Driver {
 }
 
 /// The ready commit's planted bug (D165), the control of tests/engine_ready_edit_tests.rs:
-/// shipped code passes `None`. `DropsMovedPage` leaves the first entered task's cause out of the
-/// commit's `Kept` (blaze-engine pages.rs `Kept::after`) before `engine_answer::save_changes`
-/// encodes it, so that row's page keeps the last request's cause and its key, and the root's,
-/// is not the phase path's: the world test's oracle (the two drivers' roots equal) must then
-/// fail. Planted in engine_check.rs `checking`'s commit.
+/// shipped code passes `None`. `DropsEnteredRecord` saves the first entered task's row with no
+/// record (engine_check.rs `checking`'s save, engine_answer_rows.rs `Close::records`), so that
+/// row, and the root, are not the phase path's: the world test's oracle (the two drivers' roots
+/// equal) must then fail.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CommitPlant {
     None,
     #[cfg_attr(not(test), expect(dead_code, reason = "the plant: only tests/engine_ready_edit_tests.rs takes it (rule 23)"))]
-    DropsMovedPage,
+    DropsEnteredRecord,
     /// The ready path's head entries, found on their pages (engine_seeds.rs `PagedHeads`),
     /// answer every name "no head task": a body reading a member's head is refused, so the
     /// answer is not the phase path's (the control of rule 78's seam).
@@ -391,11 +388,11 @@ impl core::fmt::Display for EditPath<'_> {
 /// row read: the override, the stored answer's root and what it is to this request, the sweep's
 /// changed leaves and what they prove.
 #[derive(Clone, Copy)]
-pub(crate) struct DriverFacts<'r, 'a> {
+pub(crate) struct DriverFacts<'r> {
     /// `--driver=ready|phases` (main.rs `Flags::driver`), or `None`: chosen from the facts.
     pub(crate) forced: Option<Driver>,
-    /// The stored answer's root (`None`: none stored).
-    pub(crate) root: Option<&'r blaze_engine::pages::Root<'a>>,
+    /// The stored answer's owed tasks and owed cells (`None`: no answer stored).
+    pub(crate) owed: Option<(usize, usize)>,
     /// What that answer is to this request.
     pub(crate) base: StoredBase,
     /// The sweep's changed leaves ([`changed_leaves`]).
@@ -415,7 +412,7 @@ pub(crate) struct DriverFacts<'r, 'a> {
 /// admit it, else the phase path and why; under `--driver=ready` the wake, or the refusal that
 /// stops the request (`Ok(Err(`[`ReadyRefused::Root`]`))`), never the phase path in its place.
 /// The decision is the profile's `driver:` line (engine_check.rs `DriverLine`) every request.
-pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOnce() -> Result<bool, CliError>) -> Result<Result<Chosen, ReadyRefused>, CliError> {
+pub(crate) fn choose_driver(facts: &DriverFacts<'_>, script_wakes: impl FnOnce() -> Result<bool, CliError>) -> Result<Result<Chosen, ReadyRefused>, CliError> {
     if facts.forced == Some(Driver::Phases) {
         return Ok(Ok(Chosen::Phases(PhasesWhy::Chosen)));
     }
@@ -423,14 +420,14 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
         Some(Driver::Ready) => Ok(Err(ReadyRefused::Root(why))),
         None | Some(Driver::Phases) => Ok(Ok(Chosen::Phases(why))),
     };
-    let Some(root) = facts.root else { return refuse(PhasesWhy::NoAnswer) };
+    let Some((owed_tasks, owed_cells)) = facts.owed else { return refuse(PhasesWhy::NoAnswer) };
     match facts.base {
         StoredBase::Own => {}
         StoredBase::ToolsMoved => return refuse(PhasesWhy::ToolsMoved),
         StoredBase::OtherCheckout => return refuse(PhasesWhy::OtherCheckout),
     }
-    if !root.owed_tasks.is_empty() || !root.owed_cells.is_empty() {
-        return refuse(PhasesWhy::Owed { tasks: root.owed_tasks.len(), cells: root.owed_cells.len() });
+    if owed_tasks != 0 || owed_cells != 0 {
+        return refuse(PhasesWhy::Owed { tasks: owed_tasks, cells: owed_cells });
     }
     let changed = facts.changed;
     if changed.is_empty() {
@@ -588,16 +585,6 @@ pub(crate) struct Moved {
     pub(crate) now: ContentId,
 }
 
-/// The page that holds `name`'s row, cells and reader lists, read in place (never a header
-/// shard).
-pub(crate) fn page<'s, 'a>(stored: &'s Stored<'a>, name: Name) -> Result<Option<&'s VerifiedPage<'a>>, CliError> {
-    page_for(stored, name, blaze_engine::Ask::Unsaid)
-}
-
-/// [`page`] asked for `ask`'s purpose (engine_answer.rs `AskedByKind` tells asks by it).
-pub(crate) fn page_for<'s, 'a>(stored: &'s Stored<'a>, name: Name, ask: blaze_engine::Ask) -> Result<Option<&'s VerifiedPage<'a>>, CliError> {
-    stored.named_page(name, ask).map_err(crate::engine_answer::page_error)
-}
 
 /// Step 1: `file`'s cells that moved, `stored` its stored row's defines and `today` the ones its
 /// outline defines now, both sorted by cell. Appended to `into` sorted by cell id (one definer),

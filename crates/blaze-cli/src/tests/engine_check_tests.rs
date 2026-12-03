@@ -484,8 +484,8 @@ pub(super) fn head_reads_of_bodies(io: &Io) -> (std::vec::Vec<std::string::Strin
     let fs = io.need_fs().expect("files");
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
-    let judged = crate::engine_why::with_kept(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |kept| {
-        let rows = &kept.answer.rows;
+    let judged = crate::engine_why::with_rows(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |opened| {
+        let rows = &crate::engine_why::rows_map(opened);
         let (mut bad, mut good) = (std::vec::Vec::new(), 0u32);
         for (name, row) in rows.iter().filter(|(name, _)| name.kind == blaze_drive::Kind::BodyCheck) {
             for (id, digest) in row.reads.iter().filter(|(id, _)| id.of.kind == blaze_drive::Kind::Signature) {
@@ -659,12 +659,12 @@ fn engine_check_outlines_only_the_changed_file() {
     assert_eq!(first.files, engine_check::Files { read_back: 0, outlined: 3, probed: 3 }, "the first request outlines every file");
     write(&io, "a/src/m.rs", "pub fn two() -> u8 {\n    2\n}\n// a comment\n");
     let (now_ids, now) = engine_from(&io, 2, false);
-    println!("a comment: files {:?}, pages {}, entered {}\n{}", now.files, now.pages_written, entries(&now), profile_lines(&io));
+    println!("a comment: files {:?}, segments {}, entered {}\n{}", now.files, now.segments_written, entries(&now), profile_lines(&io));
     assert_eq!(now.files, engine_check::Files { read_back: 2, outlined: 1, probed: 0 }, "one file outlined, its slot from the sweep; the others read back");
     assert_eq!(now.stages[blaze_engine::Stage::Outlines.index()].entered, 1, "one outline entered\n{}", entries(&now));
     write(&io, "a/src/m.rs", "pub fn two() -> u8 {\n    let _ = 0u8;\n    2\n}\n// a comment\n");
     let (body_ids, body) = engine_from(&io, 2, false);
-    println!("a statement: files {:?}, pages {}, entered {}\n{}", body.files, body.pages_written, entries(&body), profile_lines(&io));
+    println!("a statement: files {:?}, segments {}, entered {}\n{}", body.files, body.segments_written, entries(&body), profile_lines(&io));
     assert_eq!(body.files, engine_check::Files { read_back: 2, outlined: 1, probed: 0 }, "the statement's file alone outlined");
     assert_eq!(body.stages[blaze_engine::Stage::Bodies.index()].entered, 2, "one body entered, its library's and its test build's rows (D191: a row each unit that holds it)\n{}", entries(&body));
     let (fresh_ids, fresh) = engine_from(&io, 2, true);
@@ -749,7 +749,7 @@ fn engine_check_plans_a_project_sized_workspace() {
     write(&io, "c7/src/lib.rs", "pub fn f7() -> u8 {\n    let _ = c4::g4();\n    let _ = c5::g5();\n    let _ = c6::g6();\n    g7()\n}\n\npub fn g7() -> u8 {\n    let _ = 0u8;\n    2\n}\n");
     let began = std::time::Instant::now();
     let (_, edit) = engine_from(&io, 4, false);
-    println!("one statement in {CRATES} crates: {:?}, files {:?}, pages written {}, entered:\n{}\n{}", began.elapsed(), edit.files, edit.pages_written, entries(&edit), profile_lines(&io));
+    println!("one statement in {CRATES} crates: {:?}, files {:?}, pages written {}, entered:\n{}\n{}", began.elapsed(), edit.files, edit.segments_written, entries(&edit), profile_lines(&io));
     assert_eq!(edit.files, engine_check::Files { read_back: CRATES as u32 - 1, outlined: 1, probed: 0 }, "one file outlined and read");
     assert_eq!(edit.stages[blaze_engine::Stage::Outlines.index()].entered, 1, "one outline entered\n{}", entries(&edit));
     assert_eq!(
@@ -1806,8 +1806,8 @@ fn names_reads_of_bodies(io: &Io) -> (std::vec::Vec<std::string::String>, [u32; 
     let fs = io.need_fs().expect("files");
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
-    let judged = crate::engine_why::with_kept(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |kept| {
-        let rows = &kept.answer.rows;
+    let judged = crate::engine_why::with_rows(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |opened| {
+        let rows = &crate::engine_why::rows_map(opened);
         let (mut bad, mut counts) = (std::vec::Vec::new(), [0u32; 4]);
         for (name, row) in rows.iter() {
             if name.kind != blaze_drive::Kind::BodyCheck {
@@ -2315,7 +2315,7 @@ fn stored_graph_out(io: &Io) -> blaze_ids::ContentId {
     let fs = io.need_fs().expect("files");
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
-    let got = crate::engine_why::with_kept(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |kept| kept.answer.rows.get(&blaze_drive::Name::unit_graph()).map(|row| row.out));
+    let got = crate::engine_why::with_rows(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |opened| crate::engine_why::rows_map(opened).get(&blaze_drive::Name::unit_graph()).map(|row| row.out));
     got.expect("the stored answer opens").expect("an answer opens").expect("the answer has a unit graph row")
 }
 
@@ -2530,14 +2530,18 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
     let mut rng = io.need_rng().expect("rng");
     let heap = blaze_own::testing::heap();
     let answer_root = crate::engine_answer::root_name("ws", frame);
-    let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
+    // The rows answer's segments hang from `{root}.{tools}.rows.segments` alone (the `.answer`
+    // index names the root, its places and lines): unrooting it and `.rows` leaves the pointer
+    // naming a root whose segments are swept.
+    let (rows_root, reach_root) = crate::engine_answer_rows::checkout_names(answer_root.as_str(), &opts(&io, 2, false).tools, frame);
     let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
     let store_home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
     {
         let facts = crate::store::Facts { boot: Some(1), nonce: 37 };
         let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("open store");
-        assert!(lent.has_root(reach_root.as_str()), "cold check must have pinned reach root");
+        assert!(lent.has_root(reach_root.as_str()), "cold check must have pinned its segments' root");
         lent.unroot(reach_root.as_str());
+        lent.unroot(rows_root.as_str());
         for (name, _) in lent.roots() {
             if name.starts_with("engine.bases.slot.") {
                 lent.unroot(name.as_str());

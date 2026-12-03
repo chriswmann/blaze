@@ -403,15 +403,14 @@ fn multi_mounted_path_deduped_finding_count_matches_displayed() {
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
     let mut phases = super::engine_check_tests::boxed(|| Phases::new(io.need_clock().expect("clock")));
-    let body_findings = crate::engine_why::with_kept(&cx, &fs, &host, &mut rng, &root, &opts(&io, 1, false), &mut phases, &err, |kept| {
-        kept.answer
-            .rows
+    let body_findings = crate::engine_why::with_rows(&cx, &fs, &host, &mut rng, &root, &opts(&io, 1, false), &mut phases, &err, |opened| {
+        crate::engine_why::rows_map(opened)
             .iter()
             .filter(|(name, _)| name.kind == blaze_drive::Kind::BodyCheck)
             .map(|(_, row)| row.findings)
             .collect::<std::vec::Vec<_>>()
     })
-    .expect("with_kept")
+    .expect("with_rows")
     .expect("stored answer");
     assert!(!body_findings.is_empty(), "expected at least one stored BodyCheck row");
     let nonzero: std::vec::Vec<u32> = body_findings.into_iter().filter(|&n| n > 0).collect();

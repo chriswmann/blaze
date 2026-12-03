@@ -20,8 +20,8 @@ engine_phase_mem.rs `RequestMem`), and every byte there lives until the request 
 No function's size causes it (synthetic single functions of 1,000 statements check in under 1.1 s
 and 330 MB). The design already says what a row costs at rest: runtime.md, "The answer's stored
 form", has a row's reads as cell ids at 4 B or less, its stand decided by generation, and the reverse
-index as sorted signed runs. blaze-answer builds that form. The request does not use it until its
-end, and `check` does not use it at all yet (D5).
+index as sorted signed runs. blaze-answer builds that form, and since D5 (2026-12-03) `check`
+reads its last answer and writes its new one in it; the request does not use it until its end.
 
 ## The design
 
@@ -111,54 +111,31 @@ unreadable, reported and answered in full (rule 26).
 1. Done: `check`'s engine, view and finished answer are named once (engine_check.rs `CheckLast`,
    `CheckEngine`, `CheckView`). The tail asks the finished answer through `Answered`, held equal
    for both forms by engine_answer_columns_tests.rs.
-2. Done: the pointer's new form (engine_answer_rows.rs `seal_rows_pointer`, `open_rows_pointer`,
-   `BER1`), the places record (`encode_places`), and the save (`save_rows`) with its loaders
-   (`load_rows_pointer`, `load_rows_answer`), each tested with a control. Not yet called by
-   `check`; the answer bases (`keep_base`, `keep_toolchain_base`) are not ported yet.
-3. The start: the pointer, `load_rows`, the places record; `CheckLast` set to `RowsAnswer`.
-   The stored answer's questions are one trait every form answers, `RowHeaders`
-   (engine_answer_rows.rs): `row_header`, `cell_readers`, `row_reads`, `row_defines`,
-   `file_plan_digest`, `planned_files`, `planner_row`, `cell_digest`, `place`, `refusal`. Its
-   implementors: the page form's `Stored` and whole `Kept`, and the rows form's `RowsHeld` (the
-   rows read in place with the places record, which also lists the units stage's rows).
-   `StoredAnswer` pairs it with the store's snapshot. Ported to it (2026-12-02): the names'
-   standing inputs, `PagedHeads`, the shelf, the scripts' probes, `RecordKeys`, `Kept`, the phase
-   drive, the ready driver (`wake`, `wakes_script`, `forward`, `entering_tasks`, `ready_setup`,
-   `ready_drive`), `preserve_standing_sibling_names`, `seed_pinned_dep_probes`, `AnswerUnits`,
-   the scoped whole-lines certificate, and `blaze run` and `blaze test` (`EngineAnswer`,
-   `StoredReads`, `Standing`, the typed-record readers). Still on the page form: the pointer and
-   the root's opening (`load_pointer`, `open_root`, `Stored::new`), the start's in-memory
-   `Answer` (`Stored::answer`), the tail's save, the bases, engine_why.rs, engine_script_reads.rs
-   and engine_dry.rs.
-   Since 2026-12-02 the planners in `checking` also take the places, plans, owed tasks, units
-   and serial through `RowHeaders`, and `OpenedRows` (engine_answer_rows.rs) owns an opened rows
-   answer. What the switch commit still does, in one change (the engine over the rows form leaves
-   no in-memory answer for the page writer):
-   - `Pointer.headers` becomes `places: Key` (form `BER1`); `seal_pointer` writes it.
-   - Each `open_root` + `Stored::new` in `checking`, the certificate paths
-     (`filter_whole_lines_for_scope`, the pinned and scoped starts, `try_test_selection_from_stored`)
-     becomes `OpenedRows::open(pointer.root, pointer.places)` with the store's snapshot
-     (`StoredAnswer { rows: &opened.held(), snapshot }`).
-   - `CheckLast` becomes `RowsAnswer`: the start and the ready path's `pre_start` are a second
-     `RowsAnswer` over the same segments; `Kept.answer` goes (with no stored answer nothing stands).
-   - The tail's `save_edit` and `save_changes` become `save_rows`, its `Saved` and `StoredKeys`
-     the rows save's counts.
-   - The bases (`keep_base`, `adopt_certified`, `open_named_base`, `keep_toolchain_base`,
-     `load_toolchain_base`) pin a rows answer's root names under the base's name; the toolchain
-     base is a rows commit of the toolchain rows alone.
-   - engine_why.rs, engine_script_reads.rs and engine_dry.rs open the rows answer.
-4. Every `Stored` reader ported to `LastAnswer`: the standing read-back (`Kept::stood`),
-   `PagedHeads`, the scripts', the names', the shelf's, `blaze run` and `blaze test`
-   (engine_run_answer.rs), and the ready driver (engine_ready_edit.rs).
-5. pages.rs, `Stored`, `PagesAnswer`, the header shards and the page writer deleted.
-
-The port: each consumer takes `&impl LastAnswer` (or the row facts it needs), then `check` loads
-`RowsAnswer` (`load_root`, `load_rows`) and saves through `RowsFolded::commit`. Last, pages.rs,
-`Stored`, `PagesAnswer` and the page writer go (rule 24). `blaze run` and `blaze test`
-(engine_run_answer.rs) read the same answer, so they switch in the same batch.
+2. Done: the pointer's new form (`BER1`: the rows root's key; the places record's key is in the
+   root's summary), the places record (`encode_places`), and the save (`save_rows`).
+3. Done (2026-12-03): `CheckLast` is `RowsAnswer`. The stored answer's questions are one trait,
+   `RowHeaders` (engine_answer_rows.rs), which the rows form's `RowsHeld` and an in-memory `Kept`
+   answer; `OpenedRows` owns an opened rows answer. The start, the certificate paths, the tail's
+   save (`save_rows`, `StoredKeys` of its counts and `Touched`), the bases (`keep_base_rows`,
+   `adopt_certified`, `open_named_base`, `keep_toolchain_base_rows`), `blaze run` and
+   `blaze test`, engine_why.rs (causes from serials), engine_dry.rs and the start's reuse oracle
+   read and write the rows form.
+   - The rows answer's names hang under the answer's name (`{name}.{tools}.rows`,
+     `.rows.segments`): in its fate group, so they are evicted and expire with its pointer, and
+     what unroots or renews an answer by its prefix (`unroot_checkout`, a base slot) reaches them.
+     The certificate checks them live with no record read (`rows_live`) and renews them.
+4. Done (2026-12-03): blaze-cli's page form deleted: `Stored`, `open_root`, `load_answer`, the
+   page writer, the reach shards and their checks, the page-only `Unreadable` variants.
+   `PagesAnswer` is a test's adapter over an in-memory `Kept` (`kept_of` reads one from a rows
+   answer, `put_kept` writes one).
+5. Left: blaze-engine's page form (pages.rs's encoder, decoder, `Root`, the header shards and
+   `StoredPages`), which no blaze-cli code reads now; and the toolchain base keeps rows no request
+   makes (the page form retired a stale toolchain `CrateScope` by its file; its test wrote pages
+   and was deleted with them).
 
 ## Order of work
 
-1. D5: `Engine<RowsAnswer>` in `check`; the page form deleted; answers equal on the fixtures.
+1. D5: `Engine<RowsAnswer>` in `check`; blaze-cli's page form deleted (blaze-engine's next);
+   answers equal on the fixtures.
 2. The interim layer in blaze-engine's overlay, with its simulation and the three plants.
 3. The fold at `put_phase` in blaze-cli; the measurement.

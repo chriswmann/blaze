@@ -156,7 +156,8 @@ fn stored(io: &Io) -> blaze_engine::pages::Kept<'static> {
     super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("read pointer").expect("answer filed").expect("valid pointer");
-        crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("read rows").expect("valid rows").0
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("read rows").expect("valid rows");
+        crate::engine_answer_rows::kept_of(&opened, opts.heap.shared())
     })
 }
 

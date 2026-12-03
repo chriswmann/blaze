@@ -5,17 +5,14 @@
 //! then one statement of one body edited in each, and the edit checked by the phase path in one
 //! world and by the ready path (`Opts::driver`) in the other. Asserted:
 //!
-//! - THE ORACLE: the two answers' roots and their page keys (`Checked::stored`, engine_answer.rs
-//!   `StoredKeys`: the root's key, and the digest and count of its page keys in order) are equal
-//!   (a page is keyed by its bytes and the root by its own, so equal keys are equal answers), and
-//!   the two print the same lines;
-//! - THE BAR: the ready edit enters exactly one outline and one body and no crate's names; reads
-//!   no producer header shard; and the task pages it reads of the last answer do not grow with
-//!   the world: the large world's count is the small one's (the forward wake reads the edited
-//!   file's row page, the moved cells' readers' pages and the entering tasks' pages, none of
-//!   which a member added elsewhere moves);
+//! - THE ORACLE: the two answers' rows roots and their segments (`Checked::stored`,
+//!   engine_answer_rows.rs `StoredKeys`) are equal (the root is keyed by its bytes, which name
+//!   every segment by its own, so equal roots are equal answers), and the two print the same lines;
+//! - THE BAR: the ready edit enters exactly one outline and one body and no crate's names; and the
+//!   rows and reads it touches of the last answer, and the rows its commit changes, do not grow
+//!   with the world: the large world's counts are the small one's;
 //! - THE CONTROL (rule 23): a third world whose ready commit drops the first entered task's cause
-//!   (engine_ready_edit.rs `CommitPlant::DropsMovedPage`) gives another root than the phase
+//!   (engine_ready_edit.rs `CommitPlant::DropsEnteredRecord`) gives another root than the phase
 //!   path's: the oracle sees a commit that loses a row's change, so its equality is evidence,
 //!   not a tautology;
 //! - THE SEAM (rule 78): the edit makes the body read a member head it did not read before, which
@@ -38,7 +35,7 @@
 use super::*;
 
 use super::engine_check_tests::{engine_opts, opts, profile};
-use crate::engine_answer::StoredKeys;
+use crate::engine_answer_rows::StoredKeys;
 use crate::engine_ready_edit::{CommitPlant, Driver};
 
 /// What an edit's request printed (its closing line dropped) and counted.
@@ -118,25 +115,21 @@ fn edited(io: &Io, n: u32, driver: Option<Driver>, plant: CommitPlant) -> Edited
 /// answer by name and its setup's members visited, for the caller to compare across sizes. Rows
 /// asked, not pages read: a page holds the rows its names' leading bits pick, so one set of
 /// names spans more pages in a larger answer (blaze-drive answers.rs `page_of`, `bits_for`).
-fn at_size(crates: usize) -> (crate::engine_answer::AskedByKind, u32, (u32, u32)) {
+fn at_size(crates: usize) -> (blaze_engine::Touched, u32, (u64, u64)) {
     let phases = edited(&cold(crates), 1, Some(Driver::Phases), CommitPlant::None);
     let ready = edited(&cold(crates), 1, Some(Driver::Ready), CommitPlant::None);
-    let counts = std::format!(
-        "phases read {} task pages and {} header shards; ready read {} task pages and {} header shards",
-        phases.stored.pages_read, phases.stored.header_shards_read, ready.stored.pages_read, ready.stored.header_shards_read,
-    );
+    let counts = std::format!("phases touched {:?}; ready touched {:?}", phases.stored.touched, ready.stored.touched);
     // THE ORACLE: one answer, byte for byte, and one print.
     assert_eq!(ready.stored.root, phases.stored.root, "{crates} crates: the ready edit's root is the phase path's ({counts})");
-    assert_eq!(ready.stored.pages, phases.stored.pages, "{crates} crates: every page key equal ({counts})");
+    assert_eq!(ready.stored.segments, phases.stored.segments, "{crates} crates: every segment equal ({counts})");
     assert_eq!(ready.lines, phases.lines, "{crates} crates: one print");
     // THE BAR: the entered tasks are the edit's, no shard is read.
     let entered = |stage: blaze_engine::Stage| ready.checked.stages[stage.index()].entered;
     assert_eq!(entered(blaze_engine::Stage::Outlines), 1, "{crates} crates: one outline entered");
     assert_eq!(entered(blaze_engine::Stage::Bodies), 2, "{crates} crates: one body entered, in its 2 units' rows (D191: the library's and its test build's)");
     assert_eq!(entered(blaze_engine::Stage::Names), 0, "{crates} crates: no crate's names entered");
-    assert_eq!(ready.stored.header_shards_read, 0, "{crates} crates: no header shard read ({counts})");
     // THE CONTROL: a commit that drops a moved row's cause is seen by the oracle.
-    let dropped = edited(&cold(crates), 1, Some(Driver::Ready), CommitPlant::DropsMovedPage);
+    let dropped = edited(&cold(crates), 1, Some(Driver::Ready), CommitPlant::DropsEnteredRecord);
     assert_ne!(dropped.stored.root, phases.stored.root, "{crates} crates: CONTROL: a ready commit that drops a moved row's cause must give another root, or the oracle sees nothing");
     // THE SEAM'S CONTROL (rule 78): the paged head entries answering "no head task" for every
     // name refuse the edited body its member head, so the oracle sees the table: the two
@@ -150,7 +143,7 @@ fn at_size(crates: usize) -> (crate::engine_answer::AskedByKind, u32, (u32, u32)
     assert!(stood > 0, "{crates} crates: the ready setup took no member from the members record (visited {visited})");
     assert_eq!(phases.checked.members_stood, (stood, visited), "{crates} crates: the phase path stands the same unchanged members as ready");
     standing_control(crates, &phases.stored);
-    (ready.stored.asked, visited, ready.stored.changed)
+    (ready.stored.touched, visited, ready.stored.changed)
 }
 
 /// THE SETUP SEAM'S CONTROL (rule 23): a ready setup whose standing members give no head
@@ -208,38 +201,11 @@ impl bstd::error::Why for TestIgnore {
 fn a_ready_edit_is_the_phase_path_s_answer_at_a_cost_the_world_does_not_grow() {
     let (small, small_visited, small_changed) = at_size(8);
     let (large, large_visited, large_changed) = at_size(64);
-    // The forward wake asks the rows of what the edit reaches, not of the world's: by kind,
-    // repeats and distinct names apart, so a failure names the kind that grew.
-    assert_eq!(small.untold + large.untold, 0, "the asks past the cap are not told by kind: {small} then {large}");
-    // THE COMMIT'S WITNESS READS (blaze-engine pages/changes.rs `encode_changes`, `Ask::Witness`):
-    // one read of each page the commit's delta falls on, the page merged and put. The pages are
-    // `2^bits`, and the directory's bits grow with the world (pages.rs `bits_kept`), so the SAME
-    // entries fall on more pages in a larger world (8 crates: 4 pages; 64: 10), never on more
-    // pages than they are: the count is bounded by the edit's own writes, not the world's. The
-    // rule is therefore the bound, not equality: each touched page read once, at most one page
-    // an entry, and the entries the edit's (equal at both sizes).
-    let witness = blaze_engine::Ask::Witness.purpose();
-    for (crates, by, (entries, pages)) in [(8, &small, small_changed), (64, &large, large_changed)] {
-        assert_eq!(by.purpose_distinct[witness], pages, "{crates} crates: a witness read per page the commit's delta fell on, no other: {by}");
-        assert_eq!(by.by_purpose[witness], pages, "{crates} crates: each touched page's witness read once: {by}");
-        assert!(pages <= entries && entries > 0, "{crates} crates: the delta's {entries} entries fell on {pages} pages: at most one page an entry");
-    }
-    assert_eq!(large_changed.0, small_changed.0, "the ready edit's commit writes more entries from 8 to 64 crates: {small_changed:?} then {large_changed:?}");
-    // Distinct names by kind stay equal: a page's witness is the first changed key placed on it
-    // (a written row's name, or a cell's readers slot), a name the edit read for its own purpose.
-    assert_eq!(large.distinct, small.distinct, "the ready edit's distinct rows asked of the stored answer do not grow from 8 to 64 crates: {small} then {large}");
-    // By purpose (blaze_engine::Ask): the distinct reads first (a name and purpose, a cell ask's
-    // cell too), then the asks, each failure naming the purposes that moved; the witness reads
-    // are bounded above, and the asks by kind hold them (so they are compared by purpose alone).
-    let flat = |of: &[u32; blaze_engine::Ask::PURPOSES]| -> [u32; blaze_engine::Ask::PURPOSES] {
-        let mut flat = *of;
-        flat[witness] = 0;
-        flat
-    };
-    let distinct_moved: std::vec::Vec<&str> = (0..blaze_engine::Ask::PURPOSES).filter(|&at| at != witness && large.purpose_distinct[at] != small.purpose_distinct[at]).map(|at| blaze_engine::Ask::WORDS[at]).collect();
-    assert_eq!(flat(&large.purpose_distinct), flat(&small.purpose_distinct), "the ready edit's distinct reads grow from 8 to 64 crates in {distinct_moved:?}: {small} then {large}");
-    let asks_moved: std::vec::Vec<&str> = (0..blaze_engine::Ask::PURPOSES).filter(|&at| at != witness && large.by_purpose[at] != small.by_purpose[at]).map(|at| blaze_engine::Ask::WORDS[at]).collect();
-    assert_eq!(flat(&large.by_purpose), flat(&small.by_purpose), "the ready edit asks the same reads more often from 8 to 64 crates in {asks_moved:?}: {small} then {large}");
+    // The forward wake reads the rows of what the edit reaches, not of the world's: the rows and
+    // reads it touched of the last answer, and the rows its commit put and retired, are equal at
+    // both sizes.
+    assert_eq!((large.rows, large.reads), (small.rows, small.reads), "the ready edit's rows and reads touched of the stored answer grow from 8 to 64 crates: {small:?} then {large:?}");
+    assert_eq!(large_changed, small_changed, "the ready edit's commit changes more rows from 8 to 64 crates: {small_changed:?} then {large_changed:?}");
     // The setup visits the members the edit's files are in, not the world's.
     assert_eq!(large_visited, small_visited, "the ready setup's members visited do not grow from 8 to 64 crates: {small_visited} then {large_visited}");
 }
@@ -617,7 +583,7 @@ fn a_ready_edit_carries_a_skipped_target_s_note() {
         assert_eq!(notes(&turn.lines[..]), 1,"edit {n} on {driver:?}: the skipped target's note printed once: {:?}", turn.lines);
         assert_eq!(turn.lines, phases.lines, "edit {n} on {driver:?}: one print");
         assert_eq!(turn.stored.root, phases.stored.root, "edit {n} on {driver:?}: the root is the phase path's with the same history");
-        assert_eq!(turn.stored.pages, phases.stored.pages, "edit {n} on {driver:?}: every page key equal");
+        assert_eq!(turn.stored.segments, phases.stored.segments, "edit {n} on {driver:?}: every page key equal");
     }
 }
 
@@ -695,7 +661,7 @@ fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
         };
         let (phases_keys, ready_keys) = (phases.stored.expect("the phase path's edit stored an answer"), ready.stored.expect("the ready edit stored an answer"));
         assert_eq!(ready_keys.root, phases_keys.root, "{crates} crates: the ready edit's root is the phase path's");
-        assert_eq!(ready_keys.pages, phases_keys.pages, "{crates} crates: every page key equal");
+        assert_eq!(ready_keys.segments, phases_keys.segments, "{crates} crates: every page key equal");
         assert_eq!(ready_lines, phases_lines, "{crates} crates: one print");
         // Body-only edit stands below heads (`stands_below`): 0 unchanged submodules read back
         // from CAS (only the edited file is outlined).
@@ -759,7 +725,7 @@ fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
     };
     let (cp_keys, cr_keys) = (cut_phases.stored.expect("cut phases stored"), cut_ready.stored.expect("cut ready stored"));
     assert_eq!(cr_keys.root, cp_keys.root, "cut-moduled ready root equals phases");
-    assert_eq!(cr_keys.pages, cp_keys.pages, "cut-moduled ready pages equal phases");
+    assert_eq!(cr_keys.segments, cp_keys.segments, "cut-moduled ready pages equal phases");
     assert_eq!(cut_ready_lines, cut_phases_lines, "cut-moduled ready lines equal phases");
     assert_eq!(cut_ready.files.read_back, 1, "visited CutScope member reads back its untouched submodule m.rs alone");
     let (planted, _) = run_cut_edit(&cold_cut_moduled(), Some(Driver::Ready), CommitPlant::ReadsNoVisitedTree);
@@ -782,7 +748,7 @@ fn the_drivers_in_turn_keep_the_phase_path_s_answer() {
         let turn = edited(&turns, n, driver, CommitPlant::None);
         let phases = edited(&reference, n, Some(Driver::Phases), CommitPlant::None);
         assert_eq!(turn.stored.root, phases.stored.root, "edit {n} on {driver:?}: the root is the phase path's with the same history");
-        assert_eq!(turn.stored.pages, phases.stored.pages, "edit {n} on {driver:?}: every page key equal");
+        assert_eq!(turn.stored.segments, phases.stored.segments, "edit {n} on {driver:?}: every page key equal");
         assert_eq!(turn.lines, phases.lines, "edit {n} on {driver:?}: one print");
     }
 }
@@ -855,7 +821,7 @@ fn a_file_two_units_hold_is_listed_under_the_unit_that_checks_its_body() {
     let phases = edited(&cold(CRATES), 1, Some(Driver::Phases), CommitPlant::None);
     let ready = edited(&cold(CRATES), 1, Some(Driver::Ready), CommitPlant::None);
     assert_eq!(ready.stored.root, phases.stored.root, "a body two units hold: the ready edit's root is the phase path's");
-    assert_eq!(ready.stored.pages, phases.stored.pages, "a body two units hold: every page key equal");
+    assert_eq!(ready.stored.segments, phases.stored.segments, "a body two units hold: every page key equal");
     assert_eq!(ready.lines, phases.lines, "a body two units hold: one print");
     // D191: every unit that holds a body checks it, so both units that hold `g{EDITED}` are
     // visited (each checks its row), no longer the first in rank alone.
@@ -879,7 +845,7 @@ fn a_file_two_units_hold_is_listed_under_the_unit_that_checks_its_body() {
     let phases_keys = phases.stored.expect("the phase path's edit stored an answer");
     let ready_keys = ready.stored.expect("the ready edit stored an answer");
     assert_eq!(ready_keys.root, phases_keys.root, "a test-only body: the ready edit's root is the phase path's");
-    assert_eq!(ready_keys.pages, phases_keys.pages, "a test-only body: every page key equal");
+    assert_eq!(ready_keys.segments, phases_keys.segments, "a test-only body: every page key equal");
     assert_eq!(ready_lines, phases_lines, "a test-only body: one print");
     // D191's cfg-aware holders (engine_plan_cfg.rs): "A unit gets no row of a body whose cut is
     // `No` under its `test`": the lib unit plans no row of `tests::t` (its `#[cfg(test)]` is `No`
@@ -981,10 +947,9 @@ fn the_driver_is_chosen_up_front_and_a_forced_ready_refuses() {
     // 2. Body-only edit with no override: `ready` is chosen (0 header shards read), equal to the phases.
     let body_auto = edited(&auto_io, 1, None, CommitPlant::None);
     let body_ref = edited(&ref_io, 1, Some(Driver::Phases), CommitPlant::None);
-    assert_eq!(body_auto.stored.header_shards_read, 0, "the ready driver was chosen for a body-only edit");
     assert!(profile(&auto_io).contains("driver: ready"), "the body edit's profile names the ready driver");
     assert_eq!(body_auto.stored.root, body_ref.stored.root, "body edit root equals --driver=phases");
-    assert_eq!(body_auto.stored.pages, body_ref.stored.pages, "body edit pages equal --driver=phases");
+    assert_eq!(body_auto.stored.segments, body_ref.stored.segments, "body edit pages equal --driver=phases");
     assert_eq!(body_auto.lines, body_ref.lines, "body edit output equals --driver=phases");
 
     // 3. Signature edit. FORCED `--driver=ready`: the typed refusal by kind, and the phases did
@@ -1041,7 +1006,9 @@ fn the_driver_is_chosen_up_front_and_a_forced_ready_refuses() {
     let with_mod_body = std::format!("mod extra;\n{}", lib(EDITED, Some(2)));
     write(&auto_io, &std::format!("c{EDITED}/src/lib.rs"), &with_mod_body);
     let again_auto = checked_on(&auto_io, None).expect("a body edit after the module-tree edit");
-    assert_eq!(again_auto.stored.expect("again stored").header_shards_read, 0, "the ready driver is chosen again");
+    assert!(again_auto.stored.is_some(), "the body edit stored an answer");
+    let again_prof = profile(&auto_io);
+    assert!(again_prof.contains("driver: ready"), "the ready driver is chosen again:\n{again_prof}");
 }
 
 /// Static `ScriptRunner` that records a `file:pkg/data/in.txt` checkout read without leaking memory.
@@ -1136,9 +1103,8 @@ fn given_edit_with_body_readers_stays_on_ready_and_script_reader_refuses_to_phas
     let p1 = checked_on(&phases_io, Some(Driver::Phases)).expect("pure Given edit on phases");
     let r1_stored = r1.stored.expect("r1 stored");
     let p1_stored = p1.stored.expect("p1 stored");
-    assert_eq!(r1_stored.header_shards_read, 0, "pure Given edit took ready");
     assert_eq!(r1_stored.root, p1_stored.root, "pure Given edit root equals Phases");
-    assert_eq!(r1_stored.pages, p1_stored.pages, "pure Given edit pages equal Phases");
+    assert_eq!(r1_stored.segments, p1_stored.segments, "pure Given edit pages equal Phases");
     let r1_prof = profile(&ready_io);
     assert!(r1_prof.contains("driver: ready"), "profile names ready:\n{r1_prof}");
     assert!(r1_prof.contains("1 Given"), "profile counts the discovered Given task on first edit after cold (dual-included spec.rs binds via FileItems::DATA):\n{r1_prof}");
@@ -1151,9 +1117,8 @@ fn given_edit_with_body_readers_stays_on_ready_and_script_reader_refuses_to_phas
     let p2 = checked_on(&phases_io, Some(Driver::Phases)).expect("Slot+Given body edit on phases");
     let r2_stored = r2.stored.expect("r2 stored");
     let p2_stored = p2.stored.expect("p2 stored");
-    assert_eq!(r2_stored.header_shards_read, 0, "Slot+Given body edit took ready");
     assert_eq!(r2_stored.root, p2_stored.root, "Slot+Given body edit root equals Phases");
-    assert_eq!(r2_stored.pages, p2_stored.pages, "Slot+Given body edit pages equal Phases");
+    assert_eq!(r2_stored.segments, p2_stored.segments, "Slot+Given body edit pages equal Phases");
     let r2_prof = profile(&ready_io);
     assert!(r2_prof.contains("driver: ready"), "Slot+Given profile names ready:\n{r2_prof}");
     assert!(r2_prof.contains("1 FileItems") && r2_prof.contains("4 BodyCheck"), "dual-included spec.rs wakes via FileItems::DATA without a redundant Given:\n{r2_prof}");
@@ -1238,11 +1203,10 @@ fn multiple_ready_bodies_execute_cleanly_in_parallel_and_match_phases() {
     let phases = checked_on(&phases_io, Some(Driver::Phases)).expect("phases reference");
     let ready_stored = ready.stored.expect("ready stored");
     let phases_stored = phases.stored.expect("phases stored");
-    assert_eq!(ready_stored.header_shards_read, 0, "took ready path");
     assert_eq!(ready.files.read_back, 0, "no transitive member dep outlines read back upfront");
     assert_eq!(ready.stages[blaze_engine::Stage::Bodies.index()].entered, 8, "4 edited functions x 2 units = 8 BodyCheck tasks");
     assert_eq!(ready_stored.root, phases_stored.root, "parallel ready bodies root equals Phases");
-    assert_eq!(ready_stored.pages, phases_stored.pages, "parallel ready bodies pages equal Phases");
+    assert_eq!(ready_stored.segments, phases_stored.segments, "parallel ready bodies pages equal Phases");
     let prof = profile(&ready_io);
     assert!(prof.contains("bodies memory: 8 bodies"), "every body ran exactly once:\n{prof}");
 }
@@ -1287,9 +1251,8 @@ fn repeated_ready_body_edits_with_given_and_absent_view_row_leave_no_owed_tasks(
     let p1_stored = p1.stored.expect("p1 stored");
     let r1_prof = profile(&ready_io);
     assert!(r1_prof.contains("driver: ready"), "edit #1 took ready:\n{r1_prof}");
-    assert_eq!(r1_stored.header_shards_read, 0, "edit #1 read 0 header shards");
     assert_eq!(r1_stored.root, p1_stored.root, "edit #1 root matches Phases");
-    assert_eq!(r1_stored.pages, p1_stored.pages, "edit #1 pages match Phases");
+    assert_eq!(r1_stored.segments, p1_stored.segments, "edit #1 pages match Phases");
 
     // Edit #2: another body edit in `a/src/spec.rs` MUST stay on `Driver::Ready` (0 owed tasks or
     // cells left behind by edit #1) and match `Driver::Phases` byte-for-byte.
@@ -1302,9 +1265,8 @@ fn repeated_ready_body_edits_with_given_and_absent_view_row_leave_no_owed_tasks(
     let p2_stored = p2.stored.expect("p2 stored");
     let r2_prof = profile(&ready_io);
     assert!(r2_prof.contains("driver: ready"), "edit #2 must stay on ready (no owed tasks/cells from edit #1):\n{r2_prof}");
-    assert_eq!(r2_stored.header_shards_read, 0, "edit #2 read 0 header shards");
     assert_eq!(r2_stored.root, p2_stored.root, "edit #2 root matches Phases");
-    assert_eq!(r2_stored.pages, p2_stored.pages, "edit #2 pages match Phases");
+    assert_eq!(r2_stored.segments, p2_stored.segments, "edit #2 pages match Phases");
 }
 
 /// Wave 8 (Problem 1): a workspace with BOTH a crate whose `CrateScope` failed (`p`, recorded as
@@ -1367,10 +1329,9 @@ fn ready_edit_succeeds_with_failed_and_cut_workspace_members_and_matches_phases(
         let (rs, ps) = (r.stored.expect("r stored"), p.stored.expect("p stored"));
         let prof = profile(&ready2);
         assert!(prof.contains("driver: ready"), "2-crate edit {n}: expected driver: ready:\n{prof}");
-        assert_eq!(rs.header_shards_read, 0, "2-crate edit {n}: 0 header shards");
         assert_eq!(r.files.read_back, 0, "2-crate edit {n}: standing ScopeFailed member reads 0 outlines back");
         assert_eq!(rs.root, ps.root, "2-crate edit {n}: root equals Phases");
-        assert_eq!(rs.pages, ps.pages, "2-crate edit {n}: pages equal Phases");
+        assert_eq!(rs.segments, ps.segments, "2-crate edit {n}: pages equal Phases");
         assert_eq!(r_lines, p_lines, "2-crate edit {n}: stdout lines equal Phases");
     }
 
@@ -1386,11 +1347,10 @@ fn ready_edit_succeeds_with_failed_and_cut_workspace_members_and_matches_phases(
     let (rs3, ps3) = (r3.stored.expect("r3 stored"), p3.stored.expect("p3 stored"));
     let prof3 = profile(&ready3);
     assert!(prof3.contains("driver: ready"), "3-crate edit: expected driver: ready:\n{prof3}");
-    assert_eq!(rs3.header_shards_read, 0, "3-crate edit: 0 header shards");
     assert_eq!(r3.files.read_back, 0, "3-crate edit: standing ScopeFailed + CutScope members read 0 outlines back");
     assert_eq!(r3.members_stood, (4, 2), "3-crate edit: p (2 units) and b (2 units) stood unvisited; only w (lib + test) visited");
     assert_eq!(rs3.root, ps3.root, "3-crate edit: root equals Phases");
-    assert_eq!(rs3.pages, ps3.pages, "3-crate edit: pages equal Phases");
+    assert_eq!(rs3.segments, ps3.segments, "3-crate edit: pages equal Phases");
     assert_eq!(r3_lines, p3_lines, "3-crate edit: stdout lines equal Phases");
 }
 
@@ -1458,7 +1418,7 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     assert_eq!(r1.files.read_back, 0, "step 1: 0 outlines read back for standing p and b");
     assert_eq!(r1.members_stood, (4, 2), "step 1: 4 units stood (p + b), 2 visited (w lib + test)");
     assert_eq!(rs1.root, ps1.root, "step 1: root equals Phases");
-    assert_eq!(rs1.pages, ps1.pages, "step 1: pages equal Phases");
+    assert_eq!(rs1.segments, ps1.segments, "step 1: pages equal Phases");
     assert_eq!(r1_lines, p1_lines, "step 1: stdout lines equal Phases");
 
     // 2. Edit `b/src/lib.rs` itself: `b` MUST NOT stand; it is visited and matches `Phases`.
@@ -1472,7 +1432,7 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     assert!(prof2.contains("driver: ready"), "step 2 must stay on driver: ready:\n{prof2}");
     assert_eq!(r2.members_stood, (4, 2), "step 2: 4 units stood (p + w), 2 visited (b lib + test)");
     assert_eq!(rs2.root, ps2.root, "step 2: root equals Phases");
-    assert_eq!(rs2.pages, ps2.pages, "step 2: pages equal Phases");
+    assert_eq!(rs2.segments, ps2.segments, "step 2: pages equal Phases");
     assert_eq!(r2_lines, p2_lines, "step 2: stdout lines equal Phases");
 
     // 3. Fix `p` (plain lib crate instead of proc-macro): `p`'s `CrateScope` succeeds, `b` MUST NOT
@@ -1485,7 +1445,7 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     let (rs3, ps3) = (r3.stored.expect("r3 stored"), p3.stored.expect("p3 stored"));
     assert_eq!(r3.status, p3.status, "step 3: fixed status matches Phases");
     assert_eq!(rs3.root, ps3.root, "step 3: root equals Phases after fixing missing dep");
-    assert_eq!(rs3.pages, ps3.pages, "step 3: pages equal Phases after fixing missing dep");
+    assert_eq!(rs3.segments, ps3.segments, "step 3: pages equal Phases after fixing missing dep");
     assert_eq!(r3_lines, p3_lines, "step 3: stdout lines equal Phases after fixing missing dep");
 
     // 4. Subsequent 1-line edit to `w/src/lib.rs`: back on `driver: ready` with `p` and `b` both
@@ -1501,7 +1461,7 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     assert_eq!(r4.files.read_back, 0, "step 4: 0 outlines read back for standing p and b");
     assert_eq!(r4.members_stood, (4, 2), "step 4: 4 units stood (p + b), 2 visited (w lib + test)");
     assert_eq!(rs4.root, ps4.root, "step 4: root equals Phases");
-    assert_eq!(rs4.pages, ps4.pages, "step 4: pages equal Phases");
+    assert_eq!(rs4.segments, ps4.segments, "step 4: pages equal Phases");
     assert_eq!(r4_lines, p4_lines, "step 4: stdout lines equal Phases");
 }
 
@@ -1600,14 +1560,13 @@ fn test_fn_with_std_expr_macros_body_edit_stays_on_ready_and_matches_phases() {
     let (rs1, ps1) = (r1.stored.expect("r1 stored"), p1.stored.expect("p1 stored"));
     let prof1 = profile(&ready_io);
     assert!(prof1.contains("driver: ready"), "edit 1 must stay on driver: ready:\n{prof1}");
-    assert_eq!(rs1.header_shards_read, 0, "edit 1: 0 header shards read");
     assert_eq!(r1.stages[blaze_engine::Stage::Names.index()].entered, 0, "edit 1: 0 CrateScope tasks entered");
     assert_eq!(r1.stages[blaze_engine::Stage::Heads.index()].entered, 0, "edit 1: 0 Head tasks entered");
     assert_eq!(r1.stages[blaze_engine::Stage::Outlines.index()].entered, 1, "edit 1: 1 FileItems task entered");
     assert_eq!(r1.stages[blaze_engine::Stage::Lints.index()].entered, 1, "edit 1: 1 Lint task entered inside Ready");
     assert!(r1.stages[blaze_engine::Stage::Bodies.index()].entered >= 1, "edit 1: test body checked");
     assert_eq!(rs1.root, ps1.root, "edit 1: root equals Phases");
-    assert_eq!(rs1.pages, ps1.pages, "edit 1: pages equal Phases");
+    assert_eq!(rs1.segments, ps1.segments, "edit 1: pages equal Phases");
     assert_eq!(r1_lines, p1_lines, "edit 1: stdout lines equal Phases");
 
     // Edit 2: 1-line edit inside library fn calling `println!` and `assert!`.
@@ -1619,12 +1578,11 @@ fn test_fn_with_std_expr_macros_body_edit_stays_on_ready_and_matches_phases() {
     let (rs2, ps2) = (r2.stored.expect("r2 stored"), p2.stored.expect("p2 stored"));
     let prof2 = profile(&ready_io);
     assert!(prof2.contains("driver: ready"), "edit 2 must stay on driver: ready:\n{prof2}");
-    assert_eq!(rs2.header_shards_read, 0, "edit 2: 0 header shards read");
     assert_eq!(r2.stages[blaze_engine::Stage::Names.index()].entered, 0, "edit 2: 0 CrateScope tasks entered");
     assert_eq!(r2.stages[blaze_engine::Stage::Lints.index()].entered, 1, "edit 2: 1 Lint task entered inside Ready");
     assert!(r2.stages[blaze_engine::Stage::Bodies.index()].entered >= 1, "edit 2: helper body checked");
     assert_eq!(rs2.root, ps2.root, "edit 2: root equals Phases");
-    assert_eq!(rs2.pages, ps2.pages, "edit 2: pages equal Phases");
+    assert_eq!(rs2.segments, ps2.segments, "edit 2: pages equal Phases");
     assert_eq!(r2_lines, p2_lines, "edit 2: stdout lines equal Phases");
 }
 
@@ -1698,7 +1656,7 @@ fn shadowed_assert_eq_macro_invalidates_crate_scope_soundly() {
     let (phases, phases_lines) = run_checked_res(&phases_io, phases_tc, Some(Driver::Phases)).expect("Driver::Phases succeeds");
     assert!(auto.stages[blaze_engine::Stage::Names.index()].entered >= 1, "shadowed assert_eq! edit must re-enter Stage::Names");
     assert_eq!(auto.stored.expect("auto stored").root, phases.stored.expect("phases stored").root, "Auto root equals Phases");
-    assert_eq!(auto.stored.expect("auto stored").pages, phases.stored.expect("phases stored").pages, "Auto pages equal Phases");
+    assert_eq!(auto.stored.expect("auto stored").segments, phases.stored.expect("phases stored").segments, "Auto pages equal Phases");
     assert_eq!(auto_lines, phases_lines, "Auto stdout lines equal Phases");
 }
 

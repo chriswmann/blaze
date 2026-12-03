@@ -428,7 +428,6 @@ blaze_text::debug_from_fmt!(
     test_drive::OneError,
     test_run::RunError,
 );
-blaze_text::debug_variants!(engine_answer::WhyWhole { NoLast, Paging, NoRoot, NotLast, Planted });
 blaze_text::debug_variants!(engine_scope_reads::CellKind {
     WholeRecord,
     Surface,

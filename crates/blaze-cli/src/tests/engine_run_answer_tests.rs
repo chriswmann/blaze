@@ -46,14 +46,23 @@ fn body_of(path: &[u8], source: &str, name: &str) -> Name {
 
 /// The engine's stored answer on the checkout `ws`, read whole, and the command's store, handed to
 /// `f` as the engine's answer: what the run path asks of it.
-fn asked<R>(io: &Io, f: impl FnOnce(&bstd::Cx, &mut EngineAnswer<'_, 'static, '_, '_>, &blaze_engine::pages::Kept<'static>) -> R) -> R {
+fn asked<R>(io: &Io, f: impl FnOnce(&bstd::Cx, &mut EngineAnswer<'_, '_, '_, '_>, &Opened<'_>) -> R) -> R {
     super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
-        let mut answer = EngineAnswer::new(&kept, store, opts.heap.shared());
-        f(cx, &mut answer, &kept)
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads");
+        let held = opened.held();
+        let rows = crate::engine_why::rows_map(&opened);
+        let mut answer = EngineAnswer::new(&held, store, opts.heap.shared());
+        f(cx, &mut answer, &Opened { rows: &rows, held: &held })
     })
+}
+
+/// The stored answer as a test judges it: every row by name ([`crate::engine_why::rows_map`]),
+/// and the answer as its readers ask it.
+struct Opened<'r> {
+    rows: &'r std::collections::BTreeMap<Name, crate::engine_why::TestRow>,
+    held: &'r dyn crate::engine_answer_rows::RowHeaders,
 }
 
 /// (a) A crate's `CrateScope` name: `Today::out` is its row's `out`, and `Today::cell` of each
@@ -68,7 +77,7 @@ fn today_is_the_engines_row() {
         let answer: &EngineAnswer<'_, '_, '_, '_> = answer;
         let mut scopes = 0;
         let mut defined = 0;
-        for (name, row) in kept.answer.rows.iter() {
+        for (name, row) in kept.rows.iter() {
             if name.kind != Kind::CrateScope {
                 continue;
             }
@@ -101,7 +110,7 @@ fn the_walk_over_the_engines_answer_finds_the_planned_bodies() {
     two_members(&io);
     let _ = super::engine_check_tests::engine_from(&io, 2, true);
     let planned = asked(&io, |_, _, kept| {
-        let mut planned: std::vec::Vec<Name> = kept.answer.rows.keys().filter(|name| name.kind == Kind::BodyCheck).copied().collect();
+        let mut planned: std::vec::Vec<Name> = kept.rows.keys().filter(|name| name.kind == Kind::BodyCheck).copied().collect();
         planned.sort_unstable();
         planned
     });
@@ -148,7 +157,7 @@ fn a_body_with_a_type_error_is_errors_and_a_clean_one_clean() {
         assert_eq!(held.checked, Checked::Clean, "a body with no finding is clean");
         assert!(!scratch.covers.is_empty(), "its facts record names the item it covers");
         // Its reads are read by need, from the rows: the row reads something, and it stands today.
-        let proof = crate::run_ids::BodyReads::proof(&crate::engine_run_answer::StoredReads { rows: kept, alloc: blaze_own::testing::heap().shared() }, good, crate::run_ids::Most::USUAL.reads).unwrap_or_else(|e| panic!("{e}"));
+        let proof = crate::run_ids::BodyReads::proof(&crate::engine_run_answer::StoredReads { rows: kept.held, alloc: blaze_own::testing::heap().shared() }, good, crate::run_ids::Most::USUAL.reads).unwrap_or_else(|e| panic!("{e}"));
         assert!(proof.reads > 0, "its row's reads are folded into its proof");
         assert_eq!(proof.read.digest, proof.today, "right after the check every read stands");
         let held = answer.body(cx, bad, TOOL, None, &mut scratch).unwrap_or_else(|e| panic!("{e}")).expect("the answer holds the failing body's row");
@@ -248,9 +257,8 @@ fn a_features_skipped_bin_is_not_walked_over_the_stored_answer() {
         let alloc = opts.heap.shared();
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
-        let directory = crate::engine_answer::open_root(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
-        let snapshot = store.snapshot_in(alloc).expect("a snapshot of the store");
-        let stored = crate::engine_answer::Stored::new(&directory, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
+        let stored = opened.held();
         let mut answer = EngineAnswer::new(&stored, store, alloc);
         assert!(answer.skipped(extra), "the features-skipped bin's file is said skipped by the root's places");
         assert!(!answer.skipped(lib), "control: the lib's file is checked");
@@ -293,11 +301,10 @@ fn a_second_command_reads_the_stored_answers_reads_in_place_by_need() {
         let heap = blaze_own::testing::heap();
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
-        let directory = crate::engine_answer::open_root(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
-        let snapshot = store.snapshot_in(alloc).expect("a snapshot of the store");
-        let stored = crate::engine_answer::Stored::new(&directory, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
+        let stored = opened.held();
         let rows = crate::engine_run_answer::StoredReads { rows: &stored, alloc };
-        let at = crate::engine_answer_rows::RowHeaders::row_header(&stored, Name::unit_graph()).expect("the page reads").and_then(|header| header.record).expect("the unit graph has a record");
+        let at = crate::engine_answer_rows::RowHeaders::row_header(&stored, Name::unit_graph()).expect("the header reads").and_then(|header| header.record).expect("the unit graph has a record");
         let graph = store.get(cx, at).expect("the store reads").expect("the unit graph is stored");
         let blaze_drive::record::Stored::Whole(view) = blaze_drive::record::open(graph.bytes).expect("the unit graph's record reads") else { panic!("a whole unit graph record") };
         let list = crate::graph_payload::sections(view.payload).expect("its sections").crates().expect("its crate list reads").expect("the checkout has crates");
@@ -346,7 +353,7 @@ fn the_stored_rows_refuse_past_the_reads_cap_by_name() {
     let _ = super::engine_check_tests::engine_from(&io, 2, true);
     let good = body_of(b"src/lib.rs", GOOD_AND_BAD, "good");
     asked(&io, |_, _, kept| {
-        let reads = crate::engine_run_answer::StoredReads { rows: kept, alloc: blaze_own::testing::heap().shared() };
+        let reads = crate::engine_run_answer::StoredReads { rows: kept.held, alloc: blaze_own::testing::heap().shared() };
         let proof = reads.proof(good, Most::USUAL.reads).unwrap_or_else(|e| panic!("control: {e}"));
         match reads.proof(good, 0) {
             Err(Unread::TooManyReads { check, count, most }) => assert_eq!((check, count, most), (good, proof.reads as usize, 0), "names the check, its count and the cap"),
@@ -368,19 +375,21 @@ fn the_stored_rows_refuse_past_the_reads_cap_by_name() {
 /// The checkout's member units as the run asks them (run_ids.rs `unit_roots` over the stored
 /// unit graph's crate list, as engine_start.rs `body_ids` does), each with whether it is a test
 /// build, and the engine's stored answer, handed to `f`.
-fn asked_with_units<R>(io: &Io, f: impl FnOnce(&bstd::Cx, &mut EngineAnswer<'_, 'static, '_, '_>, &[(UnitRoot, bool)]) -> R) -> R {
+fn asked_with_units<R>(io: &Io, f: impl FnOnce(&bstd::Cx, &mut EngineAnswer<'_, '_, '_, '_>, &[(UnitRoot, bool)]) -> R) -> R {
     use crate::store::Store as _;
     super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
-        let graph = store.get(cx, kept.records[&Name::unit_graph()]).expect("the store reads").expect("the unit graph is stored");
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads");
+        let held = opened.held();
+        let at = crate::engine_answer_rows::RowHeaders::row_header(&held, Name::unit_graph()).expect("the header reads").and_then(|header| header.record).expect("the unit graph has a record");
+        let graph = store.get(cx, at).expect("the store reads").expect("the unit graph is stored");
         let blaze_drive::record::Stored::Whole(view) = blaze_drive::record::open(graph.bytes).expect("the unit graph's record reads") else { panic!("a whole unit graph record") };
         let list = crate::graph_payload::sections(view.payload).expect("its sections").crates().expect("its crate list reads").expect("the checkout has crates");
         let roots = crate::run_ids::unit_roots(&list, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
         let tests = (0..blaze_world::crate_list::CrateGraph::len(&list)).filter(|&at| list.member(at)).map(|at| list.test(at));
         let units: std::vec::Vec<(UnitRoot, bool)> = roots.iter().copied().zip(tests).collect();
-        let mut answer = EngineAnswer::new(&kept, store, opts.heap.shared());
+        let mut answer = EngineAnswer::new(&held, store, opts.heap.shared());
         f(cx, &mut answer, &units)
     })
 }

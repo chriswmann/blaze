@@ -24,6 +24,9 @@ use crate::engine_answer_rows::{
     write_effects,
 };
 
+/// A root's places record key where the test keeps no places.
+const NO_PLACES: Key = Key(ContentId([0; 32]));
+
 pub(super) type List<T> = std::vec::Vec<T>;
 
 /// The command's store on the checkout `ws`, opened as `blaze why` opens it (engine_why.rs
@@ -167,13 +170,13 @@ fn both_forms_answer_alike() {
         let frame = cx.frame();
         let name = crate::engine_answer::root_name(opts.place.checkout, frame);
         let pointer = crate::engine_answer::load_pointer(cx, store, &name).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
         let empty = AnswerView::empty(Plant::None, opts.heap.shared());
         let mut next = RowsNext::new(&empty, Counts::default(), Plant::None, alloc);
         put_whole(&kept.answer, &|name| kept.records.get(name).copied(), &mut next).expect("every row is put");
         let counts = next.counts();
-        let effects = next.finish(&tree, &summary(&pointer.facts), &LinesKey(pointer.lines.0.0)).expect("the commit");
-        let names = root_names(opts.place.checkout, &opts.tools, &tree, frame);
+        let effects = next.finish(&tree, &summary(&pointer.facts, NO_PLACES), &LinesKey(pointer.lines.0.0)).expect("the commit");
+        let names = root_names(name.as_str(), &opts.tools, &tree, frame);
         let saved = write_effects(&mut StoreSink { cx, store: &mut *store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("the store takes the writes");
         (saved, counts, pointer.facts)
     });
@@ -186,8 +189,8 @@ fn both_forms_answer_alike() {
         let frame = cx.frame();
         let name = crate::engine_answer::root_name(opts.place.checkout, frame);
         let pointer = crate::engine_answer::load_pointer(cx, store, &name).expect("the store reads").expect("a stored answer").expect("its pointer reads");
-        let (kept, root) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
-        let names = root_names(opts.place.checkout, &opts.tools, &tree, frame);
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
+        let names = root_names(name.as_str(), &opts.tools, &tree, frame);
         let before_open = lent.counts().gets;
         let stored = load_root(cx, store, names.checkout.as_str()).expect("the store reads").expect("a rows root").expect("the rows root reads");
         let whole = facts.owed == 0 && facts.printed.replayable;
@@ -211,7 +214,7 @@ fn both_forms_answer_alike() {
         crate::store::Store::get(store, cx, Key(child.id)).expect("the store reads").expect("the row segment exists");
         assert!(root_reads + (lent.counts().gets - before_plant) > 2, "the certificate budget detects an eager row fetch");
         assert_eq!(rows.facts(), pointer.facts, "the root's summary holds the pointer's facts");
-        let paged = PagesAnswer::new(&kept, root.bytes, pointer.facts, Some(tree));
+        let paged = PagesAnswer::new(&kept, 0, pointer.facts, Some(tree));
         let (names_asked, cells, files) = universe(&kept.answer);
         let from_pages = ask(&paged, &names_asked, &cells, &files, &tree, &other);
         let from_rows = ask(&rows, &names_asked, &cells, &files, &tree, &other);
@@ -229,12 +232,7 @@ fn both_forms_answer_alike() {
             rows.bytes(),
             ratio(rows.bytes(), n64(held.rows)),
         );
-        println!(
-            "page form: {page_rows} rows, {page_reads} reads, {} B whole: {} B a row with everything, {} B whole a read",
-            root.bytes,
-            ratio(root.bytes, page_rows),
-            ratio(root.bytes, page_reads),
-        );
+        println!("the answer read whole: {page_rows} rows, {page_reads} reads");
         assert!(held.rows > 0 && held.read_count > 0, "the fixture has rows and reads: {held:?}");
         (from_pages, from_rows)
     });
@@ -397,7 +395,7 @@ pub(super) fn commit(last: &AnswerView<'_>, counts: Counts, plant: Plant, tree: 
     assert!(next.moved().count() <= puts.len(), "a request moves at most the cells its rows define");
     let counts = next.counts();
     let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: counts.findings, owed: 0 };
-    let effects = next.finish(tree, &summary(&facts), &LinesKey([0; 32])).expect("the commit");
+    let effects = next.finish(tree, &summary(&facts, NO_PLACES), &LinesKey([0; 32])).expect("the commit");
     let mut sink = Recording::default();
     match write_effects(&mut sink, names, &effects, alloc) {
         Ok(_) => {}
@@ -525,7 +523,7 @@ fn a_delta_pins_its_result_and_the_carried_payloads() {
         };
         next.put(krate, &row, [], &[(CELL, digest(5, 0))]).expect("the names row is put");
         next.owe_cells([(CellId { of: krate, cell: CELL }, Serial(1))]).expect("the request owes one cell");
-        let effects = next.finish(&tree, &summary(&facts), &LinesKey(lines.0.0)).expect("the base answer");
+        let effects = next.finish(&tree, &summary(&facts, NO_PLACES), &LinesKey(lines.0.0)).expect("the base answer");
         let names = root_names("ws", &tools(), &tree, cx.frame());
         write_effects(&mut StoreSink { cx, store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("publish the base");
         Key(effects.segments().iter().find(|one| one.kind == blaze_answer::SegmentKind::OwedCells).expect("one owed cell").id)
@@ -537,7 +535,7 @@ fn a_delta_pins_its_result_and_the_carried_payloads() {
         let rows = load_rows(cx, store, &root, opts.heap.shared()).unwrap().unwrap();
         let mut next = RowsNext::new(rows.view(), rows.counts(), Plant::None, alloc);
         next.owe_cells([]).expect("the delta settles the owed cell");
-        let effects = next.finish(&tree, &summary(&Facts { owed: 0, ..facts }), &LinesKey(lines.0.0)).expect("a delta carrying every row");
+        let effects = next.finish(&tree, &summary(&Facts { owed: 0, ..facts }, NO_PLACES), &LinesKey(lines.0.0)).expect("a delta carrying every row");
         let saved = write_effects(&mut StoreSink { cx, store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("publish the delta");
         assert_eq!(saved.new_segments, 1, "only the replacement owed set is new");
     });
@@ -871,9 +869,10 @@ fn a_places_record_reads_back_as_written_and_refuses_disorder() {
     );
 }
 
-/// POINTER: the rows answer's sealed pointer (D5) opens to the rows root, the places record and
-/// the tools it was sealed with, and its journal's places and leaves as written. The control: a
-/// page-form pointer (`BEL9`) is an older form, refused, never read as a rows answer's.
+/// POINTER: the answer's sealed pointer (D5, `BER1`) opens to the rows root, the lines record,
+/// the facts and the tools it was sealed with, and its journal's places and leaves as written.
+/// The control: a page-form pointer (`BEL9`) is an older form, refused, never read as a rows
+/// answer's.
 #[test]
 fn a_rows_pointer_opens_to_what_it_sealed_and_refuses_the_page_form() {
     use bstd::io::{Io, Limits, SimWorld};
@@ -886,16 +885,23 @@ fn a_rows_pointer_opens_to_what_it_sealed_and_refuses_the_page_form() {
     let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
     let leaves = crate::sweep::Leaves::bytes_in(&crate::sweep::Rows::new_in(frame), frame).expect("the leaves");
     let tools = tools();
-    let (root, places) = (Key(ContentId([7; 32])), Key(ContentId([8; 32])));
-    let (key, sealed) = crate::engine_answer_rows::seal_rows_pointer(root, places, &tools, &journal, &leaves, frame).expect("the seal");
-    let opened = crate::engine_answer_rows::open_rows_pointer(key, &sealed).expect("the open").expect("a rows pointer");
-    assert_eq!((opened.key, opened.root, opened.places), (key, root, places));
-    assert_eq!(opened.tools, crate::engine_answer::tools_digest(&tools), "the tools it was sealed under");
+    let (root, lines) = (Key(ContentId([7; 32])), Key(ContentId([8; 32])));
+    let facts = Facts { files: 3, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: 1, owed: 0 };
+    let tools_digest = crate::engine_answer::tools_digest(&tools);
+    let (key, sealed) = crate::engine_answer::seal_pointer(root, lines, facts, tools_digest, |out| journal.encode(out), &leaves, frame).expect("the seal");
+    let opened = crate::engine_answer::decode_pointer_bytes(key, &sealed).expect("the open").expect("a pointer");
+    assert_eq!((opened.key, opened.root, opened.lines, opened.facts, opened.tools), (key, root, lines, facts, tools_digest));
 
     // The same fields under the page form's magic, sealed whole: only the form refuses it.
-    let mut page_form = crate::engine_answer::POINTER_MAGIC.to_vec();
-    page_form.extend_from_slice(&[0u8; 96]);
+    let mut page_form = b"BEL9".to_vec();
+    page_form.extend_from_slice(&sealed_body(&sealed)[4..]);
     let page_sealed = crate::seal::seal(&page_form, &leaves, frame).expect("the seal");
-    let refused = crate::engine_answer_rows::open_rows_pointer(key, &page_sealed).expect("the open");
+    let refused = crate::engine_answer::decode_pointer_bytes(key, &page_sealed).expect("the open");
     assert!(matches!(refused, Err(crate::engine_answer::Unreadable::Older)), "control: the page form's pointer is an older form, not a rows pointer");
+}
+
+/// The first part of a sealed pointer: its fields, before the leaves.
+fn sealed_body(sealed: &[u8]) -> std::vec::Vec<u8> {
+    let (body, _) = crate::seal::open(sealed, crate::seal::Plant::None).expect("a seal");
+    body.to_vec()
 }

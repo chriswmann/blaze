@@ -37,18 +37,27 @@ type FileSaid = (Option<Option<blaze_ids::ContentId>>, Option<blaze_engine::page
 
 pub(super) fn stored_file(io: &Io, path: &str) -> FileSaid {
     use blaze_engine::last::LastAnswer as _;
+    use crate::engine_answer_rows::RowHeaders as _;
     let file = Name::file(path.as_bytes());
     super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let alloc = opts.heap.shared();
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("an answer is stored").expect("its pointer reads");
-        let directory = crate::engine_answer::open_root(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
-        let snapshot = store.snapshot_in(alloc).expect("a snapshot of the store");
-        let stored = crate::engine_answer::Stored::new(&directory, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-        let rows = stored.answer();
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
+        let rows = &opened.rows;
         let row = rows.task(&file).and_then(|task| rows.row(task).expect("a row reads")).map(|row| blaze_engine::last::LastRow { serial: blaze_answer::Serial(0), ..row });
-        (directory.files.get(&file).copied(), directory.places.get(&file).copied(), row)
+        let held = opened.held();
+        let plan = planned(&held, file, alloc);
+        (plan, held.place(file), row)
     })
+}
+
+/// `file`'s plan digest in the stored answer (by fixed tools: the tests compare two answers):
+/// `None` for no plan, `Some(None)` for a plan of no task.
+fn planned(held: &crate::engine_answer_rows::RowsHeld<'_, '_>, file: Name, alloc: blaze_own::SharedAlloc<'_>) -> Option<Option<blaze_ids::ContentId>> {
+    use crate::engine_answer_rows::RowHeaders as _;
+    let tools = blaze_engine::Tools(core::array::from_fn(|at| blaze_drive::Tool(blaze_ids::ContentId([at as u8; 32]))));
+    held.file_plan_digest(file, &tools, alloc).expect("the plan reads").map(Some)
 }
 
 /// The place with the found flags masked: the one difference a found file's may have.
@@ -64,9 +73,15 @@ fn stored_plans(io: &Io) -> std::vec::Vec<(Name, Option<blaze_ids::ContentId>, O
         let alloc = opts.heap.shared();
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("the store reads").expect("an answer is stored").expect("its pointer reads");
-        let directory = crate::engine_answer::open_root(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
+        let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, alloc).expect("the store reads").expect("its root reads");
+        use crate::engine_answer_rows::RowHeaders as _;
+        let held = opened.held();
         let mask = |place: blaze_engine::pages::FilePlace| blaze_engine::pages::FilePlace { flags: place.flags & !crate::engine_check::PLACE_FOUND, ..place };
-        directory.files.iter().map(|(file, plan)| (*file, *plan, directory.places.get(file).copied().map(mask))).collect()
+        let mut files: std::vec::Vec<Name> = held.planned_files(None, blaze_own::Alloc::from(alloc)).expect("the planned files read").iter().copied().collect();
+        held.each_place(&mut |file, _| files.push(file));
+        files.sort_unstable();
+        files.dedup();
+        files.into_iter().map(|file| (file, planned(&held, file, alloc).flatten(), held.place(file).map(mask))).collect()
     })
 }
 

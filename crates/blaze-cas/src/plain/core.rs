@@ -217,9 +217,10 @@ fn tool_base_prefix(name: &str) -> Option<&str> {
 /// name is one): the SHORTEST proper dot-prefix of `name` that is a live root, else `name`
 /// itself. A caller spreads one value over several roots by naming them `<head>` and
 /// `<head>.<part>` (blaze-cli's answer: the pointer `engine.<checkout>`, then
-/// `engine.<checkout>.answer`, `.reach`, `.reach.00`.., `.journal`, `.members`, its scoped
-/// answers `engine.<checkout>.s.<scope>`; the bases `engine.bases`, `engine.bases.kept`,
-/// `engine.bases.slot.*`; a toolchain base `tool-base.<..>` with its `.reach` and `.answer`).
+/// `engine.<checkout>.answer`, its rows answer's `.<tools>.rows` and `.<tools>.rows.segments`,
+/// `.journal`, `.members`, its scoped answers `engine.<checkout>.s.<scope>`; the bases
+/// `engine.bases`, `engine.bases.kept`, `engine.bases.slot.*`; a toolchain base `tool-base.<..>`
+/// with its `.answer` and rows names).
 /// The roots of one group share one fate: root-LRU eviction takes a group whole or not at all,
 /// ranked by its newest member, and a flip gives every member the group's latest expiry
 /// ([`share_fate_expiry`]). Without it, an unchanged member renewed in place (no flip within

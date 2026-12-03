@@ -86,7 +86,7 @@ pub(super) fn module_reads(io: &Io, physical: &str, slot: &str, text: &str) -> M
     super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("read pointer").expect("stored answer").expect("valid pointer");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("open answer").expect("read answer");
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
         let rows = &kept.answer.rows;
         let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, opts.heap.alloc());
         let planned: BTreeSet<_> = outline.items().iter()
@@ -336,7 +336,7 @@ impl HeadRows {
         super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
             let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
             let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("open the cold pointer").expect("a cold answer").expect("read its pointer");
-            let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("open the cold pages").expect("read the cold rows");
+            let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
             let longest = kept.answer.rows.iter()
                 .filter(|(name, _)| name.kind == Kind::Signature)
                 .map(|(_, row)| row.reads.len())
@@ -579,7 +579,7 @@ pub(super) fn frozen_runs(io: &Io, task: Name) -> (blaze_drive::Key, std::vec::V
     super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("open pointer").expect("stored answer").expect("read pointer");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("open pages").expect("read rows");
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
         let row = &kept.answer.rows[&task];
         assert!(!row.failed && row.findings == 0 && !row.defines.is_empty(), "the signature task produced its cells");
         let held = store.get(cx, kept.records[&task]).expect("open signature record").expect("stored signature");

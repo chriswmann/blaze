@@ -84,9 +84,10 @@ fn head_rows(io: &Io, g: blaze_own::Alloc<'static>) -> (blaze_ids::ContentId, u3
     let fs = io.need_fs().expect("files");
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
-    let judged = crate::engine_why::with_kept(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |kept| {
+    let judged = crate::engine_why::with_rows(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |opened| {
+        let rows = crate::engine_why::rows_map(opened);
         let mut each: blaze_own::Vec<(blaze_drive::Name, blaze_ids::ContentId), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(g);
-        for (name, row) in kept.answer.rows.iter().filter(|(name, _)| name.kind == blaze_drive::Kind::Signature) {
+        for (name, row) in rows.iter().filter(|(name, _)| name.kind == blaze_drive::Kind::Signature) {
             let mut h = blaze_ids::Hasher::new("blaze-cli test: one head row");
             h.part(&row.out.0);
             for (cell, digest) in row.defines.iter() {

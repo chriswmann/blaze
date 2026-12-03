@@ -836,7 +836,7 @@ fn identical_bytes_moved_between_module_forms_equal_fresh() {
     let stored_signature = |io: &Io| super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("open pointer").expect("stored answer").expect("read pointer");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("open pages").expect("read rows");
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
         let slot = Name::file(FLAT.as_bytes());
         let key = kept.records[&slot];
         let held = store.get(cx, key).expect("open outline").expect("the slot has a record");
@@ -936,7 +936,7 @@ fn directory_caller_row(io: &Io, caller: blaze_drive::Name) -> blaze_engine::Row
     super::engine_answer_rows_tests::with_store(io, |cx, store, opts, _| {
         let root = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("open pointer").expect("stored answer").expect("read pointer");
-        let (mut kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("open answer").expect("read rows");
+        let mut kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
         let row = kept.answer.rows.remove(&caller).expect("stored caller");
         for (id, digest) in &row.reads {
             assert_eq!(*digest, kept.answer.cell(id), "caller saw {id:?} at {digest:?}");

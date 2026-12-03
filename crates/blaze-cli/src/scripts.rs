@@ -2902,17 +2902,12 @@ mod shared_command_probes_dst {
         );
         kept.causes.insert(pm_name, (Gen(1), Cause::New));
         kept.records.insert(pm_name, pm_rec_key);
-        let enc = pages::encode_at_bits(&kept, 4, alloc);
-        for (k, b) in enc.puts.iter() {
-            crate::store::Store::put(&mut store, &cx, *k, b).expect("put page");
-        }
-        let cert = enc.root.0;
-        let stood_root = crate::engine_answer::open_root(&cx, &mut store, enc.root, alloc)
+        let answer_root = crate::engine_answer_rows::put_kept(&cx, &mut store, &kept, alloc);
+        let cert = answer_root.0;
+        let stood_root = crate::engine_answer_rows::OpenedRows::open_from_lent(&lent, answer_root, alloc)
             .expect("open root io")
             .expect("valid root");
-        let snap = store.snapshot_in(alloc).expect("snapshot");
-        let headers = pages::Headers::Absent { since: Gen(0) };
-        let stored = crate::engine_answer::Stored::new(&stood_root, &snap, &headers, pages::Check::Store, alloc);
+        let stored = stood_root.held();
 
         // Live host answerer has ALREADY drifted to 0xbb before the pinned launch runs!
         let drifted_state = blaze_own::Arc::new_in(core::sync::atomic::AtomicU8::new(0xbb), shared);
@@ -2964,21 +2959,20 @@ mod shared_command_probes_dst {
         crate::sweep::record_dep_probes(&mut ptr_rows, hex_b.to_content_id());
         let root_name = crate::engine_answer::root_name("/pinned-checkout", frame);
         let leaves = crate::sweep::Leaves::bytes_in(&ptr_rows, frame).expect("leaves");
-        let mut ptr_bytes: blaze_own::Vec<u8, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
-        ptr_bytes.extend_from_slice(crate::engine_answer::POINTER_MAGIC);
-        ptr_bytes.extend_from_slice(&enc.root.0.0);
-        ptr_bytes.extend_from_slice(&[0x99u8; 32]);
-        ptr_bytes.extend_from_slice(&enc.files.to_le_bytes());
-        ptr_bytes.push(0x07u8);
-        ptr_bytes.extend_from_slice(&enc.findings.to_le_bytes());
-        ptr_bytes.extend_from_slice(&enc.owed.to_le_bytes());
-        ptr_bytes.extend_from_slice(&[0u8; 32]);
-        ptr_bytes.push(1u8);
-        ptr_bytes.extend_from_slice(&0u64.to_le_bytes());
-        ptr_bytes.extend_from_slice(&[0u8; 32 * pages::HeaderPages::COUNT]);
-        crate::journal_sweep::Stored::encode_units(core::iter::empty(), None, &mut ptr_bytes);
-        let sealed = crate::seal::seal(&ptr_bytes, &leaves, frame).expect("seal");
-        let ptr_key = blaze_drive::key::content_key(&sealed);
+        let facts = crate::engine_answer::Facts {
+            printed: crate::engine_answer::Printed { names: true, bodies_whole: true, replayable: true },
+            ..crate::engine_answer::Facts::default()
+        };
+        let (ptr_key, sealed) = crate::engine_answer::seal_pointer(
+            answer_root,
+            blaze_drive::Key(ContentId([0x99; 32])),
+            facts,
+            ContentId([0; 32]),
+            |out| crate::journal_sweep::Stored::encode_units(core::iter::empty(), None, out),
+            &leaves,
+            frame,
+        )
+        .expect("seal");
         crate::store::Store::put(&mut store, &cx, ptr_key, &sealed).expect("put pointer");
         store.pin(root_name.as_str(), &[ptr_key]).expect("pin pointer");
         lent.commit().expect("commit pointer");
@@ -2986,7 +2980,7 @@ mod shared_command_probes_dst {
             .expect("load pointer io")
             .expect("pointer present")
             .expect("pointer readable");
-        assert_eq!(loaded_ptr.root, enc.root);
+        assert_eq!(loaded_ptr.root, answer_root);
 
         let holder_leaf = SharedCommandProbes::new();
         let seeded_leaf = crate::engine_check::seed_pinned_dep_probes(
@@ -3245,14 +3239,8 @@ mod shared_command_probes_dst {
             if let Some(k) = rec_key {
                 kept.records.insert(pm_name, k);
             }
-            let enc = pages::encode_at_bits(&kept, 4, alloc);
-            for (k, b) in enc.puts.iter() {
-                crate::store::Store::put(store, &cx, *k, b).expect("put page");
-            }
-            let root = crate::engine_answer::open_root(&cx, store, enc.root, alloc)
-                .expect("open root io")
-                .expect("valid root");
-            (enc.root.0, root)
+            let root = crate::engine_answer_rows::put_kept(&cx, store, &kept, alloc);
+            (root.0, crate::engine_answer_rows::OpenedRows::open_from_lent(&lent, root, alloc).expect("open root io").expect("valid root"))
         };
 
         let pm_name = Name::new(Kind::MacroModule, crate::macros::subject_of("sqlx-macros", "0.9.0"));
@@ -3260,9 +3248,7 @@ mod shared_command_probes_dst {
         // 1. Missing CAS record -> MUST return Err(PinnedProbe) instead of silently Ok(None).
         let missing_key = Key(ContentId([0xde; 32]));
         let (cert_missing, root_missing) = build_pinned(&mut store, pm_name, Some(missing_key));
-        let snap1 = store.snapshot_in(alloc).expect("snap1");
-        let headers = pages::Headers::Absent { since: Gen(0) };
-        let stored1 = crate::engine_answer::Stored::new(&root_missing, &snap1, &headers, pages::Check::Store, alloc);
+        let stored1 = root_missing.held();
         let res_missing = crate::engine_check::seed_pinned_dep_probes(
             &cx,
             &mut store,
@@ -3288,8 +3274,7 @@ mod shared_command_probes_dst {
         let corrupt_key = blaze_drive::key::content_key(corrupt_bytes);
         crate::store::Store::put(&mut store, &cx, corrupt_key, corrupt_bytes).expect("put corrupt");
         let (cert_corrupt, root_corrupt) = build_pinned(&mut store, pm_name, Some(corrupt_key));
-        let snap2 = store.snapshot_in(alloc).expect("snap2");
-        let stored2 = crate::engine_answer::Stored::new(&root_corrupt, &snap2, &headers, pages::Check::Store, alloc);
+        let stored2 = root_corrupt.held();
         let res_corrupt = crate::engine_check::seed_pinned_dep_probes(
             &cx,
             &mut store,
@@ -3321,8 +3306,7 @@ mod shared_command_probes_dst {
         let bad_payload_key = blaze_drive::key::content_key(&bad_payload_bytes);
         crate::store::Store::put(&mut store, &cx, bad_payload_key, &bad_payload_bytes).expect("put bad payload");
         let (cert_bad, root_bad) = build_pinned(&mut store, pm_name, Some(bad_payload_key));
-        let snap3 = store.snapshot_in(alloc).expect("snap3");
-        let stored3 = crate::engine_answer::Stored::new(&root_bad, &snap3, &headers, pages::Check::Store, alloc);
+        let stored3 = root_bad.held();
         let res_bad = crate::engine_check::seed_pinned_dep_probes(
             &cx,
             &mut store,
@@ -3354,8 +3338,7 @@ mod shared_command_probes_dst {
         let empty_payload_key = blaze_drive::key::content_key(&empty_payload_bytes);
         crate::store::Store::put(&mut store, &cx, empty_payload_key, &empty_payload_bytes).expect("put empty payload");
         let (cert_empty, root_empty) = build_pinned(&mut store, pm_name, Some(empty_payload_key));
-        let snap4 = store.snapshot_in(alloc).expect("snap4");
-        let stored4 = crate::engine_answer::Stored::new(&root_empty, &snap4, &headers, pages::Check::Store, alloc);
+        let stored4 = root_empty.held();
         let res_empty = crate::engine_check::seed_pinned_dep_probes(
             &cx,
             &mut store,

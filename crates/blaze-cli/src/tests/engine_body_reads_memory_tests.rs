@@ -341,7 +341,7 @@ fn cache_archive(io: &Io, archive: &[u8]) {
     io.need_fs().expect("files").root().publish(&cx, &path, Content::bytes(archive), Durable::No).expect("publish archive");
 }
 
-fn with_dependency_rows<R>(io: &Io, inspect: impl FnOnce(&blaze_engine::pages::Kept<'_>) -> R) -> R {
+fn with_dependency_rows<R>(io: &Io, inspect: impl FnOnce(&crate::engine_answer_rows::OpenedRows<'_, '_>) -> R) -> R {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("simulated filesystem");
     let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("checkout path")).expect("checkout");
     let mut phases = Phases::new(io.need_clock().expect("clock"));
@@ -349,7 +349,7 @@ fn with_dependency_rows<R>(io: &Io, inspect: impl FnOnce(&blaze_engine::pages::K
     let fs = io.need_fs().expect("files");
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
-    crate::engine_why::with_kept(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, inspect).expect("open answer").expect("persisted answer")
+    crate::engine_why::with_rows(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, inspect).expect("open answer").expect("persisted answer")
 }
 
 /// Check the fetch, the graph it fed, and the proof the caller actually persisted: every cell of
@@ -360,8 +360,8 @@ fn check_archive_row(io: &Io, fetch: blaze_drive::Name) -> std::vec::Vec<(blaze_
     use blaze_drive::Kind;
     use crate::engine_tasks::{CELLS, WHOLE};
     let graph = blaze_drive::Name::unit_graph();
-    with_dependency_rows(io, |kept| {
-        let rows = &kept.answer.rows;
+    with_dependency_rows(io, |opened| {
+        let rows = &crate::engine_why::rows_map(opened);
         let fetched = rows.get(&fetch).expect("a Fetch row for the locked checksum");
         assert_eq!(fetched.out, fetch.subject, "Fetch must hold the pinned archive");
         let published = rows.get(&graph).expect("the request's UnitGraph row");
@@ -581,13 +581,12 @@ fn a_path_dependency_edit_needs_its_own_cell() {
         write(&io, "dep/src/lib.rs", WIDE);
         let edited = dependency_answer(&io, false);
         if !plant {
-            let head = with_dependency_rows(&io, |kept| {
-                let rows = &kept.answer.rows;
+            let head = with_dependency_rows(&io, |opened| {
+                let rows = &crate::engine_why::rows_map(opened);
                 let app = blaze_drive::Name::file(b"app/src/lib.rs");
-                let (caller, _) = rows.iter().find(|(name, row)| name.kind == blaze_drive::Kind::BodyCheck && row.file == app).expect("app's caller");
-                let (request, cause) = kept.causes[caller];
-                assert_eq!(request, kept.answer.serial, "the edited request must enter the caller");
-                let blaze_engine::Cause::ReadMoved { read, .. } = cause else { panic!("caller entered for {cause:?}") };
+                let (_, caller) = rows.iter().find(|(name, row)| name.kind == blaze_drive::Kind::BodyCheck && row.file == app).expect("app's caller");
+                assert_eq!(caller.serial, opened.rows.view().serial().0, "the edited request must enter the caller");
+                let Some(read) = caller.entered_by else { panic!("no moved read entered the caller") };
                 assert_eq!(crate::engine_scope_reads::CellKind::of(&read), crate::engine_scope_reads::CellKind::HeadCell);
                 assert_eq!(rows[&read.of].file, blaze_drive::Name::file(b"dep/src/lib.rs"), "the caller read dep::value's head");
                 read

@@ -122,6 +122,8 @@ pub enum EngineCheckError {
     /// A start read the answer its check had just stored, and the store holds no pointer at its
     /// root name (`Some`: one it could not read). The check's bug, never a second check.
     StartNoAnswer { why: Option<crate::engine_answer::Unreadable> },
+    /// The stored rows answer, opened once, did not read a second time for the engine (D5).
+    StoredRowsReopened { why: crate::engine_answer::Unreadable },
     /// The stored answer the live root `root` names has a HOLE: `why` names the record or root
     /// the store does not hold ([`crate::engine_answer::Unreadable::is_hole`]). Impossible by
     /// construction (one commit per save; blaze-cas fate groups, core.rs `fate_head`), so a
@@ -324,6 +326,7 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::PhaseMem(error) => write!(f, "{error}"),
             EngineCheckError::StartNoAnswer { why: None } => write!(f, "the check stored no answer at the checkout's root name for the start to read (engine_check.rs `check_for_start`)"),
             EngineCheckError::StartNoAnswer { why: Some(why) } => write!(f, "the answer the check stored could not be read for the start: {why} (engine_check.rs `check_for_start`)"),
+            EngineCheckError::StoredRowsReopened { why } => write!(f, "the stored rows answer read once and not again for the engine: {why} (engine_check.rs `checking`)"),
             EngineCheckError::AnswerHole { root, why } => {
                 match root.text() {
                     Ok(root) => write!(f, "the stored answer the root `{root}` names has a hole: ")?,
@@ -1427,13 +1430,11 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
     if !pointer.facts.printed.names {
         return Ok(Skipped("whole-lines cert skipped: names not printed"));
     }
-    let Ok(whole_dir) = crate::engine_answer::open_root(cx, store, pointer.root, alloc)? else {
+    let Ok(whole) = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, alloc)? else {
         return Ok(Skipped("whole-lines cert skipped: root unreadable"));
     };
     let graph_key = {
-        let snapshot = store.snapshot_in(alloc)?;
-        let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-        let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(&stored, Name::unit_graph()).map_err(EngineError::from)? else {
+        let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(&whole.held(), Name::unit_graph()).map_err(EngineError::from)? else {
             return Ok(Skipped("whole-lines cert skipped: no unit_graph header"));
         };
         let Some(key) = header.record else {
@@ -1517,8 +1518,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
     let contains_bytes = |haystack: &[u8], needle: &[u8]| -> bool {
         !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
     };
-    let snapshot = store.snapshot_in(alloc)?;
-    let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
+    let stored = whole.held();
     let mut filtered = crate::engine_lines::Lines::new_in(alloc);
     let mut scoped_bodies_whole = true;
     let mut slot_paths: Option<SMap<'_, Name, &str>> = None;
@@ -1861,7 +1861,8 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
     outlined: &[Outlined<'a>],
     followed: Option<&sweep::Followed<'_>>,
     stored: &dyn crate::engine_answer_rows::RowHeaders,
-    start: &Answer<'r>,
+    // The stored answer's owed tasks' names, sorted: an owed row does not stand.
+    owed: &[Name],
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
     tools: &blaze_engine::Tools,
     env: &FetchEnv<'_>,
@@ -1886,7 +1887,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
             h.facts.key == tools.key(Name::unit_graph(), &graph_pub.source)
                 && h.facts.out == graph_made.out
                 && !h.facts.failed
-                && !start.owed_tasks.contains_key(&Name::unit_graph())
+                && owed.binary_search(&Name::unit_graph()).is_err()
         });
     if !graph_standing {
         return Ok(None);
@@ -1973,13 +1974,13 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         Aux(Name),
     }
 
-    struct Checker<'c, 'a, 'f, 'r> {
+    struct Checker<'c, 'a, 'f> {
         scoped: &'c ScopedUnits,
         world: &'c crate::names::Names<'f>,
         discovered: &'c crate::engine_units::Discovered<'f>,
         outlined: &'c [Outlined<'a>],
         stored: &'c dyn crate::engine_answer_rows::RowHeaders,
-        start: &'c Answer<'r>,
+        owed: &'c [Name],
         tools: &'c blaze_engine::Tools,
         sig_finding_files: &'c SSet<'a, Name>,
         crate_sources: &'c SMap<'a, Name, blaze_ids::ContentId>,
@@ -1994,7 +1995,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         alloc: SharedAlloc<'a>,
     }
 
-    impl<'a> Checker<'_, 'a, '_, '_> {
+    impl<'a> Checker<'_, 'a, '_> {
         fn unit_stands(&self, name: Name) -> Result<bool, CliError> {
             let Some(pub_one) = self.discovered.get(name) else { return Ok(false) };
             let Ok(made) = &pub_one.made else { return Ok(false) };
@@ -2004,7 +2005,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
             Ok(h.facts.key == self.tools.key(name, &pub_one.source)
                 && h.facts.out == made.out
                 && !h.facts.failed
-                && !self.start.owed_tasks.contains_key(&name))
+                && !self.owed.binary_search(&name).is_ok())
         }
 
         fn file_cell_stands(&mut self, file: Name, cell: blaze_drive::cells::Cell, saw: blaze_ids::ContentId, forbid_sig_findings: bool) -> Result<bool, CliError> {
@@ -2024,7 +2025,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
             let Some(h) = self.stored.row_header(file).map_err(EngineError::from)? else {
                 return Ok(false);
             };
-            if h.facts.failed || self.start.owed_tasks.contains_key(&file) {
+            if h.facts.failed || self.owed.binary_search(&file).is_ok() {
                 return Ok(false);
             }
             let today_key = self.tools.key(file, &one.outline_source);
@@ -2095,7 +2096,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
                         _ => None,
                     };
                     let Some(source) = source else { return Ok(false) };
-                    if self.start.owed_tasks.contains_key(&name) {
+                    if self.owed.binary_search(&name).is_ok() {
                         return Ok(false);
                     }
                     let Some(header) = self.stored.row_header(name).map_err(EngineError::from)? else {
@@ -2136,7 +2137,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
                     let list = self.world.list();
                     let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
                     let Some(&source) = self.crate_sources.get(&scope_name) else { return Ok(false) };
-                    if self.start.owed_tasks.contains_key(&scope_name) {
+                    if self.owed.binary_search(&scope_name).is_ok() {
                         return Ok(false);
                     }
                     let Some(header) = self.stored.row_header(scope_name).map_err(EngineError::from)? else {
@@ -2266,7 +2267,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         discovered,
         outlined,
         stored,
-        start,
+        owed,
         tools,
         sig_finding_files: &sig_finding_files,
         crate_sources: &crate_sources,
@@ -2599,14 +2600,12 @@ pub(crate) fn open_pinned_standing<R>(
     let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
     let request_mem = crate::engine_phase_mem::RequestMem::new()?;
     let alloc = request_mem.shared();
-    let stood_root = match crate::engine_answer::open_root(cx, &mut store, blaze_drive::Key(cert), alloc)? {
-        Ok(stood_root) => stood_root,
+    crate::store::Store::map_all(&mut store, cx)?;
+    let stood = match crate::engine_answer_rows::OpenedRows::open(cx, &mut store, blaze_drive::Key(cert), alloc)?.map_err(crate::engine_answer::Unreadable::from) {
+        Ok(stood) => stood,
         Err(why) => return Err(EngineCheckError::StartNoAnswer { why: Some(why) }.into()),
     };
-    crate::store::Store::map_all(&mut store, cx)?;
-    let snapshot = store.snapshot_in(alloc)?;
-    let headers = blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(0) };
-    let stored = crate::engine_answer::Stored::new(&stood_root, &snapshot, &headers, blaze_engine::pages::Check::Store, alloc);
+    let stored = stood.held();
     let rows: &dyn crate::engine_answer_rows::RowHeaders = &stored;
     let reads = crate::engine_run_answer::StoredReads { rows, alloc: heap.shared() };
     let refused: core::cell::Cell<Option<(Name, blaze_engine::last::LastError)>> = core::cell::Cell::new(None);
@@ -2687,7 +2686,7 @@ pub(crate) fn open_pinned_standing<R>(
     crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
     drop(rows);
     drop(stored);
-    drop(snapshot);
+    drop(stood);
     drop(store);
     crate::store::after_answer_printed_with(
         cx,
@@ -2849,12 +2848,10 @@ fn try_test_selection_from_stored<'f>(
         if !manifest_stamp_matches(cx, root, &stamps, &pointer.leaves, "Cargo.toml")? {
             continue;
         }
-        let Ok(root_dir) = crate::engine_answer::open_root_from_lent(&opened.lent, pointer.root, alloc)? else {
+        let Ok(stood) = crate::engine_answer_rows::OpenedRows::open_from_lent(&opened.lent, pointer.root, alloc)? else {
             continue;
         };
-        let snapshot = opened.lent.snapshot_in(alloc).map_err(crate::store::PlaceError::Snapshot)?;
-        let stored = crate::engine_answer::Stored::new(&root_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
-        let Ok(Some(header)) = stored.header(Name::unit_graph()) else { continue };
+        let Ok(Some(header)) = crate::engine_answer_rows::RowHeaders::row_header(&stood.held(), Name::unit_graph()) else { continue };
         let Some(graph_key) = header.record else { continue };
         let Some(held_graph) = opened.lent.get(&blaze_cas::Key(graph_key.0)).map_err(crate::store::PlaceError::from)? else {
             continue;
@@ -3070,26 +3067,18 @@ fn check_and_open<R>(
             None if require_graph => return Err(EngineCheckError::StartNoAnswer { why: None }.into()),
             _ => None,
         };
-        let stood_root = match &pointer {
-            Some(pointer) => match crate::engine_answer::open_root(cx, &mut store, pointer.root, alloc)? {
-                Ok(stood_root) => Some(stood_root),
-                Err(why) if require_graph => return Err(EngineCheckError::StartNoAnswer { why: Some(why) }.into()),
-                Err(_) => None,
-            },
+        let stood = match &pointer {
+            Some(pointer) => {
+                crate::store::Store::map_all(&mut store, cx)?;
+                match crate::engine_answer_rows::OpenedRows::open(cx, &mut store, pointer.root, alloc)?.map_err(crate::engine_answer::Unreadable::from) {
+                    Ok(stood) => Some(stood),
+                    Err(why) if require_graph => return Err(EngineCheckError::StartNoAnswer { why: Some(why) }.into()),
+                    Err(_) => None,
+                }
+            }
             None => None,
         };
-        let snapshot = if stood_root.is_some() {
-            crate::store::Store::map_all(&mut store, cx)?;
-            Some(store.snapshot_in(alloc)?)
-        } else {
-            None
-        };
-        let stored = match (&pointer, &stood_root, &snapshot) {
-            (Some(pointer), Some(stood_root), Some(snapshot)) => {
-                Some(crate::engine_answer::Stored::new(stood_root, snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc))
-            }
-            _ => None,
-        };
+        let stored = stood.as_ref().map(crate::engine_answer_rows::OpenedRows::held);
         // A row's input: its record and its out (its header's), `None` for a row that failed
         // or has no record. A refused read is kept and stops the command after the start (rule
         // 3), never read as "no row".
@@ -3173,7 +3162,7 @@ fn check_and_open<R>(
         // The store's one commit, after the start: the run tables and the native image it put.
         crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
         drop(stored);
-        drop(snapshot);
+        drop(stood);
         drop(store);
         crate::store::after_answer_printed_with(
             cx,
@@ -3189,7 +3178,7 @@ fn check_and_open<R>(
 }
 
 /// `--stats`'s line on stderr, from what the check counted: "blaze: E of T task(s) entered, P
-/// record(s) put, G page(s) written, certificate stood|missed; M ms in main;
+/// record(s) put, G segment(s) written, certificate stood|missed; M ms in main;
 /// .blaze/v2/profile.txt". The profile holds the rest.
 pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
     let certificate = if checked.certified { "stood" } else { "missed" };
@@ -3197,11 +3186,11 @@ pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Fram
     let micros = (in_main_ns / 1_000) % 1_000;
     bstd::mem::format_in!(
         frame,
-        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, certificate {certificate}; {ms}.{micros:03} ms in main; {}",
+        "blaze: {} of {} task(s) entered, {} record(s) put, {} segment(s) written, certificate {certificate}; {ms}.{micros:03} ms in main; {}",
         checked.entered,
         checked.tasks,
         checked.puts,
-        checked.pages_written,
+        checked.segments_written,
         print::PROFILE,
     )
 }
@@ -3396,8 +3385,8 @@ pub(crate) struct Checked {
     /// The plan's reads of the stored answer, its stats and bytes written (the profile's `plan:`
     /// line, engine_units.rs `PlanRows`).
     pub(crate) plan: crate::engine_units::PlanRows,
-    /// The stored answer's pages this request wrote (engine_answer.rs `save`).
-    pub(crate) pages_written: u32,
+    /// The stored answer's segments this request wrote (engine_answer_rows.rs `save_rows`).
+    pub(crate) segments_written: u32,
     /// What each stage's records cost this process, and the digest of every record put
     /// (engine_store.rs `Ledger`).
     pub(crate) records: crate::engine_store::Ledger,
@@ -3415,7 +3404,7 @@ pub(crate) struct Checked {
     /// The stored answer this request wrote and what it read of the last (the world test's
     /// oracle compares two drivers' by it, engine_ready_edit_tests.rs); `None`: no answer was
     /// written (the certificate stood).
-    pub(crate) stored: Option<crate::engine_answer::StoredKeys>,
+    pub(crate) stored: Option<crate::engine_answer_rows::StoredKeys>,
     /// The bodies' setup: the members taken from the members record unvisited and the members
     /// visited (engine_members_record.rs; the profile's `bodies: world opened by need` line).
     pub(crate) members_stood: (u32, u32),
@@ -3467,14 +3456,10 @@ fn hole_is_an_error(root: &str, why: crate::engine_answer::Unreadable) -> Result
 /// whole when this command opened it, and another process replaced it since (a shared workspace
 /// base whose writer moved on and unrooted its slot, a second command on this checkout saving
 /// over it) and its cleanup swept the old records; no lease of this command keeps roots it only
-/// reads. Matches the stated contract in `engine_answer.rs` (`Unreadable::Pages` /
-/// `Unreadable::Missing`): report the unreadable prior answer visibly and answer in full once,
+/// reads. Matches the stated contract in `engine_answer.rs` (`Unreadable::Missing`): report the unreadable prior answer visibly and answer in full once,
 /// overwriting the checkout's stored answer with a complete one.
 fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unreadable> {
     match error {
-        CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
-            error: blaze_engine::last::LastError::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }),
-        })) => Some(crate::engine_answer::Unreadable::Pages(*missing)),
         CliError::EngineCheck(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { key, .. })) => {
             Some(crate::engine_answer::Unreadable::Missing { key: *key })
         }
@@ -3970,7 +3955,7 @@ fn checking<'f, 's: 'f>(
     let answer_root = crate::engine_answer::scoped_root_name(place.checkout, check_scope, frame);
     let view_slot = crate::engine_lines::ViewSlot::load(&opened.lent, answer_root.as_str(), fresh, shown, &tools, frame)?;
     #[expect(clippy::too_many_arguments, reason = "fallback base lookup helper")]
-    fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sharing>(
+    fn open_fallback_base<'m: 'a, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sharing>(
         cx: &Cx,
         store: &mut crate::store::CommandStore<'m, '_, D, S>,
         lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
@@ -3989,9 +3974,7 @@ fn checking<'f, 's: 'f>(
             && let Some(loaded) = crate::engine_answer::open_named_base(
                 cx,
                 store,
-                lent,
                 whole_root,
-                crate::engine_answer::ReachCheck::Sharded(whole_root),
                 tools,
                 exclude,
                 require_current_tools,
@@ -4001,11 +3984,11 @@ fn checking<'f, 's: 'f>(
         {
             return Ok(Some((loaded, FallbackFrom::OwnWhole)));
         }
-        if let Some(loaded) = crate::engine_answer::open_base_for_tools(cx, store, lent, root, tools, exclude, require_current_tools, alloc, frame)? {
+        if let Some(loaded) = crate::engine_answer::open_base_for_tools(cx, store, root, tools, exclude, require_current_tools, alloc, frame)? {
             return Ok(Some((loaded, FallbackFrom::OtherWorkspace)));
         }
         if include_tool_base
-            && let Some(loaded) = crate::engine_answer::open_toolchain_base(cx, store, lent, toolchain, tools, alloc, frame)?
+            && let Some(loaded) = crate::engine_answer::open_toolchain_base(cx, store, toolchain, tools, alloc, frame)?
         {
             return Ok(Some((loaded, FallbackFrom::Toolchain)));
         }
@@ -4021,7 +4004,7 @@ fn checking<'f, 's: 'f>(
         let mut base_line = BaseLine::NONE;
         let mut pointer = None;
         let mut last_lines = None;
-        let mut preopened_root: Option<blaze_engine::pages::Root<'_>> = None;
+        let mut preopened_root: Option<crate::engine_answer_rows::OpenedRows<'_, '_>> = None;
         let mut other_checkout = false;
         let mut own_whole = false;
         let mut base_aux = crate::engine_answer::BaseAux::default();
@@ -4033,7 +4016,7 @@ fn checking<'f, 's: 'f>(
                     {
                         pointer = Some(loaded.pointer);
                         last_lines = Some(loaded.lines);
-                        preopened_root = Some(loaded.root);
+                        preopened_root = Some(loaded.opened);
                         base_aux = loaded.aux;
                         other_checkout = from != FallbackFrom::OwnWhole;
                         own_whole = from == FallbackFrom::OwnWhole;
@@ -4088,7 +4071,7 @@ fn checking<'f, 's: 'f>(
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
-                                preopened_root = Some(loaded.root);
+                                preopened_root = Some(loaded.opened);
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
@@ -4109,7 +4092,7 @@ fn checking<'f, 's: 'f>(
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
-                                preopened_root = Some(loaded.root);
+                                preopened_root = Some(loaded.opened);
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
@@ -4139,7 +4122,7 @@ fn checking<'f, 's: 'f>(
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
-                                preopened_root = Some(loaded.root);
+                                preopened_root = Some(loaded.opened);
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
@@ -4160,7 +4143,7 @@ fn checking<'f, 's: 'f>(
                                         {
                                             pointer = Some(loaded.pointer);
                                             last_lines = Some(loaded.lines);
-                                            preopened_root = Some(loaded.root);
+                                            preopened_root = Some(loaded.opened);
                                             base_aux = loaded.aux;
                                             other_checkout = from != FallbackFrom::OwnWhole;
                                             own_whole = from == FallbackFrom::OwnWhole;
@@ -4345,7 +4328,7 @@ fn checking<'f, 's: 'f>(
                 && lines.blocks().next().is_none());
         let cert_reach_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
         let own_certifies = base == crate::engine_ready_edit::StoredBase::Own
-            && crate::engine_answer::reach_roots_live_without_root(&opened.lent, cert_reach_root, frame);
+            && crate::engine_answer_rows::rows_live(&opened.lent, cert_reach_root, &tools, frame);
         let other_certifies = base == crate::engine_ready_edit::StoredBase::OtherCheckout
             && check_scope.is_whole()
             && !own_whole
@@ -4362,6 +4345,7 @@ fn checking<'f, 's: 'f>(
                     answer_root.as_str(),
                     pointer,
                     root_dir,
+                    (toolchain, &tools),
                     base_aux,
                     &followed.now,
                     &journal,
@@ -4414,6 +4398,9 @@ fn checking<'f, 's: 'f>(
                 #[cfg(test)]
                 let store_mapped_all = store.did_map_all();
                 drop(store);
+                // The last answer's handles borrow the store's mapping: gone before it closes.
+                drop(last_lines);
+                drop(preopened_root);
                 let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
                 phases.mark_cx(cx, "store committed", frame);
                 let ignore = if adopted.is_some() { CheckoutIgnore::Ensure } else { CheckoutIgnore::AlreadyPresent };
@@ -4436,7 +4423,7 @@ fn checking<'f, 's: 'f>(
         && recovery == StoredRecovery::Normal
         && (own_scoped_moved || base != crate::engine_ready_edit::StoredBase::Own)
         && let Some(Ok(whole_ptr)) = crate::engine_answer::load_pointer(cx, &mut store, whole_root.as_str())?
-        && crate::engine_answer::reach_roots_live_without_root(&opened.lent, whole_root.as_str(), frame)
+        && crate::engine_answer_rows::rows_live(&opened.lent, whole_root.as_str(), &tools, frame)
         && whole_ptr.certifies_under(&tools)
         && whole_ptr.facts.owed == 0
         && whole_ptr.facts.printed.replayable
@@ -4521,6 +4508,9 @@ fn checking<'f, 's: 'f>(
                 #[cfg(test)]
                 let store_mapped_all = store.did_map_all();
                 drop(store);
+                // The last answer's handles borrow the store's mapping: gone before it closes.
+                drop(last_lines);
+                drop(preopened_root);
                 let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
                 phases.mark_cx(cx, "store committed", frame);
                 let mut checked = certificate_checked(cx, root, stood, whole_sweep_counts, &whole_journal_counts, &cleanup, phases, heap, frame, true, CheckoutIgnore::AlreadyPresent)?;
@@ -4569,13 +4559,10 @@ fn checking<'f, 's: 'f>(
         Some(root_dir)
     } else if let Some(ptr) = &pointer {
         let current_root_name = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
-        let opened_root = match crate::engine_answer::open_root(cx, &mut store, ptr.root, request)? {
-            Ok(root_dir) => match crate::engine_answer::verify_reach_roots(&opened.lent, current_root_name, &root_dir, true, request, frame)? {
-                Ok(()) => Ok(root_dir),
-                Err(why) => Err(why),
-            },
-            Err(why) => Err(why),
-        };
+        // The rows answer the pointer names (D5): its root, every segment and its places record,
+        // each held, or the reason it does not read.
+        let _ = current_root_name;
+        let opened_root = crate::engine_answer_rows::OpenedRows::open(cx, &mut store, ptr.root, request)?.map_err(crate::engine_answer::Unreadable::from);
         match opened_root {
             Ok(root_dir) => Some(root_dir),
             Err(why) => {
@@ -4587,11 +4574,7 @@ fn checking<'f, 's: 'f>(
                 // compatible intact base and re-sweep its leaves instead of rebuilding every
                 // task from `no answer`.
                 let why = if other_checkout { why } else { hole_is_an_error(current_root_name, why)? };
-                let include_tool_base = !matches!(
-                    why,
-                    crate::engine_answer::Unreadable::Pages(blaze_engine::pages::PagesError::Missing { .. })
-                        | crate::engine_answer::Unreadable::MissingReach { .. }
-                );
+                let include_tool_base = !matches!(why, crate::engine_answer::Unreadable::Missing { .. });
                 let fallback = if !other_checkout && allow_stale_fallback {
                     open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, Some(ptr.key), false, include_tool_base, request, frame)?
                 } else {
@@ -4630,7 +4613,7 @@ fn checking<'f, 's: 'f>(
                         sweep_counts = journal.counts(statted, u32::try_from(new_ptr.leaves.len()).unwrap_or(u32::MAX)).with_parts(journal.parts(&new_ptr.leaves, frame)).with_looks(followed.looks, follow_ns);
                         followed_kept = Some(followed);
                     }
-                    Some(loaded.root)
+                    Some(loaded.opened)
                 } else {
                     base_line.from = BaseFrom::Nothing;
                     phases.base = Some(base_line);
@@ -4642,10 +4625,8 @@ fn checking<'f, 's: 'f>(
     } else {
         None
     };
-    let last = match (last_dir, &pointer) {
-        (Some(root_dir), Some(ptr)) => Some((root_dir, &ptr.headers)),
-        _ => None,
-    };
+    // The stored answer, opened (D5): the rows the engine runs over and the readers ask.
+    let last = last_dir;
     // THE DRIVER, chosen once before any task is planned (engine_ready_edit.rs `choose_driver`,
     // rule 78) from the facts read so far: the override, the stored root and what it is to this
     // request, the sweep's changed leaves and what they prove, and last whether a build script
@@ -4658,28 +4639,10 @@ fn checking<'f, 's: 'f>(
     let changed = followed_kept.as_ref().map(|followed| crate::engine_ready_edit::changed_leaves(followed, request));
     let choose_base = if own_whole { crate::engine_ready_edit::StoredBase::OtherCheckout } else { base };
     let snapshot = if last.is_some() { Some(store.snapshot_in(request)?) } else { None };
-    // The ready path reads no header shard (D187): the index it reads is the one its commit
-    // leaves, `Absent` since this request (blaze-engine headers.rs `Headers::after` of a ready
-    // commit), so every header and planner row is read from its row's page. An index already
-    // absent is read as it is. Made before the choice so the choice's one stored read (a build
-    // script's readers, `wakes_script`) reads as the ready path does.
-    let ready_headers = match &last {
-        Some((root, blaze_engine::pages::Headers::Current(_))) => Some(made_boxed(heap, || blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(root.serial.0 + 1) })),
-        _ => None,
-    };
-    #[inline(never)]
-    fn open_stored<'a>(
-        root: &'a blaze_engine::pages::Root<'a>,
-        snapshot: &'a blaze_cas::plain::Snapshot<SharedAlloc<'a>>,
-        headers: &'a blaze_engine::pages::Headers,
-        alloc: SharedAlloc<'a>,
-    ) -> crate::engine_answer::Stored<'a> {
-        crate::engine_answer::Stored::new(root, snapshot, headers, blaze_engine::pages::Check::Store, alloc)
-    }
     let stood = followed_kept.as_ref().and_then(crate::engine_units::Stood::of);
     let facts = crate::engine_ready_edit::DriverFacts {
         forced: driver,
-        root: last.as_ref().map(|(root, _)| root),
+        owed: last.as_ref().map(|opened| (opened.rows.view().owed().count(), opened.rows.view().owed_cells().count())),
         base: choose_base,
         changed: changed.as_deref().unwrap_or(&[]),
         stood: stood.is_some(),
@@ -4688,28 +4651,15 @@ fn checking<'f, 's: 'f>(
     // A moved `by_script()` leaf (e.g. a clean-to-dirty git transition): whether a `Kind::Script`
     // reader wakes, in O(moved Given tasks) from the stored pages, before anything is planned.
     let script_wakes = || -> Result<bool, CliError> {
-        match (&last, &snapshot, followed_kept.as_ref()) {
-            (Some((root, headers)), Some(snapshot), Some(followed)) => {
-                let headers: &blaze_engine::pages::Headers = ready_headers.as_deref().unwrap_or(*headers);
-                crate::engine_ready_edit::wakes_script(&open_stored(root, snapshot, headers, request), followed, &tools, request)
-            }
+        match (&last, followed_kept.as_ref()) {
+            (Some(opened), Some(followed)) => crate::engine_ready_edit::wakes_script(&opened.held(), followed, &tools, request),
             _ => Ok(false),
         }
     };
     let mut chosen = crate::engine_ready_edit::choose_driver(&facts, script_wakes)?.map_err(EngineCheckError::ReadyRefused)?;
     drop(changed);
-    // The stored answer as the chosen driver reads it: the ready path through the `Absent`
-    // index above, the phase path through the stored header shards.
-    let mut stored = match (&last, &snapshot) {
-        (Some((root, headers)), Some(snapshot)) => {
-            let headers: &blaze_engine::pages::Headers = match chosen {
-                crate::engine_ready_edit::Chosen::Wake { .. } => ready_headers.as_deref().unwrap_or(*headers),
-                crate::engine_ready_edit::Chosen::Phases(_) => *headers,
-            };
-            Some(open_stored(root, snapshot, headers, request))
-        }
-        _ => None,
-    };
+    // The stored answer as both drivers read it (D5: one form, no header index to choose).
+    let stored = last.as_ref().map(|opened| opened.held());
     let last_serial = stored.as_ref().map_or(0, |one| crate::engine_answer_rows::RowHeaders::serial(one));
     if pointer.is_some() {
         phases.mark_cx(cx, "stored answer read", frame);
@@ -4787,9 +4737,9 @@ fn checking<'f, 's: 'f>(
             let Some(last_stored) = stored.as_ref() else { return Err(without("the stored answer's snapshot")) };
             let Some(followed) = followed_kept.as_ref() else { return Err(without("the sweep of the stored answer's leaves")) };
             let Some(lines) = last_lines.as_ref() else { return Err(without("the last lines record")) };
-            let pre_start = last_stored.answer();
+            let Some(snapshot) = snapshot.as_ref() else { return Err(without("the store's snapshot")) };
             let pre_records = RecordKeys { base: Some(last_stored as &dyn crate::engine_answer_rows::RowHeaders), changes: SMap::new_in(alloc) };
-            let setup = match ready_setup(cx, root, &stamps, stood, followed, lines, last_stored, &pre_start, &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
+            let setup = match ready_setup(cx, root, &stamps, stood, followed, lines, crate::engine_answer_rows::StoredAnswer::of(last_stored, snapshot), &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
                 Ok(setup) => setup,
                 Err(why) => return Ok(Err(why)),
             };
@@ -4933,20 +4883,22 @@ fn checking<'f, 's: 'f>(
                 // The choice's second step, once (engine_ready_edit.rs `decide_ready`): this edit
                 // is not one the ready driver serves yet, so the phase path is the request's
                 // driver and the `driver:` line says why; or, forced or a failure, the error.
-                // The preflight wrote nothing: the stored answer is opened again as the phase
-                // path reads it (through its header shards); `bodies` keeps only the members
-                // record it opened (keyed by the record, the same the phase path reads), and the
-                // phase setup's `plan_reach` sets its reach afresh.
+                // The preflight wrote nothing, and the phase path reads the stored answer as it
+                // did (D5: one form); `bodies` keeps only the members record it opened (keyed by
+                // the record, the same the phase path reads), and the phase setup's `plan_reach`
+                // sets its reach afresh.
                 chosen = crate::engine_ready_edit::Chosen::Phases(crate::engine_ready_edit::decide_ready(driver, refused)?);
-                if let (Some((root, headers)), Some(snapshot)) = (&last, &snapshot) {
-                    stored = Some(open_stored(root, snapshot, headers, request));
-                }
                 phases.mark_cx(cx, "ready preflight (decided: the phase path, the profile's `driver:` line says why)", frame);
             }
         }
     }
 
-    let start = stored.as_ref().map_or_else(|| Answer::new_in(request), |source| source.answer());
+    // The rows the engine runs over: a second reading in place of the same segments (D5).
+    let start = match &last {
+        Some(opened) => crate::engine_answer_rows::load_rows(cx, &mut store, &opened.root, request)?
+            .map_err(|why| EngineCheckError::StoredRowsReopened { why: why.into() })?,
+        None => crate::engine_answer_rows::RowsAnswer::empty(request),
+    };
     let mut records = RecordKeys { base: stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders), changes: SMap::new_in(request) };
     let mut setup = match ready_preflight {
         Some(pre) => pre,
@@ -5057,7 +5009,7 @@ fn checking<'f, 's: 'f>(
                 world.keep_script_closures(digests).map_err(EngineCheckError::ScriptClosure)?;
             }
             phases.mark_cx(cx, discovered.cause.phase(), frame);
-            let kept = Kept { slots: &today_slots, answer: &start, records: &records, stored: stored.as_ref().map(crate::engine_answer_rows::StoredAnswer::of_pages), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
+            let kept = Kept { slots: &today_slots, records: &records, stored: stored.as_ref().zip(snapshot.as_ref()).map(|(held, snapshot)| crate::engine_answer_rows::StoredAnswer::of(held, snapshot)), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
             let mut found_last: SVec<'_, (Name, blaze_engine::pages::FilePlace)> = SVec::new_in(alloc);
             if let Some(last) = stored.as_ref().map(|one| one as &dyn crate::engine_answer_rows::RowHeaders) {
                 last.each_place(&mut |file, place| {
@@ -5125,7 +5077,12 @@ fn checking<'f, 's: 'f>(
                         &outlined,
                         followed_kept.as_ref(),
                         last_stored,
-                        &start,
+                        &{
+                            let mut owed: SVec<'_, Name> = SVec::new_in(alloc);
+                            owed.extend(crate::engine_answer_rows::RowHeaders::owed_tasks(last_stored, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?.iter().map(|one| one.name));
+                            owed.sort_unstable();
+                            owed
+                        },
                         last_lines.as_ref(),
                         &tools,
                         &env,
@@ -5302,11 +5259,9 @@ fn checking<'f, 's: 'f>(
                         let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(last, name).map_err(EngineError::from)? else { continue };
                         (header.facts, header.record)
                     }
-                    _ => {
-                        let Some(row) = start.row_facts(name).map_err(EngineError::from)? else { continue };
-                        let record = if row.failed || name.kind == Kind::Given { None } else { records.get(name)? };
-                        (row, record)
-                    }
+                    // No stored answer, or a request that already changed a row: nothing stands
+                    // here (D5: the engine's start is the stored answer itself).
+                    _ => continue,
                 };
                 if row.phase.stage != task.phase.stage {
                     continue;
@@ -5318,10 +5273,11 @@ fn checking<'f, 's: 'f>(
                 };
                 if row.phase.stage == Stage::Scripts {
                     if name.kind == Kind::Script {
-                        let script = stored.as_ref().ok_or(EngineCheckError::MissingIndexedRow { name })?
-                            .planner_row(name, alloc).map_err(crate::engine_answer::page_error)?
+                        let last = stored.as_ref().ok_or(EngineCheckError::MissingIndexedRow { name })?;
+                        let script = crate::engine_answer_rows::RowHeaders::planner_row(last, name, alloc)?
                             .ok_or(EngineCheckError::MissingIndexedRow { name })?;
-                        scripts.restore(name, made, &script, start.owed_tasks.contains_key(&name), frame);
+                        let owed = crate::engine_answer_rows::RowHeaders::owed_tasks(last, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?.iter().any(|one| one.name == name);
+                        scripts.restore(name, made, &script, owed, frame);
                     } else {
                         scripts.mark(name, made);
                     }
@@ -5388,7 +5344,7 @@ fn checking<'f, 's: 'f>(
             if let Some(&refused) = names_missing.get() {
                 return Err(refused.error());
             }
-            let kept = Kept { slots: &[], answer: &start, records: &records, stored: Some(crate::engine_answer_rows::StoredAnswer::of_pages(last)), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
+            let kept = Kept { slots: &[], records: &records, stored: snapshot.as_ref().map(|snapshot| crate::engine_answer_rows::StoredAnswer::of(last, snapshot)), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };
             // The planted control (engine_ready_edit.rs `CommitPlant::ReadsNoVisitedTree`).
             let raw_closed_empty = closed.is_empty();
             let closed: &[Name] = match ready_plant {
@@ -5580,18 +5536,18 @@ fn checking<'f, 's: 'f>(
         Ok((mut engine, why)) => {
             if opts.status.every.is_none() && live.is_none() {
                 match crate::engine_status::watch_signals(cx, Some(host), root, err, clock, board, || {
-                    drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref().map(crate::engine_answer_rows::StoredAnswer::of_pages), &files)
+                    drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref().zip(snapshot.as_ref()).map(|(held, snapshot)| crate::engine_answer_rows::StoredAnswer::of(held, snapshot)), &files)
                 }) {
                     Ok(Ok(())) => Ok(Drove::Phases(engine, why)),
                     Ok(Err(error)) => Err(error),
                     Err(error) => Err(EngineCheckError::Watcher(error).into()),
                 }
             } else {
-                drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref().map(crate::engine_answer_rows::StoredAnswer::of_pages), &files).map(|()| Drove::Phases(engine, why))
+                drive(rq, &mut *engine, &mut store, &mut *read, &mut records, &mut pipeline, last_lines.as_ref(), stored.as_ref().zip(snapshot.as_ref()).map(|(held, snapshot)| crate::engine_answer_rows::StoredAnswer::of(held, snapshot)), &files).map(|()| Drove::Phases(engine, why))
             }
         }
-        Err(start) => match (stored.as_ref(), woke, entering) {
-            (Some(last), Some(woke), Some(entering)) => ready_drive(rq, start, &files, (woken.as_slice(), entering, woke, entering_tasks.as_slice(), given_answers.as_slice()), crate::engine_answer_rows::StoredAnswer::of_pages(last), &mut store, &mut *read, &mut records, last_lines.as_ref(), ready_plant).map(Drove::Ready),
+        Err(start) => match (stored.as_ref().zip(snapshot.as_ref()), woke, entering) {
+            (Some((last, snapshot)), Some(woke), Some(entering)) => ready_drive(rq, start, &files, (woken.as_slice(), entering, woke, entering_tasks.as_slice(), given_answers.as_slice()), crate::engine_answer_rows::StoredAnswer::of(last, snapshot), &mut store, &mut *read, &mut records, last_lines.as_ref(), ready_plant).map(Drove::Ready),
             _ => Err(EngineCheckError::ReadyRefused(crate::engine_ready_edit::ReadyRefused::Root(crate::engine_ready_edit::PhasesWhy::NoAnswer)).into()),
         },
     };
@@ -5740,44 +5696,78 @@ fn checking<'f, 's: 'f>(
         if let Some(error) = refused.into_inner() {
             return Err(EngineError::from(error).into());
         }
-        let mut payloads = SMap::new_in(alloc);
-        payloads.extend(records.changes.into_iter().filter_map(|(name, key)| key.map(|key| (name, key))));
-        // The causes the commit keeps: every entered task's; a test's plant leaves the first out
-        // (engine_ready_edit.rs `CommitPlant`, rule 23's control of the drivers' world test).
-        let causes = match ready_plant {
+        // The record each changed row keeps (rows form: in the row, D5). A test's plant leaves
+        // the first entered task's record out (engine_ready_edit.rs `CommitPlant`, rule 23's
+        // control of the drivers' world test).
+        let dropped = match ready_plant {
+            crate::engine_ready_edit::CommitPlant::DropsEnteredRecord => finished.causes.first().map(|one| one.name),
             crate::engine_ready_edit::CommitPlant::None
             | crate::engine_ready_edit::CommitPlant::PagedHeadsMiss
             | crate::engine_ready_edit::CommitPlant::StandingDropsHeads
             | crate::engine_ready_edit::CommitPlant::ReadsNoVisitedTree
             | crate::engine_ready_edit::CommitPlant::RowKeyUnitOnly
             | crate::engine_ready_edit::CommitPlant::HoldersKeyedByText
-            | crate::engine_ready_edit::CommitPlant::DeferredNeverVisited => &finished.causes[..],
-            crate::engine_ready_edit::CommitPlant::DropsMovedPage => finished.causes.get(1..).unwrap_or(&[]),
+            | crate::engine_ready_edit::CommitPlant::DeferredNeverVisited => None,
         };
-        let mut kept_answer = blaze_engine::pages::Kept::after(SMap::new_in(alloc), finished.answer, causes, payloads);
-        // Each planned file's place beside its plan digest in the root (blaze-engine pages.rs
-        // `FilePlace`), the same on both drivers.
-        kept_answer.places.extend(file_places.iter().copied());
-        // The found files' places as the names left them ([`serve_found`]): a dropped file keeps none.
+        let record_refused = core::cell::Cell::new(None);
+        let row_record = |name: &Name| -> Option<crate::engine_answer_rows::RowPayload> {
+            if dropped == Some(*name) {
+                return Some(crate::engine_answer_rows::RowPayload::NoPayload);
+            }
+            match records.get(*name) {
+                Ok(Some(key)) => Some(crate::engine_answer_rows::RowPayload::Stored(key)),
+                Ok(None) => Some(crate::engine_answer_rows::RowPayload::NoPayload),
+                Err(error) => {
+                    record_refused.set(Some(error));
+                    None
+                }
+            }
+        };
+        // Each planned file's place (blaze-engine pages.rs `FilePlace`), the same on both
+        // drivers, then the found files' places as the names left them ([`serve_found`]): a
+        // dropped file keeps none.
+        let mut places: SMap<'_, Name, blaze_engine::pages::FilePlace> = SMap::new_in(alloc);
+        places.extend(file_places.iter().copied());
         if let Some(served) = serving.served.get() {
             for (file, place) in served.places.iter() {
                 match place {
                     Some(place) => {
-                        kept_answer.places.insert(*file, *place);
+                        places.insert(*file, *place);
                     }
                     None => {
-                        kept_answer.places.remove(file);
+                        places.remove(file);
                     }
                 }
             }
         }
+        let mut place_list: SVec<'_, (Name, blaze_engine::pages::FilePlace)> = SVec::with_capacity_in(places.len(), alloc);
+        place_list.extend(places.iter().map(|(file, place)| (*file, *place)));
+        drop(places);
+        // The units stage's rows: the last answer's, then this request's put and retired.
+        let mut units: SMap<'_, Name, ()> = SMap::new_in(alloc);
+        if let Some(last) = stored.as_ref() {
+            units.extend(crate::engine_answer_rows::RowHeaders::units(last, blaze_own::Alloc::from(alloc)).iter().map(|name| (*name, ())));
+        }
+        for (name, row) in finished.answer.work().rows.iter() {
+            match row {
+                Some(row) if row.phase.stage == blaze_engine::Stage::Units => {
+                    units.insert(*name, ());
+                }
+                _ => {
+                    units.remove(name);
+                }
+            }
+        }
+        let mut unit_list: SVec<'_, Name> = SVec::with_capacity_in(units.len(), alloc);
+        unit_list.extend(units.keys().copied());
+        drop(units);
         // Whether every line printed beyond the closing one and its coverage is in the lines record,
         // or the next certificate cannot stand (it prints that record alone).
         let replayable = unprinted == 0 && bodies.ownerless == 0;
         let printed = crate::engine_answer::Printed { names: names.is_some(), bodies_whole, replayable };
-        // The records the answer's root keeps beside its rows' own: each member's listing row and
-        // each head listing, sorted, one each (a record the root does not name is collected and made
-        // again by the next command: correct, but past the floor).
+        // The records the answer's index keeps beside its rows' own: each member's listing row and
+        // each head listing, sorted, one each (a record the index does not name is collected and
+        // made again by the next command: correct, but past the floor).
         let mut kept_beside = heads.listing_keys(heap.alloc());
         kept_beside.extend(bodies.member_row_keys().iter().copied());
         kept_beside.extend(bodies.typed_record_keys().iter().copied());
@@ -5791,25 +5781,44 @@ fn checking<'f, 's: 'f>(
         // `ReadyRefused::Members` and whole-workspace bases propagate them to other worktrees.
         let next_grains = bodies.grains_record().or(grains_record);
         let next_members = bodies.members_record().or(members_record);
-        // One commit call for both drivers, so what follows it (the scripts' status keep) follows
-        // either: the ready path's writes the pages its changed rows sit on and no header shard
-        // (engine_answer.rs `save_changes`); the phase path's rewrites the shards too (`save_edit`).
-        let save_base = if check_scope.is_whole() {
-            crate::engine_answer::SaveBase::KeepWith(crate::engine_answer::BaseAux {
-                members: next_members,
-                grains: next_grains,
-            })
-        } else {
-            crate::engine_answer::SaveBase::Skip
+        // One save for both drivers (D5): the commit's segments and root, the places, the lines,
+        // the pointer sealed last.
+        let tree = crate::engine_answer_rows::tree_of(&rows, frame);
+        let save = crate::engine_answer_rows::RowsSave {
+            name: answer_root.as_str(),
+            toolchain,
+            tools: &tools,
+            close: crate::engine_answer_rows::Close { tree, printed, lines: blaze_answer::LinesKey(lines_key.0.0), records: &row_record },
+            places: &place_list,
+            units: &unit_list,
+            lines: (lines_key, &lines_bytes),
+            leaves: &rows,
+            journal: &journal,
+            beside: &kept_beside[..],
         };
-        let saved = match (chosen, stored.as_ref()) {
-            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, &tools, &kept_answer, printed, (lines_key, &lines_bytes), last, &rows, &journal, alloc, frame, &kept_beside[..], (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
-            _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, &tools, &kept_answer, printed, (lines_key, &lines_bytes), stored.as_ref(), &rows, &journal, alloc, frame, &kept_beside[..], (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
-        }?;
+        let saved = crate::engine_answer_rows::save_rows(cx, &mut store, &opened.lent, &finished.answer, &save, blaze_own::Alloc::from(alloc), frame);
+        if let Some(error) = record_refused.into_inner() {
+            return Err(error);
+        }
+        let saved = saved?;
+        drop(place_list);
+        drop(unit_list);
+        // The workspace's newest base, for a whole check (a scoped one never replaces it).
+        let base_kept = if check_scope.is_whole() {
+            let opened_new = crate::engine_answer_rows::OpenedRows::open(cx, &mut store, saved.root, alloc)?.map_err(|why| EngineCheckError::StoredRowsReopened { why: crate::engine_answer::Unreadable::from(why) })?;
+            crate::engine_answer::keep_base_rows(cx, &mut store, &opened.lent, &rows, saved.pointer, saved.index, crate::engine_answer::BaseAux { members: next_members, grains: next_grains }, (toolchain, &tools, &opened_new), alloc, frame)?
+        } else {
+            crate::engine_answer::BaseKept::NotAsked
+        };
+        crate::engine_answer_rows::keep_toolchain_base_rows(cx, &mut store, &opened.lent, toolchain, &tools, &finished.answer, &|name| records.get(*name).ok().flatten(), alloc, frame)?;
         if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, answer_root.as_str(), &rows, frame)?; sweep_counts.status = Some(sweep.counts()); }
-        let stored_keys = crate::engine_answer::StoredKeys::of(&saved, stored.as_ref());
-        let (task_pages_read, header_pages_read) = stored.as_ref().map_or((0, 0), |one| one.read_counts());
-        let pages_read = stored.as_ref().map(|one| one.pages_read_line()).unwrap_or_default();
+        let touched = {
+            use blaze_engine::LastAnswer as _;
+            let engine = finished.answer.last().touched();
+            let readers = last.as_ref().map_or_else(blaze_engine::Touched::default, |opened| opened.rows.touched());
+            blaze_engine::Touched { rows: engine.rows + readers.rows, reads: engine.reads + readers.reads, readers: engine.readers + readers.readers, bytes: engine.bytes + readers.bytes }
+        };
+        let stored_keys = crate::engine_answer_rows::StoredKeys::of(&saved, touched);
         // Pin or O(1)-renew `<answer_root>.grains` and `<answer_root>.members`: skip rewriting the
         // 32-byte root record when this checkout's own root already names the exact same key, and
         // re-pin the standing key from `aux_read_root` on scoped `own_whole` / `OtherCheckout` runs.
@@ -5828,10 +5837,12 @@ fn checking<'f, 's: 'f>(
         }
         phases.mark_cx(cx, "answer stored", frame);
         #[cfg(test)]
-        let audited = audit_answer(&kept_answer.answer, alloc, heap.alloc())?;
+        let audited = {
+            let reopened = crate::engine_answer_rows::OpenedRows::open(cx, &mut store, saved.root, alloc)?.map_err(|why| EngineCheckError::StoredRowsReopened { why: crate::engine_answer::Unreadable::from(why) })?;
+            audit_answer(&reopened, alloc, heap.alloc())?
+        };
         #[cfg(not(test))]
         let audited = NotAudited;
-        drop(kept_answer);
         let heap_stored = crate::engine_phase_mem::heap_now();
         // The store's one commit, after the answer, as `check`'s (main.rs).
         crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
@@ -5852,21 +5863,23 @@ fn checking<'f, 's: 'f>(
             || !followed_all_kept
             || file_counts.probed > 0
             || serving.served.get().is_some();
-        Ok(blaze_own::Box::new_in((finished.causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
+        Ok(blaze_own::Box::new_in((finished.causes, report, (saved, base_kept), stored_keys, (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
     })?;
-    // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
     let store_segments = opened.lent.mapped_of_named();
-    let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
-    phases.mark_cx(cx, "store committed", frame);
-    own_frame(|| -> Result<BoxedChecked, CliError> {
-        let (causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
+    // The profile and what the command returns, made while the request's values (which the
+    // last answer's rows, read in place, share a lifetime with) are live: before the store
+    // closes. The store's cleanup line goes in at `cleanup_at` once it has.
+    let (checked, text, cleanup_at) = own_frame(|| -> Result<(BoxedChecked, blaze_own::String<&Frame>, usize), CliError> {
+        let (causes, report, (saved, base_kept), stored_keys, (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
         #[cfg(test)]
         let (undefined_reads, head_rows, lint_rows) = audited;
         #[cfg(not(test))]
         let NotAudited = audited;
         let because = entered_because(&causes, alloc);
         let mut text = profile_text(&ran, &report, &because, &causes, &outlined, phases, frame);
+        // Where the store's cleanup line goes, once the store has closed.
+        let mut cleanup_at = 0usize;
         bodies.profile(&outlined, workers, &mut text);
         let _ = pool.balance_line(&mut text);
         lints.profile(&mut text);
@@ -5911,13 +5924,8 @@ fn checking<'f, 's: 'f>(
                 (true, false, crate::engine_ready_edit::StoredBase::OtherCheckout) => "started from the stored answer of another checkout (its workspace's base)",
             };
             // A full frame cuts the profile short where it stood (as `profile_text`).
-            let _ = writeln!(text, "stored answer: {from}; written: {} record(s) put, {} page(s), {} bytes", saved.puts, saved.pages, saved.bytes);
-            let _ = writeln!(text, "stored answer base: {}", saved.base);
-            let _ = writeln!(text, "stored answer pages read through publication: {task_pages_read} task, {header_pages_read} producer header; changed pages written: {} task ({} bytes, the largest {}), {} producer header", saved.new_pages, saved.new_page_bytes, saved.largest_new_page, saved.new_headers);
-            let _ = writeln!(text, "{pages_read}");
-            // The rows asked of the stored answer by kind, repeats and distinct names apart (rule
-            // 17: which rows the request's reads are, before why they scale).
-            let _ = writeln!(text, "stored answer {}", stored_keys.asked);
+            let _ = writeln!(text, "stored answer: {from}; written: {} record(s) put, {} segment(s) live, {} new ({} bytes)", saved.saved.puts, saved.saved.segments, saved.saved.new_segments, saved.saved.new_bytes);
+            let _ = writeln!(text, "stored answer base: {base_kept}");
             // Which driver ran the edit (D187): the ready drive's wake and tasks by kind, or why the
             // phases ran (engine_ready_edit.rs `PhasesWhy`).
             let _ = writeln!(text, "{driver_line}");
@@ -5926,7 +5934,7 @@ fn checking<'f, 's: 'f>(
             let _ = writeln!(text, "{sweep_counts}");
             let _ = writeln!(text, "{journal_counts}");
             let _ = writeln!(text, "{}", discovered.plan);
-            let _ = writeln!(text, "{cleanup}");
+            cleanup_at = text.len();
             let made = phase_mem.counts;
             let _ = writeln!(text, "phase arenas: {} made, {} dropped, {} bytes given back at their drops (engine_phase_mem.rs)", made.made, made.dropped, made.returned);
             let _ = writeln!(text, "{}", tally.tail.line(tally.listed, frame));
@@ -5940,24 +5948,11 @@ fn checking<'f, 's: 'f>(
             }
             let _ = writeln!(text, "tail heap (bytes): engine finished {heap_engine}, lines made {heap_lines_made}, answer printed {heap_printed}, answer stored {heap_stored}");
         }
-        // Written in place, never synced, as `check`'s profile (print.rs `profile`).
-        // Skip the redundant `.blaze/.gitignore` stat when this checkout already has its own
-        // stored answer (written by an earlier command that ensured `.blaze/.gitignore`).
-        if !read_from_last || other_checkout {
-            crate::print::ensure_checkout_ignore(cx, root)?;
-        }
-        let file = root.create(cx, &Path::new(print::PROFILE)?)?;
-        // The linear file is closed on every exit (a `?` on the append left it open): the
-        // append's error is returned first, then the close's.
-        let appended = file.append(cx, text.as_bytes(), bstd::fs::Durable::No);
-        let closed = file.close(cx, bstd::fs::Durable::No);
-        appended?;
-        closed?;
         // PHASE-MEM-DEBT(CHECKED): `Checked` has no lifetime and outlives the request, so its lists
         // are on the process heap.
         let mut kept = blaze_own::Vec::new_in(heap.alloc());
         kept.extend(because.iter().copied());
-        Ok(blaze_own::Box::new_in(Checked {
+        Ok((blaze_own::Box::new_in(Checked {
             status,
             tasks: u32::try_from(planned.len()).unwrap_or(u32::MAX),
             entered: report.entered,
@@ -5987,7 +5982,7 @@ fn checking<'f, 's: 'f>(
             files: *file_counts,
             units: discovered.units,
             plan: discovered.plan,
-            pages_written: saved.new_pages,
+            segments_written: saved.saved.new_segments,
             records: blaze_own::Box::into_inner(ledger),
             sweep: sweep_counts,
             seeds: blaze_own::Box::into_inner(seed_counts),
@@ -5996,8 +5991,35 @@ fn checking<'f, 's: 'f>(
             stored: Some(stored_keys),
             members_stood: bodies.members_stood(),
             member_rows: bodies.member_row_counts(),
-        }, heap.alloc()))
-    })
+        }, heap.alloc()), text, cleanup_at))
+    })?;
+    // The last answer's handles borrow the store's mapping: gone before it closes.
+    drop(last_lines);
+    drop(serving);
+    drop(buffers);
+    drop(records);
+    drop(stored);
+    drop(last);
+    drop(preopened_root);
+    // The whole cleanup line: this profile is written after the commit (store.rs).
+    let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
+    phases.mark_cx(cx, "store committed", frame);
+    // Written in place, never synced, as `check`'s profile (print.rs `profile`).
+    // Skip the redundant `.blaze/.gitignore` stat when this checkout already has its own
+    // stored answer (written by an earlier command that ensured `.blaze/.gitignore`).
+    if !read_from_last || other_checkout {
+        crate::print::ensure_checkout_ignore(cx, root)?;
+    }
+    let cleanup_line = bstd::mem::format_in!(frame, "{cleanup}\n");
+    let file = root.create(cx, &Path::new(print::PROFILE)?)?;
+    // The linear file is closed on every exit (a `?` on an append left it open): the first
+    // append's error is returned first, then the close's.
+    let (before, after) = text.as_bytes().split_at(cleanup_at);
+    let appended = file.append(cx, before, bstd::fs::Durable::No).and_then(|()| file.append(cx, cleanup_line.as_bytes(), bstd::fs::Durable::No)).and_then(|()| file.append(cx, after, bstd::fs::Durable::No));
+    let closed = file.close(cx, bstd::fs::Durable::No);
+    appended?;
+    closed?;
+    Ok(checked)
 }
 
 /// Whether [`sweep::Follow::follow_served_with_sdk`] may perform unbounded filesystem I/O, SDK
@@ -6084,7 +6106,7 @@ fn lines_of<'a, 'f>(
     store: &mut dyn crate::store::Store<'_>,
     laid: Option<&crate::units::Laid<'_>>,
     topology_changed: bool,
-    finished: &blaze_engine::Finished<'_>,
+    finished: &CheckFinished<'_>,
     last_lines: Option<&crate::engine_lines::Last<'a, '_>>,
     (names, scripts, bodies, heads, lints): LineStages<'_, 'f, '_>,
     // The request's outlines, and the plan notes of the files it did not read back (the ready
@@ -6336,7 +6358,7 @@ fn print_answer<'m, 'f, 'a>(
     made: &Made<'a>,
     rows: &mut Rows<'_>,
     (names, bodies): (Option<&NamesStage<'_>>, &crate::engine_bodies::BodiesStage<'_>),
-    finished: &blaze_engine::Finished<'_>,
+    finished: &CheckFinished<'_>,
     (outlined, files_checked): (&[Outlined<'_>], u32),
     unreadable: Option<&crate::engine_answer::Unreadable>,
     names_oracle: crate::engine_names::NamesOracle,
@@ -6530,7 +6552,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     // Read through, so renewed (store/roots.rs, the census).
     let seeds_root = crate::engine_seeds::root_name(tools, frame);
     if adopted {
-        // `adopt_certified` already pinned `answer_root`, its reach/answer roots, and its journal
+        // `adopt_certified` already pinned `answer_root`, its rows and answer roots, and its journal
         // root with this checkout's fresh cursor; only renew shared seeds/toolchain (and view).
         let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(2, frame);
         if view_hit
@@ -6541,18 +6563,19 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         to_renew.push(seeds_root.as_str());
         store.renew(&to_renew, toolchain)?;
     } else {
-        let reach = bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::REACH_ROOT);
+        // Every name the rows answer hangs from (engine_answer_rows.rs `rows_live`, which the
+        // certificate checked): its index, and the checkout's rows root and segments' indexes.
         let answer_index = bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::ANSWER_ROOT);
+        let (rows_root, rows_segments) = crate::engine_answer_rows::checkout_names(answer_root, tools, frame);
         // The certificate stood on this pointer at this replay's places: when due, they are kept as
         // its journal checkpoint, riding the commit after (journal_checkpoint.rs).
         journal_counts.written = crate::journal_checkpoint::after_certificate(cx, store, answer_root, pointer.key, chosen, now_places.stored(), crate::journal_checkpoint::DUE_EVENTS, frame)?;
         let journal_root = crate::journal_checkpoint::name(answer_root, frame);
-        let mut reach_shards = blaze_own::Vec::new_in(frame);
-        crate::engine_answer::push_reach_shards(store, answer_root, frame, &mut reach_shards)?;
-        let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(6 + reach_shards.len(), frame);
+        let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(7, frame);
         to_renew.push(answer_root);
-        to_renew.push(reach.as_str());
         to_renew.push(answer_index.as_str());
+        to_renew.push(rows_root.as_str());
+        to_renew.push(rows_segments.as_str());
         to_renew.push(journal_root.as_str());
         if view_hit
             && let Some(slot) = view_slot
@@ -6560,9 +6583,6 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
             to_renew.push(slot.name.as_str());
         }
         to_renew.push(seeds_root.as_str());
-        for shard in &reach_shards {
-            to_renew.push(shard.as_str());
-        }
         store.renew(&to_renew, toolchain)?;
     }
     crate::store::Store::after_answer(store, cx, &mut blaze_drive::profile::Profile::default())?;
@@ -6626,7 +6646,7 @@ fn certificate_checked(
         files: Files::default(),
         units: crate::engine_units::Units::default(),
         plan: crate::engine_units::PlanRows::default(),
-        pages_written: 0,
+        segments_written: 0,
         records: crate::engine_store::Ledger::new(),
         sweep: sweep_counts,
         seeds: crate::engine_seeds::SeedCounts::default(),
@@ -7840,7 +7860,7 @@ fn bodies_phase<'r, 'm, 'p>(
 #[allow(clippy::large_enum_variant, reason = "one value a request, moved once into its drive")]
 enum Driving<'r> {
     Phases(BoxedEngine<'r>, crate::engine_ready_edit::PhasesWhy),
-    Ready(Answer<'r>),
+    Ready(CheckLast<'r>),
 }
 
 impl<'r> Driving<'r> {
@@ -7849,7 +7869,7 @@ impl<'r> Driving<'r> {
     /// moved: its drop at the end of `checking` then counts as a use of everything the boxed
     /// engine borrows (the stored answer, and through it the store's `Lent`), which the commit
     /// must take before that.
-    fn parts(self) -> Result<(BoxedEngine<'r>, crate::engine_ready_edit::PhasesWhy), Answer<'r>> {
+    fn parts(self) -> Result<(BoxedEngine<'r>, crate::engine_ready_edit::PhasesWhy), CheckLast<'r>> {
         match self {
             Driving::Phases(engine, why) => Ok((engine, why)),
             Driving::Ready(start) => Err(start),
@@ -7865,10 +7885,14 @@ type BoxedEngine<'r> = blaze_own::Box<CheckEngine<'r>, blaze_own::Alloc<'static>
 /// The last answer `check`'s engine reads (blaze-engine last.rs's seam): the one type parameter
 /// D5 switches from the page form loaded whole to the rows form read in place
 /// (docs/v2/plan/design/request-rows-spill.md).
-pub(crate) type CheckLast<'r> = Answer<'r>;
+pub(crate) type CheckLast<'r> = crate::engine_answer_rows::RowsAnswer<'r>;
 
 /// `check`'s phase-path engine over [`CheckLast`].
 pub(crate) type CheckEngine<'r> = Engine<'r, Everything, CheckLast<'r>>;
+
+/// What `check`'s engine finishes with: the last answer under the request's writes (D5: the
+/// rows form's `RowsFolded`).
+pub(crate) type CheckFinished<'r> = blaze_engine::Finished<'r, crate::engine_answer_rows::RowsFolded<'r, 'r>>;
 
 /// What a stage's tasks read of [`CheckEngine`] (blaze-engine `View`), over [`CheckLast`].
 pub(crate) type CheckView<'e, 'a> = blaze_engine::View<'e, 'a, CheckLast<'a>>;
@@ -7899,7 +7923,7 @@ impl fmt::Display for DriverLine {
 /// What the ready drive hands [`checking`]'s tail: the engine's finished answer and the
 /// profile's facts of the drive.
 struct ReadyDrove<'r> {
-    finished: blaze_engine::Finished<'r>,
+    finished: CheckFinished<'r>,
     facts: ReadyFacts,
 }
 
@@ -7997,8 +8021,8 @@ fn ready_setup<'f, 'h, 'a>(
     followed: &sweep::Followed<'_>,
     // The last request's lines: each skipped target's note is carried from it.
     last_lines: &crate::engine_lines::Last<'_, '_>,
-    stored: &crate::engine_answer::Stored<'_>,
-    start: &Answer<'a>,
+    // The stored answer (D5: its rows read in place, and the store's snapshot).
+    stored: crate::engine_answer_rows::StoredAnswer<'_, '_>,
     records: &RecordKeys<'a>,
     tools: &blaze_engine::Tools,
     store: &mut dyn crate::store::Store<'_>,
@@ -8013,7 +8037,7 @@ fn ready_setup<'f, 'h, 'a>(
     let cx = cx.span(READY_SETUP_SPAN);
     // 1. The graph's row, its record and the crate list sealed in it.
     let name = Name::unit_graph();
-    let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(stored, name).map_err(EngineError::from)? else { return Ok(Err(ReadyRefused::NoRow { name })) };
+    let Some(header) = crate::engine_answer_rows::RowHeaders::row_header(stored.rows, name).map_err(EngineError::from)? else { return Ok(Err(ReadyRefused::NoRow { name })) };
     let row = header.facts;
     let Some(key) = header.record else { return Ok(Err(ReadyRefused::Graph(crate::engine_units::BackRefused::NoKey))) };
     let names = {
@@ -8058,7 +8082,7 @@ fn ready_setup<'f, 'h, 'a>(
     let mut skipped_files: SVec<'h, Name> = SVec::new_in(alloc);
     let mut external_files: SVec<'h, Name> = SVec::new_in(alloc);
     let mut unnoted = 0usize;
-    for (file, place) in { let mut all = SVec::new_in(alloc); crate::engine_answer_rows::RowHeaders::each_place(stored, &mut |file, place| all.push((file, place))); all }.into_iter() {
+    for (file, place) in { let mut all = SVec::new_in(alloc); crate::engine_answer_rows::RowHeaders::each_place(stored.rows, &mut |file, place| all.push((file, place))); all }.into_iter() {
         let is_listed = listed.contains(&file);
         if place.unit == file && !is_listed {
             let noted = match last_lines.block(file) {
@@ -8086,7 +8110,7 @@ fn ready_setup<'f, 'h, 'a>(
     let mut deferred: SVec<'h, u32> = SVec::new_in(alloc);
     let mut slots = 0u32;
     let mut files = Files::default();
-    let kept = Kept { slots: &[], answer: start, records, stored: Some(crate::engine_answer_rows::StoredAnswer::of_pages(stored)), tools, read: core::sync::atomic::AtomicU32::new(0) };
+    let kept = Kept { slots: &[], records, stored: Some(stored), tools, read: core::sync::atomic::AtomicU32::new(0) };
     for (at, leaf) in followed.now.rows.iter().enumerate() {
         let slot = followed.now.path(leaf);
         // Script/data read rows (`by_script`) are appended by `scripts.script_rows` in the tail
@@ -8107,7 +8131,7 @@ fn ready_setup<'f, 'h, 'a>(
             continue;
         }
         let file = Name::file(slot.as_bytes());
-        let Some(place) = crate::engine_answer_rows::RowHeaders::place(stored, file) else { return Ok(Err(ReadyRefused::NoPlace { file })) };
+        let Some(place) = crate::engine_answer_rows::RowHeaders::place(stored.rows, file) else { return Ok(Err(ReadyRefused::NoPlace { file })) };
         places.push((file, place));
         let mut held = SVec::new_in(alloc);
         held.extend_from_slice(slot.as_bytes());
@@ -8143,11 +8167,11 @@ fn ready_setup<'f, 'h, 'a>(
     }
     // O(1) completeness check: only scan deferred slots if the stored root has fewer places than
     // leaf slots (which never happens on a valid answer) so `ReadyRefused::NoPlace` still fires.
-    if usize::try_from(slots).unwrap_or(usize::MAX) > crate::engine_answer_rows::RowHeaders::place_count(stored) {
+    if usize::try_from(slots).unwrap_or(usize::MAX) > crate::engine_answer_rows::RowHeaders::place_count(stored.rows) {
         for &at in deferred.iter() {
             if let Some(leaf) = followed.now.rows.get(usize::try_from(at).unwrap_or(usize::MAX)) {
                 let file = Name::file(followed.now.path(leaf).as_bytes());
-                if crate::engine_answer_rows::RowHeaders::place(stored, file).is_none() {
+                if crate::engine_answer_rows::RowHeaders::place(stored.rows, file).is_none() {
                     return Ok(Err(ReadyRefused::NoPlace { file }));
                 }
             }
@@ -8756,7 +8780,7 @@ fn expand_woken_views(
 #[expect(clippy::too_many_arguments, reason = "the drive's edge: each argument one handle of it")]
 fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
-    start: Answer<'r>,
+    start: CheckLast<'r>,
     files: &[(Name, &[Planned])],
     // 1. The names the edit enters, admitted, how the wake found them, each entering task's
     // plan by kind, and today's planned `Given` checkout read answers: all made by `checking`
@@ -8821,7 +8845,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     let paged_plant = match plant {
         crate::engine_ready_edit::CommitPlant::PagedHeadsMiss => crate::engine_seeds::PagedPlant::Misses,
         crate::engine_ready_edit::CommitPlant::None
-        | crate::engine_ready_edit::CommitPlant::DropsMovedPage
+        | crate::engine_ready_edit::CommitPlant::DropsEnteredRecord
         | crate::engine_ready_edit::CommitPlant::StandingDropsHeads
         | crate::engine_ready_edit::CommitPlant::ReadsNoVisitedTree
         | crate::engine_ready_edit::CommitPlant::RowKeyUnitOnly
@@ -8876,12 +8900,12 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     if let Some(&name) = panicked.first() {
         return Err(EngineCheckError::ReadyHost { task: name, what: "its run panicked on the ready driver's workers (engine_ready_check.rs `Workers`)" }.into());
     }
-    let owed_tasks = blaze_engine::LastAnswer::owed(&finished.answer, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
-    if let Some(planned) = owed_tasks.iter().find(|planned| names.binary_search(&planned.name).is_err()) {
+    // The owed sets as the request leaves them, whole (blaze-engine overlay.rs `Work`).
+    let work = finished.answer.work();
+    if let Some(planned) = work.owed_tasks.values().find(|planned| names.binary_search(&planned.name).is_err()) {
         return Err(EngineCheckError::ReadyHost { task: planned.name, what: "owed by the ready scope: the forward wake did not enter it, and the edit moved its key or a cell it reads (engine_ready_edit.rs `wake`)" }.into());
     }
-    let owed_cells = blaze_engine::LastAnswer::owed_cells(&finished.answer, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
-    if let Some((cell, _)) = owed_cells.iter().find(|(cell, _)| names.binary_search(&cell.of).is_err()) {
+    if let Some(cell) = work.owed_cells.keys().find(|cell| names.binary_search(&cell.of).is_err()) {
         return Err(EngineCheckError::ReadyHost { task: cell.of, what: "a cell it defines is owed by the ready scope: the forward wake did not enter its definer (engine_ready_edit.rs `wake`)" }.into());
     }
     // A head task row the paged table could not take, or a stored page a run could not read, is
@@ -8973,7 +8997,7 @@ fn ready_put<'m>(
     records: &mut RecordKeys<'_>,
     stage: Stage,
     tasks: &[Task],
-    bodies: Option<(&crate::engine_bodies::MadeFacts<'_>, &Answer<'_>)>,
+    bodies: Option<(&crate::engine_bodies::MadeFacts<'_>, &crate::engine_answer_rows::RowsFolded<'_, '_>)>,
     mem: &crate::engine_phase_mem::PhaseMem<'_>,
 ) -> Result<u32, CliError> {
     let (cx, fresh, outlined) = (rq.cx, rq.fresh, rq.outlined);
@@ -8982,7 +9006,7 @@ fn ready_put<'m>(
     if let Some((made, answer)) = bodies {
         for task in tasks.iter() {
             let name = task.planned.name;
-            let row = answer.row_facts(name).map_err(EngineError::from)?.ok_or(EngineCheckError::BodyFacts { body: name, why: crate::engine_body_facts::MakeError::NoRow })?;
+            let row = crate::engine_answer_rows::Answered::row_facts(answer, name).map_err(EngineError::from)?.ok_or(EngineCheckError::BodyFacts { body: name, why: crate::engine_body_facts::MakeError::NoRow })?;
             let from = facts_bytes.len();
             rq.bodies.write_facts(made, name, &mut facts_bytes).map_err(|why| EngineCheckError::BodyFacts { body: name, why })?;
             facts_at.push((row.out, from, facts_bytes.len()));
@@ -9306,29 +9330,32 @@ type UndefinedReads = (blaze_own::AVec<'static, (Name, CellId)>, u32, u32);
 /// head row. Neither observation contributes to the command's findings, status or saved answer.
 #[cfg(test)]
 fn audit_answer(
-    answer: &Answer<'_>,
+    opened: &crate::engine_answer_rows::OpenedRows<'_, '_>,
     scratch: SharedAlloc<'_>,
     alloc: blaze_own::Alloc<'static>,
 ) -> Result<(UndefinedReads, u32, u32), CliError> {
+    use crate::engine_answer_rows::RowHeaders as _;
+    let held = opened.held();
+    let view = opened.rows.view();
     let mut undefined = (Vec::new_in(alloc), 0u32, 0u32);
     let mut heads = 0u32;
     let mut lint_rows = 0u32;
     let mut names = SVec::new_in(scratch);
-    answer.visit_rows(|name| { names.push(name); Ok(()) }).map_err(EngineError::from)?;
+    names.extend((0..view.tasks()).filter_map(|task| view.name(blaze_answer::TaskId(task))));
     names.sort_unstable();
     for name in names {
-        let row = answer.row_facts(name).map_err(EngineError::from)?.ok_or(EngineCheckError::MissingIndexedRow { name })?;
-        if row.phase.stage == Stage::Heads {
+        let Some(row) = held.row_header(name).map_err(EngineError::from)? else { continue };
+        if row.facts.phase.stage == Stage::Heads {
             heads = heads.saturating_add(1);
         }
-        if row.phase.stage == Stage::Lints {
+        if row.facts.phase.stage == Stage::Lints {
             lint_rows = lint_rows.saturating_add(1);
         }
-        let reads = answer.observations(name).map_err(EngineError::from)?.ok_or(EngineCheckError::MissingIndexedRow { name })?;
-        for (id, _) in reads {
+        let reads = held.row_reads(name, blaze_own::Alloc::from(scratch)).map_err(EngineError::from)?.ok_or(EngineCheckError::MissingIndexedRow { name })?;
+        for (id, _) in reads.iter() {
             // An absent cell is observable when its defining task has a row, e.g. an empty
             // impl bucket. A read with neither a value nor a defining row has no such witness.
-            if answer.has_cell(&id).map_err(EngineError::from)? || answer.row_facts(id.of).map_err(EngineError::from)?.is_some() {
+            if held.cell_digest(*id).map_err(EngineError::from)?.is_some() || held.row_header(id.of).map_err(EngineError::from)?.is_some() {
                 continue;
             }
             if id.of.kind == Kind::Signature {
@@ -9336,7 +9363,7 @@ fn audit_answer(
             } else {
                 undefined.1 = undefined.1.saturating_add(1);
                 if undefined.0.len() < 8 {
-                    undefined.0.push((name, id));
+                    undefined.0.push((name, *id));
                 }
             }
         }
@@ -10315,7 +10342,6 @@ impl RecordKeys<'_> {
 /// Today's state of the slots followed by the sweep and the preceding answer.
 pub(crate) struct Kept<'k, 'a, 's> {
     slots: &'k [(&'k str, sweep::Probed)],
-    answer: &'k Answer<'a>,
     records: &'k RecordKeys<'a>,
     /// The open stored answer (when `answer` and `records` read directly from it with no overlay),
     /// enabling a single header lookup per file and lock-free parallel standing read-backs.
@@ -10385,36 +10411,10 @@ impl Kept<'_, '_, '_> {
                 StoodErr::MissingRecord(name) => EngineCheckError::MissingRecord { name }.into(),
             });
         }
-        if probed.0 & (sweep::ABSENT | sweep::BOTH) != 0 {
-            return Ok(None);
-        }
-        self.read.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let (row, record) = match self.answer.stored() {
-            Some(base) if self.answer.work().is_none() && self.answer.rows.is_empty() && self.records.changes.is_empty() => {
-                let Some(header) = base.header(want.name).map_err(crate::engine_answer::page_error)? else { return Ok(None) };
-                (header.facts, Some(header.record))
-            }
-            _ => {
-                let Some(row) = self.answer.row_facts(want.name).map_err(EngineError::from)? else { return Ok(None) };
-                (row, None)
-            }
-        };
-        if row.phase.stage != Stage::Outlines || row.failed {
-            return Ok(None);
-        }
-        let source = crate::engine_tasks::edition_source(probed.2, want.edition);
-        let outline_source = want.outline_source(source, probed.0);
-        // The key too: a row an older outliner wrote (its kind's producer moved) is outlined anew,
-        // as the engine would enter it (blaze-engine engine.rs `consider`, `KeyMoved`).
-        if row.source != outline_source || row.key != self.tools.key(want.name, &outline_source) {
-            return Ok(None);
-        }
-        let key = match record {
-            Some(record) => record,
-            None => self.records.get(want.name)?,
-        }
-        .ok_or(EngineCheckError::MissingRecord { name: want.name })?;
-        Ok(Some((key, source, outline_source)))
+        // With no stored answer nothing stands: every file is outlined (D5: the rows the engine
+        // starts from are the stored answer's, or none).
+        let _ = (want, probed);
+        Ok(None)
     }
 }
 

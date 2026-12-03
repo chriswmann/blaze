@@ -89,8 +89,8 @@ fn answered(workers: u32, b: &str) -> Answered {
         let frame = cx.frame();
         let name = crate::engine_answer::root_name(opts.place.checkout, frame);
         let pointer = crate::engine_answer::load_pointer(cx, store, &name).expect("the store reads").expect("engine-check stored an answer").expect("its pointer reads");
-        let (kept, root) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
-        let paged = PagesAnswer::new(&kept, root.bytes, pointer.facts, Some(TREE));
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
+        let paged = PagesAnswer::new(&kept, 0, pointer.facts, Some(TREE));
         let (names, cells, files) = universe(&kept.answer);
         ask(&paged, &names, &cells, &files, &TREE, &OTHER)
     });

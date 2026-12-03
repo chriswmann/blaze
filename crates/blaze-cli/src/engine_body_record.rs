@@ -830,6 +830,9 @@ mod tests {
         fn owed_tasks<'m>(&self, alloc: blaze_own::Alloc<'m>) -> Result<blaze_own::AVec<'m, blaze_engine::Planned>, blaze_engine::last::LastError> {
             Ok(blaze_own::AVec::new_in(alloc))
         }
+        fn settled(&self) -> bool {
+            true
+        }
         fn each_place(&self, _each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {}
         fn place_count(&self) -> usize {
             0

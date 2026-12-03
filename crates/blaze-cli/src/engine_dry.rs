@@ -28,7 +28,7 @@ use core::fmt::Write as _;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Kind, Name};
 use blaze_drive::Key;
-use blaze_engine::{Answer, Buffer, CellId, Gen, Overlay, Phase, Planned, SVec, Stage, Task, View};
+use blaze_engine::{Buffer, CellId, EngineError, Gen, Overlay, Phase, Planned, SVec, Stage, Task, View};
 use blaze_ids::ContentId;
 use blaze_own::{SharedAlloc, Vec};
 use bstd::entry::Status;
@@ -37,9 +37,8 @@ use bstd::out::Out;
 use bstd::path::Path;
 use bstd::Cx;
 
-use crate::engine_answer::{PagesRead, Stored, Unreadable};
-use crate::engine_ready_edit::{self as edit, Moved, Woken, page_for};
-use blaze_engine::Ask;
+use crate::engine_answer::Unreadable;
+use crate::engine_ready_edit::{self as edit, Moved, Woken};
 use crate::engine_tasks::{HEADS, Outlined, SURFACE, Tasks, WHOLE};
 use crate::phases::Phases;
 use crate::store::Store as _;
@@ -88,46 +87,32 @@ impl core::fmt::Display for DryRefused<'_> {
 #[derive(Clone, Copy, Default)]
 struct Step {
     ns: u64,
-    pages: usize,
-    bytes: u64,
-    hashed: u64,
-    headers: usize,
+    touched: blaze_engine::Touched,
 }
 
 impl Step {
-    fn across(before: PagesRead, after: PagesRead, ns: u64) -> Step {
+    fn across(before: blaze_engine::Touched, after: blaze_engine::Touched, ns: u64) -> Step {
         Step {
             ns,
-            pages: after.task - before.task,
-            bytes: after.bytes - before.bytes,
-            hashed: after.hashed - before.hashed,
-            headers: after.header - before.header,
+            touched: blaze_engine::Touched {
+                rows: after.rows - before.rows,
+                reads: after.reads - before.reads,
+                readers: after.readers - before.readers,
+                bytes: after.bytes - before.bytes,
+            },
         }
     }
 
     fn plus(self, other: Step) -> Step {
-        Step {
-            ns: self.ns + other.ns,
-            pages: self.pages + other.pages,
-            bytes: self.bytes + other.bytes,
-            hashed: self.hashed + other.hashed,
-            headers: self.headers + other.headers,
-        }
+        let (a, b) = (self.touched, other.touched);
+        Step { ns: self.ns + other.ns, touched: blaze_engine::Touched { rows: a.rows + b.rows, reads: a.reads + b.reads, readers: a.readers + b.readers, bytes: a.bytes + b.bytes } }
     }
 }
 
 impl core::fmt::Display for Step {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{}.{:03} ms; pages: {} read, {} bytes, {} hashed; header shards: {}",
-            self.ns / 1_000_000,
-            self.ns / 1_000 % 1_000,
-            self.pages,
-            self.bytes,
-            self.hashed,
-            self.headers
-        )
+        let touched = self.touched;
+        write!(f, "{}.{:03} ms; the stored answer: {} row(s), {} read(s), {} reader(s), {} byte(s)", self.ns / 1_000_000, self.ns / 1_000 % 1_000, touched.rows, touched.reads, touched.readers, touched.bytes)
     }
 }
 
@@ -191,10 +176,11 @@ pub(crate) fn run(
     let status = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
         None => refuse(&mut text, DryRefused::NoAnswer),
         Some(Err(why)) => refuse(&mut text, DryRefused::Unreadable(why)),
-        Some(Ok(pointer)) => match crate::engine_answer::open_root(cx, &mut store, pointer.root, alloc)? {
+        Some(Ok(pointer)) => match crate::engine_answer_rows::OpenedRows::open(cx, &mut store, pointer.root, alloc)?.map_err(Unreadable::from) {
             Err(why) => refuse(&mut text, DryRefused::Unreadable(why)),
-            Ok(directory) if mode == Mode::Keys => {
-                line(&mut text, format_args!("root {} serial {} bits {} pages {}", pointer.root, directory.serial.0, directory.bits, directory.pages.len()));
+            Ok(opened) if mode == Mode::Keys => {
+                let view = opened.rows.view();
+                line(&mut text, format_args!("root {} serial {} segments {} places {}", pointer.root, view.serial().0, view.segments().len(), opened.root.places()));
                 // The pointer's fields that are a function of the checkout's text and the driver:
                 // not its own key, its leaves' stamps or its journal places (each of the machine
                 // and the moment: rule 25), only how many leaves it holds.
@@ -202,38 +188,29 @@ pub(crate) fn run(
                 line(&mut text, format_args!("lines {}", pointer.lines));
                 line(&mut text, format_args!("facts files {} findings {} owed {} names {} bodies_whole {} replayable {}", facts.files, facts.findings, facts.owed, facts.printed.names, facts.printed.bodies_whole, facts.printed.replayable));
                 line(&mut text, format_args!("leaves {}", pointer.leaves.len()));
-                match &pointer.headers {
-                    blaze_engine::pages::Headers::Current(shards) => {
-                        line(&mut text, format_args!("headers current {}", shards.keys.len()));
-                        for (at, key) in shards.keys.iter().enumerate() {
-                            line(&mut text, format_args!("header {at} {key}"));
-                        }
-                    }
-                    blaze_engine::pages::Headers::Absent { since } => line(&mut text, format_args!("headers absent since {}", since.0)),
-                }
-                for (at, key) in directory.pages.iter().enumerate() {
-                    line(&mut text, format_args!("page {at} {key}"));
+                for (at, segment) in view.segments().iter().enumerate() {
+                    line(&mut text, format_args!("segment {at} {:?} {} {}", segment.kind, Key(ContentId(segment.id.0)), segment.len));
                 }
                 Status::OK
             }
-            Ok(directory) => {
-                let snapshot = store.snapshot_in(alloc)?;
-                let stored = Stored::new(&directory, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
+            Ok(opened) => {
+                let stored = opened.held();
                 let setup_ns = phases.since(setup);
-                phases.mark_in("engine-dry: the store, the pointer, the directory and the snapshot", frame);
-                line(&mut text, format_args!("setup (store open, pointer, directory, snapshot; not the edit path's): {}.{:03} ms", setup_ns / 1_000_000, setup_ns / 1_000 % 1_000));
+                phases.mark_in("engine-dry: the store, the pointer and the rows answer", frame);
+                line(&mut text, format_args!("setup (store open, pointer, rows answer; not the edit path's): {}.{:03} ms", setup_ns / 1_000_000, setup_ns / 1_000 % 1_000));
                 // The precondition, as `check` would decide it for this one edited file.
                 let edited = [edit::Changed { kind: LeafKind::Slot, both: true }];
                 let base = if pointer.certifies_under(&tools) { edit::StoredBase::Own } else { edit::StoredBase::ToolsMoved };
                 // One text edit of a file the stored answer holds: the sweep's proof stands, no
                 // build script's read moved, and the lines record is not this command's to read.
-                let facts = edit::DriverFacts { forced: driver, root: Some(&directory), base, changed: &edited, stood: true, lines: true };
+                let owed = Some((opened.rows.view().owed().count(), opened.rows.view().owed_cells().count()));
+                let facts = edit::DriverFacts { forced: driver, owed, base, changed: &edited, stood: true, lines: true };
                 match edit::choose_driver(&facts, || Ok(false))? {
                     Ok(edit::Chosen::Phases(why)) => line(&mut text, format_args!("{}", edit::EditPath::Phases(why))),
                     Ok(edit::Chosen::Wake { files }) => line(&mut text, format_args!("precondition, from the root: the wake plans {files} edited file(s); the entering kinds decide below")),
                     Err(why) => line(&mut text, format_args!("{why}")),
                 }
-                let dry = Dry { cx, root: &root, stored: &stored, leaves: &pointer.leaves, frame, alloc };
+                let dry = Dry { cx, root: &root, stored: &stored, rows: &opened.rows, leaves: &pointer.leaves, frame, alloc };
                 match dry.run(&mut store, phases, target, &mut text)? {
                     Ok(()) => Status::OK,
                     Err(why) => refuse(&mut text, why),
@@ -261,7 +238,9 @@ fn line(text: &mut blaze_own::String<&Frame>, args: core::fmt::Arguments<'_>) {
 struct Dry<'d, 'a> {
     cx: &'d Cx,
     root: &'d bstd::fs::Dir<bstd::fs::ReadWrite>,
-    stored: &'d Stored<'a>,
+    stored: &'d crate::engine_answer_rows::RowsHeld<'d, 'a>,
+    /// The rows the stored answer reads: what each step's touched counts are of.
+    rows: &'d crate::engine_answer_rows::RowsAnswer<'a>,
     leaves: &'d Leaves<'d>,
     frame: &'d Frame,
     alloc: SharedAlloc<'a>,
@@ -298,15 +277,21 @@ impl<'d, 'a> Dry<'d, 'a> {
         (0..=u8::MAX).find(|&edition| crate::engine_tasks::outline_source(crate::engine_tasks::edition_source(id, edition), flags) == source)
     }
 
+    /// What the stored answer has read so far.
+    fn touched(&self) -> blaze_engine::Touched {
+        blaze_engine::LastAnswer::touched(self.rows)
+    }
+
     fn run(&self, store: &mut dyn crate::store::Store<'_>, phases: &mut Phases, path: &'d str, text: &mut blaze_own::String<&Frame>) -> Result<Result<(), DryRefused<'d>>, CliError> {
+        use crate::engine_answer_rows::RowHeaders as _;
         let (cx, frame, alloc, stored) = (self.cx, self.frame, self.alloc, self.stored);
+        let scratch = blaze_own::Alloc::from(alloc);
         let Some((slot, old_flags, old_id)) = self.slot_of(path) else { return Ok(Err(DryRefused::NotASlot { path })) };
         let file = Name::file(slot.as_bytes());
 
         // 1. OUTLINE, today, by the Outlines stage's own code.
-        let (t, before) = (phases.now(), stored.pages_read_line());
-        let Some(row_page) = page_for(stored, file, Ask::Row)? else { return Ok(Err(DryRefused::NoRow { slot })) };
-        let Some(row) = row_page.row(file) else { return Ok(Err(DryRefused::NoRow { slot })) };
+        let (t, before) = (phases.now(), self.touched());
+        let Some(row) = stored.row_header(file).map_err(EngineError::from)? else { return Ok(Err(DryRefused::NoRow { slot })) };
         let Some(edition) = Self::edition_of(old_id, old_flags, row.facts.source) else { return Ok(Err(DryRefused::NoEdition { slot })) };
         let (flags, _, id) = sweep::probe_slot(cx, self.root, &FromMeta::now(phases.clock()), slot, old_flags & sweep::MODULE != 0, frame)?;
         if flags & sweep::ABSENT != 0 {
@@ -329,21 +314,26 @@ impl<'d, 'a> Dry<'d, 'a> {
         real.extend_from_slice(&sweep::real_path(slot, flags, frame));
         let outlined = [Outlined { name: file, path: real, source, outline_source, edition, made }];
         let tasks = Tasks { outlined: &outlined };
-        let overlay = Overlay::new_in(Answer::new_in(alloc), Gen(0), blaze_engine::Plant::None, alloc)?;
+        let overlay = Overlay::new_in(crate::engine_answer_rows::RowsAnswer::empty(alloc), Gen(0), blaze_engine::Plant::None, alloc)?;
         let task = Task { planned: Planned { name: file, phase: Phase::new(Stage::Outlines, 0), source: outline_source, file }, key: Key::default() };
         let mut buffer = Buffer::new_in(alloc);
         tasks.work(cx, View::from_overlay(&overlay), &task, &mut buffer, alloc);
         let done = buffer.done.pop().expect("the Outlines task writes one result");
-        let outline_step = Step::across(before, stored.pages_read_line(), phases.since(t));
+        let outline_step = Step::across(before, self.touched(), phases.since(t));
         phases.mark_in("engine-dry: 1. the file outlined", frame);
 
         // 2. COMPARE: today's cells against the stored row's; today's parts against the stored
         // record's.
-        let (t, before) = (phases.now(), stored.pages_read_line());
+        let (t, before) = (phases.now(), self.touched());
         let mut moved: SVec<'a, Moved> = Vec::new_in(alloc);
-        edit::moved_cells(file, row.defines(), &done.defines, &mut moved);
+        let defines = stored.row_defines(file, scratch).map_err(EngineError::from)?.ok_or(DryRefused::NoRow { slot });
+        let defines = match defines {
+            Ok(defines) => defines,
+            Err(why) => return Ok(Err(why)),
+        };
+        edit::moved_cells(file, defines.iter().copied(), &done.defines, &mut moved);
         let defined = done.defines.len();
-        let Some(record_key) = row_page.record(file) else { return Ok(Err(DryRefused::NoRecord { slot })) };
+        let Some(record_key) = row.record else { return Ok(Err(DryRefused::NoRecord { slot })) };
         let held = store.get(cx, record_key)?.ok_or(crate::engine_check::EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old_record = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(crate::engine_check::EngineCheckError::OutlineBack)?;
         let mut woken: SVec<'a, (Name, Woken)> = Vec::new_in(alloc);
@@ -352,22 +342,22 @@ impl<'d, 'a> Dry<'d, 'a> {
             Err(_) => &[],
         };
         edit::keyed(&old_record.parts, new_parts, &mut woken);
-        let compare_step = Step::across(before, stored.pages_read_line(), phases.since(t));
+        let compare_step = Step::across(before, self.touched(), phases.since(t));
         phases.mark_in("engine-dry: 2. cells and parts compared", frame);
 
-        // 3. READERS of each moved cell, from the cell's own page (pages.rs `readers_slot`).
-        let (t, before) = (phases.now(), stored.pages_read_line());
+        // 3. READERS of each moved cell, from the reverse index read in place.
+        let (t, before) = (phases.now(), self.touched());
         let counted = edit::readers(stored, &moved, &mut woken, blaze_own::Alloc::from(alloc))?;
         let (reader_entries, largest) = (counted.entries, (counted.largest, counted.largest_at));
-        let readers_step = Step::across(before, stored.pages_read_line(), phases.since(t));
+        let readers_step = Step::across(before, self.touched(), phases.since(t));
         phases.mark_in("engine-dry: 3. the moved cells' readers", frame);
 
         // 4. FORWARD CHECK: each woken task's row, its reads of moved cells compared.
-        let (t, before) = (phases.now(), stored.pages_read_line());
+        let (t, before) = (phases.now(), self.touched());
         let mut entering: SVec<'a, (Name, Woken)> = Vec::new_in(alloc);
         let mut grain = Grain::default();
         let edit::Forward { scanned, on_moved, no_row } = edit::forward(stored, &moved, &woken, &mut entering, blaze_own::Alloc::from(alloc), |read| grain.count(read))?;
-        let check_step = Step::across(before, stored.pages_read_line(), phases.since(t));
+        let check_step = Step::across(before, self.touched(), phases.since(t));
         phases.mark_in("engine-dry: 4. the woken tasks' read lists checked forward", frame);
         // The Ready path's scope: just the entering names (`forward` leaves them sorted, once).
         let mut names: SVec<'a, Name> = Vec::new_in(alloc);
@@ -388,36 +378,34 @@ impl<'d, 'a> Dry<'d, 'a> {
         }
 
         // 5. The second wave's bound: the readers of every cell an entering task defines.
-        let (t, before) = (phases.now(), stored.pages_read_line());
+        let (t, before) = (phases.now(), self.touched());
         let mut second: SVec<'a, Name> = Vec::new_in(alloc);
         for &(name, _) in entering.iter() {
-            let Some(page) = page_for(stored, name, Ask::Row)? else { continue };
-            let Some(row) = page.row(name) else { continue };
-            for (cell, _) in row.defines() {
+            let Some(defines) = stored.row_defines(name, scratch).map_err(EngineError::from)? else { continue };
+            for &(cell, _) in defines.iter() {
                 let id = CellId { of: name, cell };
-                let Some(list) = edit::page_for(stored, blaze_engine::pages::readers_slot(&id), Ask::Readers)? else { continue };
-                second.extend(list.readers(&id).filter(|reader| woken.binary_search_by(|(woke, _)| woke.cmp(reader)).is_err()));
+                let readers = stored.cell_readers(id, scratch).map_err(EngineError::from)?;
+                second.extend(readers.iter().copied().filter(|reader| woken.binary_search_by(|(woke, _)| woke.cmp(reader)).is_err()));
             }
         }
         second.sort_unstable();
         second.dedup();
-        let bound_step = Step::across(before, stored.pages_read_line(), phases.since(t));
+        let bound_step = Step::across(before, self.touched(), phases.since(t));
         phases.mark_in("engine-dry: 5. the second wave's bound", frame);
 
         // 6. The largest reader list among the cells the entering tasks read.
-        let (t, before) = (phases.now(), stored.pages_read_line());
+        let (t, before) = (phases.now(), self.touched());
         let mut hot = (0usize, None::<CellId>);
         for &(name, _) in entering.iter() {
-            let Some(row) = page_for(stored, name, Ask::Row)?.and_then(|page| page.row(name)) else { continue };
-            for (read, _) in row.reads() {
-                let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&read), Ask::Readers)? else { continue };
-                let readers = page.readers(&read).len();
+            let Some(reads) = stored.row_reads(name, scratch).map_err(EngineError::from)? else { continue };
+            for &(read, _) in reads.iter() {
+                let readers = stored.cell_readers(read, scratch).map_err(EngineError::from)?.len();
                 if readers > hot.0 {
                     hot = (readers, Some(read));
                 }
             }
         }
-        let hot_step = Step::across(before, stored.pages_read_line(), phases.since(t));
+        let hot_step = Step::across(before, self.touched(), phases.since(t));
         phases.mark_in("engine-dry: 6. the entering tasks' hottest read", frame);
 
         // The report.
@@ -432,8 +420,6 @@ impl<'d, 'a> Dry<'d, 'a> {
         line(text, format_args!("5. second wave:   {bound_step}; at most {} more tasks (every cell of every entering task moved)", second.len()));
         line(text, format_args!("6. hottest read:  {hot_step}; largest reader list among the entering tasks' reads: {} ({})", hot.0, Shown(hot.1)));
         line(text, format_args!("   grain of the woken tasks' reads: {grain}"));
-        let all_headers = stored.pages_read_line().header;
-        line(text, format_args!("   header shards read in all: {all_headers}{}", if all_headers == 0 { "" } else { " (a step read headers.rs: a bug of this file)" }));
         line(text, format_args!("woken, by kind: {}", ByKind::of(woken.iter().map(|(name, _)| *name), self.frame)));
         line(text, format_args!("entering, by kind: {}", ByKind::of(entering.iter().map(|(name, _)| *name), self.frame)));
         self.name_rows(text, path, new_parts, &entering)?;
@@ -461,7 +447,7 @@ impl<'d, 'a> Dry<'d, 'a> {
                 line(text, format_args!("  {} {how}: {path}:{line_no} `{}`", name.kind.name(), first.trim()));
                 continue;
             }
-            let file = page_for(self.stored, name, Ask::Row)?.and_then(|page| page.row(name)).map(|row| row.facts.file);
+            let file = crate::engine_answer_rows::RowHeaders::row_header(self.stored, name).map_err(EngineError::from)?.map(|row| row.facts.file);
             let shown = file.and_then(|file| (0..self.leaves.len()).map(|k| self.leaves.path(k)).find(|leaf| Name::file(leaf.as_bytes()) == file));
             match shown {
                 Some(file_path) => line(text, format_args!("  {name} {how}: in {file_path}")),

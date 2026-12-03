@@ -24,9 +24,7 @@ fn body_reads(io: &Io) -> std::vec::Vec<std::vec::Vec<(blaze_engine::CellId, bla
             .expect("the stored answer reads")
             .expect("the lazy expansion check stores an answer")
             .expect("the stored pointer is readable");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared())
-            .expect("the answer pages read")
-            .expect("the answer rows open");
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
         kept.answer
             .rows
             .iter()

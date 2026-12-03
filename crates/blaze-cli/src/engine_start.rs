@@ -18,6 +18,7 @@
 //! `Checked::runs`: types whole and no error; run_parent.rs
 //! `ParentError::NotChecked`, with the body's finding); a body nothing calls is never looked at.
 
+use blaze_engine::EngineError;
 use blaze_drive::Key;
 use blaze_drive::key::KINDS;
 use blaze_drive::{Command, Kind, Tool};
@@ -666,291 +667,53 @@ fn load_last_body_ids<'m, D: blaze_core::Driver>(
     Ok(Some((ContentId(prev_root), prev_record.bytes)))
 }
 
-/// Page-level reuse oracle comparing two engine answer [`blaze_engine::pages::Root`] directories.
-/// Any `Name` whose page key is identical in `prev_root` and `curr_root` (and whose `PLACE_SKIPPED`
-/// flag in `Root::places` did not flip) has mathematically identical `RowFacts`, record key, and
-/// immutable CAS record bytes (rules 21, 25, 26).
-struct PageReuseOracle<'a> {
-    bits: u8,
-    changed_pages: blaze_own::AVec<'a, u64>,
-    skipped_changed: blaze_own::AVec<'a, blaze_drive::Name>,
+/// Row-level reuse oracle over two rows answers (D5): a `Name` whose row has the same facts key,
+/// out and record in `prev` and `curr` (and, for a file, whose `PLACE_SKIPPED` flag did not
+/// flip) has identical `RowFacts`, record key and immutable CAS record bytes (rules 21, 25, 26).
+/// Each question is two binary searches in the answers read in place; a refused read is kept
+/// ([`RowsReuseOracle::refused`]) and stops the command after the walk (rule 3), answering
+/// "changed" until then.
+struct RowsReuseOracle<'p, 'c> {
+    prev: &'p dyn crate::engine_answer_rows::RowHeaders,
+    curr: &'c dyn crate::engine_answer_rows::RowHeaders,
+    refused: core::cell::Cell<Option<blaze_engine::last::LastError>>,
 }
 
-impl PageReuseOracle<'_> {
-    fn mark_changed(bits: &mut [u64], page: usize) {
-        if let Some(word) = bits.get_mut(page / 64) {
-            *word |= 1u64 << (page % 64);
-        }
+impl RowsReuseOracle<'_, '_> {
+    /// The first read either answer refused, if any.
+    fn refused(&self) -> Option<blaze_engine::last::LastError> {
+        self.refused.get()
     }
 
-    fn is_page_changed(bits: &[u64], page: usize) -> bool {
-        bits.get(page / 64).is_none_or(|word| (*word & (1u64 << (page % 64))) != 0)
-    }
-
-    fn collect_skipped_diff<'a>(
-        prev: &blaze_engine::pages::Root<'_>,
-        curr: &blaze_engine::pages::Root<'_>,
-        alloc: Alloc<'a>,
-    ) -> blaze_own::AVec<'a, blaze_drive::Name> {
-        let skipped = |place: Option<&blaze_engine::pages::FilePlace>| {
-            place.is_some_and(|p| (p.flags & crate::engine_check::PLACE_SKIPPED) != 0)
-        };
-        let mut diff = blaze_own::Vec::new_in(alloc);
-        for (&file, place) in curr.places.iter() {
-            if skipped(Some(place)) != skipped(prev.places.get(&file)) {
-                diff.push(file);
-            }
-        }
-        for (&file, place) in prev.places.iter() {
-            if skipped(Some(place)) && !curr.places.contains_key(&file) {
-                diff.push(file);
-            }
-        }
-        diff.sort_unstable();
-        diff.dedup();
-        diff
-    }
-
-    /// Sans-IO builder over flat page key slices (`!is_radix`), directly testable without a store.
-    /// When `ug_row_unchanged` is `true`, a changed `ug_page` is treated as a hash-bucket
-    /// collision (keeping `ug_page` marked changed so colliding tasks re-read fresh while allowing
-    /// delta `BZRI` reuse across all untouched pages).
-    fn from_flat_pages_with_ug<'a>(
-        bits: u8,
-        prev_pages: &[Key],
-        curr_pages: &[Key],
-        ug_row_unchanged: bool,
-        skipped_changed: blaze_own::AVec<'a, blaze_drive::Name>,
-        alloc: Alloc<'a>,
-    ) -> Option<PageReuseOracle<'a>> {
-        if prev_pages.len() != curr_pages.len() {
-            return None;
-        }
-        let page_count = 1usize.checked_shl(u32::from(bits))?;
-        if prev_pages.len() != page_count {
-            return None;
-        }
-        let words = page_count.div_ceil(64).max(1);
-        let mut changed_pages = blaze_own::Vec::with_capacity_in(words, alloc);
-        changed_pages.resize(words, 0u64);
-        for (idx, (pk, ck)) in prev_pages.iter().zip(curr_pages.iter()).enumerate() {
-            if pk != ck {
-                Self::mark_changed(changed_pages.as_mut_slice(), idx);
-            }
-        }
-        let ug_page = usize::try_from(blaze_engine::pages::content_page_of(blaze_drive::Name::unit_graph(), bits)).unwrap_or(usize::MAX);
-        if Self::is_page_changed(changed_pages.as_slice(), ug_page) && !ug_row_unchanged {
-            return None;
-        }
-        Some(PageReuseOracle { bits, changed_pages, skipped_changed })
-    }
-
-    #[cfg(test)]
-    fn from_flat_pages<'a>(
-        bits: u8,
-        prev_pages: &[Key],
-        curr_pages: &[Key],
-        skipped_changed: blaze_own::AVec<'a, blaze_drive::Name>,
-        alloc: Alloc<'a>,
-    ) -> Option<PageReuseOracle<'a>> {
-        Self::from_flat_pages_with_ug(bits, prev_pages, curr_pages, false, skipped_changed, alloc)
-    }
-
-    /// Sans-IO builder for flat roots (`!curr.is_radix()`).
-    fn from_flat_roots<'a>(
-        prev: &blaze_engine::pages::Root<'_>,
-        curr: &blaze_engine::pages::Root<'_>,
-        ug_row_unchanged: bool,
-        alloc: Alloc<'a>,
-    ) -> Option<PageReuseOracle<'a>> {
-        if prev.bits != curr.bits || prev.is_radix() || curr.is_radix() {
-            return None;
-        }
-        let skipped_changed = Self::collect_skipped_diff(prev, curr, alloc);
-        Self::from_flat_pages_with_ug(curr.bits, prev.pages.as_slice(), curr.pages.as_slice(), ug_row_unchanged, skipped_changed, alloc)
+    fn skipped(place: Option<blaze_engine::pages::FilePlace>) -> bool {
+        place.is_some_and(|p| (p.flags & crate::engine_check::PLACE_SKIPPED) != 0)
     }
 }
 
-impl crate::run_ids::ReuseOracle for PageReuseOracle<'_> {
+impl crate::run_ids::ReuseOracle for RowsReuseOracle<'_, '_> {
     fn unchanged(&self, name: blaze_drive::Name) -> bool {
-        let page = usize::try_from(blaze_engine::pages::content_page_of(name, self.bits)).unwrap_or(usize::MAX);
-        if Self::is_page_changed(self.changed_pages.as_slice(), page) {
+        let (prev, curr) = match (self.prev.row_header(name), self.curr.row_header(name)) {
+            (Ok(prev), Ok(curr)) => (prev, curr),
+            (Err(why), _) | (_, Err(why)) => {
+                if self.refused.get().is_none() {
+                    self.refused.set(Some(why));
+                }
+                return false;
+            }
+        };
+        let same = match (prev, curr) {
+            (Some(prev), Some(curr)) => prev.facts.key == curr.facts.key && prev.facts.out == curr.facts.out && prev.record == curr.record,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
             return false;
         }
-        if name.kind == Kind::FileItems && self.skipped_changed.binary_search(&name).is_ok() {
+        if name.kind == Kind::FileItems && Self::skipped(self.prev.place(name)) != Self::skipped(self.curr.place(name)) {
             return false;
         }
         true
     }
-}
-
-fn decode_root_from_store<'a, 'm>(
-    cx: &Cx,
-    store: &mut dyn crate::store::Store<'m>,
-    key: Key,
-    alloc: blaze_own::SharedAlloc<'a>,
-) -> Result<Option<blaze_engine::pages::Root<'a>>, CliError> {
-    let Some(held) = store.get(cx, key)? else { return Ok(None) };
-    let mut store_err: Option<CliError> = None;
-    let decoded = blaze_engine::pages::decode_root_with(
-        blaze_engine::pages::Sealed::by_store(key, held.bytes, held.proof),
-        |sub_key| match store.get(cx, sub_key) {
-            Ok(found) => found.map(|h| Ok(blaze_engine::pages::Sealed::by_store(sub_key, h.bytes, h.proof))),
-            Err(err) => {
-                match store_err {
-                    None => store_err = Some(err),
-                    Some(_) => bstd::error::ignored(err, Ignore::AfterFirstRead),
-                }
-                None
-            }
-        },
-        alloc,
-    );
-    if let Some(err) = store_err {
-        return Err(err);
-    }
-    Ok(decoded.ok())
-}
-
-fn decode_shard_from_store<'a, 'm>(
-    cx: &Cx,
-    store: &mut dyn crate::store::Store<'m>,
-    key: Key,
-    shard: u32,
-    bits: u8,
-    alloc: blaze_own::SharedAlloc<'a>,
-) -> Result<Option<blaze_engine::pages::RadixShard<'a>>, CliError> {
-    let Some(held) = store.get(cx, key)? else { return Ok(None) };
-    Ok(blaze_engine::pages::decode_radix_shard(
-        blaze_engine::pages::Sealed::by_store(key, held.bytes, held.proof),
-        shard,
-        bits,
-        alloc,
-    )
-    .ok())
-}
-
-/// Inspects `Name::unit_graph()` directly on `prev_page_key` and `curr_page_key` when `ug_page`'s
-/// page key moved: returns `Ok(true)` iff the `UnitGraph` row's `out`, `key`, and stored record key
-/// are bit-for-bit identical (meaning `ug_page` moved solely due to a hash-bucket collision with an
-/// unrelated task, so delta `BZRI` remains 100% sound under rule 21).
-fn unit_graph_row_unchanged<'m>(
-    cx: &Cx,
-    store: &mut dyn crate::store::Store<'m>,
-    prev_page_key: Key,
-    curr_page_key: Key,
-    ug_page: u32,
-    bits: u8,
-) -> Result<bool, CliError> {
-    if prev_page_key == Key::default() || curr_page_key == Key::default() {
-        return Ok(false);
-    }
-    let Some(prev_held) = store.get(cx, prev_page_key)? else { return Ok(false) };
-    let Some(curr_held) = store.get(cx, curr_page_key)? else { return Ok(false) };
-    let Ok(prev_page) = blaze_engine::pages::VerifiedPage::open(
-        blaze_engine::pages::Sealed::by_store(prev_page_key, prev_held.bytes, prev_held.proof),
-        ug_page,
-        bits,
-    ) else {
-        return Ok(false);
-    };
-    let Ok(curr_page) = blaze_engine::pages::VerifiedPage::open(
-        blaze_engine::pages::Sealed::by_store(curr_page_key, curr_held.bytes, curr_held.proof),
-        ug_page,
-        bits,
-    ) else {
-        return Ok(false);
-    };
-    let ug = blaze_drive::Name::unit_graph();
-    let Some(prev_row) = prev_page.row(ug) else { return Ok(false) };
-    let Some(curr_row) = curr_page.row(ug) else { return Ok(false) };
-    Ok(prev_row.facts.out == curr_row.facts.out
-        && prev_row.facts.key == curr_row.facts.key
-        && prev_page.record(ug) == curr_page.record(ug))
-}
-
-fn build_page_reuse_oracle<'a, 'm>(
-    cx: &Cx,
-    store: &mut dyn crate::store::Store<'m>,
-    prev_root_id: ContentId,
-    curr_root_id: ContentId,
-    scratch: blaze_own::SharedAlloc<'static>,
-    alloc: Alloc<'a>,
-) -> Result<(Option<PageReuseOracle<'a>>, Option<blaze_engine::pages::Root<'static>>), CliError> {
-    if prev_root_id == curr_root_id {
-        return Ok((None, None));
-    }
-    let Some(prev) = decode_root_from_store(cx, store, Key(prev_root_id), scratch)? else { return Ok((None, None)) };
-    let Some(curr) = decode_root_from_store(cx, store, Key(curr_root_id), scratch)? else { return Ok((None, None)) };
-    if prev.bits != curr.bits {
-        return Ok((None, Some(curr)));
-    }
-    let ug_page_u32 = blaze_engine::pages::content_page_of(blaze_drive::Name::unit_graph(), curr.bits);
-    let ug_page = usize::try_from(ug_page_u32).unwrap_or(usize::MAX);
-    if !curr.is_radix() {
-        let prev_ug = prev.pages.get(ug_page).copied().unwrap_or_default();
-        let curr_ug = curr.pages.get(ug_page).copied().unwrap_or_default();
-        let ug_unchanged = if prev_ug != curr_ug {
-            unit_graph_row_unchanged(cx, store, prev_ug, curr_ug, ug_page_u32, curr.bits)?
-        } else {
-            false
-        };
-        let oracle = PageReuseOracle::from_flat_roots(&prev, &curr, ug_unchanged, alloc);
-        return Ok((oracle, Some(curr)));
-    }
-    if prev.page_shards.len() != curr.page_shards.len() {
-        return Ok((None, Some(curr)));
-    }
-    let words = curr.page_count().div_ceil(64).max(1);
-    let mut changed_pages = blaze_own::Vec::with_capacity_in(words, alloc);
-    changed_pages.resize(words, 0u64);
-    let ug_shard = ug_page / blaze_engine::pages::RADIX_LEAF_PAGES;
-    let ug_slot = ug_page % blaze_engine::pages::RADIX_LEAF_PAGES;
-    let mut prev_ug_key = Key::default();
-    let mut curr_ug_key = Key::default();
-    // In `BER6`, content entries live exclusively in the lower half of radix shards.
-    let content_shards = prev.page_shards.len() / 2;
-    for (shard_idx, (&prev_sk, &curr_sk)) in prev.page_shards.iter().zip(curr.page_shards.iter()).take(content_shards).enumerate() {
-        if prev_sk == curr_sk {
-            continue;
-        }
-        let Ok(shard_u32) = u32::try_from(shard_idx) else { return Ok((None, Some(curr))) };
-        let prev_shard = if prev_sk == Key::default() {
-            None
-        } else {
-            let Some(decoded) = decode_shard_from_store(cx, store, prev_sk, shard_u32, curr.bits, scratch)? else {
-                return Ok((None, Some(curr)));
-            };
-            Some(decoded)
-        };
-        let curr_shard = if curr_sk == Key::default() {
-            None
-        } else {
-            let Some(decoded) = decode_shard_from_store(cx, store, curr_sk, shard_u32, curr.bits, scratch)? else {
-                return Ok((None, Some(curr)));
-            };
-            Some(decoded)
-        };
-        if shard_idx == ug_shard {
-            prev_ug_key = prev_shard.as_ref().and_then(|s| s.keys.get(ug_slot).copied()).unwrap_or_default();
-            curr_ug_key = curr_shard.as_ref().and_then(|s| s.keys.get(ug_slot).copied()).unwrap_or_default();
-        }
-        let base = shard_idx * blaze_engine::pages::RADIX_LEAF_PAGES;
-        for slot in 0..blaze_engine::pages::RADIX_LEAF_PAGES {
-            let pk = prev_shard.as_ref().and_then(|s| s.keys.get(slot).copied()).unwrap_or_default();
-            let ck = curr_shard.as_ref().and_then(|s| s.keys.get(slot).copied()).unwrap_or_default();
-            if pk != ck {
-                PageReuseOracle::mark_changed(changed_pages.as_mut_slice(), base + slot);
-            }
-        }
-    }
-    if PageReuseOracle::is_page_changed(changed_pages.as_slice(), ug_page)
-        && !unit_graph_row_unchanged(cx, store, prev_ug_key, curr_ug_key, ug_page_u32, curr.bits)?
-    {
-        return Ok((None, Some(curr)));
-    }
-    let skipped_changed = PageReuseOracle::collect_skipped_diff(&prev, &curr, alloc);
-    Ok((Some(PageReuseOracle { bits: curr.bits, changed_pages, skipped_changed }), Some(curr)))
 }
 
 /// The body ids of the answer at its root (run_ids.rs): one get when a start under this root
@@ -964,20 +727,17 @@ fn build_page_reuse_oracle<'a, 'm>(
 pub(crate) fn body_ids<'a, 'r: 'a, 'm: 'a>(
     cx: &Cx, standing: &mut Standing<'r, 'm>, list: &blaze_world::crate_list::CrateList<'_>, asked: &'a crate::run_ids::Asked, bump: blaze_own::Bump<'a>,
 ) -> Result<RunIds<'a>, CliError> {
-    let (ids, _) = body_ids_with_root(cx, standing, list, asked, bump)?;
-    Ok(ids)
+    body_ids_with_root(cx, standing, list, asked, bump)
 }
 
-/// Like [`body_ids`], also returning the decoded current engine [`blaze_engine::pages::Root`]
-/// when the delta fast path decoded it, so `run_tests_status` reuses it without decoding
-/// `standing.root` a second time (rule 77).
+/// [`body_ids`]' work.
 fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
     list: &blaze_world::crate_list::CrateList<'_>,
     asked: &'a crate::run_ids::Asked,
     bump: blaze_own::Bump<'a>,
-) -> Result<(RunIds<'a>, Option<blaze_engine::pages::Root<'static>>), CliError> {
+) -> Result<RunIds<'a>, CliError> {
     let alloc = bump.alloc();
     let frame = standing.frame;
     let refused = |error: RunIdsError<'_>| {
@@ -1011,7 +771,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     let reading = |ids: RunIds<'a>| ids.reading::<crate::run_ids::Production>(from).map_err(|why| refused(RunIdsError::Unread(why)));
     if let Some(ids) = RunIds::from_record(cx, &mut *standing.store, cert, toolchain, &tools, bump).map_err(refused)? {
         save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-        return Ok((reading(ids)?, None));
+        return reading(ids);
     }
     // Each active member unit's root and view: the walk asks each unit's row of a body at its view (D191).
     let scoped = crate::engine_check::ScopedUnits::of(standing.scope, list, standing.heap.alloc());
@@ -1020,9 +780,8 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     let body_tool = blaze_engine::Tools(tools).of(blaze_drive::Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
     // Incremental delta fast path: check this checkout's own anchor first, then the cross-worktree
     // workspace anchor (so a fresh worktree adopting a shared base hits delta `BZRI` on its first
-    // edit). Diff `prev_root` vs `curr_root` pages and copy all standing crates/files/checks
-    // directly from `prev_ids` without opening their records.
-    let mut cached_curr_root: Option<blaze_engine::pages::Root<'static>> = None;
+    // edit). Compare `prev_root`'s and `curr_root`'s rows and copy all standing
+    // crates/files/checks directly from `prev_ids` without opening their records.
     let mut prior_anchor = load_last_body_ids(lent, &last_ptr).map_err(CliError::Start)?;
     if prior_anchor.is_none()
         && let Some(ptr) = ws_ptr.as_ref()
@@ -1035,16 +794,24 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
         if let Ok(prev_ids) = RunIds::read(prev_bytes, prev_bump)
             && prev_ids.matches_build(toolchain, &tools)
         {
-            let (oracle, decoded_curr) = build_page_reuse_oracle(cx, &mut *standing.store, prev_root_id, standing.root, standing.heap.shared(), alloc)?;
-            cached_curr_root = decoded_curr;
-            if let Some(oracle) = oracle {
+            let prev = if prev_root_id == standing.root {
+                None
+            } else {
+                crate::engine_answer_rows::OpenedRows::open_dyn(cx, &mut *standing.store, Key(prev_root_id), standing.heap.shared())?.ok()
+            };
+            if let Some(prev) = prev {
+                let held = prev.held();
+                let oracle = RowsReuseOracle { prev: &held, curr: standing.rows(), refused: core::cell::Cell::new(None) };
                 let mut answer = standing.answer();
                 let walk = crate::run_ids::workspace_of_delta(cx, &mut answer, body_tool, &units, walk_from, &prev_ids, &oracle, alloc).map_err(refused)?;
                 let ids = RunIds::from_walked(cx, toolchain, list, scoped.as_ref(), &tools, &walk, &mut answer, Some((&prev_ids, &oracle)), most, bump).map_err(refused)?;
                 drop(answer);
+                if let Some(why) = oracle.refused() {
+                    return Err(EngineError::from(why).into());
+                }
                 ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
                 save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-                return Ok((reading(ids)?, cached_curr_root));
+                return reading(ids);
             }
         }
     }
@@ -1054,7 +821,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     drop(answer);
     ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
     save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-    Ok((reading(ids)?, cached_curr_root))
+    reading(ids)
 }
 
 /// CAS memo domain for pure-Rust (`send: None`) native image results keyed by exact closure
@@ -1681,7 +1448,7 @@ pub(crate) fn run_tests_status(
         }
         phases.mark_cx(cx, "test_inventory", frame);
         let began = phases.now();
-        let (ids, decoded_curr_root) = body_ids_with_root(cx, &mut standing, list, &asked, bump)?;
+        let ids = body_ids_with_root(cx, &mut standing, list, &asked, bump)?;
         let ids_ns = phases.since(began);
         phases.mark_cx(cx, "body_ids", frame);
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);
@@ -1691,11 +1458,9 @@ pub(crate) fn run_tests_status(
         let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
         let certificate = crate::start_list::Certificate::of_answer(&standing);
         let tools_digest = crate::test_cache::tools_digest(&standing.tools);
-        let curr_root = match decoded_curr_root {
-            Some(root) => Some(root),
-            None => decode_root_from_store(cx, &mut *standing.store, Key(standing.root), standing.heap.shared())?,
-        };
-        let digest_ctx = crate::test_cache::SuiteDigestContext::new(curr_root.as_ref(), standing.errors, alloc);
+        let engine_tools = blaze_engine::Tools(standing.tools);
+        let engine = crate::test_cache::EngineAnswer { rows: standing.rows(), tools: &engine_tools, scratch: standing.heap.shared() };
+        let digest_ctx = crate::test_cache::SuiteDigestContext::new(Some(engine), standing.errors, alloc).map_err(EngineError::from)?;
         let mut specs = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
         for (_, unit) in &inventory.suites {
             let builder = crate::run_parent::builder_for(unit.edition.name(), overflow, panic, producer, machine).map_err(parent)?;
@@ -1706,14 +1471,14 @@ pub(crate) fn run_tests_status(
                 &ids,
                 tools_digest,
                 standing.root,
-                curr_root.as_ref(),
+                Some(engine),
                 &digest_ctx,
                 alloc,
-            );
+            )
+            .map_err(EngineError::from)?;
             specs.push(crate::test_drive::SuiteSpec { unit: *unit, builder, digests });
         }
         drop(digest_ctx);
-        drop(curr_root);
         let lent = standing.lent;
         let prep_erased = blaze_own::Erased::new(frame);
         let prep_bump = prep_erased.bump();
@@ -1935,63 +1700,6 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(bin, whole);
         assert_ne!(bin, a);
-    }
-
-    #[test]
-    fn page_reuse_oracle_tracks_changed_pages_skipped_toggles_and_unit_graph() {
-        use crate::run_ids::ReuseOracle as _;
-
-        let alloc = blaze_own::testing::heap().alloc();
-        let bits = 4u8; // 16 pages
-        let prev = [blaze_drive::Key(blaze_ids::ContentId([0x10; 32])); 16];
-        let mut curr = prev;
-        let edited_file = blaze_drive::Name::file(b"crates/a/src/lib.rs");
-        let skipped_file = blaze_drive::Name::file(b"crates/b/src/bin/extra.rs");
-        let untouched_file = blaze_drive::Name::file(b"crates/c/src/lib.rs");
-        let edited_page = usize::try_from(blaze_engine::pages::content_page_of(edited_file, bits)).unwrap_or(0);
-        let ug_page = usize::try_from(blaze_engine::pages::content_page_of(blaze_drive::Name::unit_graph(), bits)).unwrap_or(0);
-        let target_page = if edited_page == ug_page { (edited_page + 1) % 8 } else { edited_page };
-        if let Some(slot) = curr.get_mut(target_page) {
-            *slot = blaze_drive::Key(blaze_ids::ContentId([0x20; 32]));
-        }
-
-        let mut skipped = blaze_own::Vec::new_in(alloc);
-        skipped.push(skipped_file);
-        let oracle = super::PageReuseOracle::from_flat_pages(bits, &prev, &curr, skipped, alloc);
-        assert!(oracle.is_some(), "oracle must construct when UnitGraph page is unchanged");
-        if let Some(oracle) = oracle {
-            if edited_page == target_page {
-                assert!(!oracle.unchanged(edited_file), "changed page must report unchanged=false");
-            }
-            assert!(!oracle.unchanged(skipped_file), "PLACE_SKIPPED toggle must report unchanged=false");
-            let untouched_page = usize::try_from(blaze_engine::pages::content_page_of(untouched_file, bits)).unwrap_or(0);
-            if untouched_page != target_page {
-                assert!(oracle.unchanged(untouched_file), "untouched page must report unchanged=true");
-            }
-        }
-
-        // Control: when UnitGraph's page changed and UnitGraph's row moved, oracle returns None so full walk runs.
-        if let Some(slot) = curr.get_mut(ug_page) {
-            *slot = blaze_drive::Key(blaze_ids::ContentId([0x30; 32]));
-        }
-        assert!(
-            super::PageReuseOracle::from_flat_pages(bits, &prev, &curr, blaze_own::Vec::new_in(alloc), alloc).is_none(),
-            "changed UnitGraph page with moved UnitGraph row must disable delta reuse"
-        );
-        // Hash-bucket collision on `ug_page` when `Name::unit_graph()` row is unchanged:
-        // oracle succeeds, marks `ug_page` changed (so colliding tasks re-read fresh), and keeps
-        // all untouched pages reusable!
-        let colliding = super::PageReuseOracle::from_flat_pages_with_ug(bits, &prev, &curr, true, blaze_own::Vec::new_in(alloc), alloc);
-        assert!(colliding.is_some(), "ug_page hash-bucket collision with unchanged UnitGraph row must allow delta reuse");
-        if let Some(oracle) = colliding {
-            assert!(!oracle.unchanged(blaze_drive::Name::unit_graph()), "ug_page itself remains marked changed for colliding tasks");
-            let untouched_page = usize::try_from(blaze_engine::pages::content_page_of(untouched_file, bits)).unwrap_or(0);
-            if untouched_page != target_page && untouched_page != ug_page {
-                assert!(oracle.unchanged(untouched_file), "untouched pages stay reusable across ug_page collision");
-            }
-        }
-        // Control: mismatched slice length returns None.
-        assert!(super::PageReuseOracle::from_flat_pages(bits, &prev[..8], &curr, blaze_own::Vec::new_in(alloc), alloc).is_none());
     }
 
     #[test]

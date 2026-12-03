@@ -1,22 +1,24 @@
 //! `engine-check`'s stored answer in blaze-answer's form (runtime.md, "The answer's stored form",
-//! F0; the switch is D5), behind the seam blaze-engine last.rs states, beside the page form
-//! (engine_answer.rs), not yet switched on. Both forms answer the seam: [`RowsAnswer`] over the
-//! segments read in place, [`PagesAnswer`] over the page form's loaded [`Kept`], so the switch is
-//! one type parameter (rule 78).
+//! F0), behind the seam blaze-engine last.rs states: since D5 (docs/v2/plan/design/
+//! request-rows-spill.md) the only stored form. [`RowsAnswer`] answers the seam over the
+//! segments read in place; [`PagesAnswer`] answers it over an answer held whole in memory
+//! ([`Kept`], a test's), so a test compares the two by one type parameter (rule 78).
 //!
 //! ```text
-//! names           engine.<16 hex>.<64 hex>.rows   the root's key alone (engine_answer.rs `root_name`,
-//!                                                 then `tools_digest`: [`root_names`])
+//! names           engine.<16 hex>.<64 hex>.rows   the root's key alone (under the answer's name,
+//!                                                 engine_answer.rs `root_name`, then
+//!                                                 `tools_digest`: [`root_names`])
 //!                 engine.<16 hex>.<64 hex>.rows.segments   an indexed root of the live segments, lines and row payloads
 //!                 engine.tree.<64 hex of H(tree digest, every kind's tool)>   and its `.segments`:
 //!                 the same keys, so a second worktree at the same tree finds the answer
 //! the root        blaze-answer's root bytes, under the key of its bytes ([`root_key`])
 //! a segment       its bytes, under its `SegmentRef::id` (the digest of its bytes)
 //! the summary     files u32 | printed u8 (bit 0 names checked, 1 bodies whole, 2 replayable) |
-//!                 findings u32 | owed u32: the certificate's facts, as the page form's pointer
+//!                 findings u32 | owed u32: the certificate's facts, as the pointer's | the
+//!                 places record's key [32]
 //! ```
 //!
-//! A root's keys are a set to the store, not an order (engine_answer.rs `save`), so the root's
+//! A root's keys are a set to the store, not an order ([`save_rows`]), so the root's
 //! key is alone under its name and the segments are kept under a second.
 //!
 //! The write ([`write_effects`]): every new segment, then the root, then the four pins, in that
@@ -68,8 +70,9 @@ use crate::store::{CommandStore, Sharing, Store as _};
 const ROOT_DOMAIN: &str = "blaze-cli engine answer rows root";
 const TREE_DOMAIN: &str = "blaze-cli engine answer tree";
 
-/// The summary's bytes: files u32, printed u8, findings u32, owed u32.
-pub(crate) const SUMMARY_BYTES: usize = 4 + 1 + 4 + 4;
+/// The summary's bytes: files u32, printed u8, findings u32, owed u32, then the places record's
+/// key ([`encode_places`]): the root names every record of its answer.
+pub(crate) const SUMMARY_BYTES: usize = 4 + 1 + 4 + 4 + 32;
 
 /// One binary search's probes at the cap of a segment (2^22 rows: 22 steps of a u32).
 const PROBE_BYTES: u64 = 4 * 22;
@@ -83,14 +86,15 @@ const ROW_BYTES: u64 = (ROW_FIXED_BYTES + ROW_COLD_BYTES) as u64;
 /// A read, at most: the widest a read list packs one (32 bits).
 const READ_BYTES_MOST: u64 = 4;
 
-/// The certificate's facts as the root's summary.
-pub(crate) fn summary(facts: &Facts) -> [u8; SUMMARY_BYTES] {
+/// The certificate's facts and the places record's key as the root's summary.
+pub(crate) fn summary(facts: &Facts, places: Key) -> [u8; SUMMARY_BYTES] {
     let mut out = [0u8; SUMMARY_BYTES];
     out[0..4].copy_from_slice(&facts.files.to_le_bytes());
     let printed = facts.printed;
     out[4] = u8::from(printed.names) | u8::from(printed.bodies_whole) << 1 | u8::from(printed.replayable) << 2;
     out[5..9].copy_from_slice(&facts.findings.to_le_bytes());
     out[9..13].copy_from_slice(&facts.owed.to_le_bytes());
+    out[13..45].copy_from_slice(&places.0.0);
     out
 }
 
@@ -98,13 +102,15 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-/// The facts a summary holds; `None`: not a summary of this form.
-fn facts_of(bytes: &[u8]) -> Option<Facts> {
+/// The facts and the places record's key a summary holds; `None`: not a summary of this form.
+fn facts_of(bytes: &[u8]) -> Option<(Facts, Key)> {
     if bytes.len() != SUMMARY_BYTES || bytes[4] > 7 {
         return None;
     }
     let printed = Printed { names: bytes[4] & 1 != 0, bodies_whole: bytes[4] & 2 != 0, replayable: bytes[4] & 4 != 0 };
-    Some(Facts { files: word(bytes, 0), printed, findings: word(bytes, 5), owed: word(bytes, 9) })
+    let mut places = [0u8; 32];
+    places.copy_from_slice(&bytes[13..45]);
+    Some((Facts { files: word(bytes, 0), printed, findings: word(bytes, 5), owed: word(bytes, 9) }, Key(ContentId(places))))
 }
 
 /// The store key of a root's bytes.
@@ -121,14 +127,13 @@ pub(crate) struct RootNames<'f> {
     pub(crate) tree_segments: blaze_own::String<&'f Frame>,
 }
 
-/// The names of the checkout's rows answer for `tools`, and of the answer of the tree `tree`.
-/// A checkout's name is local (its path is hashed in, engine_answer.rs `root_name`); the tree's
-/// holds only the tree's digest and the tools (rule 25). The page form's root no longer holds
-/// the tools (its pointer does, engine_answer.rs "THE TOOLS"); this form's [`certified`] reads
-/// no tools, so its checkout names keep them: the tools' digest after `.rows`.
-pub(crate) fn root_names<'f>(checkout: &str, tools: &Tools, tree: &TreeDigest, frame: &'f Frame) -> RootNames<'f> {
-    let checkout_root = crate::engine_answer::root_name(checkout, frame);
-    let pages = bstd::mem::format_in!(frame, "{}.{:x}", checkout_root.as_str(), crate::engine_answer::tools_digest(tools));
+/// The names of the rows answer saved under the answer name `name` for `tools`, and of the
+/// answer of the tree `tree`. The checkout's are under `name` (engine_answer.rs `root_name`,
+/// `scoped_root_name` or a base slot's prefix: local, its path hashed in), [`checkout_names`];
+/// the tree's hold only the tree's digest and the tools (rule 25). [`certified`] reads no tools,
+/// so the checkout's names keep them: the tools' digest before `.rows`.
+pub(crate) fn root_names<'f>(name: &str, tools: &Tools, tree: &TreeDigest, frame: &'f Frame) -> RootNames<'f> {
+    let (checkout_name, checkout_segments) = checkout_names(name, tools, frame);
     let mut input = blaze_ids::Hasher::new(TREE_DOMAIN);
     input.update(&tree.0);
     for tool in tools.0.iter() {
@@ -136,11 +141,29 @@ pub(crate) fn root_names<'f>(checkout: &str, tools: &Tools, tree: &TreeDigest, f
     }
     let tree_name = bstd::mem::format_in!(frame, "engine.tree.{:x}", input.finish());
     RootNames {
-        checkout: bstd::mem::format_in!(frame, "{}.rows", pages.as_str()),
-        checkout_segments: bstd::mem::format_in!(frame, "{}.rows.segments", pages.as_str()),
+        checkout: checkout_name,
+        checkout_segments,
         tree_segments: bstd::mem::format_in!(frame, "{}.segments", tree_name.as_str()),
         tree: tree_name,
     }
+}
+
+/// [`root_names`]' checkout half: the names of the rows root and of its segments' indexes saved
+/// under the answer name `name`, which no tree enters. Each starts `{name}.`, so what unroots or
+/// renews an answer's names by its prefix (engine_answer.rs `is_checkout_root`) reaches them.
+pub(crate) fn checkout_names<'f>(name: &str, tools: &Tools, frame: &'f Frame) -> (blaze_own::String<&'f Frame>, blaze_own::String<&'f Frame>) {
+    let base = bstd::mem::format_in!(frame, "{name}.{:x}", crate::engine_answer::tools_digest(tools));
+    (bstd::mem::format_in!(frame, "{}.rows", base.as_str()), bstd::mem::format_in!(frame, "{}.rows.segments", base.as_str()))
+}
+
+/// Whether every name the rows answer saved under the answer name `name` for `tools` hangs from
+/// is live in `lent`'s manifest ([`save_rows`]: `{name}.answer`, the index naming the root, its
+/// places and lines; the checkout's rows root and its segments' indexes, [`checkout_names`]):
+/// the certificate's check, with no record read, that nothing it would stand on was evicted.
+pub(crate) fn rows_live<D: Driver>(lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>, name: &str, tools: &Tools, frame: &Frame) -> bool {
+    let answer = bstd::mem::format_in!(frame, "{name}.{}", crate::engine_answer::ANSWER_ROOT);
+    let (rows, segments) = checkout_names(name, tools, frame);
+    [answer.as_str(), rows.as_str(), segments.as_str()].iter().all(|one| lent.root_named(one).is_some())
 }
 
 /// Why the stored rows answer is not read: the request answers in full and writes it anew.
@@ -183,9 +206,32 @@ pub(crate) struct RowsRoot<'m> {
     pub(crate) key: Key,
     directory: RootView<'m>,
     facts: Facts,
+    places: Key,
 }
 
 impl<'m> RowsRoot<'m> {
+    /// The tree the root answers.
+    pub(crate) fn tree(&self) -> TreeDigest {
+        self.directory.tree()
+    }
+
+    /// The live segments the root names.
+    pub(crate) fn segments<'s>(&self, alloc: SharedAlloc<'s>) -> Vec<SegmentRef, SharedAlloc<'s>> {
+        let mut out = Vec::new_in(alloc);
+        out.extend(self.directory.segments());
+        out
+    }
+
+    /// The places record's key, from the root's summary.
+    pub(crate) fn places(&self) -> Key {
+        self.places
+    }
+
+    /// The root's own bytes' lines record key.
+    pub(crate) fn lines(&self) -> Key {
+        Key(ContentId(self.directory.lines().0))
+    }
+
     pub(crate) fn open(key: Key, bytes: &'m [u8]) -> Result<Self, RowsUnreadable> {
         if bytes.len() > RootView::MAX_BYTES {
             let why = AnswerError::Cap { what: "root bytes", cap: RootView::MAX_BYTES as u64 };
@@ -197,8 +243,8 @@ impl<'m> RowsRoot<'m> {
         }
         let directory = RootView::parse(bytes).map_err(|why| RowsUnreadable::Answer(why.into()))?;
         let summary = directory.summary();
-        let facts = facts_of(summary).ok_or(RowsUnreadable::Summary { bytes: summary.len() })?;
-        Ok(Self { key, directory, facts })
+        let (facts, places) = facts_of(summary).ok_or(RowsUnreadable::Summary { bytes: summary.len() })?;
+        Ok(Self { key, directory, facts, places })
     }
 }
 
@@ -1004,7 +1050,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
     /// carried with its owing cleared; the owed cells whole; the cells the generation rule moves
     /// that no define moved; then the summary of the counts kept row by row. A row the request
     /// did not touch is carried by its generation: not rewritten, not read.
-    pub(crate) fn commit<'m>(&self, close: &Close<'_>, plant: Plant, alloc: Alloc<'m>) -> Result<(Effects<'m>, RowsWritten), LastError> {
+    pub(crate) fn commit<'m>(&self, close: &Close<'_>, places: Key, plant: Plant, alloc: Alloc<'m>) -> Result<(Effects<'m>, RowsWritten), LastError> {
         let view = self.last.view();
         let generations = self.work.generations();
         let mut next = RowsNext::new(view, self.last.counts(), plant, alloc);
@@ -1065,7 +1111,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
             .ok_or(AnswerError::Cap { what: "obligations in a certificate", cap: u64::from(u32::MAX) })?;
         let facts = Facts { files: counts.files, printed: close.printed, findings: counts.findings, owed };
         written.facts = facts;
-        let effects = NextAnswer::finish(next, &close.tree, &summary(&facts), &close.lines)?;
+        let effects = NextAnswer::finish(next, &close.tree, &summary(&facts, places), &close.lines)?;
         Ok((effects, written))
     }
 }
@@ -1322,9 +1368,10 @@ pub(crate) fn write_effects<K: AnswerSink>(sink: &mut K, names: &RootNames<'_>, 
     Ok(saved)
 }
 
-/// The last answer in the page form behind the same seam: the loaded [`Kept`] (engine_answer.rs
-/// `load_answer`, which read every page), the pointer's facts, and the tree the sweep found the
-/// pointer answers (`Some` when nothing it read moved: the page form keeps no tree digest).
+#[cfg(test)]
+/// An answer held whole in memory behind the same seam (a test's): the [`Kept`] ([`kept_of`]
+/// reads one from a rows answer), the pointer's facts, and the tree it answers (`Some` when
+/// nothing it read moved).
 pub(crate) struct PagesAnswer<'k, 'a> {
     kept: &'k Kept<'a>,
     facts: Facts,
@@ -1332,6 +1379,7 @@ pub(crate) struct PagesAnswer<'k, 'a> {
     counters: Counters,
 }
 
+#[cfg(test)]
 impl<'k, 'a> PagesAnswer<'k, 'a> {
     /// `bytes`: the pages' bytes `load_answer` read (`Root::bytes`): the load touched them all.
     pub(crate) fn new(kept: &'k Kept<'a>, bytes: u64, facts: Facts, answered: Option<TreeDigest>) -> PagesAnswer<'k, 'a> {
@@ -1344,12 +1392,14 @@ impl<'k, 'a> PagesAnswer<'k, 'a> {
     }
 }
 
+#[cfg(test)]
 /// A page row's reads as the seam's cells.
 pub(crate) struct PageReads<'r> {
     inner: core::slice::Iter<'r, (CellId, ContentId)>,
     walked: &'r AtomicU64,
 }
 
+#[cfg(test)]
 impl Iterator for PageReads<'_> {
     type Item = CellId;
 
@@ -1360,12 +1410,14 @@ impl Iterator for PageReads<'_> {
     }
 }
 
+#[cfg(test)]
 /// A page row's defines as the seam's cells.
 pub(crate) struct PageDefines<'r> {
     of: Name,
     inner: core::slice::Iter<'r, (Cell, ContentId)>,
 }
 
+#[cfg(test)]
 impl Iterator for PageDefines<'_> {
     type Item = (CellId, CellDigest);
 
@@ -1375,6 +1427,7 @@ impl Iterator for PageDefines<'_> {
     }
 }
 
+#[cfg(test)]
 impl LastAnswer for PagesAnswer<'_, '_> {
     type Task = Name;
     type Cell = CellId;
@@ -1761,73 +1814,54 @@ pub(crate) fn decode_places<'a>(bytes: &[u8], alloc: SharedAlloc<'a>) -> Result<
     Ok(Places { places, units })
 }
 
-/// The rows answer's pointer's form inside its seal (D5): the magic, the rows root's key, the
-/// places record's key ([`encode_places`]), the tools' digest (engine_answer.rs `tools_digest`:
-/// the certificate stands only under equal tools), then the journal's places, of their own
-/// length. The sweep's leaf table is the seal's second part, as in the page form's pointer. The
-/// lines record's key and the certificate's facts are the root's (its summary), read with it.
-pub(crate) const ROWS_POINTER_MAGIC: &[u8; 4] = b"BER1";
-const ROWS_POINTER_BYTES: usize = 4 + 32 + 32 + 32;
-const ROWS_POINTER_DOMAIN: &str = "blaze-cli engine-check rows pointer";
+/// The digest of the tree a request read (its sweep's leaves): each leaf's kind, path and what a
+/// reader sees of it ([`crate::sweep::Leaf::state`]), in (kind, path) order. No stamp is in it
+/// (rule 21: a time is the machine's), so two checkouts of one tree name one tree answer
+/// ([`root_names`]).
+pub(crate) fn tree_of(leaves: &crate::sweep::Rows<'_>, frame: &Frame) -> TreeDigest {
+    let mut order: blaze_own::Vec<&crate::sweep::Leaf, &Frame> = blaze_own::Vec::with_capacity_in(leaves.rows.len(), frame);
+    order.extend(leaves.rows.iter());
+    order.sort_unstable_by(|a, b| (a.kind as u8, leaves.path(a)).cmp(&(b.kind as u8, leaves.path(b))));
+    let mut input = blaze_ids::Hasher::new(TREE_DOMAIN);
+    for leaf in order.iter() {
+        let (flags, id) = leaf.state();
+        let path = leaves.path(leaf);
+        input.update(&[leaf.kind as u8, flags]);
+        input.update(&u32::try_from(path.len()).unwrap_or(u32::MAX).to_le_bytes());
+        input.update(path.as_bytes());
+        input.id(&id);
+    }
+    TreeDigest(input.finish().0)
+}
 
-/// What the rows answer's pointer names ([`ROWS_POINTER_MAGIC`]).
-pub(crate) struct RowsPointer<'m> {
-    /// The sealed pointer's own key: what a journal checkpoint extends.
-    pub(crate) key: Key,
+/// What a request wrote of the stored answer and read of the last (engine_check.rs
+/// `Checked::stored`): the oracle of the drivers' world test (engine_ready_edit_tests.rs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct StoredKeys {
+    /// The new rows root's key: two drivers' answers to one history are equal when it is.
     pub(crate) root: Key,
-    pub(crate) places: Key,
-    pub(crate) tools: ContentId,
-    pub(crate) leaves: crate::sweep::Leaves<'m>,
-    pub(crate) journal: crate::journal_sweep::Stored<'m>,
+    /// The live segments the root names, and how many this request wrote.
+    pub(crate) segments: (u32, u32),
+    /// Rows put and retired by the commit ([`RowsWritten`]).
+    pub(crate) changed: (u64, u64),
+    /// What this request read of the last answer: the engine's and the readers' asks together.
+    pub(crate) touched: blaze_engine::Touched,
 }
 
-/// The sealed bytes of a rows answer's pointer and their key.
-pub(crate) fn seal_rows_pointer<'f>(
-    root: Key,
-    places: Key,
-    tools: &Tools,
-    journal: &crate::journal_sweep::Taken<'_>,
-    leaves: &[u8],
-    frame: &'f Frame,
-) -> Result<(Key, blaze_own::Vec<u8, &'f Frame>), CliError> {
-    let mut pointer: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(ROWS_POINTER_BYTES, frame);
-    pointer.extend_from_slice(ROWS_POINTER_MAGIC);
-    pointer.extend_from_slice(&root.0.0);
-    pointer.extend_from_slice(&places.0.0);
-    pointer.extend_from_slice(&crate::engine_answer::tools_digest(tools).0);
-    journal.encode(&mut pointer);
-    let sealed = crate::seal::seal(&pointer, leaves, frame)?;
-    Ok((Key(ContentId::of(ROWS_POINTER_DOMAIN, &sealed)), sealed))
+/// The profile's `answer keys:` line: what two drivers' runs of one edit are compared by.
+impl fmt::Display for StoredKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (live, new) = self.segments;
+        let (put, retired) = self.changed;
+        let touched = self.touched;
+        write!(f, "answer keys: root {}, {live} segment(s), {new} new; {put} row(s) put, {retired} retired; read of the last: {} row(s), {} read(s), {} reader(s), {} byte(s)", self.root, touched.rows, touched.reads, touched.readers, touched.bytes)
+    }
 }
 
-/// A rows answer's pointer from its sealed bytes (`first`, the key they were read under); an
-/// older form, a torn seal, or a short form is [`crate::engine_answer::Unreadable`], and the
-/// request answers in full (rule 26).
-pub(crate) fn open_rows_pointer(first: Key, sealed: &[u8]) -> Result<Result<RowsPointer<'_>, crate::engine_answer::Unreadable>, CliError> {
-    use crate::engine_answer::Unreadable;
-    if !sealed.starts_with(crate::seal::SEAL_MAGIC) {
-        return Ok(Err(Unreadable::Older));
+impl StoredKeys {
+    pub(crate) fn of(stored: &RowsStored, touched: blaze_engine::Touched) -> StoredKeys {
+        StoredKeys { root: stored.root, segments: (stored.saved.segments, stored.saved.new_segments), changed: (stored.written.put, stored.written.retired), touched }
     }
-    let (pointer, leaves) = match crate::seal::open(sealed, crate::seal::Plant::None) {
-        Ok(opened) => opened,
-        Err(torn) => return Ok(Err(Unreadable::Torn(torn))),
-    };
-    if pointer.len() < ROWS_POINTER_BYTES || !pointer.starts_with(ROWS_POINTER_MAGIC) {
-        return Ok(Err(Unreadable::Older));
-    }
-    let Some(journal) = crate::journal_sweep::Stored::of(&pointer[ROWS_POINTER_BYTES..]) else {
-        return Ok(Err(Unreadable::Older));
-    };
-    let (leaves, older) = crate::sweep::Leaves::of(leaves)?;
-    if older.is_some() {
-        return Ok(Err(Unreadable::Older));
-    }
-    let key_at = |at: usize| {
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&pointer[at..at + 32]);
-        id
-    };
-    Ok(Ok(RowsPointer { key: first, root: Key(ContentId(key_at(4))), places: Key(ContentId(key_at(36))), tools: ContentId(key_at(68)), leaves, journal }))
 }
 
 /// What a request's end hands the rows answer's save ([`save_rows`]) beside the folded answer.
@@ -1858,6 +1892,8 @@ pub(crate) struct RowsStored {
     pub(crate) pointer: Key,
     pub(crate) root: Key,
     pub(crate) places: Key,
+    /// The answer's index (`{name}.answer`): what a workspace base pins beside its rows.
+    pub(crate) index: blaze_cas::Key,
     pub(crate) written: RowsWritten,
     pub(crate) saved: RowsSaved,
 }
@@ -1878,18 +1914,18 @@ pub(crate) fn save_rows<'m, D: Driver, S: Sharing>(
     alloc: Alloc<'_>,
     frame: &Frame,
 ) -> Result<RowsStored, CliError> {
-    let (effects, written) = folded.commit(&save.close, Plant::None, alloc).map_err(EngineError::from)?;
+    let (places, place_bytes) = encode_places(save.places, save.units, frame);
+    let (effects, written) = folded.commit(&save.close, places, Plant::None, alloc).map_err(EngineError::from)?;
     let names = root_names(save.name, save.tools, &save.close.tree, frame);
     let mut sink = StoreSink { cx, store: &mut *store, lent, toolchain: save.toolchain };
     let saved = write_effects(&mut sink, &names, &effects, alloc).map_err(crate::engine_answer::reach_error)?;
     let root = root_key(effects.root());
-    let (places, place_bytes) = encode_places(save.places, save.units, frame);
     store.put_local(cx, places, &place_bytes)?;
     if !save.lines.1.is_empty() {
         store.put_local(cx, save.lines.0, save.lines.1)?;
     }
     let leaves = crate::sweep::Leaves::bytes_in(save.leaves, frame)?;
-    let (pointer, sealed) = seal_rows_pointer(root, places, save.tools, save.journal, &leaves, frame)?;
+    let (pointer, sealed) = crate::engine_answer::seal_pointer(root, save.lines.0, written.facts, crate::engine_answer::tools_digest(save.tools), |out| save.journal.encode(out), &leaves, frame)?;
     store.put_local(cx, pointer, &sealed)?;
     let mut direct: blaze_own::Vec<blaze_cas::Key, &Frame> = blaze_own::Vec::with_capacity_in(3 + save.beside.len(), frame);
     direct.push(blaze_cas::Key(root.0));
@@ -1901,35 +1937,9 @@ pub(crate) fn save_rows<'m, D: Driver, S: Sharing>(
     lent.root_through(answer_name.as_str(), &[index], blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
     store.pin(save.name, &[pointer])?;
     store.pin(crate::journal_checkpoint::name(save.name, frame).as_str(), &[pointer])?;
-    Ok(RowsStored { pointer, root, places, written, saved })
+    Ok(RowsStored { pointer, root, places, index, written, saved })
 }
 
-/// The rows answer's pointer pinned under `name`, read in place: `None` when nothing is pinned
-/// there, the stated path ([`crate::engine_answer::Unreadable`]) when what is cannot be read.
-pub(crate) fn load_rows_pointer<'m, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'m, '_, D, S>, name: &str) -> Result<Option<Result<RowsPointer<'m>, crate::engine_answer::Unreadable>>, CliError> {
-    use crate::engine_answer::Unreadable;
-    let Some(keys) = store.named(name)? else { return Ok(None) };
-    if keys.len() != 32 {
-        return Ok(Some(Err(Unreadable::Names { bytes: keys.len() })));
-    }
-    let mut id = [0u8; 32];
-    id.copy_from_slice(keys);
-    let key = Key(ContentId(id));
-    let Some(held) = store.get(cx, key)? else { return Ok(Some(Err(Unreadable::Missing { key }))) };
-    open_rows_pointer(key, held.bytes).map(Some)
-}
-
-/// The rows answer `pointer` names: its root (by key, authenticated as its bytes'), its rows read
-/// in place, and its places record. A record the store does not hold, or bytes that are not
-/// their form, are the stated path ([`RowsUnreadable`]).
-pub(crate) fn load_rows_answer<'m: 'a, 'a, D: Driver, S: Sharing>(
-    cx: &Cx,
-    store: &mut CommandStore<'m, '_, D, S>,
-    pointer: &RowsPointer<'m>,
-    alloc: SharedAlloc<'a>,
-) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, Places<'a>), RowsUnreadable>, CliError> {
-    open_rows(cx, store, pointer.root, pointer.places, alloc)
-}
 
 /// The rows answer whose root is `root` and whose places record is `places` (what a pointer
 /// names): the root authenticated as its bytes', its rows read in place, its places read. A
@@ -1938,22 +1948,46 @@ pub(crate) fn open_rows<'m: 'a, 'a, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     root_key: Key,
-    places_key: Key,
     alloc: SharedAlloc<'a>,
 ) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, Places<'a>), RowsUnreadable>, CliError> {
-    let pointer = (root_key, places_key);
-    let Some(held) = store.get(cx, pointer.0)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.0 })) };
-    let bytes: &'m [u8] = held.bytes;
-    let root = match RowsRoot::open(pointer.0, bytes) {
+    open_rows_with(&mut |key| Ok(store.get(cx, key)?.map(|held| held.bytes)), root_key, alloc)
+}
+
+/// [`open_rows`] over any reader of the store's records: `get` gives a key's bytes as the store
+/// holds them, `None` when it holds none.
+fn open_rows_with<'m: 'a, 'a>(
+    get: &mut dyn FnMut(Key) -> Result<Option<&'m [u8]>, CliError>,
+    root_key: Key,
+    alloc: SharedAlloc<'a>,
+) -> Result<Result<(RowsRoot<'m>, RowsAnswer<'a>, Places<'a>), RowsUnreadable>, CliError> {
+    let Some(bytes) = get(root_key)? else { return Ok(Err(RowsUnreadable::Missing { key: root_key })) };
+    let root = match RowsRoot::open(root_key, bytes) {
         Ok(root) => root,
         Err(why) => return Ok(Err(why)),
     };
-    let rows = match load_rows(cx, store, &root, alloc)? {
+    let mut failed: Option<CliError> = None;
+    let rows = RowsAnswer::open(
+        &root,
+        |one: &SegmentRef| match get(Key(one.id)) {
+            Ok(found) => found,
+            Err(error) => {
+                crate::engine_names::keep_first(&mut failed, error);
+                None
+            }
+        },
+        Plant::None,
+        alloc,
+    );
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    let rows = match rows {
         Ok(rows) => rows,
         Err(why) => return Ok(Err(why)),
     };
-    let Some(held) = store.get(cx, pointer.1)? else { return Ok(Err(RowsUnreadable::Missing { key: pointer.1 })) };
-    let places = match decode_places(held.bytes, alloc) {
+    let places_key = root.places();
+    let Some(bytes) = get(places_key)? else { return Ok(Err(RowsUnreadable::Missing { key: places_key })) };
+    let places = match decode_places(bytes, alloc) {
         Ok(places) => places,
         Err(why) => return Ok(Err(RowsUnreadable::Places(why))),
     };
@@ -1997,6 +2031,8 @@ pub(crate) trait RowHeaders: Sync {
     fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError>;
     /// The tasks the stored answer owes, each as it would be planned again.
     fn owed_tasks<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError>;
+    /// Whether nothing is owed: no owed task and no owed cell (a settled answer).
+    fn settled(&self) -> bool;
     /// `name`'s whole row as the planner reads it (the units stage's read-back, engine_units.rs
     /// `StoredUnits::row`); `None` for no row.
     fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError>;
@@ -2013,96 +2049,6 @@ pub(crate) trait RowHeaders: Sync {
     fn serial(&self) -> u64;
     /// The units stage's rows' names, sorted.
     fn units<'m>(&self, alloc: Alloc<'m>) -> AVec<'m, Name>;
-}
-
-impl RowHeaders for crate::engine_answer::Stored<'_> {
-    fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError> {
-        let header = blaze_engine::StoredPages::header(self, name).map_err(LastError::Pages)?;
-        Ok(header.map(|header| RowHeader { facts: header.facts, record: header.record }))
-    }
-
-    fn refusal(&self) -> Option<LastError> {
-        blaze_engine::StoredPages::refusal(self).map(LastError::Pages)
-    }
-
-    fn cell_readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
-        let mut out = AVec::new_in(alloc);
-        let page = blaze_engine::StoredPages::page_for(self, blaze_engine::pages::readers_slot(&cell), blaze_engine::Ask::Readers).map_err(LastError::Pages)?;
-        if let Some(page) = page {
-            out.extend(page.readers(&cell));
-        }
-        out.sort_unstable();
-        out.dedup();
-        Ok(out)
-    }
-
-    fn row_reads<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (CellId, ContentId)>>, LastError> {
-        let page = blaze_engine::StoredPages::page_for(self, name, blaze_engine::Ask::Row).map_err(LastError::Pages)?;
-        Ok(page.and_then(|page| page.row(name)).map(|row| {
-            let mut out = AVec::new_in(alloc);
-            out.extend(row.reads());
-            out
-        }))
-    }
-
-    fn row_defines<'m>(&self, name: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Cell, ContentId)>>, LastError> {
-        let page = blaze_engine::StoredPages::page_for(self, name, blaze_engine::Ask::Row).map_err(LastError::Pages)?;
-        Ok(page.and_then(|page| page.row(name)).map(|row| {
-            let mut out = AVec::new_in(alloc);
-            out.extend(row.defines());
-            out
-        }))
-    }
-
-    fn file_plan_digest(&self, file: Name, _tools: &Tools, _alloc: SharedAlloc<'_>) -> Result<Option<ContentId>, LastError> {
-        Ok(self.root.files.get(&file).copied().flatten())
-    }
-
-    fn planned_files<'m>(&self, kind: Option<blaze_drive::Kind>, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
-        let mut out = AVec::new_in(alloc);
-        out.extend(self.root.files.keys().copied().filter(|file| kind.is_none_or(|kind| file.kind == kind)));
-        Ok(out)
-    }
-
-    fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, EngineError> {
-        crate::engine_answer::Stored::planner_row(self, name, alloc).map_err(|why| EngineError::from(LastError::Pages(why)))
-    }
-
-    fn cell_digest(&self, id: CellId) -> Result<Option<ContentId>, LastError> {
-        let page = blaze_engine::StoredPages::page_for(self, id.of, blaze_engine::Ask::Cell(id.cell)).map_err(LastError::Pages)?;
-        Ok(page.and_then(|page| page.cell(&id)).map(|(digest, _)| digest))
-    }
-
-    fn place(&self, file: Name) -> Option<blaze_engine::pages::FilePlace> {
-        self.root.places.get(&file).copied()
-    }
-
-    fn owed_tasks<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
-        let mut out = AVec::with_capacity_in(self.root.owed_tasks.len(), alloc);
-        out.extend(self.root.owed_tasks.values().copied());
-        Ok(out)
-    }
-
-    fn each_place(&self, each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {
-        for (&file, &place) in self.root.places.iter() {
-            each(file, place);
-        }
-    }
-
-    fn place_count(&self) -> usize {
-        self.root.places.len()
-    }
-
-    fn serial(&self) -> u64 {
-        self.root.serial.0
-    }
-
-    fn units<'m>(&self, alloc: Alloc<'m>) -> AVec<'m, Name> {
-        let mut out = AVec::with_capacity_in(self.root.units.len(), alloc);
-        out.extend(self.root.units.iter().copied());
-        out.sort_unstable();
-        out
-    }
 }
 
 /// The rows form as a stored answer (D5): its rows read in place and its places record.
@@ -2212,6 +2158,10 @@ impl RowHeaders for RowsHeld<'_, '_> {
         LastAnswer::owed(self.rows, alloc)
     }
 
+    fn settled(&self) -> bool {
+        self.rows.view().owed().next().is_none() && self.rows.view().owed_cells().next().is_none()
+    }
+
     fn each_place(&self, each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {
         for &(file, place) in self.places.places.iter() {
             each(file, place);
@@ -2242,9 +2192,9 @@ pub(crate) struct StoredAnswer<'k, 's> {
 }
 
 impl<'k, 's> StoredAnswer<'k, 's> {
-    /// The page form's.
-    pub(crate) fn of_pages(stored: &'k crate::engine_answer::Stored<'s>) -> StoredAnswer<'k, 's> {
-        StoredAnswer { rows: stored, snapshot: stored.snapshot() }
+    /// The rows form's (D5): `rows` read in place, `snapshot` the store's it is read from.
+    pub(crate) fn of(rows: &'k RowsHeld<'_, '_>, snapshot: &'s blaze_cas::plain::Snapshot<SharedAlloc<'s>>) -> StoredAnswer<'k, 's> {
+        StoredAnswer { rows, snapshot }
     }
 
     /// The record under `key`, in place in the snapshot.
@@ -2253,9 +2203,9 @@ impl<'k, 's> StoredAnswer<'k, 's> {
     }
 }
 
-/// The page form's whole answer (pages.rs `Kept`, read by engine_answer.rs `load_answer`, and
-/// a request's own before it is saved) as a stored answer: its rows, its records column and its
-/// places. Its rows' reads keep the digest each saw.
+/// An answer held whole in memory (pages.rs `Kept`: a request's own before it is saved, or a
+/// test's) as a stored answer: its rows, its records column and its places. Its rows' reads keep
+/// the digest each saw.
 impl RowHeaders for Kept<'_> {
     fn row_header(&self, name: Name) -> Result<Option<RowHeader>, LastError> {
         Ok(self.answer.row_facts(name)?.map(|facts| RowHeader { facts, record: self.records.get(&name).copied() }))
@@ -2337,6 +2287,10 @@ impl RowHeaders for Kept<'_> {
         Ok(out)
     }
 
+    fn settled(&self) -> bool {
+        self.answer.current_owed_tasks().is_empty() && self.answer.current_owed_cells().is_empty()
+    }
+
     fn each_place(&self, each: &mut dyn FnMut(Name, blaze_engine::pages::FilePlace)) {
         for (&file, &place) in self.places.iter() {
             each(file, place);
@@ -2374,17 +2328,195 @@ impl<'m, 'a> OpenedRows<'m, 'a> {
         cx: &Cx,
         store: &mut CommandStore<'m, '_, D, S>,
         root_key: Key,
-        places_key: Key,
         alloc: SharedAlloc<'a>,
     ) -> Result<Result<OpenedRows<'m, 'a>, RowsUnreadable>, CliError>
     where
         'm: 'a,
     {
-        Ok(open_rows(cx, store, root_key, places_key, alloc)?.map(|(root, rows, places)| OpenedRows { root, rows, places }))
+        Ok(open_rows(cx, store, root_key, alloc)?.map(|(root, rows, places)| OpenedRows { root, rows, places }))
+    }
+
+    /// [`OpenedRows::open`] read through the store's `lent` side alone (a certificate path that
+    /// holds no command store).
+    pub(crate) fn open_from_lent<D: Driver>(
+        lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+        root_key: Key,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Result<OpenedRows<'m, 'a>, RowsUnreadable>, CliError>
+    where
+        'm: 'a,
+    {
+        let mut get = |key: Key| -> Result<Option<&'m [u8]>, CliError> { Ok(lent.get(&blaze_cas::Key(key.0)).map_err(crate::store::PlaceError::from)?.map(|held| held.bytes)) };
+        Ok(open_rows_with(&mut get, root_key, alloc)?.map(|(root, rows, places)| OpenedRows { root, rows, places }))
+    }
+
+    /// [`OpenedRows::open`] through a command's store as the start holds it (`dyn Store`).
+    pub(crate) fn open_dyn(cx: &Cx, store: &mut dyn crate::store::Store<'m>, root_key: Key, alloc: SharedAlloc<'a>) -> Result<Result<OpenedRows<'m, 'a>, RowsUnreadable>, CliError>
+    where
+        'm: 'a,
+    {
+        let mut get = |key: Key| -> Result<Option<&'m [u8]>, CliError> { Ok(store.get(cx, key)?.map(|held| held.bytes)) };
+        Ok(open_rows_with(&mut get, root_key, alloc)?.map(|(root, rows, places)| OpenedRows { root, rows, places }))
     }
 
     /// The stored answer as its readers ask it.
     pub(crate) fn held(&self) -> RowsHeld<'_, 'a> {
         RowsHeld { rows: &self.rows, places: &self.places }
     }
+}
+
+/// The opened answer read whole into the engine's in-memory form, for a test that judges every
+/// row: each row as its planners read it ([`RowHeaders::planner_row`]: its reads at the content
+/// each cell holds there), its record, its file's plan and every place. No causes: the rows form
+/// keeps none (`blaze why` reconstructs them from serials). Nothing in blaze reads an answer whole.
+#[cfg(test)]
+pub(crate) fn kept_of<'a>(opened: &OpenedRows<'_, '_>, alloc: SharedAlloc<'a>) -> Kept<'a> {
+    let mut kept = Kept::new_in(alloc);
+    kept.answer.serial = blaze_engine::Gen(opened.rows.serial().0);
+    let held = opened.held();
+    let mut task = 0u32;
+    while let Some(name) = opened.rows.name(blaze_answer::TaskId(task)) {
+        task += 1;
+        let Some(row) = held.planner_row(name, alloc).expect("a stored row reads") else { continue };
+        if let Some(record) = held.row_header(name).expect("a stored header reads").and_then(|header| header.record) {
+            kept.records.insert(name, record);
+        }
+        if !row.inline {
+            kept.answer.by_file.entry(row.file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(name);
+        }
+        kept.answer.rows.insert(name, row);
+    }
+    for tasks in kept.answer.by_file.values_mut() {
+        tasks.sort_unstable();
+    }
+    held.each_place(&mut |file, place| {
+        kept.places.insert(file, place);
+    });
+    kept
+}
+
+/// `kept` committed whole as a rows answer of its own into `store` (each segment, the root and
+/// its places record put; nothing pinned): its root's key, for a test that asks a hand-made
+/// answer through [`OpenedRows`]. The inverse of [`kept_of`].
+#[cfg(test)]
+pub(crate) fn put_kept<D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_, '_, D, S>, kept: &Kept<'_>, alloc: SharedAlloc<'_>) -> Key {
+    let frame = cx.frame();
+    let places: std::vec::Vec<(Name, blaze_engine::pages::FilePlace)> = kept.places.iter().map(|(file, place)| (*file, *place)).collect();
+    let (places, place_bytes) = encode_places(&places, &[], frame);
+    store.put_local(cx, places, &place_bytes).expect("the places record is put");
+    let empty = AnswerView::empty(Plant::None, alloc);
+    let mut next = RowsNext::new(&empty, Counts::default(), Plant::None, Alloc::from(alloc));
+    put_whole(&kept.answer, &|name| kept.records.get(name).copied(), &mut next).expect("every row is put");
+    let effects = next.finish(&TreeDigest([0; 32]), &summary(&Facts::default(), places), &LinesKey([0; 32])).expect("the commit");
+    for write in effects.writes() {
+        match write {
+            Write::Segment { at, bytes } => store.put_local(cx, Key(at.id), &bytes[..]).expect("a segment is put"),
+            Write::Root { bytes } => store.put_local(cx, root_key(effects.root()), &bytes[..]).expect("the root is put"),
+        }
+    }
+    root_key(effects.root())
+}
+
+/// Pins the rows answer `opened` under the answer name `name` as [`write_effects`] pins a fresh
+/// one (its root under [`root_names`]' names, its segments and their record indexes beside them),
+/// for an answer this checkout adopts or keeps as a base without rewriting it (D5).
+pub(crate) fn pin_opened<'m, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    toolchain: blaze_toolchain::ToolchainId,
+    name: &str,
+    tools: &Tools,
+    opened: &OpenedRows<'_, '_>,
+    alloc: SharedAlloc<'_>,
+    frame: &Frame,
+) -> Result<(), CliError> {
+    let names = root_names(name, tools, &opened.root.tree(), frame);
+    let segments = opened.root.segments(alloc);
+    let mut sink = StoreSink { cx, store, lent, toolchain };
+    sink.pin_children(&names, &segments, opened.root.lines(), Alloc::from(alloc)).map_err(crate::engine_answer::reach_error)?;
+    sink.pin(names.checkout.as_str(), &[opened.root.key]).map_err(crate::engine_answer::reach_error)?;
+    sink.pin(names.tree.as_str(), &[opened.root.key]).map_err(crate::engine_answer::reach_error)?;
+    Ok(())
+}
+
+/// The toolchain-only fallback base (engine_answer.rs `toolchain_base_root`) kept in the rows form
+/// (D5): every toolchain row this request made and stored a record for, put over the base's last
+/// rows answer (so rows it did not make stay), committed as a rows answer of its own with no
+/// places and no lines, and its pointer pinned under the base's name. A base that already holds
+/// each such row with its key, out and record is left as it is.
+#[expect(clippy::too_many_arguments, reason = "the toolchain base's save: each argument one handle")]
+pub(crate) fn keep_toolchain_base_rows<'m: 'a, 'f: 'm, 'a, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    toolchain: blaze_toolchain::ToolchainId,
+    tools: &Tools,
+    folded: &RowsFolded<'_, '_>,
+    records: &dyn Fn(&Name) -> Option<Key>,
+    alloc: SharedAlloc<'a>,
+    frame: &'f Frame,
+) -> Result<(), CliError> {
+    let mut fresh: Vec<(Name, &Row<'_>), SharedAlloc<'_>> = Vec::new_in(alloc);
+    for (name, slot) in folded.work().rows.iter() {
+        if let Some(row) = slot
+            && !row.failed
+            && store.is_toolchain(*name)
+            && records(name).is_some()
+        {
+            fresh.push((*name, row));
+        }
+    }
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let base = crate::engine_answer::open_toolchain_base(cx, store, toolchain, tools, alloc, frame)?;
+    if let Some(base) = &base {
+        let held = base.opened.held();
+        let mut standing = true;
+        for (name, row) in fresh.iter() {
+            let header = held.row_header(*name).map_err(EngineError::from)?;
+            if !header.is_some_and(|header| header.facts.key == row.key && header.facts.out == row.out && header.record == records(name)) {
+                standing = false;
+                break;
+            }
+        }
+        if standing {
+            return Ok(());
+        }
+    }
+    let empty = AnswerView::empty(Plant::None, alloc);
+    let (view, counts) = match &base {
+        Some(base) => (base.opened.rows.view(), base.opened.rows.counts()),
+        None => (&empty, Counts::default()),
+    };
+    let mut next = RowsNext::new(view, counts, Plant::None, Alloc::from(alloc));
+    let owed = blaze_own::BTreeMap::new_in(alloc);
+    next.assign_ids(fresh.iter().map(|(name, row)| (name, *row)), &owed, core::iter::empty()).map_err(EngineError::from)?;
+    for (name, row) in fresh.iter() {
+        let put = next_row(row, None, records(name).unwrap_or_default());
+        next.put(*name, &put, row.reads.iter().map(|(id, _)| *id), &row.defines).map_err(EngineError::from)?;
+    }
+    let counts = next.counts();
+    let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: false, replayable: false }, findings: counts.findings, owed: 0 };
+    let (lines_key, lines_bytes) = crate::engine_lines::Lines::new_in(alloc).record();
+    let tree = TreeDigest([0; 32]);
+    let (places, place_bytes) = encode_places(&[], &[], frame);
+    let effects = NextAnswer::finish(next, &tree, &summary(&facts, places), &LinesKey(lines_key.0.0)).map_err(EngineError::from)?;
+    let name = crate::engine_answer::toolchain_base_root(toolchain, tools, frame);
+    let names = root_names(name.as_str(), tools, &tree, frame);
+    let mut sink = StoreSink { cx, store: &mut *store, lent, toolchain };
+    write_effects(&mut sink, &names, &effects, Alloc::from(alloc)).map_err(crate::engine_answer::reach_error)?;
+    store.put_local(cx, lines_key, &lines_bytes)?;
+    store.put_local(cx, places, &place_bytes)?;
+    let leaves = crate::sweep::Leaves::bytes_in(&crate::sweep::Rows::new_in(frame), frame)?;
+    let root = root_key(effects.root());
+    let (pointer, sealed) = crate::engine_answer::seal_pointer(root, lines_key, facts, crate::engine_answer::tools_digest(tools), |out| crate::journal_sweep::Stored::encode_units(core::iter::empty(), None, out), &leaves, frame)?;
+    store.put_local(cx, pointer, &sealed)?;
+    let direct = [blaze_cas::Key(root.0), blaze_cas::Key(places.0), blaze_cas::Key(lines_key.0)];
+    let index = lent.index_beside(blaze_cas::Key(pointer.0), &direct).map_err(crate::store::PlaceError::from)?;
+    let answer_name = bstd::mem::format_in!(frame, "{}.{}", name.as_str(), crate::engine_answer::ANSWER_ROOT);
+    lent.root_through(answer_name.as_str(), &[index], blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
+    store.pin(name.as_str(), &[pointer])?;
+    Ok(())
 }

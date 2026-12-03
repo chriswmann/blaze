@@ -2386,7 +2386,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     /// batch before choosing a result to file. An unsettled candidate stays in
     /// the engine and consumes neither a pool slot nor a job frame.
     pub(crate) fn admit<'r: 's, 'f: 's>(
-        &mut self, cx: &Cx, engine: &mut blaze_engine::Engine<'a, blaze_engine::Everything>,
+        &mut self, cx: &Cx, engine: &mut crate::engine_check::CheckEngine<'a>,
         scripts: &mut ScriptsStage<'f>, names: &mut NamesStage<'f>, store: &mut dyn crate::store::Store<'r>,
         read: &mut crate::engine_records::EngineRecords<'r>, handles: &Handles<'s, 'f>, alloc: SharedAlloc<'a>, frame: &'f Frame,
     ) -> Result<(), CliError> {

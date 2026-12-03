@@ -7029,16 +7029,9 @@ dependencies = [
                 kept.records.insert(name, k);
             }
         }
-        let enc = pages::encode_at_bits(&kept, 4, alloc);
-        for (k, b) in enc.puts.iter() {
-            crate::store::Store::put(&mut store, &cx, *k, b).expect("put page");
-        }
-        let dir = crate::engine_answer::open_root(&cx, &mut store, enc.root, alloc)
-            .expect("open root io")
-            .expect("valid root");
-        let snap = store.snapshot_in(alloc).expect("snapshot");
-        let headers = pages::Headers::Absent { since: Gen(1) };
-        let stored = crate::engine_answer::Stored::new(&dir, &snap, &headers, pages::Check::Store, alloc);
+        let root_key = crate::engine_answer_rows::put_kept(&cx, &mut store, &kept, alloc);
+        let opened = crate::engine_answer_rows::OpenedRows::open_from_lent(&lent, root_key, alloc).expect("open root io").expect("valid root");
+        let stored = opened.held();
 
         let make_planned = |bs_hex: Hex64, reg_hex: Hex64, ws_hex: Hex64| {
             let mut p = crate::engine_scripts::PlannedDepProbes::empty(frame);

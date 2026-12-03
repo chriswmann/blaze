@@ -717,7 +717,7 @@ fn member_checked_completely(
     member_idx: usize,
     members: &[MemberDeps<'_>],
     names: &NamesStage<'_>,
-    finished: &blaze_engine::Finished<'_>,
+    finished: &crate::engine_check::CheckFinished<'_>,
     outlined: &[Outlined<'_>],
     skipped_roots: &[&str],
 ) -> bool {
@@ -763,7 +763,7 @@ fn member_checked_completely(
         }
         saw_member_crate = true;
         let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
-        match finished.answer.row_facts(scope_name) {
+        match crate::engine_answer_rows::Answered::row_facts(&finished.answer, scope_name) {
             Ok(Some(row)) if !row.failed => {}
             _ => return false,
         }
@@ -774,7 +774,7 @@ fn member_checked_completely(
             let mut id = [0u8; 32];
             id.copy_from_slice(raw_subject);
             let script_name = Name::new(Kind::Script, blaze_ids::ContentId(id));
-            match finished.answer.row_facts(script_name) {
+            match crate::engine_answer_rows::Answered::row_facts(&finished.answer, script_name) {
                 Ok(Some(row)) if !row.failed => {}
                 _ => return false,
             }
@@ -786,16 +786,17 @@ fn member_checked_completely(
 /// Checks once across the workspace whether any `Kind::MacroModule` task failed (an unexpanded
 /// proc macro could generate references to declared dependencies). Hoisted out of the per-member
 /// loop so the check is O(F) instead of O(M × F).
-fn any_macro_module_failed(finished: &blaze_engine::Finished<'_>) -> bool {
-    for &with_f in finished.answer.with_findings.iter() {
+fn any_macro_module_failed(finished: &crate::engine_check::CheckFinished<'_>, alloc: blaze_own::Alloc<'_>) -> Result<bool, blaze_engine::last::LastError> {
+    use crate::engine_answer_rows::Answered as _;
+    for with_f in finished.answer.with_findings_in(alloc)?.iter().copied() {
         if with_f.kind == Kind::MacroModule
-            && let Ok(Some(row)) = finished.answer.row_facts(with_f)
+            && let Some(row) = finished.answer.row_facts(with_f)?
             && row.failed
         {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Format the 3-argument finding message for `UNUSED_DEPENDENCY`:
@@ -824,7 +825,7 @@ pub(crate) fn collect(
     store: &mut dyn crate::store::Store<'_>,
     laid: &crate::units::Laid<'_>,
     names: Option<&NamesStage<'_>>,
-    finished: &blaze_engine::Finished<'_>,
+    finished: &crate::engine_check::CheckFinished<'_>,
     outlined: &[Outlined<'_>],
     rows: &crate::sweep::Rows<'_>,
     skipped_roots: &[&str],
@@ -843,7 +844,7 @@ pub(crate) fn collect(
     if !has_any_candidates {
         return Ok(());
     }
-    if any_macro_module_failed(finished) {
+    if any_macro_module_failed(finished, blaze_own::Alloc::from(*kept_keys.allocator())).map_err(blaze_engine::EngineError::from)? {
         return Ok(());
     }
 

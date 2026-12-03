@@ -135,7 +135,7 @@ fn stored_facts(io: &Io) -> std::vec::Vec<(Name, std::vec::Vec<u8>)> {
         let frame = cx.frame();
         let name = crate::engine_answer::root_name(opts.place.checkout, frame);
         let pointer = crate::engine_answer::load_pointer(cx, store, &name).expect("the store reads").expect("a stored answer").expect("its pointer reads");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
+        let kept = { let opened = crate::engine_answer_rows::OpenedRows::open(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its root reads"); crate::engine_answer_rows::kept_of(&opened, opts.heap.shared()) };
         let mut found = std::vec::Vec::new();
         for (name, key) in kept.records.iter().filter(|(name, _)| name.kind == Kind::BodyCheck) {
             let held = store.get(cx, *key).expect("the store reads").unwrap_or_else(|| panic!("{name:?}: the answer names a facts record the store lacks"));

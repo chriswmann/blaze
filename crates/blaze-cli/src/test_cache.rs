@@ -90,43 +90,62 @@ pub(crate) struct SuiteDigests {
     pub(crate) closed_crates_digest: [u8; 32],
 }
 
+/// The stored answer as the suite digests read it (engine_answer_rows.rs `RowHeaders`): its
+/// rows, places and plans, and the tools its plan digests are made under.
+#[derive(Clone, Copy)]
+pub(crate) struct EngineAnswer<'r> {
+    pub(crate) rows: &'r dyn crate::engine_answer_rows::RowHeaders,
+    pub(crate) tools: &'r blaze_engine::Tools,
+    pub(crate) scratch: blaze_own::SharedAlloc<'r>,
+}
+
+impl EngineAnswer<'_> {
+    /// `file`'s plan digest: the stored answer's, `None` for a file it plans nothing of.
+    fn plan_digest(&self, file: blaze_drive::Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
+        self.rows.file_plan_digest(file, self.tools, self.scratch)
+    }
+}
+
 /// Precomputed workspace-wide index shared across all suites in one `blaze test` invocation so
-/// [`compute_suite_digests_with_ctx`] avoids O(suites × total_files) `root.places` scans and
-/// redundant `root.units` sorting while producing byte-for-byte identical [`SuiteDigests`].
+/// [`compute_suite_digests_with_ctx`] avoids O(suites × total_files) place scans and plan
+/// digests and redundant units sorting while producing byte-for-byte identical [`SuiteDigests`].
 pub(crate) struct SuiteDigestContext<'a> {
     settled_units: Option<AVec<'a, (blaze_drive::Name, Option<ContentId>)>>,
     /// Sorted by `(unit_subject, file_name)` for O(log F) lookup of files owned by each workspace
     /// crate's root unit.
     places_by_unit: AVec<'a, ([u8; 32], blaze_drive::Name)>,
+    /// Every placed file, sorted by name: its plan digest and its place.
+    files: AVec<'a, (blaze_drive::Name, Option<ContentId>, blaze_engine::pages::FilePlace)>,
 }
 
 impl<'a> SuiteDigestContext<'a> {
     pub(crate) fn new(
-        engine_root: Option<&blaze_engine::pages::Root<'_>>,
+        engine: Option<EngineAnswer<'_>>,
         standing_errors: u32,
         alloc: Alloc<'a>,
-    ) -> SuiteDigestContext<'a> {
-        let Some(root) = engine_root.filter(|root| {
-            standing_errors == 0 && root.owed_tasks.is_empty() && root.owed_cells.is_empty()
-        }) else {
-            return SuiteDigestContext { settled_units: None, places_by_unit: Vec::new_in(alloc) };
+    ) -> Result<SuiteDigestContext<'a>, blaze_engine::last::LastError> {
+        let Some(engine) = engine.filter(|engine| standing_errors == 0 && engine.rows.settled()) else {
+            return Ok(SuiteDigestContext { settled_units: None, places_by_unit: Vec::new_in(alloc), files: Vec::new_in(alloc) });
         };
-        let mut unit_names: AVec<'_, blaze_drive::Name> = Vec::with_capacity_in(root.units.len(), alloc);
-        unit_names.extend_from_slice(root.units.as_slice());
+        let mut unit_names = engine.rows.units(alloc);
         unit_names.sort_unstable();
         unit_names.dedup();
         let mut settled_units: AVec<'a, (blaze_drive::Name, Option<ContentId>)> =
             Vec::with_capacity_in(unit_names.len(), alloc);
         for &u in unit_names.iter() {
-            settled_units.push((u, root.files.get(&u).copied().flatten()));
+            settled_units.push((u, engine.plan_digest(u)?));
         }
-        let mut places_by_unit: AVec<'a, ([u8; 32], blaze_drive::Name)> =
-            Vec::with_capacity_in(root.places.len(), alloc);
-        for (&file_name, place) in root.places.iter() {
-            places_by_unit.push((place.unit.subject.0, file_name));
+        let mut placed: AVec<'a, (blaze_drive::Name, blaze_engine::pages::FilePlace)> = Vec::with_capacity_in(engine.rows.place_count(), alloc);
+        engine.rows.each_place(&mut |file, place| placed.push((file, place)));
+        placed.sort_unstable_by_key(|(file, _)| *file);
+        let mut places_by_unit: AVec<'a, ([u8; 32], blaze_drive::Name)> = Vec::with_capacity_in(placed.len(), alloc);
+        let mut files = Vec::with_capacity_in(placed.len(), alloc);
+        for &(file, place) in placed.iter() {
+            places_by_unit.push((place.unit.subject.0, file));
+            files.push((file, engine.plan_digest(file)?, place));
         }
         places_by_unit.sort_unstable();
-        SuiteDigestContext { settled_units: Some(settled_units), places_by_unit }
+        Ok(SuiteDigestContext { settled_units: Some(settled_units), places_by_unit, files })
     }
 }
 
@@ -142,11 +161,11 @@ pub(crate) fn compute_suite_digests(
     tools_digest: [u8; 32],
     standing_root: ContentId,
     standing_errors: u32,
-    engine_root: Option<&blaze_engine::pages::Root<'_>>,
+    engine: Option<EngineAnswer<'_>>,
     alloc: Alloc<'_>,
-) -> SuiteDigests {
-    let ctx = SuiteDigestContext::new(engine_root, standing_errors, alloc);
-    compute_suite_digests_with_ctx(unit, builder, list, ids, tools_digest, standing_root, engine_root, &ctx, alloc)
+) -> Result<SuiteDigests, blaze_engine::last::LastError> {
+    let ctx = SuiteDigestContext::new(engine, standing_errors, alloc)?;
+    compute_suite_digests_with_ctx(unit, builder, list, ids, tools_digest, standing_root, engine, &ctx, alloc)
 }
 
 /// Computes deterministic per-suite [`SuiteDigests`] reusing a precomputed [`SuiteDigestContext`].
@@ -158,10 +177,10 @@ pub(crate) fn compute_suite_digests_with_ctx(
     ids: &RunIds<'_>,
     tools_digest: [u8; 32],
     standing_root: ContentId,
-    engine_root: Option<&blaze_engine::pages::Root<'_>>,
+    engine: Option<EngineAnswer<'_>>,
     ctx: &SuiteDigestContext<'_>,
     alloc: Alloc<'_>,
-) -> SuiteDigests {
+) -> Result<SuiteDigests, blaze_engine::last::LastError> {
     use blaze_world::crate_list::CrateGraph as _;
 
     let n = list.len();
@@ -197,8 +216,8 @@ pub(crate) fn compute_suite_digests_with_ctx(
     let mut suite_h = Hasher::new(SUITE_CERT_DOMAIN);
     suite_h.update(&closed_crates_digest);
     suite_h.id(&unit.key.0);
-    match (engine_root, ctx.settled_units.as_ref()) {
-        (Some(root), Some(settled_units)) => {
+    match (engine, ctx.settled_units.as_ref()) {
+        (Some(engine), Some(settled_units)) => {
             suite_h.update(&[1]);
             suite_h.update(&u64::try_from(settled_units.len()).unwrap_or(u64::MAX).to_le_bytes());
             for &(u, digest) in settled_units.iter() {
@@ -282,7 +301,13 @@ pub(crate) fn compute_suite_digests_with_ctx(
             suite_h.update(&u64::try_from(files.len()).unwrap_or(u64::MAX).to_le_bytes());
             for &file in files.iter() {
                 suite_h.id(&file.subject);
-                match root.files.get(&file).copied().flatten() {
+                // A placed file's plan digest and place from the context; a file the answer
+                // places not, its plan digest asked (no place).
+                let (digest, place) = match ctx.files.binary_search_by_key(&file, |(name, _, _)| *name) {
+                    Ok(at) => (ctx.files[at].1, Some(ctx.files[at].2)),
+                    Err(_) => (engine.plan_digest(file)?, None),
+                };
+                match digest {
                     Some(digest) => {
                         suite_h.update(&[1]);
                         suite_h.id(&digest);
@@ -291,7 +316,7 @@ pub(crate) fn compute_suite_digests_with_ctx(
                         suite_h.update(&[0]);
                     }
                 }
-                match root.places.get(&file) {
+                match place {
                     Some(place) => {
                         suite_h.update(&[1, place.edition, place.flags]);
                     }
@@ -306,7 +331,7 @@ pub(crate) fn compute_suite_digests_with_ctx(
             suite_h.id(&standing_root);
         }
     }
-    SuiteDigests { suite_cert: suite_h.finish().0, closed_crates_digest }
+    Ok(SuiteDigests { suite_cert: suite_h.finish().0, closed_crates_digest })
 }
 
 /// Sans-IO test helper computing per-suite [`SuiteDigests`] over `ids` when no full `CrateList`

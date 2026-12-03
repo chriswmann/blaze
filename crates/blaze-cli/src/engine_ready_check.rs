@@ -420,7 +420,7 @@ impl<'a> TaskKind<'a, Cx> for BodyKind<'_, '_, '_, 'a> {
 /// `causes` the tasks entered), what the kinds sank (the lint units to keep, the bodies' lines
 /// and findings) and the tasks whose run panicked, each answered by the shell's fault.
 pub(crate) struct Driven<'a, 'f> {
-    pub(crate) finished: blaze_engine::Finished<'a>,
+    pub(crate) finished: crate::engine_check::CheckFinished<'a>,
     pub(crate) sunk: Sunk<'a, 'f>,
     pub(crate) panicked: SVec<'a, Name>,
 }
@@ -446,7 +446,7 @@ pub(crate) struct Stages<'p, 'f, 'r, 'a> {
 /// woken task's row and its reads' definers.
 #[expect(clippy::too_many_arguments, reason = "the request's edge: each argument one handle of it")]
 pub(crate) fn drive_edit<'a, 'f>(
-    engine: blaze_engine::Engine<'a, crate::engine_ready_edit::Entering<'_>>,
+    engine: blaze_engine::Engine<'a, crate::engine_ready_edit::Entering<'_>, crate::engine_check::CheckLast<'a>>,
     given_answers: &[(Name, ContentId)],
     given_entering: &[Name],
     outlined: &[Outlined<'_>],
