@@ -93,7 +93,12 @@ pub struct Kept {
 }
 
 /// On-demand pack opener and corrected files for a command's crate list, held on `env.heap`.
-pub(crate) type LazyTreesHeld = (&'static SyncLazyTrees<'static>, &'static [(u32, &'static str, &'static str)]);
+pub(crate) type LazyTreesHeld = (HeldTrees, &'static [(u32, &'static str, &'static str)]);
+
+/// A request's [`SyncLazyTrees`], shared by its holders (the names world and [`Kept`]) and
+/// freed with its checkout files when the last drops. Before, each request's was leaked: 0.58 GB
+/// of checkout files over a cold check of blaze in 11 requests (agents/feature-requests.md).
+pub(crate) type HeldTrees = blaze_own::Arc<SyncLazyTrees<'static>, blaze_own::SharedAlloc<'static>>;
 
 /// The packs could not be held: the heap refused the table's room.
 const TREES_REFUSED: &str = "the heap refused the room for the crate list's trees (body_types.rs `open_trees`)";
@@ -122,17 +127,17 @@ impl Kept {
     /// command on `env.heap` without mapping any pack up front; each pack is mapped and verified
     /// at its first read.
     pub(crate) fn lazy_trees(&mut self, env: &crate::fetch::FetchEnv<'_>, graph: ContentId, list: CrateList<'static>) -> Result<LazyTreesHeld, &'static str> {
-        if let Some((out, trees)) = self.lazy_trees
-            && out == graph
+        if let Some((out, trees)) = self.lazy_trees.as_ref()
+            && *out == graph
         {
-            return trees;
+            return trees.clone();
         }
         let trees = (|| {
             let packs = SyncLazyTrees::new_in_heap(env.home, env.heap, list)?;
             let corrected = corrected_of(&list, env.heap)?;
             Ok((packs, corrected))
         })();
-        self.lazy_trees = Some((graph, trees));
+        self.lazy_trees = Some((graph, trees.clone()));
         trees
     }
 
@@ -142,20 +147,20 @@ impl Kept {
     pub(crate) fn share_lazy_trees(
         &mut self,
         graph: ContentId,
-        packs: &'static SyncLazyTrees<'static>,
+        packs: &HeldTrees,
         list: &CrateList<'static>,
         heap: &'static blaze_own::Heap,
     ) {
         if packs.trees_len() != list.trees() {
             return;
         }
-        if let Some((out, Ok(_))) = self.lazy_trees
-            && out == graph
+        if let Some((out, Ok(_))) = self.lazy_trees.as_ref()
+            && *out == graph
         {
             return;
         }
         if let Ok(corrected) = corrected_of(list, heap) {
-            self.lazy_trees = Some((graph, Ok((packs, corrected))));
+            self.lazy_trees = Some((graph, Ok((packs.clone(), corrected))));
         }
     }
 }
@@ -481,7 +486,7 @@ impl<'f> SyncLazyTrees<'f> {
         }
     }
 
-    pub(crate) fn new_in_heap(home: Option<&str>, heap: &'static blaze_own::Heap, list: CrateList<'static>) -> Result<&'static SyncLazyTrees<'static>, &'static str> {
+    pub(crate) fn new_in_heap(home: Option<&str>, heap: &'static blaze_own::Heap, list: CrateList<'static>) -> Result<HeldTrees, &'static str> {
         let g = heap.alloc();
         let mut slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>> = Vec::new_in(heap.shared());
         if slots.try_reserve_exact(list.trees()).is_err() {
@@ -497,7 +502,7 @@ impl<'f> SyncLazyTrees<'f> {
             refused: bstd::sync::PublishOnce::new(),
             checkout: CheckoutCache::new(),
         };
-        Ok(blaze_own::Box::leak_static(blaze_own::Box::new_in(lazy, g)))
+        blaze_own::Arc::try_new_in(lazy, heap.shared()).map_err(|_| TREES_REFUSED)
     }
 
     pub(crate) fn trees_len(&self) -> usize {
@@ -803,7 +808,7 @@ pub(crate) fn open_row(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs
 /// and one command-scoped [`SyncPackDirs`] across all suites and code workers.
 #[derive(Clone, Copy)]
 pub(crate) struct SharedTrees<'n> {
-    packs: &'static SyncLazyTrees<'static>,
+    packs: &'n SyncLazyTrees<'static>,
     fs: &'n bstd::fs::Fs,
     dirs: &'n SyncPackDirs,
     seen: &'n TreesSeen,
@@ -811,7 +816,7 @@ pub(crate) struct SharedTrees<'n> {
 
 impl<'n> SharedTrees<'n> {
     pub(crate) fn new(
-        packs: &'static SyncLazyTrees<'static>,
+        packs: &'n SyncLazyTrees<'static>,
         fs: &'n bstd::fs::Fs,
         dirs: &'n SyncPackDirs,
         seen: &'n TreesSeen,
@@ -820,7 +825,7 @@ impl<'n> SharedTrees<'n> {
         SharedTrees { packs, fs, dirs, seen }
     }
 
-    fn open_cached(&self, cx: &Cx, scratch: &Frame, k: usize) -> Option<&'static CachedPack> {
+    fn open_cached(&self, cx: &Cx, scratch: &Frame, k: usize) -> Option<&'n CachedPack> {
         match self.packs.open_cached(cx, self.fs, Some(self.dirs), scratch, k) {
             Some((pack, newly_opened)) => {
                 if newly_opened {
@@ -845,7 +850,7 @@ impl<'n> SharedTrees<'n> {
 
     /// Reads file `path` of immutable pack `k` as UTF-8 text from the command-wide cache
     /// (zero bytes allocated in `scratch`, zero repeat Zstd decode across workers/suites).
-    pub(crate) fn read_str(&self, cx: &Cx, scratch: &Frame, k: usize, path: &str) -> Option<&'static str> {
+    pub(crate) fn read_str(&self, cx: &Cx, scratch: &Frame, k: usize, path: &str) -> Option<&'n str> {
         let pack = self.open_cached(cx, scratch, k)?;
         match pack.get_or_load(cx, path, self.packs.heap.shared()) {
             Ok(Some(entry)) => entry.as_str(),
@@ -859,7 +864,7 @@ impl<'n> SharedTrees<'n> {
 
     /// Reads file `path` of immutable pack `k` as raw bytes from the command-wide cache
     /// (zero bytes allocated in `scratch`, zero repeat Zstd decode across workers/suites).
-    pub(crate) fn read_slice(&self, cx: &Cx, scratch: &Frame, k: usize, path: &str) -> Option<&'static [u8]> {
+    pub(crate) fn read_slice(&self, cx: &Cx, scratch: &Frame, k: usize, path: &str) -> Option<&'n [u8]> {
         let pack = self.open_cached(cx, scratch, k)?;
         match pack.get_or_load(cx, path, self.packs.heap.shared()) {
             Ok(Some(entry)) => entry.as_bytes(),

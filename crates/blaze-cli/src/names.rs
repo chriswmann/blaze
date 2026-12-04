@@ -1429,7 +1429,7 @@ pub(crate) struct NamesWorld<'f> {
     placed: &'static [(LockId, blaze_world::Place<'static>)],
     /// On-demand pack opener when the world was made lazily from a standing `CrateList`
     /// (`make_world_from_list`); `None` when packs were opened eagerly into `world.texts.packs()`.
-    lazy_trees: Option<&'static crate::body_types::SyncLazyTrees<'static>>,
+    lazy_trees: Option<crate::body_types::HeldTrees>,
     /// The names step's own frame ([`NAMES_FRAME`], held to the command's end): what the world
     /// read into it, for the profile's memory line ([`Names::held`]).
     frame: &'static Frame,
@@ -1450,13 +1450,13 @@ impl<'f> NamesWorld<'f> {
     }
 
     /// On-demand pack opener when this world was built lazily from a standing `CrateList`.
-    pub(crate) fn lazy_trees(&self) -> Option<&'static crate::body_types::SyncLazyTrees<'static>> {
-        self.lazy_trees
+    pub(crate) fn lazy_trees(&self) -> Option<&crate::body_types::HeldTrees> {
+        self.lazy_trees.as_ref()
     }
 
     /// Thread-safe packs view for names workers (`SyncLazy` when built lazily, `Open` when eager).
     pub(crate) fn packs<'a>(&'a self, fs: &'a bstd::fs::Fs) -> crate::job_texts::SyncPacks<'a> {
-        match self.lazy_trees {
+        match self.lazy_trees.as_ref() {
             Some(lazy) => crate::job_texts::SyncPacks::SyncLazy(lazy, fs),
             None => crate::job_texts::SyncPacks::Open(self.world.texts.packs()),
         }

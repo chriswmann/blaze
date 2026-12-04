@@ -1649,11 +1649,17 @@ impl<'j, 'a: 'j> WaitingName<'j, 'a> {
 
 /// Jobs running beside Scripts. Nothing in a worker borrows the coordinator's mutable
 /// names table, the store handle, or the engine's set of entered tasks.
+/// The names world's lazy trees could not be held for the jobs' scope.
+const NAMES_TREES_UNHELD: &str = "the names world's lazy trees could not be held for the request (engine_names.rs `NamesQueue::trees`)";
+
 pub(crate) struct NamesQueue<'j, 'a> {
     frame: &'j Frame,
     bump: blaze_own::Bump<'j>,
     local: blaze_own::Alloc<'j>,
     slots: &'j crate::engine_scripts::PoolSlots,
+    /// The names world's lazy trees, held for the jobs' scope ([`WorldColumns::packs`] lends
+    /// them) and dropped with the request (engine_check.rs `checking`).
+    trees: &'j bstd::sync::Once<crate::body_types::HeldTrees>,
     columns: Option<WorldColumns<'j>>,
     walk: ProducerWalk<'j>,
     mapped: Vec<Option<(Input, Mapped<'j>)>, &'j Frame>,
@@ -1679,9 +1685,9 @@ pub(crate) struct NamesQueue<'j, 'a> {
 }
 
 impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
-    pub(crate) fn new(frame: &'j Frame, local: blaze_own::Alloc<'j>, slots: &'j crate::engine_scripts::PoolSlots) -> Self {
+    pub(crate) fn new(frame: &'j Frame, local: blaze_own::Alloc<'j>, slots: &'j crate::engine_scripts::PoolSlots, trees: &'j bstd::sync::Once<crate::body_types::HeldTrees>) -> Self {
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
-        Self { frame, bump, local, slots, columns: None, walk: ProducerWalk::new(frame), mapped: Vec::new_in(frame),
+        Self { frame, bump, local, slots, trees, columns: None, walk: ProducerWalk::new(frame), mapped: Vec::new_in(frame),
             uncommitted_snap: None, uncommitted_mapped: Vec::new_in(frame), early_digests: Vec::new_in(frame), shared_prepares: None,
             width: 1, order: BTreeMap::new_in(frame), waiting: Heap4::new_in(frame), running: BTreeMap::new_in(frame), answered: BTreeMap::new_in(frame),
             scratch: BTreeMap::new_in(frame), ended: Vec::new_in(frame), edges: Vec::new_in(frame) }
@@ -1810,9 +1816,14 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let runner = NamesStage::runner(cx, names, made, handles, frame);
         let world = made.world();
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
+        let trees = self.trees;
+        let lazy = match made.lazy_trees() {
+            Some(lazy) => Some(&**trees.get_or_make(cx, |_| Ok::<_, Infallible>(lazy.clone())).map_err(|_| CliError::Text { what: NAMES_TREES_UNHELD })?),
+            None => None,
+        };
         let columns = *self.columns.get_or_insert_with(|| WorldColumns {
             crates: self.frame.alloc_slice_copy(&world.crates),
-            packs: match made.lazy_trees() {
+            packs: match lazy {
                 Some(lazy) => crate::job_texts::SyncPacks::SyncLazy(lazy, &handles.env.fs),
                 None => crate::job_texts::SyncPacks::Open(self.frame.alloc_slice_copy(world.texts.packs())),
             },

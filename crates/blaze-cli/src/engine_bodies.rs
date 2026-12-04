@@ -3880,7 +3880,7 @@ pub(crate) struct Prepared<'s, 'f, 'r> {
     fs: &'s bstd::fs::Fs,
     board: &'s crate::engine_status::Board<'s>,
     clock: &'s Clock,
-    listings: &'s crate::engine_heads::Listings,
+    listings: &'s crate::engine_heads::Listings<'s>,
     seeds: Option<&'s crate::engine_seeds::RequestTable<'s>>,
     names_keys: Option<crate::engine_names::NamesKeys<'s>>,
     procs: Option<&'static crate::proc_runner::ProcRunner<'static>>,
@@ -4006,7 +4006,7 @@ pub(crate) struct StageReads<'v> {
 pub(crate) struct BodyRunner<'v, 'f, 'r> {
     grains: &'v ReadGrains<'static>,
     outlined: &'v [Outlined<'v>],
-    listings: &'v crate::engine_heads::Listings,
+    listings: &'v crate::engine_heads::Listings<'v>,
     root: &'v Dir<ReadWrite>,
     fs: &'v bstd::fs::Fs,
     packs: &'v crate::body_types::SyncLazyTrees<'f>,
@@ -4114,7 +4114,7 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
     /// This setup's runner over `found` (this setup's, `Prepared::found`) and the stage's view
     /// `stage` ([`BodiesStage::reads_view`]).
     fn runner_of<'v>(&'v self, found: &'v Found<'f, 'r>, stage: StageReads<'v>, by_need: &'v dyn crate::front_load::OpenByNeed) -> BodyRunner<'v, 'f, 'r> {
-        let (packs, corrected) = found.trees;
+        let (packs, corrected) = (&*found.trees.0, found.trees.1);
         BodyRunner {
             grains: &found.grains,
             outlined: self.outlined,
@@ -4779,7 +4779,7 @@ impl<'f> BodiesStage<'f> {
         view: &V,
         buffer: &mut Buffer<'a>,
         request_heads: Option<&'s crate::engine_seeds::RequestTable<'s>>,
-        listings: &'s crate::engine_heads::Listings,
+        listings: &'s crate::engine_heads::Listings<'s>,
         alloc: SharedAlloc<'a>,
         frame: &'f Frame,
     ) -> Result<Prepared<'s, 'f, 'r>, CliError> {
@@ -5096,7 +5096,7 @@ impl<'f> BodiesStage<'f> {
         alloc: SharedAlloc<'a>,
         frame: &'f Frame,
         request_heads: Option<&crate::engine_seeds::RequestTable<'_>>,
-        listings: &crate::engine_heads::Listings,
+        listings: &crate::engine_heads::Listings<'_>,
         paged_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource>,
         at_phase: SharedAlloc<'p>,
     ) -> Result<MadeFacts<'p>, CliError> {
@@ -5608,7 +5608,7 @@ impl<'f> BodiesStage<'f> {
     /// the files it reaches and does not hold, row key and uncovered bodies), unvisited: no names
     /// record asked, no environment made, no items record opened, no module tree walked. Every
     /// member visited ([`EveryMember`]) gives the same outputs; both write the record.
-    fn groups<'r, O: OpenWorld, S: SetupInputs>(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, handles: &Handles<'_, '_, '_, '_>, view: &(impl CellDigests + ?Sized), _plants: RowPlants, listings: &crate::engine_heads::Listings, frame: &'f Frame, snapshot: &StoreSnapshot, expansion_keys: &SharedSet<Key, SharedAlloc<'static>>, owed: &[u32], asked: Entered<'_>) -> Result<Result<Found<'f, 'r>, Stop<'f>>, CliError> {
+    fn groups<'r, O: OpenWorld, S: SetupInputs>(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, handles: &Handles<'_, '_, '_, '_>, view: &(impl CellDigests + ?Sized), _plants: RowPlants, listings: &crate::engine_heads::Listings<'_>, frame: &'f Frame, snapshot: &StoreSnapshot, expansion_keys: &SharedSet<Key, SharedAlloc<'static>>, owed: &[u32], asked: Entered<'_>) -> Result<Result<Found<'f, 'r>, Stop<'f>>, CliError> {
         let Entered { tasks, rows, reach: plan_reach } = asked;
         let heap = handles.env.heap;
         let g = heap.alloc();
@@ -6298,7 +6298,7 @@ impl<'f> BodiesStage<'f> {
                     handles.root,
                     group.scope(&setup_records, heap),
                     &list,
-                    (packs, &handles.env.fs).into(),
+                    (&*packs, &handles.env.fs).into(),
                     handles.outlined,
                     has_unread_outlines,
                     unread_digests,
@@ -7632,7 +7632,7 @@ struct Shared<'s, 'a, 'f, 'r, R: ?Sized + CellDigests> {
     outlined: &'s [Outlined<'s>],
     /// The request's listings of each crate's heads, made once a crate (engine_heads.rs
     /// `Listings`, lane OW1): every stretch's `Owners` places its reads in them.
-    listings: &'s crate::engine_heads::Listings,
+    listings: &'s crate::engine_heads::Listings<'s>,
     root: &'s Dir<ReadWrite>,
     fs: &'s bstd::fs::Fs,
     packs: &'s crate::body_types::SyncLazyTrees<'f>,

@@ -2370,9 +2370,9 @@ pub(crate) struct Pipeline<'s, 'a> {
 }
 
 impl<'s, 'a: 's> Pipeline<'s, 'a> {
-    pub(crate) fn new(scope: &'s bstd::task::Scope<'s>, jobs: &'s Frame, local: blaze_own::Alloc<'s>, handles: &Handles<'s, '_>) -> Self {
+    pub(crate) fn new(scope: &'s bstd::task::Scope<'s>, jobs: &'s Frame, local: blaze_own::Alloc<'s>, handles: &Handles<'s, '_>, trees: &'s bstd::sync::Once<crate::body_types::HeldTrees>) -> Self {
         let scripts = ScriptQueue::new(scope, jobs, handles);
-        let names = crate::engine_names::NamesQueue::new(jobs, local, scripts.slots());
+        let names = crate::engine_names::NamesQueue::new(jobs, local, scripts.slots(), trees);
         Self {
             scripts,
             names,

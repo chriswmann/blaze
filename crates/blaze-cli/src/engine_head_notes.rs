@@ -83,7 +83,7 @@ impl Failed {
 
     /// This request's refusals and, for each head task this request did not enter, the head
     /// notes of its block in the last lines record (the row stood, so its block holds).
-    pub(crate) fn of(heads: &HeadsStage, last: Option<&Last<'_, '_>>, g: Alloc<'static>) -> Result<Failed, CliError> {
+    pub(crate) fn of(heads: &HeadsStage<'_>, last: Option<&Last<'_, '_>>, g: Alloc<'static>) -> Result<Failed, CliError> {
         let full = CliError::Text { what: "more heads failed than a request keeps (engine_head_notes.rs `MOST_FAILED`)" };
         let mut rows: std::vec::Vec<Refused, Global> = std::vec::Vec::new_in(Global);
         if heads.refused.len() > MOST_FAILED {
@@ -154,7 +154,7 @@ impl Failed {
     /// one a head it could not freeze. A task the Heads stage never ran failed by the engine's
     /// rule, waiting on a task that failed: a [`Class::Waited`] note, as every stage's. One it
     /// ran that kept no reason is said as such (rule 3).
-    pub(crate) fn note(&self, heads: &HeadsStage, name: Name, lines: &mut Lines<'_>, frame: &Frame) {
+    pub(crate) fn note(&self, heads: &HeadsStage<'_>, name: Name, lines: &mut Lines<'_>, frame: &Frame) {
         let from = self.rows.partition_point(|one| one.name < name);
         let mine = self.rows[from..].iter().take_while(|one| one.name == name);
         let mut any = false;

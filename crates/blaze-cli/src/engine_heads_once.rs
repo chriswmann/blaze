@@ -1087,7 +1087,7 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
 }
 
 /// The Heads stage's counts of the table (zero when no Heads phase ran).
-pub(crate) fn counts(heads: &crate::engine_heads::HeadsStage) -> OnceCounts {
+pub(crate) fn counts(heads: &crate::engine_heads::HeadsStage<'_>) -> OnceCounts {
     heads.once_counts
 }
 

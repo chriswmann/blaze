@@ -1826,7 +1826,7 @@ pub(crate) struct RunCrates<'n> {
     corrected: &'static [(u32, &'static str, &'static str)],
     /// Command-wide lazy pack opener (`Kept::lazy_trees`), shared across every suite and worker
     /// so each pack is verified and mapped at most once.
-    packs: &'static SyncLazyTrees<'static>,
+    packs: &'n SyncLazyTrees<'static>,
     /// Command-scoped pack directory cache (`shelf` and `sources`), dropped cleanly when the
     /// command returns instead of leaking one secondary driver per suite.
     dirs: &'n SyncPackDirs,
@@ -1869,6 +1869,9 @@ pub(crate) fn read_crates<'n, 'm: 'n>(
         crates.push(Crate { records, name: crate_name, package: list.shown_from(*at), world_at: *at });
     }
     let (packs, corrected) = kept.lazy_trees(env, program.graph.out, program.list).map_err(|why| RunNamesError::Trees { why })?;
+    // Held in `frame` for the caller's command (a frame runs no drop: these trees, unlike a
+    // check request's, are kept to the process's end).
+    let packs: &'n crate::body_types::SyncLazyTrees<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(packs, frame));
     let mut rows: Vec<usize, &'n Frame> = Vec::with_capacity_in(program.crates.len(), frame);
     rows.extend(program.crates.iter().map(|(at, _)| *at));
     let mut scripts: Vec<(usize, Input), &'n Frame> = Vec::with_capacity_in(program.scripts.len(), frame);
@@ -1917,6 +1920,9 @@ pub(crate) fn read_crates_by_need<'n, 'm: 'n>(
         None => RunScope::Opened(&[]),
     };
     let (packs, corrected) = kept.lazy_trees(env, program.graph.out, program.list).map_err(|why| RunNamesError::Trees { why })?;
+    // Held in `frame` for the caller's command (a frame runs no drop: these trees, unlike a
+    // check request's, are kept to the process's end).
+    let packs: &'n crate::body_types::SyncLazyTrees<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(packs, frame));
     let mut rows: Vec<usize, &'n Frame> = Vec::with_capacity_in(program.crates.len(), frame);
     rows.extend(program.crates.iter().map(|(at, _)| *at));
     let mut scripts: Vec<(usize, Input), &'n Frame> = Vec::with_capacity_in(program.scripts.len(), frame);

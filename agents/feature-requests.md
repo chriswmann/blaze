@@ -451,3 +451,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   now take the frame's allocator: 0.35 GB kept a Bodies portion, from 0.57. `leak_static` is
   not the only form: a value with heap-backed fields placed in a frame leaks the same way, so
   the lint must also refuse `heap.alloc()` handed to a value `into_bump_ref`'d into a frame.
+- **Listings in the request's frame (2026-12-04)**: the request's crate listings and their
+  records' bytes are kept in a share of the request's frame (engine_check.rs `LISTINGS_SHARE`,
+  engine_heads.rs `ListingTable::kept`), the table's maps holding slab handles (a `SharedMap`'s
+  values are `'static`). Heap kept at the last request's start: 1.43 GB, from 3.33; about
+  0.13 GB a Bodies portion, from 0.35; peak resident 10.09 GB, from 10.27; the same findings.
+  Each request's `SyncLazyTrees` (its checkout files) is now shared by `Arc` and dropped with
+  the request (body_types.rs `HeldTrees`); not yet measured.

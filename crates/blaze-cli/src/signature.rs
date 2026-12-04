@@ -153,21 +153,32 @@ pub(crate) fn covering_entry(outline: &Outline<'_>, at: ItemIndex) -> Option<Ite
     (matches!(up.kind(), ItemKind::Trait | ItemKind::Impl | ItemKind::ExternBlock) && in_modules_only(outline, up)).then_some(parent)
 }
 
-/// Why no entry covers a head written at entry `at` ([`covering_entry`] is `None`).
+/// Why no entry covers a head written at entry `at` ([`covering_entry`] is `None`): one of
+/// [`ENTRY_GONE`], [`IN_A_BODY`] and [`NO_HOLDER`] (engine_heads.rs `unlisted_words` reads a
+/// listing record's words back as these).
 pub(crate) fn uncovered_why(outline: &Outline<'_>, at: ItemIndex) -> &'static str {
     let Some(item) = outline.items().get(at.0 as usize) else {
-        return "a head's entry is not in its file as it is now (signature.rs `covering_entry`)";
+        return ENTRY_GONE;
     };
     let mut parent = item.parent;
     while let Some(up) = parent {
         let up = outline.item(up);
         if !matches!(up.kind(), ItemKind::Module | ItemKind::Impl | ItemKind::Trait | ItemKind::ExternBlock) {
-            return "a head written inside a body is read from outside that body (an impl in a body, whose members are seen from outside it, or an item a body's macro call wrote): a body's items have no `Signature` (D114 FACTS (iii)), and its text covers them only for a body that holds them";
+            return IN_A_BODY;
         }
         parent = up.parent;
     }
-    "the entry at a head's place is no head of its own, and no trait, impl or `extern` block in modules holds it (signature.rs `covering_entry`)"
+    NO_HOLDER
 }
+
+/// [`uncovered_why`]: the entry is gone from its file.
+pub(crate) const ENTRY_GONE: &str = "a head's entry is not in its file as it is now (signature.rs `covering_entry`)";
+
+/// [`uncovered_why`]: the head is in a body.
+pub(crate) const IN_A_BODY: &str = "a head written inside a body is read from outside that body (an impl in a body, whose members are seen from outside it, or an item a body's macro call wrote): a body's items have no `Signature` (D114 FACTS (iii)), and its text covers them only for a body that holds them";
+
+/// [`uncovered_why`]: nothing in modules holds the entry.
+pub(crate) const NO_HOLDER: &str = "the entry at a head's place is no head of its own, and no trait, impl or `extern` block in modules holds it (signature.rs `covering_entry`)";
 
 /// The physical checkout file whose outline supplies an entry's signature. A module slot
 /// cannot be passed to the head planner or listing as a signature file.

@@ -1435,7 +1435,7 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
     /// lists them for `widen`; `over`: the crates `names` was opened over, in its order (their
     /// expansion directories place a written head); `failed`: the heads the Heads stage could
     /// not freeze.
-    pub(crate) fn new(table: &'t RequestTable<'t>, failed: &'t Failed, names: &'n Records<'n>, subjects: &'s Subjects, over: crate::run_names::ScopeCrates<'s, 's>, listings: &'s crate::engine_heads::Listings, g: Alloc<'static>) -> StretchHeads<'t, 's, 'n> {
+    pub(crate) fn new(table: &'t RequestTable<'t>, failed: &'t Failed, names: &'n Records<'n>, subjects: &'s Subjects, over: crate::run_names::ScopeCrates<'s, 's>, listings: &'s crate::engine_heads::Listings<'_>, g: Alloc<'static>) -> StretchHeads<'t, 's, 'n> {
         StretchHeads {
             table,
             failed,
