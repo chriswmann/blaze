@@ -512,3 +512,12 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   (run 24, request-rows-spill.md); the heap still grows about 11 MB a request (311 MB over 30),
   from sites heaptrack ranks below them (`engine_check.rs` and `main.rs` allocations in the
   request's setup, `front_load.rs` from engine_bodies.rs).
+- **The blaze-cli suite holds what every test leaves on one heap (2026-12-04):** the unit tests'
+  binary peaks at 10.4 GB resident on 4 threads and 10.7 GB on one, rising through the run and
+  never falling back: each test's commands allocate on the process-wide `blaze_own::testing::heap()`
+  and its frozen frames, which nothing returns before the process ends. Sampled per test on one
+  thread: `engine_heads_found_tests` leaves 2.8 GB (its two controls, 2,000 cases of two commands
+  each, 1.6 GB and 1.1 GB), `engine_check_tests` 0.8 GB, `edits_of_module_files_answer_as_a_fresh_home`
+  0.76 GB. Heaptrack of the heaviest sees 6.6 MB of malloc against 2.15 GB resident, so it is the
+  heap's regions, not the global allocator. Wanted: a heap a test (or a DST case) owns and drops,
+  so a case's commands return their regions when it ends.
