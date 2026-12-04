@@ -123,9 +123,8 @@ pub(crate) fn names_records_with_snapshot<'n>(
     snapshot: Option<&'n StoreSnapshot>,
     expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
     frame: &'n Frame,
-    g: Alloc<'static>,
 ) -> Result<Opened<'n>, NamesError> {
-    names_records_over(cx, root, ScopeCrates::Opened(crates), files, corrected, procs, read, env, snapshot, expansion_keys, frame, g)
+    names_records_over(cx, root, ScopeCrates::Opened(crates), files, corrected, procs, read, env, snapshot, expansion_keys, frame)
 }
 
 /// The crates names records are read over, in reader order (the owner at 0): THE SEAM of piece C
@@ -201,9 +200,8 @@ pub(crate) fn names_records_over<'n>(
     snapshot: Option<&'n StoreSnapshot>,
     expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
     frame: &'n Frame,
-    g: Alloc<'static>,
 ) -> Result<Opened<'n>, NamesError> {
-    names_records_envs(cx, root, crates, files, corrected, crate::job_texts::Procs::of(procs), read, Envs { owner: env, rest: None }, snapshot, expansion_keys, frame, g)
+    names_records_envs(cx, root, crates, files, corrected, crate::job_texts::Procs::of(procs), read, Envs { owner: env, rest: None }, snapshot, expansion_keys, frame)
 }
 
 /// The environments a names records' texts serve ([`JobTexts::env`], [`JobTexts::envs`]): the
@@ -228,7 +226,6 @@ pub(crate) fn names_records_envs<'n>(
     snapshot: Option<&'n StoreSnapshot>,
     expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
     frame: &'n Frame,
-    g: Alloc<'static>,
 ) -> Result<Opened<'n>, NamesError> {
     let count = crates.len();
     let mut crate_names: Vec<&'n str, &'n Frame> = Vec::with_capacity_in(count, frame);
@@ -293,9 +290,12 @@ pub(crate) fn names_records_envs<'n>(
     ));
     let storage = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(blaze_own::Erased::new(frame), frame));
     let load: &'n StoreLoad<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(StoreLoad::from_crates(from, packages, texts, snapshot, expansion_keys, files.1, storage.bump(), storage.handle()), frame));
-    let log: &'n Log<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Log::new(crate_names, g), frame));
+    // The log and the records allocate in `frame` (`storage`), never on the heap: both are
+    // frozen into `frame` here, which runs no `Drop`, so heap buffers they held were kept for
+    // the process, a names world's worth each request (heaptrack, a cold check of blaze: 77 MB).
+    let log: &'n Log<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Log::new(crate_names, storage.handle()), frame));
     let keys = load.keys(frame);
-    let records: &'n Records<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Records::new(keys, load, log, frame, g), frame));
+    let records: &'n Records<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Records::new(keys, load, log, frame, storage.handle()), frame));
     let sources: &'n Sourced<'n, JobTexts<'n>> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Sourced(texts), frame));
     Ok(Opened { records, load, sources })
 }
@@ -1957,7 +1957,7 @@ pub(crate) fn names_in<'n>(
     seen: &'n TreesSeen,
     frame: &'n Frame,
 ) -> Result<NamesRecords<'n>, NamesInError> {
-    let RunCrates { list, crates: opened, rows, scripts, lang, corrected, packs, dirs, snapshot, from, heap } = crates;
+    let RunCrates { list, crates: opened, rows, scripts, lang, corrected, packs, dirs, snapshot, from, heap: _ } = crates;
     // The trees: shared command-wide mapping cache and command-scoped pack directories, so
     // multi-suite `blaze test` never leaks per-suite drivers/FDs or duplicate pack mappings.
     let trees = SharedTrees::new(packs, from.fs, dirs, seen);
@@ -1970,7 +1970,7 @@ pub(crate) fn names_in<'n>(
         RunScope::Opened(crates) => ScopeCrates::Opened(crates),
         RunScope::ByNeed(scope) => ScopeCrates::ByNeed(scope),
     };
-    let made = names_records_envs(cx, root, scope, trees, corrected, procs, std::vec::Vec::new_in(Global), envs, Some(snapshot), None, frame, heap.alloc()).map_err(|error| match error {
+    let made = names_records_envs(cx, root, scope, trees, corrected, procs, std::vec::Vec::new_in(Global), envs, Some(snapshot), None, frame).map_err(|error| match error {
         NamesError::Items { at, why } => NamesInError::Items { crate_name: rows.get(at).map_or("?", |&world_at| CrateGraph::name(list, world_at)), why },
     })?;
     Ok(NamesRecords { records: made.records, frame, lang_crates: lang, body_sources: Some(made.sources) })

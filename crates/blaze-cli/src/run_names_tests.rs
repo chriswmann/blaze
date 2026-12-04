@@ -178,7 +178,6 @@ fn by_need_scope_defers_dependency_opens_and_matches_opened_answers() {
     let fs = io.need_fs().expect("fs");
     let root = fs.root();
     let frame = cx.frame();
-    let heap = blaze_own::testing::heap();
 
     let own = super::Crate { records: crate_recs[0], name: "app", package: "/", world_at: 0 };
     let dep_a_crate = super::Crate { records: crate_recs[1], name: "dep_a", package: "/", world_at: 1 };
@@ -225,7 +224,6 @@ fn by_need_scope_defers_dependency_opens_and_matches_opened_answers() {
         None,
         None,
         frame,
-        heap.alloc(),
     )
     .expect("by_need names records");
 
@@ -258,7 +256,6 @@ fn by_need_scope_defers_dependency_opens_and_matches_opened_answers() {
         None,
         None,
         frame,
-        heap.alloc(),
     )
     .expect("eager names records");
 
