@@ -2180,6 +2180,7 @@ pub fn make_item() {}
         )
         .expect("request frame");
         let producers = blaze_ids::producer::Producers::for_tests(b"native-pm-harness");
+        let head_words = crate::engine_head_notes::KeptWords::new(heap().alloc());
         let opts = crate::engine_check::Opts {
             tools: crate::engine_store::tools(&crate::home::tools(
                 &producers,
@@ -2209,6 +2210,7 @@ pub fn make_item() {}
             head_jobs: crate::engine_heads::HeadJobs::RULE,
             head_sources: crate::engine_heads_once::Sources::Job,
             frame: &frame,
+            head_words: &head_words,
             scope_reads: crate::engine_scope_reads::ScopeReadsAs::DEFAULT,
             unreadable: None,
             body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,

@@ -1021,6 +1021,8 @@ fn edge_at<'l, R>(
         every: flags.status_every.map(|seconds| core::time::Duration::from_secs(u64::from(seconds.get()))),
         plant: crate::engine_status::Plant::None,
     };
+    // The head notes' words the command's requests read back, kept once for all of them.
+    let head_words = crate::engine_head_notes::KeptWords::new(heap.alloc());
     // One request's options; `--fix` asks two requests of the one edge.
     let opts = || Opts {
         status,
@@ -1036,6 +1038,7 @@ fn edge_at<'l, R>(
         head_jobs: crate::engine_heads::HeadJobs::RULE,
         head_sources: crate::engine_heads_once::Sources::Job,
         frame,
+        head_words: &head_words,
         scope_reads: crate::engine_scope_reads::ScopeReadsAs::DEFAULT,
         unreadable: None,
         body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
@@ -3291,6 +3294,9 @@ pub(crate) struct Opts<'f> {
     /// records whose size follows the project (crates, files, bodies, findings, environments,
     /// labels) are in it, never in the command's fixed frame.
     pub(crate) frame: &'f Frame,
+    /// The head notes' words the command's requests read back, each kept once
+    /// (engine_head_notes.rs `KeptWords`).
+    pub(crate) head_words: &'f crate::engine_head_notes::KeptWords,
     /// How a body's names reads are kept (engine_scope_reads.rs, rule 78): `Whole` until
     /// `Cells` is admitted on the acceptance projects.
     pub(crate) scope_reads: crate::engine_scope_reads::ScopeReadsAs,
@@ -3996,7 +4002,7 @@ fn checking<'f, 's: 'f>(
     // The check's last portion (engine_portion.rs): this request runs past it. A request that
     // answers without the engine (a certificate) runs no portion and ends the check.
     let after_portion = portion_out.take();
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, head_words, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -5606,6 +5612,7 @@ fn checking<'f, 's: 'f>(
         frame,
         alloc,
         heap,
+        head_words,
         tools: &tools,
         workers,
         fresh,
@@ -5763,7 +5770,7 @@ fn checking<'f, 's: 'f>(
             || base != crate::engine_ready_edit::StoredBase::Own
             || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
             || serving.served.get().is_some();
-        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, heap, alloc, frame)?;
+        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, heap, head_words, alloc, frame)?;
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
         // The closing line's count: every file the request has an outline of (on the ready setup,
@@ -6246,6 +6253,7 @@ fn lines_of<'a, 'f>(
     rows: &Rows<'_>,
     skipped: &Skipped<'_>,
     heap: &'static blaze_own::Heap,
+    head_words: &crate::engine_head_notes::KeptWords,
     alloc: SharedAlloc<'a>,
     frame: &Frame,
 ) -> Result<Made<'a>, CliError> {
@@ -6340,7 +6348,7 @@ fn lines_of<'a, 'f>(
         if crate::engine_head_notes::is_head_task(*name) {
             if !bodies.heads_failed.ready {
                 // PHASE-MEM-DEBT(Heads): as the Bodies phase's (`Failed::of`, `Alloc<'static>`).
-                bodies.heads_failed = crate::engine_head_notes::Failed::of(heads, last_lines, heap.alloc())?;
+                bodies.heads_failed = crate::engine_head_notes::Failed::of(heads, last_lines, head_words)?;
             }
             bodies.heads_failed.note(heads, *name, &mut lines, frame);
             continue;
@@ -6810,6 +6818,8 @@ struct Drive<'d, 'f, 'r, 's, 'w, 'h> {
     /// The request's arena (engine_phase_mem.rs `RequestMem::shared`).
     alloc: SharedAlloc<'r>,
     heap: &'static blaze_own::Heap,
+    /// The command's kept head-note words ([`Opts::head_words`]).
+    head_words: &'d crate::engine_head_notes::KeptWords,
     /// By reference: one 32-byte tool a kind, too large to copy into each stage's frame.
     tools: &'d blaze_engine::Tools,
     workers: NonZeroU32,
@@ -7900,7 +7910,7 @@ fn bodies_phase<'r, 'm, 'p>(
     // PHASE-MEM-DEBT(Bodies): `Failed::of` takes `Alloc<'static>` and keeps its rows on the
     // process heap (engine_head_notes.rs), to the command's end for the print; to become the
     // lines record's head notes, read back.
-    rq.bodies.heads_failed = crate::engine_head_notes::Failed::of(&*rq.heads, last_lines, heap.alloc())?;
+    rq.bodies.heads_failed = crate::engine_head_notes::Failed::of(&*rq.heads, last_lines, rq.head_words)?;
     // The request's frozen heads, read only while the phase runs (engine_seeds.rs): the head
     // tasks' cells and the dependency heads this machine froze before.
     let seed_root = crate::engine_seeds::root_name(tools, frame);
@@ -8966,7 +8976,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // (engine_shelf_pages.rs), never every crate's before the bodies run (`complete`, the phase
     // path's: rule 78, the same tables either way).
     let stored_shelf = crate::engine_shelf_pages::StoredShelf::new(stored.rows, stored.snapshot, heap);
-    rq.bodies.heads_failed = crate::engine_head_notes::Failed::of(&*rq.heads, last_lines, heap.alloc())?;
+    rq.bodies.heads_failed = crate::engine_head_notes::Failed::of(&*rq.heads, last_lines, rq.head_words)?;
     let seed_root = crate::engine_seeds::root_name(tools, frame);
     let seed_tool = crate::engine_seeds::tool_of(tools);
     // The head entries a body asks, each found on its first ask on its row's own page (rule 78:

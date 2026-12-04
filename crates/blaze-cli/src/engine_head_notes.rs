@@ -83,7 +83,7 @@ impl Failed {
 
     /// This request's refusals and, for each head task this request did not enter, the head
     /// notes of its block in the last lines record (the row stood, so its block holds).
-    pub(crate) fn of(heads: &HeadsStage<'_>, last: Option<&Last<'_, '_>>, g: Alloc<'static>) -> Result<Failed, CliError> {
+    pub(crate) fn of(heads: &HeadsStage<'_>, last: Option<&Last<'_, '_>>, kept: &KeptWords) -> Result<Failed, CliError> {
         let full = CliError::Text { what: "more heads failed than a request keeps (engine_head_notes.rs `MOST_FAILED`)" };
         let mut rows: std::vec::Vec<Refused, Global> = std::vec::Vec::new_in(Global);
         if heads.refused.len() > MOST_FAILED {
@@ -101,9 +101,9 @@ impl Failed {
             let mut bad = None;
             head_notes(block, &mut |words| match parse(words) {
                 Some((cell, kind, head, words, group)) => {
-                    let words = leak(g, format_args!("{words}"));
-                    let group = group.map_or(words, |why| leak(g, format_args!("{why}")));
-                    stood.push(Refused { name, cell, head: leak(g, format_args!("{head}")), cause: Cause { kind, words, group } });
+                    let words = kept.kept(format_args!("{words}"));
+                    let group = group.map_or(words, |why| kept.kept(format_args!("{why}")));
+                    stood.push(Refused { name, cell, head: kept.kept(format_args!("{head}")), cause: Cause { kind, words, group } });
                 }
                 None => {
                     bad.get_or_insert(());
@@ -326,6 +326,34 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
 }
 
 /// `args` as text kept for the request (in the request's heap `g`).
+/// The words [`Failed::of`] read back from the last answer's head notes, kept once for the
+/// command (engine_check.rs `Opts::head_words`): each request reads every stood note again, and
+/// leaking its words each time grew the process heap a request (the cold check of blaze in
+/// portions, 2026-12-04: 90 MB of words over its requests). A word already kept is handed out
+/// again; one not yet kept is leaked and kept.
+pub(crate) struct KeptWords {
+    words: core::cell::RefCell<blaze_hash::Map<&'static str, (), blaze_hash::FixedState, Alloc<'static>>>,
+    g: Alloc<'static>,
+}
+
+impl KeptWords {
+    pub(crate) fn new(g: Alloc<'static>) -> KeptWords {
+        KeptWords { words: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: g, capacity: None })), g }
+    }
+
+    /// `args`' words: the ones kept, if they are, else leaked now and kept.
+    fn kept(&self, args: fmt::Arguments<'_>) -> &'static str {
+        let words = blaze_own::text::format(self.g, args);
+        let mut kept = self.words.borrow_mut();
+        if let Some((one, ())) = kept.get_key_value(words.as_str()) {
+            return one;
+        }
+        let one: &'static str = blaze_own::Box::leak_static(words.into_boxed_str());
+        kept.insert(one, ());
+        one
+    }
+}
+
 pub(crate) fn leak(g: Alloc<'static>, args: fmt::Arguments<'_>) -> &'static str {
     blaze_own::Box::leak_static(blaze_own::text::format(g, args).into_boxed_str())
 }
