@@ -696,9 +696,13 @@ fn engine_check_outlines_only_the_changed_file() {
 /// found bodies grown in the command's fixed 64 MiB frame): one file of `BODIES` one-line fns
 /// is planned, entered and checked without a panic, every body its own task. CONTROL: on tree
 /// bdb5142c1e the lists in the frame (`Took`, the labels, the puts) grew with the bodies.
+/// 12,000 fns are 24,000 bodies (the library's and its test build's): more than tempo's 16,000
+/// and than one Bodies portion (engine_portion.rs `BODIES_A_REQUEST`), so the check runs in
+/// portions. At 50,000 the simulated disk held a 1.5 GB store in memory and the test peaked at
+/// 5.6 GB, which with the rest of the suite in one process passed a 15 GB machine (2026-12-04).
 #[test]
 fn engine_check_plans_a_project_sized_file() {
-    const BODIES: usize = 50_000;
+    const BODIES: usize = 12_000;
     let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
     write(&io, "Cargo.toml", MANIFEST);
     let mut text = std::string::String::with_capacity(BODIES * 24);
