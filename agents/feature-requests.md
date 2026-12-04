@@ -472,3 +472,18 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   every call). At 1 GiB the cold check of blaze runs with no panic, the same findings. Still
   wanted: a definition lexed once a freeze, and a refusal by name instead of a panic when the
   scratch is full (rule 3).
+- **Frames a test process never drops (2026-12-04)**: the blaze-cli test binary run as one
+  process grew to 12-13 GB anonymous and was OOM-killed. The cause was not one large test but
+  frames never dropped (a census of live frames by opening site after 31 engine tests, a
+  temporary counter in blaze-mem's `Frame::empty`/`Drop`): 249 request frames the tests'
+  `opts` leaked (190 MB; fixed, `engine_view` owns its frame), and per names world made,
+  names.rs `make_world`'s `NAMES_FRAME` and its leaked `cx.until(..)`'s task frame (67 of each,
+  274 MB: two 2 MB chunks a world at least). A command makes one world, so `blaze check`
+  leaks it once (the cold check of blaze made none: its profiles say `worlds made 0`), but a
+  process running many commands keeps every one. Wanted: a names world that owns its frame
+  and context and gives them back when its `Names` drops; its fields borrow both as
+  `'static` today and blaze-cli forbids `unsafe`, so this needs an owner type in a crate
+  that allows it (a frame lent as `'f` to a value dropped first), or the world's borrows
+  tied to the request's frame. Also wanted: blaze-mem's census of live frames (name, opening
+  site, bytes held) as a standing tool, printed by `--stats` or a test, not rebuilt each time
+  (rule 88).
