@@ -258,7 +258,9 @@ fn check_isolation(fault: crate::engine_bodies::BodyFault, reason: &str) {
         let (edited_ids, edited_lines, edited) = said(&io, false);
         assert_eq!(edited.stages[blaze_engine::Stage::Names.index()].entered, 0, "a private body edit preserves the crate's names");
         let after = stored(&io);
-        assert!(matches!(after.causes[&target], (serial, blaze_engine::Cause::ReadMoved { .. }) if serial == after.answer.serial));
+        // The rows form keeps no causes: the run's own groups say why, the row's serial when.
+        assert_eq!(after.answer.rows[&target].serial, after.answer.serial, "target was entered by the edit");
+        assert!(edited.because.iter().any(|(group, _)| group.stage == blaze_engine::Stage::Bodies && group.cause == "read moved"), "bodies entered because a read moved: {:?}", edited.because);
         assert!(!after.answer.rows[&target].failed && after.answer.owed_tasks.is_empty());
         write(&fresh_io, "src/spare.rs", SPARE_EDIT);
         let (fresh_ids, fresh_lines, fresh) = said(&fresh_io, true);
@@ -273,7 +275,9 @@ fn check_isolation(fault: crate::engine_bodies::BodyFault, reason: &str) {
     assert_eq!((ids, lines, next.status.0), (fresh_ids, fresh_lines, fresh.status.0));
     let mut recovered = stored(&io);
     assert!(recovered.answer.owed_tasks.is_empty());
-    assert_eq!(recovered.causes[&target], (recovered.answer.serial, blaze_engine::Cause::Owed));
+    // The rows form keeps no causes: the run's own groups say why, the row's serial when.
+    assert_eq!(recovered.answer.rows[&target].serial, recovered.answer.serial, "the owed target was entered");
+    assert!(next.because.iter().all(|(group, _)| group.cause == blaze_engine::Cause::Owed.kind()), "only owed rows were entered: {:?}", next.because);
     for (name, expected) in bodies {
         let row = recovered.answer.rows.get_mut(name).expect("recovered body row");
         if failed.contains(name) {
@@ -699,16 +703,6 @@ fn grains_line(profile: &str) -> (u64, u64, u64, bool) {
     (number_after("read grains of "), number_after("facts read for "), number_after(" crates in "), line.contains("taken from the stored record"))
 }
 
-/// The profile's `stored answer pages read through publication: <T> task, <H> producer header`.
-fn pages_read(profile: &str) -> (u64, u64) {
-    let line = profile.lines().find(|line| line.starts_with("stored answer pages read through publication: ")).unwrap_or_else(|| panic!("no pages-read line in the profile:\n{profile}"));
-    let number_after = |key: &str| -> u64 {
-        let at = line.find(key).unwrap_or_else(|| panic!("`{key}` not in {line:?}")) + key.len();
-        line[at..].split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no number after `{key}` in {line:?}"))
-    };
-    (number_after("publication: "), number_after(" task, "))
-}
-
 /// THE READ GRAINS ARE A ROW READ BY KEY: on a one-body edit that enters no names or tables
 /// task, the grains are taken from the stored record and read no crate's facts from the answer,
 /// so the edit's page reads are the same with 2 dependents as with 8; the planted control (made
@@ -738,7 +732,7 @@ fn the_read_grains_are_a_stored_row_and_an_edit_reads_no_crate_facts() {
         crate::engine_bodies::PLANT_GRAINS_REBUILT.with(|plant| plant.set(false));
         let text = profile(&io);
         let asked = text.lines().find(|line| line.starts_with("stored answer rows asked ")).map_or_else(|| std::string::String::from("(no `stored answer rows asked` line)"), std::string::String::from);
-        (cold, grains_line(&text), pages_read(&text), ids, lines, checked.status.0, body_rows(&io), asked)
+        (cold, grains_line(&text), ids, lines, checked.status.0, body_rows(&io), asked)
     };
     let distinct_rows = |line: &str| -> u64 {
         let after = line.split('(').nth(1).unwrap_or("");
@@ -748,8 +742,8 @@ fn the_read_grains_are_a_stored_row_and_an_edit_reads_no_crate_facts() {
     let mut fact_reads = std::vec::Vec::new();
     let mut asked_at = std::vec::Vec::new();
     for n in [2usize, 8] {
-        let (cold, edit, _kept_pages, ids, lines, status, rows, asked) = run(n, false);
-        let (_, control, _control_pages, control_ids, control_lines, control_status, control_rows, control_asked) = run(n, true);
+        let (cold, edit, ids, lines, status, rows, asked) = run(n, false);
+        let (_, control, control_ids, control_lines, control_status, control_rows, control_asked) = run(n, true);
         let kept_d = distinct_rows(&asked);
         let ctrl_d = distinct_rows(&control_asked);
         asked_at.push((n, asked, control_asked));
@@ -762,7 +756,9 @@ fn the_read_grains_are_a_stored_row_and_an_edit_reads_no_crate_facts() {
         fact_reads.push((edit.2, control.2));
     }
     assert_eq!(distinct[0].0, distinct[1].0, "taken from the record, the edit's distinct stored-answer row reads do not grow with the crates: {distinct:?}; asked: {asked_at:?}");
-    assert!(distinct[1].1 > distinct[0].1, "the planted control's distinct stored-answer row reads grow with the crates: {distinct:?}; asked: {asked_at:?}");
+    // The control's crate facts are cells, which the rows form reads from its cells segments
+    // without asking a row: its growth shows in the crate-fact answer reads below, not in the
+    // rows asked.
     assert!(fact_reads[1].1 > fact_reads[0].1, "the planted control's crate-fact answer reads grow with the crates: {fact_reads:?}");
     println!("READ GRAINS: edit distinct rows {} at 2, {} at 8 dependents; rebuilt {}, {}", distinct[0].0, distinct[1].0, distinct[0].1, distinct[1].1);
 }

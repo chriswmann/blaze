@@ -2543,7 +2543,9 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
         lent.unroot(reach_root.as_str());
         lent.unroot(rows_root.as_str());
         for (name, _) in lent.roots() {
-            if name.starts_with("engine.bases.slot.") {
+            // The base slots, and the content tree's names (`engine.tree.*`), which pin the
+            // same root and segments for any checkout of this tree.
+            if name.starts_with("engine.bases.slot.") || name.starts_with("engine.tree.") {
                 lent.unroot(name.as_str());
             }
         }

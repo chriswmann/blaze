@@ -2067,10 +2067,17 @@ fn open_rows_with<'m: 'a, 'a>(
         Err(why) => return Ok(Err(why)),
     };
     let mut failed: Option<CliError> = None;
+    // The first segment the root names that the store does not hold: a hole, said as the
+    // missing record (engine_answer.rs `Unreadable::is_hole`), never as the view's refusal.
+    let mut missing: Option<Key> = None;
     let rows = RowsAnswer::open(
         &root,
         |one: &SegmentRef| match get(Key(one.id)) {
-            Ok(found) => found,
+            Ok(Some(found)) => Some(found),
+            Ok(None) => {
+                missing.get_or_insert(Key(one.id));
+                None
+            }
             Err(error) => {
                 crate::engine_names::keep_first(&mut failed, error);
                 None
@@ -2081,6 +2088,9 @@ fn open_rows_with<'m: 'a, 'a>(
     );
     if let Some(error) = failed {
         return Err(error);
+    }
+    if let Some(key) = missing {
+        return Ok(Err(RowsUnreadable::Missing { key }));
     }
     let rows = match rows {
         Ok(rows) => rows,
@@ -2504,6 +2514,21 @@ pub(crate) fn kept_of<'a>(opened: &OpenedRows<'_, '_>, alloc: SharedAlloc<'a>) -
     for tasks in kept.answer.by_file.values_mut() {
         tasks.sort_unstable();
     }
+    // What the answer owes (its tasks as planned again, its cells with the request they moved
+    // in), each row's findings, and the readers its rows' reads make.
+    for planned in held.owed_tasks(Alloc::from(alloc)).expect("the owed tasks read").iter() {
+        kept.answer.owed_tasks.insert(planned.name, *planned);
+    }
+    for (cell, at) in opened.rows.view().owed_cells() {
+        let id = opened.rows.cell_id(cell).expect("an owed cell has an id");
+        kept.answer.owed_cells.insert(id, blaze_engine::Gen(at.0));
+    }
+    for (name, row) in kept.answer.rows.iter() {
+        if row.findings > 0 || row.failed {
+            kept.answer.with_findings.insert(*name);
+        }
+    }
+    kept.answer.readers = blaze_engine::engine::Readers::from_rows(&kept.answer.rows, alloc);
     held.each_place(&mut |file, place| {
         kept.places.insert(file, place);
     });
