@@ -2078,6 +2078,7 @@ mod tests {
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: LanPeerConfig { enabled: true, udp_port, unicast_target: Some(udp_addr) },
                 heap: blaze_own::testing::heap(),
+                packs: crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()),
             };
 
             let did = crate::fetch::run(cx, &mut lockfile, &env, task_name, cx.frame()).expect("fetch run");

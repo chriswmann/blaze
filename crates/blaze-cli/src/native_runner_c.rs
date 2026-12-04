@@ -70,7 +70,7 @@ use bstd::cx::Cx;
 use bstd::mem::Frame;
 
 use crate::CliError;
-use crate::body_types::{PackDirs, PackHome, open_row};
+use crate::body_types::{KeptPacks, PackDirs, PackHome, open_row};
 use crate::engine_native::ScriptIn;
 use crate::run_ids::{CrateTable, Place};
 use crate::store::Store;
@@ -225,6 +225,8 @@ pub(crate) struct CTasks<'e, 'f> {
     heap: &'static blaze_own::Heap,
     setup: Option<Setup>,
     dirs: PackDirs,
+    /// The packs this image's C tasks mapped and verified, each once.
+    packs: KeptPacks,
 }
 
 impl<'e, 'f> CTasks<'e, 'f> {
@@ -236,7 +238,7 @@ impl<'e, 'f> CTasks<'e, 'f> {
         workers: u32,
         heap: &'static blaze_own::Heap,
     ) -> CTasks<'e, 'f> {
-        CTasks { home, checkout_root, sdk, fs, workers, heap, setup: None, dirs: PackDirs::default() }
+        CTasks { home, checkout_root, sdk, fs, workers, heap, setup: None, dirs: PackDirs::default(), packs: KeptPacks::new(heap) }
     }
 
     /// The toolchain, set up once.
@@ -834,7 +836,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     if std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Ok((folder, digest.0));
     }
-    let from = PackHome { home: c.home, fs: c.fs, heap: c.heap };
+    let from = PackHome { home: c.home, fs: c.fs, heap: c.heap, packs: &c.packs };
     let view = open_row(cx, from, row, k, &mut c.dirs, scratch).map_err(|words| lay(format_args!("{words}")))?;
     if view.tree().0 != files {
         return Err(lay(format_args!("its pack holds other files than its crate list row names")));

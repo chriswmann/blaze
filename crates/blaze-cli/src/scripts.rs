@@ -2070,6 +2070,7 @@ mod shared_command_probes_dst {
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap: blaze_own::testing::heap(),
+            packs: crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()),
         }
     }
 

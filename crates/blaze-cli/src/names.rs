@@ -2114,7 +2114,7 @@ fn make_world<'f>(
             let _cx = cx.span("names: the world built from crate list (lazy)");
             blaze_world::world_from_list(graph, lock, listed, &stored, &mut packages, checkout, bump).map_err(&world_err)?
         };
-        let lazy_trees = crate::body_types::SyncLazyTrees::new_in_heap(Some(home), env.heap, stored).map_err(|why| NamesError::World(String::from(why)))?;
+        let lazy_trees = crate::body_types::SyncLazyTrees::new_in_heap(Some(home), env.heap, env.packs, stored).map_err(|why| NamesError::World(String::from(why)))?;
         (world, &[][..], Some(lazy_trees))
     } else {
         let mut sources = {

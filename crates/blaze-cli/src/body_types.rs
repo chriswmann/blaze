@@ -133,7 +133,7 @@ impl Kept {
             return trees.clone();
         }
         let trees = (|| {
-            let packs = SyncLazyTrees::new_in_heap(env.home, env.heap, list)?;
+            let packs = SyncLazyTrees::new_in_heap(env.home, env.heap, env.packs, list)?;
             let corrected = corrected_of(&list, env.heap)?;
             Ok((packs, corrected))
         })();
@@ -469,10 +469,12 @@ pub(crate) struct SyncLazyTrees<'f> {
     slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>>,
     refused: bstd::sync::PublishOnce<&'static str>,
     checkout: CheckoutCache,
+    /// The command's packs already mapped and verified: a request's trees map none again.
+    packs: &'static KeptPacks,
 }
 
 impl<'f> SyncLazyTrees<'f> {
-    pub(crate) fn new(home: Option<&str>, heap: &'static blaze_own::Heap, list: CrateList<'static>, frame: &'f Frame) -> SyncLazyTrees<'f> {
+    pub(crate) fn new(home: Option<&str>, heap: &'static blaze_own::Heap, packs: &'static KeptPacks, list: CrateList<'static>, frame: &'f Frame) -> SyncLazyTrees<'f> {
         let mut slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>> = Vec::with_capacity_in(list.trees(), heap.shared());
         slots.resize_with(list.trees(), || Once::new("source pack"));
         let home = home.map(|h| crate::work::held_str(h, frame));
@@ -483,10 +485,11 @@ impl<'f> SyncLazyTrees<'f> {
             slots,
             refused: bstd::sync::PublishOnce::new(),
             checkout: CheckoutCache::new(),
+            packs,
         }
     }
 
-    pub(crate) fn new_in_heap(home: Option<&str>, heap: &'static blaze_own::Heap, list: CrateList<'static>) -> Result<HeldTrees, &'static str> {
+    pub(crate) fn new_in_heap(home: Option<&str>, heap: &'static blaze_own::Heap, packs: &'static KeptPacks, list: CrateList<'static>) -> Result<HeldTrees, &'static str> {
         let g = heap.alloc();
         let mut slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>> = Vec::new_in(heap.shared());
         if slots.try_reserve_exact(list.trees()).is_err() {
@@ -501,6 +504,7 @@ impl<'f> SyncLazyTrees<'f> {
             slots,
             refused: bstd::sync::PublishOnce::new(),
             checkout: CheckoutCache::new(),
+            packs,
         };
         blaze_own::Arc::try_new_in(lazy, heap.shared()).map_err(|_| TREES_REFUSED)
     }
@@ -521,7 +525,7 @@ impl<'f> SyncLazyTrees<'f> {
         let mut newly_opened = false;
         let got = slot.get_or_make(cx, |cx| {
             newly_opened = true;
-            let from = PackHome { home: self.home, fs, heap: self.heap };
+            let from = PackHome { home: self.home, fs, heap: self.heap, packs: self.packs };
             let opened = match dirs {
                 Some(shared) => open_tree_shared(cx, from, &self.list, k, shared, scratch).map_err(|r| r.0),
                 None => {
@@ -642,19 +646,83 @@ pub(crate) fn corrected_of(list: &CrateList<'static>, heap: &'static blaze_own::
 }
 
 /// Where a crate list's packs are opened from: the home (the shelf and the sources store are
-/// beneath it), the file system it is reached through, and the heap each pack's mapping is kept
-/// on for the command.
+/// beneath it), the file system it is reached through, the heap each pack's mapping is kept
+/// on for the command, and the command's packs already mapped and verified ([`KeptPacks`]).
 #[derive(Clone, Copy)]
 pub(crate) struct PackHome<'e> {
     pub(crate) home: Option<&'e str>,
     pub(crate) fs: &'e bstd::fs::Fs,
     pub(crate) heap: &'static blaze_own::Heap,
+    pub(crate) packs: &'e KeptPacks,
 }
 
 impl<'e> PackHome<'e> {
     pub(crate) fn of(env: &'e crate::fetch::FetchEnv<'_>) -> PackHome<'e> {
-        PackHome { home: env.home, fs: &env.fs, heap: env.heap }
+        PackHome { home: env.home, fs: &env.fs, heap: env.heap, packs: env.packs }
     }
+}
+
+/// A pack's name in [`KeptPacks`]: its folder (`false` the shelf, `true` the sources store) and
+/// the 32-byte name it has there.
+type KeptPackName = (bool, [u8; 32]);
+
+fn kept_pack_name(origin: PackOrigin) -> KeptPackName {
+    match origin {
+        PackOrigin::Shelf { digest } => (false, digest),
+        PackOrigin::Source { key } => (true, key.0),
+    }
+}
+
+/// The command's packs, each mapped and verified once (rule 74) and kept, mapped, until the
+/// process ends: every request's trees ([`SyncLazyTrees`]) and every opener ([`open_row`],
+/// [`open_row_shared`]) read the one view of a pack. A command makes one and hands it down in
+/// its `FetchEnv` (fetch.rs `FetchEnv::packs`). Before it (to 2026-12-04) each request's trees
+/// mapped every pack again and leaked the mapping: a cold check of blaze's workspace, in
+/// portions, held each toolchain pack mapped about 90 times (0.58 GB resident in 826 maps).
+pub struct KeptPacks {
+    views: bstd::sync::Lock<blaze_hash::Map<KeptPackName, PackView<'static>, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
+}
+
+impl KeptPacks {
+    /// An empty table whose rows are kept on `heap`.
+    pub(crate) fn new(heap: &'static blaze_own::Heap) -> KeptPacks {
+        let views = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
+        KeptPacks { views: bstd::sync::Lock::new("body_types.kept_packs", views) }
+    }
+
+    /// A command's table, kept on `heap` for the process: what `Place::fetch_env` hands down.
+    pub(crate) fn for_command(heap: &'static blaze_own::Heap) -> &'static KeptPacks {
+        blaze_own::Box::leak_static(blaze_own::Box::new_in(KeptPacks::new(heap), heap.alloc()))
+    }
+
+    /// The view kept for `origin`, if one is.
+    fn get(&self, cx: &Cx, origin: PackOrigin) -> Result<Option<PackView<'static>>, bstd::Stopped> {
+        Ok(self.views.lock(cx)?.get(&kept_pack_name(origin)).copied())
+    }
+
+    /// `view`, verified as `origin`'s pack, kept; or the view kept first, when another thread
+    /// kept one for `origin` while this one mapped it.
+    fn keep(&self, cx: &Cx, origin: PackOrigin, view: PackView<'static>) -> Result<PackView<'static>, bstd::Stopped> {
+        Ok(*self.views.lock(cx)?.entry(kept_pack_name(origin)).or_insert(view))
+    }
+}
+
+/// `view` if it holds the files `row` names, else why not.
+fn same_files(view: PackView<'static>, row: TreeRow, at: &str, heap: &'static blaze_own::Heap, scratch: &Frame) -> Result<PackView<'static>, PackRefusal> {
+    if view.tree().0 != row.files {
+        let words = bstd::mem::format_in!(scratch, "{at} holds other files than the ones the crate list's world read (its listing's BLAKE3 differs)");
+        return Err(PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words.as_str(), heap.alloc()).into_boxed_str())));
+    }
+    Ok(view)
+}
+
+/// The view `from.packs` keeps for `row`'s pack, checked against `row`'s files, if one is kept.
+fn kept_view(cx: &Cx, from: PackHome<'_>, row: TreeRow, at: &str, scratch: &Frame) -> Result<Option<PackView<'static>>, PackRefusal> {
+    let kept = from.packs.get(cx, row.origin).map_err(|e| {
+        let words = bstd::mem::format_in!(scratch, "{at}: the command's kept packs were not reached: {e}");
+        PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words.as_str(), from.heap.alloc()).into_boxed_str()))
+    })?;
+    kept.map(|view| same_files(view, row, at, from.heap, scratch)).transpose()
 }
 
 /// The two folders packs are opened from, each opened at the first pack asked of it.
@@ -707,19 +775,14 @@ fn open_tree_shared(cx: &Cx, from: PackHome<'_>, list: &CrateList<'static>, k: u
     open_row_shared(cx, from, row, k, dirs, scratch)
 }
 
-fn map_pack_in_dir(
-    cx: &Cx,
-    dir: &Dir<ReadOnly>,
-    row: TreeRow,
-    hex: &str,
-    at: &str,
-    heap: &'static blaze_own::Heap,
-    scratch: &Frame,
-) -> Result<PackView<'static>, PackRefusal> {
+/// `row`'s pack mapped from `dir`, verified, and kept in `from.packs` for the command.
+fn map_pack_in_dir(cx: &Cx, dir: &Dir<ReadOnly>, from: PackHome<'_>, row: TreeRow, hex: &str, at: &str, scratch: &Frame) -> Result<PackView<'static>, PackRefusal> {
+    let heap = from.heap;
     let kept = |words: &str| -> PackRefusal { PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str())) };
     let file = Path::new(hex).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
     let mapping = dir.map_read(cx, &file).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} could not be mapped: {e}").as_str()))?;
-    // Kept for the command: every body reads the pack's files in place.
+    // Kept for the process: every body reads the pack's files in place, and `from.packs` hands
+    // the one view to every later request.
     let mapping: &'static blaze_core::Mapping = blaze_own::Box::leak_static(blaze_own::Box::new_in(mapping, heap.alloc()));
     let bytes = mapping.bytes();
     if let PackOrigin::Shelf { digest } = row.origin
@@ -728,10 +791,8 @@ fn map_pack_in_dir(
         return Err(kept(bstd::mem::format_in!(scratch, "{at}: the shelf's file is not the pack of its name (its footer is another digest)").as_str()));
     }
     let view = PackView::open_verified(bytes).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} is no pack: {}", blaze_text::Shown(e)).as_str()))?;
-    if view.tree().0 != row.files {
-        return Err(kept(bstd::mem::format_in!(scratch, "{at} holds other files than the ones the crate list's world read (its listing's BLAKE3 differs)").as_str()));
-    }
-    Ok(view)
+    let view = from.packs.keep(cx, row.origin, view).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: the command's kept packs were not reached: {e}").as_str()))?;
+    same_files(view, row, at, heap, scratch)
 }
 
 fn open_home_pack_dir(cx: &Cx, from: PackHome<'_>, folder: &str, at: &str, scratch: &Frame) -> Result<Dir<ReadOnly>, PackRefusal> {
@@ -753,6 +814,9 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
     let hex = crate::fetch::key_hex(&ContentId(name));
     let hex = core::str::from_utf8(&hex).map_err(|_| PackRefusal("a pack's name is not hex (fetch.rs `key_hex`)"))?;
     let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<home>/{folder}/{hex}`");
+    if let Some(view) = kept_view(cx, from, row, at.as_str(), scratch)? {
+        return Ok(view);
+    }
     let dir_owned;
     let dir = match slot.get() {
         Some(dir) => dir,
@@ -776,7 +840,7 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
             }
         }
     };
-    map_pack_in_dir(cx, dir, row, hex, at.as_str(), from.heap, scratch)
+    map_pack_in_dir(cx, dir, from, row, hex, at.as_str(), scratch)
 }
 
 /// Tree `k`'s pack as its row `row` names it, opened and checked as [`open_trees`] says: THE
@@ -793,13 +857,16 @@ pub(crate) fn open_row(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs
     let hex = crate::fetch::key_hex(&ContentId(name));
     let hex = core::str::from_utf8(&hex).map_err(|_| "a pack's name is not hex (fetch.rs `key_hex`)")?;
     let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<home>/{folder}/{hex}`");
+    if let Some(view) = kept_view(cx, from, row, at.as_str(), scratch).map_err(|r| r.0)? {
+        return Ok(view);
+    }
     if dir.is_none() {
         *dir = Some(open_home_pack_dir(cx, from, folder, at.as_str(), scratch).map_err(|r| r.0)?);
     }
     let Some(dir) = dir.as_ref() else {
         return Err(kept(bstd::mem::format_in!(scratch, "{at}: its folder was not opened").as_str()));
     };
-    map_pack_in_dir(cx, dir, row, hex, at.as_str(), heap, scratch).map_err(|r| r.0)
+    map_pack_in_dir(cx, dir, from, row, hex, at.as_str(), scratch).map_err(|r| r.0)
 }
 
 /// Command-wide lazy pack view with per-session open/refusal accounting ([`TreesSeen`]).
@@ -1104,7 +1171,8 @@ mod shared_pack_tests {
 
         let dirs = SyncPackDirs::default();
         assert_eq!(dirs.opened_count(), 0);
-        let from = PackHome { home: Some(home), fs: &fs, heap };
+        let packs = KeptPacks::new(heap);
+        let from = PackHome { home: Some(home), fs: &fs, heap, packs: &packs };
         let row = TreeRow { origin: PackOrigin::Source { key }, kind: PackKind::Crate, files: verified.tree().0 };
 
         for _ in 0..64 {
@@ -1113,6 +1181,16 @@ mod shared_pack_tests {
             assert_eq!(file.bytes.as_slice(), b"pub fn ok() {}\n");
         }
         assert_eq!(dirs.opened_count(), 1, "64 suite opens must share one sources Dir, never open 64 drivers");
+
+        // A later request's folders: the pack the command kept is read again, mapped never twice.
+        let later = SyncPackDirs::default();
+        open_row_shared(&cx, from, row, 1, &later, &frame).unwrap_or_else(|e| panic!("open kept pack: {}", e.0));
+        assert_eq!(later.opened_count(), 0, "a pack the command kept must not be mapped again by a later request");
+        // The control: without the command's kept packs, the later request maps it again.
+        let fresh = KeptPacks::new(heap);
+        let unkept = PackHome { packs: &fresh, ..from };
+        open_row_shared(&cx, unkept, row, 1, &later, &frame).unwrap_or_else(|e| panic!("open unkept pack: {}", e.0));
+        assert_eq!(later.opened_count(), 1, "the control: a table without the pack maps it");
     }
 
     #[test]

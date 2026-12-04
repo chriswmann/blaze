@@ -3258,6 +3258,7 @@ impl<'f> Place<'f> {
             // heap through it; each becomes the phase's handle when its stage takes one (`kept
             // past the phase` names which).
             heap,
+            packs: crate::body_types::KeptPacks::for_command(heap),
         }
     }
 }

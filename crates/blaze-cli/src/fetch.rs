@@ -292,6 +292,9 @@ pub struct FetchEnv<'f> {
     /// command keeps beyond a task's frame (the lock, its plan, the fetch machine) and what a
     /// task hands to the store is made on it.
     pub heap: &'static blaze_own::Heap,
+    /// The command's packs, each mapped and verified once and kept for the process
+    /// (body_types.rs `KeptPacks`): every request's trees read the one view of a pack.
+    pub packs: &'static crate::body_types::KeptPacks,
 }
 
 /// Configuration for optional parallel LAN UDP peer-to-peer `.crate` racing.

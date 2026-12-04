@@ -82,6 +82,7 @@ fn env(io: &Io, checkout: &'static str) -> FetchEnv<'static> {
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         heap: blaze_own::testing::heap(),
+        packs: crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()),
     }
 }
 
@@ -582,6 +583,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         heap: blaze_own::testing::heap(),
+        packs: crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()),
     };
     let root = sources_dir(&cx, &native_env).expect("sources dir");
     let lock = git_lock_text(commit);

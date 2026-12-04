@@ -5349,6 +5349,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap: blaze_own::testing::heap(),
+            packs: crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()),
         };
 
         // Constructing `SharedCommandProbes` and threading it into `CompileInputs` must perform
@@ -5483,6 +5484,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap: blaze_own::testing::heap(),
+            packs: crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()),
         };
         let no_home_holder = crate::scripts::SharedCommandProbes::new();
         let no_home_probes = no_home_holder.with_env(&env_no_home);
@@ -6093,6 +6095,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
+            packs: crate::body_types::KeptPacks::for_command(heap),
         };
         let shared_probes = crate::scripts::SharedCommandProbes::new();
         let probes = shared_probes.with_env(&fetch_env);
@@ -6240,6 +6243,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
+            packs: crate::body_types::KeptPacks::for_command(heap),
         };
         let shared_probes = crate::scripts::SharedCommandProbes::new();
         let probes = shared_probes.with_env(&fetch_env);
@@ -7098,6 +7102,7 @@ dependencies = [
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
+            packs: crate::body_types::KeptPacks::for_command(heap),
         };
         let frame = cx.frame();
         let erased = Erased::new(frame);
@@ -7269,6 +7274,7 @@ dependencies = [
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
+            packs: crate::body_types::KeptPacks::for_command(heap),
         };
         let shared_probes = crate::scripts::SharedCommandProbes::new();
         let probes = shared_probes.with_env(&fetch_env);
