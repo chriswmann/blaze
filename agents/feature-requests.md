@@ -487,3 +487,16 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   tied to the request's frame. Also wanted: blaze-mem's census of live frames (name, opening
   site, bytes held) as a standing tool, printed by `--stats` or a test, not rebuilt each time
   (rule 88).
+- **Values with drop glue frozen into a frame (2026-12-04)**: `blaze_own::Box::into_bump_ref`
+  (62 sites) and `std::boxed::Box::leak` give up a value without running its `Drop`, which is
+  right for plain data and a leak for anything owning an OS resource. In a cold portioned
+  `blaze check` of blaze, made once per request: names.rs `make_world`'s `Listed` held the
+  shelf files' `Mapping`s (each toolchain pack mapped about 90 times; fixed by `KeptPacks`),
+  and scripts.rs `open_shared`'s `Shared` holds a Wasmtime `Engine` and `Linker`, the native
+  run and a C-probe setting (two io_uring drivers, their SQPOLL threads and a root reader each;
+  the probes are now made once per command, the `Engine` still leaks per request). Wanted:
+  `into_bump_ref` refusing `T` with `core::mem::needs_drop::<T>()` (a `const` assert at
+  monomorphisation), and a separately named form for the sites that mean to keep a resource
+  for the process; then port the sites that trip it, `Shared` first (an owner the request
+  drops). Found by catching `io_uring_setup` in gdb and keeping the stacks of the rings still
+  open (rule 88: a standing tool for "what made each open fd" would have saved the step).
