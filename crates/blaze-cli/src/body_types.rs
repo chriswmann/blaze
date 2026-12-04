@@ -863,11 +863,14 @@ fn map_pack_in_dir(cx: &Cx, dir: &Dir<ReadOnly>, from: PackHome<'_>, row: TreeRo
     let heap = from.heap;
     let kept = |words: &str| -> PackRefusal { PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str())) };
     let file = Path::new(hex).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
-    let mapping = dir.map_read(cx, &file).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} could not be mapped: {e}").as_str()))?;
-    // Kept for the process: every body reads the pack's files in place, and `from.packs` hands
+    // Kept for the process, in the one table the shelf reader and the scripts' sources read too
+    // (`KeptPacks::file`): every body reads the pack's files in place, and `from.packs` hands
     // the one view to every later request.
-    let mapping: &'static blaze_core::Mapping = blaze_own::Box::leak_static(blaze_own::Box::new_in(mapping, heap.alloc()));
-    let bytes = mapping.bytes();
+    let folder = match row.origin {
+        PackOrigin::Shelf { .. } => KeptFolder::Shelf,
+        PackOrigin::Source { .. } => KeptFolder::Sources,
+    };
+    let bytes = from.packs.file(folder, hex, || dir.map_read(cx, &file)).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} could not be mapped: {e}").as_str()))?;
     if let PackOrigin::Shelf { digest } = row.origin
         && bytes.get(bytes.len().saturating_sub(32)..) != Some(&digest[..])
     {
