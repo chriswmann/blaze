@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Not built."
+summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Built first (2026-12-04): a large check runs as requests of a portion each, every one committed (engine_portion.rs); the cold blaze-emit check that the kernel killed at 13.9 GB now ends at 10.5 GB. The interim layer is not built."
 date: 2026-12-01
 ---
 # A request's rows spilled to segments as its phases end
@@ -142,9 +142,46 @@ unreadable, reported and answered in full (rule 26).
    makes (the page form retired a stale toolchain `CrateScope` by its file; its test wrote pages
    and was deleted with them).
 
+## Built first: the check in portions (2026-12-04)
+
+Before the interim layer, a check whose plan is large runs as several requests, each committing
+its rows as an answer that the next reads in place (blaze-cli engine_portion.rs, engine_check.rs
+`check_live`). It spills rows to the store through the commit and the owed set that already
+exist, with no new generation rule.
+
+- **The portion** is a `Scope` chosen from the plan alone: the planned tasks the last answer
+  holds no row of under today's key, plus the owed ones. At most 40,000 tasks: the whole plan.
+  Else Units through Names, then through Heads, then 40,000 bodies by name at a time (no
+  Lints), then the rest. Each portion counts only what the one before it did not run, so they
+  only advance (a build script owed again by every request holds none back).
+- **What a portion does not run** is planned, compared and owed (blaze-engine invariant 5), and
+  the next request enters it.
+- **Each request after the first** runs in a request frame of its own, given back when it
+  returns, and prints nothing (`Shown::quiet_beside`). A last request prints the whole answer:
+  the certificate, or the few tasks owed again.
+- **Not counted:** a reader entered because a cell it read moved. An edit that moves a cell
+  every body reads still runs as one request; the interim layer below covers it.
+
+Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cores, 15 GB.
+
+| | before | portions |
+|---|---|---|
+| outcome | killed by the kernel in Bodies at 13.9 GB resident | 118 errors, 165 warnings printed; 11 requests, 1,808 s |
+| peak resident (VmHWM) | 13.9 GB (the kill) | 10.5 GB (profile: footprint most 11.3 GB) |
+| request arena (`Api`) most | 7.2 GB before any body | 9.3 GB in Units..Names, at its commit; 5.8 GB Heads; 2.0 to 2.9 GB a body portion |
+| a body's row kept | 132 KB (first 356 bodies) | about 30 KB (22,064 bodies of one portion) |
+
+- **What now sets the peak:** the first request's per-cell tables at the end of Names (6.4 GB of
+  `Api`), plus its commit (2.9 GB more).
+- **Not measured yet:** `blaze check .` of blaze, cold.
+- **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
+  no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
+  agents/feature-requests.md, 2026-12-04).
+
 ## Order of work
 
 1. D5: `Engine<RowsAnswer>` in `check`; blaze-cli's page form deleted (blaze-engine's next);
-   answers equal on the fixtures.
+   answers equal on the fixtures. Done.
+1a. The check in portions (above). Done.
 2. The interim layer in blaze-engine's overlay, with its simulation and the three plants.
 3. The fold at `put_phase` in blaze-cli; the measurement.

@@ -411,3 +411,15 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-12-01 — blaze-cli's unit tests on x86_64: 11 fail before any D5 change, and a peer test hangs
 - **Observed**: at `b74a7da33`, `cargo test -p blaze-cli --bin blaze -- --skip peer::` (4 cores, 15 GB) fails 11 tests, the same 11 after this session's D5 steps: `path_text_tests::a_path_not_utf8_names_the_file_and_the_site`, `engine_bases_worktrees_tests::toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_change` (a names record its page lists is not a drive record), two `engine_check_tests` and five `engine_ready_edit_tests` (a Scripts row owed after a no-op, so no certificate and no ready driver), `engine_head_notes_tests::a_head_stopped_by_an_unresolved_path_names_the_path_and_its_module`, `engine_heads_once_tests::incremental_heads_opens_only_active_member_scopes_and_wakes_moved_readers`. Without `--skip peer::` the binary aborts: `blaze-peer-segz-loopback` runs past its deadline (rule 18). Run in parallel, the suite is also OOM-killed on 15 GB.
 - **Request**: trace the owed Scripts row on x86_64 first (it alone fails seven); give the peer loopback test a bound that fails the test, not the process; add the 11 to `harness/known-failures.toml` until fixed.
+
+## 2026-12-04 — a caught panic with no job named in a cold check of blaze-emit
+- **Observed**: in both cold `blaze check crates/blaze-emit --workers 1` runs that reached Heads
+  and Bodies (in portions, engine_portion.rs), stderr's first lines are
+  `thread 'main' panicked at crates/blaze-own/src/raw.rs:178:13: blaze_own: the allocator
+  refused 10240 bytes aligned to 4 for blaze_expand::tokens::Token`, with no frames (release
+  build, no debug info). The check goes on and ends; no note names a panicked job. A run that
+  stopped after Names did not print it.
+- **Request**: (1) a caught panic names its job in a note and on the profile (rule 20); (2) a
+  release profile with line tables, so a backtrace names its frames without a rebuild; (3) a
+  stricter check: the allocator's refusal names the allocator (which frame or heap, its tag and
+  its reserve), not only the type.

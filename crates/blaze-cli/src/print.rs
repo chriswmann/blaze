@@ -122,6 +122,15 @@ impl<'f> Shown<'f> {
         }
     }
 
+    /// A shown of the same view that prints nothing and counts apart: a request that runs a
+    /// portion of its plan (engine_portion.rs), which the last request of the check prints whole.
+    pub(crate) fn quiet_beside(&self, frame: &'f Frame) -> Shown<'f> {
+        let mut quiet = Shown::new(self.caps, self.view, self.root, frame);
+        quiet.quiet = true;
+        quiet.lints = self.lints;
+        quiet
+    }
+
     /// `path` counted once among the files drawn in: what drawing a finding there adds, and
     /// what a replayed file section adds again (engine_lines.rs BER2).
     pub(crate) fn file(&mut self, path: &str) {

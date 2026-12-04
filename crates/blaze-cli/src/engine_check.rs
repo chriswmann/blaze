@@ -26,7 +26,7 @@ use core::fmt;
 use core::num::NonZeroU32;
 
 use blaze_drive::{Kind, Locate, Name, Why};
-use blaze_engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Phase, Planned, Pool, SMap, SSet, SVec, Stage, StoredPages, Task};
+use blaze_engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Phase, Planned, Pool, SMap, SSet, SVec, Stage, StoredPages, Task};
 use blaze_own::{SharedAlloc, Vec};
 use bstd::entry::Status;
 use bstd::fs::{Dir, ReadWrite};
@@ -3656,6 +3656,9 @@ fn finish_store_for_check(
     }
 }
 
+/// The check of the checkout, in as many requests as its plan's portions (engine_portion.rs):
+/// each request before the last runs a portion, commits it and prints nothing; the last runs the
+/// rest and prints the whole answer.
 #[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
 fn check_live<'f, 's: 'f>(
     cx: &'f Cx,
@@ -3675,6 +3678,50 @@ fn check_live<'f, 's: 'f>(
     shared_probes: Option<&crate::scripts::SharedCommandProbes>,
     mut reuse_store: Option<&mut Option<crate::store::Opened>>,
     teardown: crate::store::StoreTeardown,
+) -> Result<Checked, CliError> {
+    // The last portion run, `None` before the first: each request runs past it.
+    let mut portion: Option<crate::engine_portion::Portion> = None;
+    let checked = check_once(cx, fs, host, rng, args, net, root, &opts, shown, phases, out, err, live, lazy_sdk, shared_probes, reuse_store.as_deref_mut(), teardown, &mut portion)?;
+    if portion.is_none_or(|portion| portion == crate::engine_portion::Portion::All) {
+        return Ok(checked);
+    }
+    drop(checked);
+    // The portions after the first: each request in a frame of its own, given back when it
+    // returns, so the command's frame holds one request's lists, never every portion's. Each
+    // prints nothing; the last of them runs the rest of the plan.
+    while portion.is_some_and(|portion| portion != crate::engine_portion::Portion::All) {
+        let frame = request_frame()?;
+        let opts = Opts { frame: &frame, ..opts };
+        let mut quiet = shown.quiet_beside(&frame);
+        let checked = check_once(cx, fs, host, rng, args, net, root, &opts, &mut quiet, phases, out, err, live, lazy_sdk, shared_probes, None, crate::store::StoreTeardown::Drop, &mut portion)?;
+        drop(checked);
+    }
+    // The answer is whole: one more request finds it so (the certificate, else the few tasks
+    // owed again) and prints it whole.
+    let mut last = Some(crate::engine_portion::Portion::All);
+    check_once(cx, fs, host, rng, args, net, root, &opts, shown, phases, out, err, live, lazy_sdk, shared_probes, None, teardown, &mut last)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
+fn check_once<'f, 's: 'f>(
+    cx: &'f Cx,
+    fs: &bstd::fs::Fs,
+    host: &bstd::host::Host,
+    rng: &mut bstd::rng::Rng,
+    args: Option<&bstd::args::Args>,
+    net: Option<&bstd::net::Net>,
+    root: &Dir<ReadWrite>,
+    opts: &Opts<'f>,
+    shown: &mut print::Shown<'f>,
+    phases: &mut Phases,
+    out: &Out,
+    err: &Out,
+    live: Option<&(dyn blaze_screen::Watch + Sync)>,
+    lazy_sdk: Option<&LazySdk<'s>>,
+    shared_probes: Option<&crate::scripts::SharedCommandProbes>,
+    mut reuse_store: Option<&mut Option<crate::store::Opened>>,
+    teardown: crate::store::StoreTeardown,
+    portion: &mut Option<crate::engine_portion::Portion>,
 ) -> Result<Checked, CliError> {
     #[cfg(test)]
     stack_probe::at("check");
@@ -3723,7 +3770,7 @@ fn check_live<'f, 's: 'f>(
                             args,
                             net,
                             root,
-                            &opts,
+                            opts,
                             recovery,
                             prior,
                             &mut used_pointer,
@@ -3740,6 +3787,7 @@ fn check_live<'f, 's: 'f>(
                             reuse,
                             &request_mem_slot,
                             teardown,
+                            portion,
                         )
                     }).map_err(EngineCheckError::Watcher)?
                 } else {
@@ -3751,7 +3799,7 @@ fn check_live<'f, 's: 'f>(
                         args,
                         net,
                         root,
-                        &opts,
+                        opts,
                         recovery,
                         prior,
                         &mut used_pointer,
@@ -3768,6 +3816,7 @@ fn check_live<'f, 's: 'f>(
                         reuse,
                         &request_mem_slot,
                         teardown,
+                        portion,
                     )
                 }
             })
@@ -3813,7 +3862,7 @@ fn check_live<'f, 's: 'f>(
     let error = match result {
         // Unboxed once, here ([`BoxedChecked`]): the caller's return slot is the one copy.
         Ok(Ok(checked)) => {
-            if !cfg!(test) && !cx.is_simulated() && teardown == crate::store::StoreTeardown::ForgetForExit {
+            if !cfg!(test) && !cx.is_simulated() && teardown == crate::store::StoreTeardown::ForgetForExit && portion.is_none_or(|portion| portion == crate::engine_portion::Portion::All) {
                 core::mem::forget(request_mem_slot);
             }
             return Ok(blaze_own::Box::into_inner(checked));
@@ -3928,9 +3977,13 @@ fn checking<'f, 's: 'f>(
     mut reuse_store: Option<&mut Option<crate::store::Opened>>,
     request_mem_slot: &core::cell::OnceCell<crate::engine_phase_mem::RequestMem>,
     teardown: crate::store::StoreTeardown,
+    portion_out: &mut Option<crate::engine_portion::Portion>,
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
+    // The check's last portion (engine_portion.rs): this request runs past it. A request that
+    // answers without the engine (a certificate) runs no portion and ends the check.
+    let after_portion = portion_out.take();
     let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
@@ -5413,8 +5466,30 @@ fn checking<'f, 's: 'f>(
 
     // 2. Drive: each phase run, merged, its records put; or, on the ready path, the start held
     // for the engine the wake scopes ([`ready_drive`]).
+    // The portion of the plan this request runs (engine_portion.rs): the changed files' tasks and
+    // the owed ones, counted before the engine takes the last answer.
+    let portion = match chosen {
+        crate::engine_ready_edit::Chosen::Phases(_) => {
+            use blaze_engine::LastAnswer as _;
+            let owed = start.owed(blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
+            // A planned task the last answer holds no row of under today's key, or owes.
+            let mut needed: SVec<'_, &Planned> = SVec::new_in(alloc);
+            for planned in files.iter().flat_map(|(_, planned)| planned.iter()) {
+                let row = match start.task(&planned.name) {
+                    Some(task) => start.row(task).map_err(EngineError::from)?,
+                    None => None,
+                };
+                if row.is_none_or(|row| row.key != tools.key(planned.name, &planned.source) || row.flags.0 & blaze_answer::Flags::OWED != 0) {
+                    needed.push(planned);
+                }
+            }
+            crate::engine_portion::Portion::of(needed.iter().copied().chain(owed.iter()), after_portion, alloc)
+        }
+        crate::engine_ready_edit::Chosen::Wake { .. } => crate::engine_portion::Portion::All,
+    };
+    *portion_out = Some(portion);
     let driving = match chosen {
-        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
+        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, portion, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
         crate::engine_ready_edit::Chosen::Wake { .. } => Driving::Ready(start),
     };
     // Made in a call of its own and boxed ([`made_boxed`]): 6.6 KiB by value (its `used_all`
@@ -5666,6 +5741,16 @@ fn checking<'f, 's: 'f>(
             live.see(blaze_screen::Step::Says);
         }
         *printed_out = true;
+        // A portion's request prints nothing: the last request of the check prints the whole
+        // answer (engine_portion.rs).
+        let mut quiet;
+        let shown: &mut print::Shown<'f> = match portion {
+            crate::engine_portion::Portion::All => shown,
+            _ => {
+                quiet = shown.quiet_beside(frame);
+                &mut quiet
+            }
+        };
         let printed = print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?;
         let AnswerPrinted { tally, lines_key, lines_bytes, status, oracle, bodies_whole } = printed;
         let Made { unprinted, unused_dep_keys, .. } = made;
@@ -6012,6 +6097,8 @@ fn checking<'f, 's: 'f>(
     drop(last);
     drop(preopened_root);
     // The whole cleanup line: this profile is written after the commit (store.rs).
+    // A portion's store is dropped: the next request of the check opens it again.
+    let teardown = if portion == crate::engine_portion::Portion::All { teardown } else { crate::store::StoreTeardown::Drop };
     let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
     phases.mark_cx(cx, "store committed", frame);
     // Written in place, never synced, as `check`'s profile (print.rs `profile`).
@@ -7898,7 +7985,7 @@ type BoxedEngine<'r> = blaze_own::Box<CheckEngine<'r>, blaze_own::Alloc<'static>
 pub(crate) type CheckLast<'r> = crate::engine_answer_rows::RowsAnswer<'r>;
 
 /// `check`'s phase-path engine over [`CheckLast`].
-pub(crate) type CheckEngine<'r> = Engine<'r, Everything, CheckLast<'r>>;
+pub(crate) type CheckEngine<'r> = Engine<'r, crate::engine_portion::Portion, CheckLast<'r>>;
 
 /// What `check`'s engine finishes with: the last answer under the request's writes (D5: the
 /// rows form's `RowsFolded`).
