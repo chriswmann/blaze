@@ -94,6 +94,8 @@ pub(crate) fn shown(
     place: Place<'static>,
     checkout: &str,
     alloc: blaze_own::SharedAlloc<'static>,
+    // The command's kept listings: a fetched package's is listed once a command.
+    packs: &'static crate::body_types::KeptPacks,
 ) -> Result<blaze_proc_macro::sandbox::Files, ShownError> {
     use blaze_world::procs::files::{PackageAt, sandbox_files};
     match place {
@@ -109,7 +111,10 @@ pub(crate) fn shown(
             let folder = if dir.is_empty() { base.to_path_buf() } else { base.join(dir) };
             Ok(blaze_proc_macro::sandbox::Files::Folder(folder))
         }
-        Place::Pack { view, dir } => sandbox_files(PackageAt::Pack { view, dir, alloc }).map_err(ShownError::Files),
+        Place::Pack { view, dir } => packs.shown_files(view, dir, || sandbox_files(PackageAt::Pack { view, dir, alloc })).map_err(|error| match error {
+            crate::body_types::KeptFileError::Map(error) => ShownError::Files(error),
+            kept => ShownError::Kept(kept),
+        }),
     }
 }
 
@@ -123,6 +128,9 @@ pub(crate) enum ShownError {
     /// A file of a fetched package's record could not be listed from it (blaze-world
     /// `procs::files::sandbox_files`).
     Files(blaze_world::procs::files::SandboxFilesError),
+    /// The command's kept listings (body_types.rs `KeptPacks::shown_files`) could not be read
+    /// or written.
+    Kept(crate::body_types::KeptFileError<blaze_world::procs::files::SandboxFilesError>),
 }
 
 #[cfg(feature = "sandbox")]
@@ -138,6 +146,7 @@ impl core::fmt::Display for ShownError {
         match self {
             ShownError::MemberDir(error) => write!(f, "{error}"),
             ShownError::Files(error) => write!(f, "{error}"),
+            ShownError::Kept(error) => write!(f, "{error}"),
         }
     }
 }
@@ -239,6 +248,35 @@ mod tests {
         println!("fetched crate shown {} files of its own record", shown.len());
     }
 
+    /// A fetched package's files are listed once a command: a second request's runner asking
+    /// for the same pack and folder through the command's `KeptPacks` is handed the first
+    /// listing (the same `Arc`). The control is another command's table, which lists them
+    /// again: without the table each request decompressed and kept its own (46 MB over a cold
+    /// check of blaze).
+    ///
+    /// Expected: `test proc_callers::tests::a_fetched_package_s_files_are_listed_once_a_command ... ok`
+    #[cfg(feature = "sandbox")]
+    #[test]
+    fn a_fetched_package_s_files_are_listed_once_a_command() {
+        let heap = blaze_own::testing::heap();
+        let limits = Limits { most_files: 16, most_bytes: 1 << 16, most_path: 128 };
+        let mut builder = Builder::new(Kind::Crate, SHA, limits, 0, heap.alloc()).expect("a builder");
+        for (path, text) in [("Cargo.toml", MANIFEST), ("src/lib.rs", LIB)] {
+            builder.file(path, Mode::File, text.as_bytes()).expect("a file");
+        }
+        let bytes: &'static [u8] = std::boxed::Box::leak(builder.finish().expect("a pack").to_vec().into_boxed_slice());
+        let source = SourceId::Crate { name: "tok", version: "1.0.0", sha256: SHA };
+        let view = PackView::open_source_put(&source, bytes).expect("the record is the crate's");
+        let listing = |packs| match super::shown(Place::Pack { view, dir: "" }, "", heap.shared(), packs).expect("the record lists its files") {
+            Files::Listed(files) => files,
+            other => panic!("a fetched package is not served from its record: {other:?}"),
+        };
+        let command = crate::body_types::KeptPacks::for_command(heap);
+        let first = listing(command);
+        assert!(std::sync::Arc::ptr_eq(&first, &listing(command)), "the second ask in the command listed the files again");
+        assert!(!std::sync::Arc::ptr_eq(&first, &listing(crate::body_types::KeptPacks::for_command(heap))), "another command's table was handed this one's listing");
+    }
+
     /// D96: a member's proc macro sees its workspace at `/workspace` with the member at its dir,
     /// and `CARGO_MANIFEST_DIR` names that same folder (both read from one `seen()`); a fetched
     /// package stays at `/package`. Cargo's "Environment variables Cargo sets for crates":
@@ -255,16 +293,16 @@ mod tests {
         use std::string::ToString;
 
         let alloc = blaze_own::testing::heap().shared();
-        let member = super::shown(Place::Checkout { dir: "crates/app" }, "/ws", alloc).expect("a plain member dir");
+        let member = super::shown(Place::Checkout { dir: "crates/app" }, "/ws", alloc, crate::body_types::KeptPacks::for_command(blaze_own::testing::heap())).expect("a plain member dir");
         let seen = member.seen();
         assert_eq!(seen.mount(), "/workspace", "a member is mounted at the workspace's mount");
         assert_eq!(seen.folder(), "crates/app", "the member's folder in the mount");
         assert_eq!(seen.to_string(), "/workspace/crates/app", "CARGO_MANIFEST_DIR is the mounted folder");
         let Files::Member { workspace, .. } = &member else { panic!("a member is not served as its workspace: {member:?}") };
         assert_eq!(workspace.as_path(), std::path::Path::new("/ws"), "the workspace served is the checkout");
-        let root = super::shown(Place::Checkout { dir: "" }, "/ws", alloc).expect("the root package");
+        let root = super::shown(Place::Checkout { dir: "" }, "/ws", alloc, crate::body_types::KeptPacks::for_command(blaze_own::testing::heap())).expect("the root package");
         assert_eq!(root.seen().to_string(), "/workspace", "the root package is the workspace's folder");
-        assert!(super::shown(Place::Checkout { dir: "../out" }, "/ws", alloc).is_err(), "a dir above the workspace was mounted");
+        assert!(super::shown(Place::Checkout { dir: "../out" }, "/ws", alloc, crate::body_types::KeptPacks::for_command(blaze_own::testing::heap())).is_err(), "a dir above the workspace was mounted");
         // The control: the old arm.
         let old = sandbox_files(PackageAt::Disk(std::path::Path::new("/ws/crates/app"))).expect("a folder is listed as itself");
         assert_ne!(old.seen().to_string(), seen.to_string(), "the planted old arm mounted the member where D96 does");
@@ -291,7 +329,7 @@ mod tests {
         use blaze_proc_macro::sandbox::{Package, Sandbox};
         use blaze_wasi::{Filetype, ROOT_FD, System};
 
-        let files = super::shown(Place::Checkout { dir: "src" }, "", blaze_own::testing::heap().shared()).expect("a plain member dir");
+        let files = super::shown(Place::Checkout { dir: "src" }, "", blaze_own::testing::heap().shared(), crate::body_types::KeptPacks::for_command(blaze_own::testing::heap())).expect("a plain member dir");
         let package = Package::new(files, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
         let mut sandbox = Sandbox::new(Arc::new(package));
         let cwd = sandbox.package().cwd();

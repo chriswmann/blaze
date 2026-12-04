@@ -5560,6 +5560,7 @@ fn checking<'f, 's: 'f>(
         // (proc_runner.rs `MacroSide::heap`, `&'static Heap`): made in a Names phase, read by
         // the Scripts and Names phases after; the record is what should cross.
         heap,
+        packs: env.packs,
     });
     let handles = Handles {
         root,

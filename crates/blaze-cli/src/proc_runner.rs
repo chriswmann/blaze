@@ -47,6 +47,8 @@ pub(crate) struct MacroSide<'s, 'p, 'r> {
     pub probes: crate::scripts::CommandProbes<'s>,
     /// The process's heap, handed from `main` (`FetchEnv::heap`): the runtime's.
     pub heap: &'static blaze_own::Heap,
+    /// The command's kept tables (`FetchEnv::packs`): a fetched caller's files are listed once.
+    pub packs: &'static crate::body_types::KeptPacks,
 }
 
 /// Why the runner could not be made: names what and where (rule 19).
@@ -142,6 +144,8 @@ mod with_sandbox {
         package_of: &'static [Option<blaze_manifest::lock::LockId>],
         checkout: &'static str,
         heap: &'static blaze_own::Heap,
+        /// The command's kept tables: a fetched caller's files are listed once a command.
+        packs: &'static crate::body_types::KeptPacks,
     }
 
     impl LazyCallers {
@@ -150,6 +154,7 @@ mod with_sandbox {
             names: &crate::names::NamesWorld<'_>,
             checkout: &str,
             heap: &'static blaze_own::Heap,
+            packs: &'static crate::body_types::KeptPacks,
         ) -> Result<LazyCallers, MakeError> {
             let g = heap.alloc();
             let mut slots: blaze_own::AVec<'static, bstd::sync::PublishOnce<Result<CallerPkg, CallerError>>> = blaze_own::AVec::new_in(g);
@@ -168,7 +173,7 @@ mod with_sandbox {
                 blaze_world::Origin::Toolchain(_) => None,
             }));
             let checkout: &'static str = &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(checkout, g).into_boxed_str());
-            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.placed(), package_of: package_of.leak_static(), checkout, heap })
+            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.placed(), package_of: package_of.leak_static(), checkout, heap, packs })
         }
 
         fn keep_err(&self, words: &str) -> CallerError {
@@ -204,14 +209,14 @@ mod with_sandbox {
             let files = if CrateGraph::toolchain(&self.list, krate) {
                 sandbox_files(PackageAt::Toolchain).map_err(|e| fail(format_args!("{e}")))?
             } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(self.placed, pkg_id)) {
-                crate::proc_callers::shown(place, self.checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
+                crate::proc_callers::shown(place, self.checkout, self.heap.shared(), self.packs).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
                 let dir = self.list.shown_from(krate).strip_prefix("/0/").unwrap_or("").trim_end_matches('/');
-                crate::proc_callers::shown(blaze_world::Place::Checkout { dir }, self.checkout, self.heap.shared())
+                crate::proc_callers::shown(blaze_world::Place::Checkout { dir }, self.checkout, self.heap.shared(), self.packs)
                     .map_err(|e| fail(format_args!("{e}")))?
             } else if let Some(rest) = self.list.shown_from(krate).strip_prefix("/0/") {
                 let dir = rest.trim_end_matches('/');
-                crate::proc_callers::shown(blaze_world::Place::Path { dir }, self.checkout, self.heap.shared())
+                crate::proc_callers::shown(blaze_world::Place::Path { dir }, self.checkout, self.heap.shared(), self.packs)
                     .map_err(|e| fail(format_args!("{e}")))?
             } else {
                 let shown_from = self.list.shown_from(krate);
@@ -234,7 +239,7 @@ mod with_sandbox {
                         return Err(fail(format_args!("the names world never placed its package, so a proc macro called in it cannot be shown its files")));
                     }
                 };
-                crate::proc_callers::shown(blaze_world::Place::Pack { view, dir }, self.checkout, self.heap.shared())
+                crate::proc_callers::shown(blaze_world::Place::Pack { view, dir }, self.checkout, self.heap.shared(), self.packs)
                     .map_err(|e| fail(format_args!("{e}")))?
             };
             let erased = blaze_own::Erased::new(&frame);
@@ -410,6 +415,7 @@ mod with_sandbox {
                 package_of: &[],
                 checkout: "",
                 heap: self.heap,
+                packs: crate::body_types::KeptPacks::for_command(self.heap),
             };
             ProcRunner { procs, keys, crate_names, callers }
         }
@@ -425,8 +431,9 @@ mod with_sandbox {
         let locked = LockedPackages::of(side.lock.lock);
         let folders = git_folders(&modules).map_err(|e| MakeError::Store(e.to_string()))?;
         // The process's heap, handed from `main` through the side (D102, D120).
-        let runtime = blaze_proc_macro::host::Runtime::new(side.heap).map_err(|e| MakeError::Runtime(e.to_string()))?;
-        let runtime: &'static blaze_proc_macro::host::Runtime = std::boxed::Box::leak(std::boxed::Box::new_in(runtime, Global));
+        // The command's one runtime, with the modules it loaded (body_types.rs
+        // `KeptPacks::proc_runtime`).
+        let runtime = side.packs.proc_runtime().map_err(|e| MakeError::Runtime(e.to_string()))?;
         let records = blaze_proc_macro::record::DirStore::new(&modules.join(super::EXPANSIONS));
         let records: &'static blaze_proc_macro::record::DirStore = std::boxed::Box::leak(std::boxed::Box::new_in(records, Global));
         // The comptime patch is on for every command: no environment variable turns it off
@@ -442,7 +449,7 @@ mod with_sandbox {
         let graph = names.graph();
         let mut keys = std::vec::Vec::new_in(Global);
         let mut crate_names = blaze_own::Vec::new_in(side.heap.shared());
-        let callers = LazyCallers::new(list, names, side.place.checkout, side.heap)?;
+        let callers = LazyCallers::new(list, names, side.place.checkout, side.heap, side.packs)?;
         for (at, krate) in world.crates.iter().enumerate() {
             let blaze_world::Origin::Unit(unit) = krate.origin else { continue };
             if !krate.proc_macro {

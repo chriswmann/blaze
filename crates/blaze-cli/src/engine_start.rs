@@ -246,6 +246,7 @@ impl<'n> RunProcs<'n, '_> {
             place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
             probes: self.probes.with_env(env).with_sdk(resolved_sdk).with_checked_snapshot(),
             heap: env.heap,
+            packs: env.packs,
         };
         crate::proc_runner::make(cx, world, *names.list(), &side).map_err(|error| said(format_args!("no proc-macro runner: {error} (proc_runner.rs `make`)")))
     }

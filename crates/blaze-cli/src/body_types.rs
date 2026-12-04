@@ -695,7 +695,22 @@ pub struct KeptPacks {
     /// The build-script runtime (Wasmtime's engine and linker) and the store it was made under,
     /// made at the command's first script setup ([`KeptPacks::script_runtime`]).
     script_runtime: blaze_core::lock::Lock<Option<(&'static std::path::Path, &'static blaze_proc_macro::script::ScriptRuntime)>>,
+    /// The proc macros' runtime (Wasmtime's engine, linker and loaded modules), made at the
+    /// command's first proc-macro runner ([`KeptPacks::proc_runtime`]).
+    proc_runtime: blaze_core::lock::Lock<Option<&'static blaze_proc_macro::host::Runtime>>,
+    /// Fetched packages' files as a proc macro called in them is shown them, by
+    /// [`shown_files_key`] ([`KeptPacks::shown_files`]).
+    shown: blaze_core::lock::Lock<blaze_hash::Map<[u8; 32], blaze_proc_macro::sandbox::Files, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
     heap: &'static blaze_own::Heap,
+}
+
+/// The key of a fetched package's shown files: its pack's source and tree digests, its kind and
+/// the package's folder in it, which together are everything `sandbox_files` reads.
+fn shown_files_key(view: blaze_fetch::pack::PackView<'_>, dir: &str) -> [u8; 32] {
+    let git = view.kind() == blaze_fetch::pack::Kind::Git;
+    let mut hasher = blaze_ids::Hasher::new("blaze-cli body_types.rs KeptPacks::shown_files");
+    hasher.part(view.source()).part(&view.tree().0).part(&[u8::from(git)]).part(dir.as_bytes());
+    hasher.finish().0
 }
 
 impl Kept {
@@ -738,8 +753,25 @@ impl KeptPacks {
             files: blaze_core::lock::Lock::new("body_types.kept_files", files),
             records: blaze_core::lock::Lock::new("body_types.kept_records", records),
             script_runtime: blaze_core::lock::Lock::new("body_types.kept_script_runtime", None),
+            proc_runtime: blaze_core::lock::Lock::new("body_types.kept_proc_runtime", None),
+            shown: blaze_core::lock::Lock::new("body_types.kept_shown", blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None })),
             heap,
         }
+    }
+
+    /// The files a proc macro called in the fetched package at `dir` of `view` is shown, listed
+    /// by `list` at the first ask in the command and kept for the process (each a shared
+    /// listing, so a copy is an `Arc`'s): each request's proc-macro runner listed them again,
+    /// decompressing the pack's files, and kept them in a table frozen in its frame (heaptrack,
+    /// a cold check of blaze: 46 MB). When two threads list one at once, the first kept wins.
+    pub(crate) fn shown_files<E>(&self, view: blaze_fetch::pack::PackView<'_>, dir: &str, list: impl FnOnce() -> Result<blaze_proc_macro::sandbox::Files, E>) -> Result<blaze_proc_macro::sandbox::Files, KeptFileError<E>> {
+        let key = shown_files_key(view, dir);
+        let busy = || KeptFileError::Busy { lock: self.shown.name(), waited: KEPT_FILES_WAIT };
+        if let Some(files) = self.shown.try_lock_for(KEPT_FILES_WAIT).ok_or_else(busy)?.get(&key) {
+            return Ok(files.clone());
+        }
+        let files = list().map_err(KeptFileError::Map)?;
+        Ok(self.shown.try_lock_for(KEPT_FILES_WAIT).ok_or_else(busy)?.entry(key).or_insert(files).clone())
     }
 
     /// The build-script runtime under `store`, made at its first ask in the command and kept for
@@ -755,6 +787,21 @@ impl KeptPacks {
         let runtime: &'static blaze_proc_macro::script::ScriptRuntime = blaze_own::Box::leak_static(blaze_own::Box::new_in(runtime, self.heap.alloc()));
         let under: &'static std::path::Path = blaze_own::Box::leak_static(blaze_own::Box::new_in(store.to_path_buf(), self.heap.alloc()));
         *kept = Some((under, runtime));
+        Ok(runtime)
+    }
+
+    /// The proc macros' runtime, made at its first ask in the command and kept for the process,
+    /// with the modules it loaded: each request's runner (proc_runner.rs `make`) made and leaked
+    /// its own before, and loaded every module again into it. Its counts (`module_loads`,
+    /// `compiles`) are therefore the command's so far, not one request's.
+    pub(crate) fn proc_runtime(&self) -> Result<&'static blaze_proc_macro::host::Runtime, KeptRuntimeError> {
+        let mut kept = self.proc_runtime.try_lock_for(KEPT_FILES_WAIT).ok_or(KeptRuntimeError::Busy { lock: self.proc_runtime.name(), waited: KEPT_FILES_WAIT })?;
+        if let Some(runtime) = *kept {
+            return Ok(runtime);
+        }
+        let runtime = blaze_proc_macro::host::Runtime::new(self.heap).map_err(KeptRuntimeError::Proc)?;
+        let runtime: &'static blaze_proc_macro::host::Runtime = blaze_own::Box::leak_static(blaze_own::Box::new_in(runtime, self.heap.alloc()));
+        *kept = Some(runtime);
         Ok(runtime)
     }
 
@@ -846,8 +893,10 @@ pub(crate) enum KeptRuntimeError {
     Busy { lock: &'static str, waited: core::time::Duration },
     /// The command's runtime was made under another store.
     OtherStore { kept: &'static std::path::Path },
-    /// Wasmtime made no engine.
+    /// Wasmtime made no engine for build scripts.
     Runtime(blaze_proc_macro::script::RuntimeError),
+    /// Wasmtime made no engine for proc macros.
+    Proc(blaze_proc_macro::host::RuntimeError),
 }
 
 impl core::fmt::Display for KeptRuntimeError {
@@ -856,6 +905,7 @@ impl core::fmt::Display for KeptRuntimeError {
             KeptRuntimeError::Busy { lock, waited } => write!(f, "the command's kept build-script runtime (lock `{lock}`) stayed held past {} ms", waited.as_millis()),
             KeptRuntimeError::OtherStore { kept } => write!(f, "the command's build-script runtime was made under the store {}, not this one", kept.display()),
             KeptRuntimeError::Runtime(error) => write!(f, "{error}"),
+            KeptRuntimeError::Proc(error) => write!(f, "{error}"),
         }
     }
 }
