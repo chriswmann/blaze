@@ -457,4 +457,7 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   values are `'static`). Heap kept at the last request's start: 1.43 GB, from 3.33; about
   0.13 GB a Bodies portion, from 0.35; peak resident 10.09 GB, from 10.27; the same findings.
   Each request's `SyncLazyTrees` (its checkout files) is now shared by `Arc` and dropped with
-  the request (body_types.rs `HeldTrees`); not yet measured.
+  the request (body_types.rs `HeldTrees`): heap at the last request's start 0.76 GB, about
+  0.04 GB a Bodies portion; heaptrack's unfreed at exit 0.55 GB, from 3.22 (no site above
+  0.1 GB: `engine_head_notes::Failed::of` 0.09, `TokenStream::push_whole` 0.09); peak
+  resident 10.17 GB under heaptrack; the same findings.

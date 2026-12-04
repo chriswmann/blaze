@@ -184,7 +184,9 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
   portion (from 0.57), peak resident 10.27 GB, the same findings. The listings in a share of
   the request's frame (2026-12-04): about 0.13 GB kept a Bodies portion, 1.43 GB at the last
   request (from 3.33), peak resident 10.09 GB, the same findings; the Heads request now sets
-  the peak. The rest kept is the request's checkouts (agents/feature-requests.md, 2026-12-04).
+  the peak. Each request's lazy trees and checkout files dropped with it: 0.76 GB at the last
+  request, 0.55 GB unfreed at exit (from 4.77 before this work; agents/feature-requests.md,
+  2026-12-04). What sets the peak now is the Heads request and the first request's `Api`.
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).
