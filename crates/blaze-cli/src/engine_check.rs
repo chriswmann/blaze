@@ -5483,6 +5483,20 @@ fn checking<'f, 's: 'f>(
     // for the engine the wake scopes ([`ready_drive`]).
     // The portion of the plan this request runs (engine_portion.rs): the changed files' tasks and
     // the owed ones, counted before the engine takes the last answer.
+    // Each outlined file's package rank, for the Heads portions (engine_portion.rs `HeadGroups`).
+    let head_groups = {
+        let mut packages: SVec<'_, &[u8]> = SVec::with_capacity_in(outlined.len(), alloc);
+        packages.extend(outlined.iter().map(|one| crate::engine_portion::package_of(&one.path)));
+        packages.sort_unstable();
+        packages.dedup();
+        let mut by_file: SVec<'_, (Name, u32)> = SVec::with_capacity_in(outlined.len(), alloc);
+        for one in outlined.iter() {
+            let rank = packages.binary_search(&crate::engine_portion::package_of(&one.path)).unwrap_or(0);
+            by_file.push((one.name, u32::try_from(rank).unwrap_or(u32::MAX)));
+        }
+        by_file.sort_unstable_by_key(|(file, _)| *file);
+        crate::engine_portion::HeadGroups { by_file: frame.alloc_slice_copy(&by_file) }
+    };
     let portion = match chosen {
         crate::engine_ready_edit::Chosen::Phases(_) => {
             use blaze_engine::LastAnswer as _;
@@ -5498,13 +5512,13 @@ fn checking<'f, 's: 'f>(
                     needed.push(planned);
                 }
             }
-            crate::engine_portion::Portion::of(needed.iter().copied().chain(owed.iter()), after_portion, alloc)
+            crate::engine_portion::Portion::of(needed.iter().copied().chain(owed.iter()), after_portion, head_groups, alloc)
         }
         crate::engine_ready_edit::Chosen::Wake { .. } => crate::engine_portion::Portion::All,
     };
     *portion_out = Some(portion);
     let driving = match chosen {
-        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, portion, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
+        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, crate::engine_portion::Scoped { portion, groups: head_groups }, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
         crate::engine_ready_edit::Chosen::Wake { .. } => Driving::Ready(start),
     };
     // Made in a call of its own and boxed ([`made_boxed`]): 6.6 KiB by value (its `used_all`
@@ -8003,7 +8017,7 @@ type BoxedEngine<'r> = blaze_own::Box<CheckEngine<'r>, blaze_own::Alloc<'static>
 pub(crate) type CheckLast<'r> = crate::engine_answer_rows::RowsAnswer<'r>;
 
 /// `check`'s phase-path engine over [`CheckLast`].
-pub(crate) type CheckEngine<'r> = Engine<'r, crate::engine_portion::Portion, CheckLast<'r>>;
+pub(crate) type CheckEngine<'r> = Engine<'r, crate::engine_portion::Scoped<'r>, CheckLast<'r>>;
 
 /// What `check`'s engine finishes with: the last answer under the request's writes (D5: the
 /// rows form's `RowsFolded`).
