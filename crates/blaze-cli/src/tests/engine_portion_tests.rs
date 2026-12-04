@@ -5,7 +5,7 @@ use super::*;
 use blaze_drive::{Kind, Name};
 use blaze_engine::{Phase, Planned, Scope, Stage};
 use blaze_ids::ContentId;
-use crate::engine_portion::{CRATES_A_REQUEST, HeadGroups, Portion, TASKS_A_REQUEST, package_of};
+use crate::engine_portion::{BODIES_A_REQUEST, CRATES_A_REQUEST, HeadGroups, Portion, TASKS_A_REQUEST, package_of};
 
 /// No outlined files: every Heads task an impl tables task's, run in the last Heads portion.
 const NO_GROUPS: HeadGroups<'static> = HeadGroups { by_file: &[] };
@@ -27,7 +27,7 @@ fn planned_at(kind: Kind, stage: Stage, wave: u16, at: usize) -> Planned {
 fn a_large_plan_runs_in_portions_that_advance_and_end_whole() {
     let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
     let heap = super::engine_check_tests::opts(&io, 2, false).heap;
-    let bodies = TASKS_A_REQUEST * 2 + 7;
+    let bodies = TASKS_A_REQUEST.max(BODIES_A_REQUEST * 2) + 7;
     let mut plan: std::vec::Vec<Planned> = std::vec::Vec::new();
     plan.extend((0..10).map(|at| planned(Kind::Signature, Stage::Names, at)));
     plan.extend((0..bodies).map(|at| planned(Kind::Signature, Stage::Heads, 100 + at)));
@@ -76,7 +76,7 @@ fn a_task_owed_again_holds_no_portion_back() {
 fn a_small_plan_runs_whole() {
     let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
     let heap = super::engine_check_tests::opts(&io, 2, false).heap;
-    let plan: std::vec::Vec<Planned> = (0..TASKS_A_REQUEST).map(|at| planned(Kind::BodyCheck, Stage::Bodies, at)).collect();
+    let plan: std::vec::Vec<Planned> = (0..BODIES_A_REQUEST).map(|at| planned(Kind::BodyCheck, Stage::Bodies, at)).collect();
     assert_eq!(Portion::of(plan.iter(), None, NO_GROUPS, heap.shared()), Portion::All);
 }
 

@@ -7,7 +7,8 @@
 //! THE RULE, from the plan alone (the planned tasks the last answer holds no row of under today's
 //! key, and the owed ones), never from memory (rule 50). A reader entered because a cell it read
 //! moved is not counted: an edit that moves a cell every body reads runs as one request.
-//! - at most [`TASKS_A_REQUEST`] tasks planned: the whole plan ([`Portion::All`]);
+//! - at most [`TASKS_A_REQUEST`] tasks planned, at most [`BODIES_A_REQUEST`] of them bodies: the
+//!   whole plan ([`Portion::All`]);
 //! - else, the earliest stage with work at or before Names: Units through Names, the Names
 //!   tasks of the lowest waves only while more than [`CRATES_A_REQUEST`] are left (a wave is a
 //!   crate's depth, so a crate runs in the portion of its last dependency or a later one);
@@ -15,7 +16,7 @@
 //!   than [`TASKS_A_REQUEST`] are left ([`HeadGroups`]: a head reads its own package's heads in
 //!   its stage and a dependency's through its names record, so a package's heads run together;
 //!   split by file, a cold check of blaze lost 4 of its 118 errors), the impl tables last;
-//! - else, the first [`TASKS_A_REQUEST`] bodies by name, and nothing of Lints, while more than
+//! - else, the first [`BODIES_A_REQUEST`] bodies by name, and nothing of Lints, while more than
 //!   that many bodies are planned; then the whole plan.
 //!
 //! Each portion counts only what the one before it did not run, so the portions only advance.
@@ -30,6 +31,11 @@ use blaze_engine::{Planned, Scope, Stage};
 /// The most tasks one request plans before the check runs its plan in portions. A cold check
 /// of blaze-emit keeps about 132 KB a body (the design's table): 40,000 bodies are about 5 GB.
 pub(crate) const TASKS_A_REQUEST: usize = 40_000;
+
+/// The most bodies one Bodies portion runs while more are left: a cold check of blaze in
+/// portions of 40,000 peaked at 9.25 GB resident in its body requests (3.2 GB of request arena
+/// each, the rest the frames, chunks and records the bodies read).
+pub(crate) const BODIES_A_REQUEST: usize = 20_000;
 
 /// The most Names tasks (crates) one portion runs while more are left: a cold Names request of
 /// blaze's 1,437 crates held 7.9 GB of request arena (`Api`) at its end and peaked the check
@@ -113,10 +119,10 @@ impl Portion {
     /// (`after`) did not run: each portion runs past the one before, so a task owed again by
     /// every request (a build script that cannot start) holds no portion back, and the check
     /// ends after its Names portions (one a [`CRATES_A_REQUEST`] crates, by wave), Heads, and one
-    /// a [`TASKS_A_REQUEST`] bodies.
+    /// a [`BODIES_A_REQUEST`] bodies.
     pub(crate) fn of<'p, I: Iterator<Item = &'p Planned> + Clone>(planned: I, after: Option<Portion>, groups: HeadGroups<'_>, alloc: blaze_own::SharedAlloc<'_>) -> Portion {
         let left = planned.filter(move |task| after.is_none_or(|after| !after.runs(task, groups)));
-        if left.clone().count() <= TASKS_A_REQUEST {
+        if left.clone().count() <= TASKS_A_REQUEST && left.clone().filter(|task| task.phase.stage == Stage::Bodies).count() <= BODIES_A_REQUEST {
             return Portion::All;
         }
         match left.clone().map(|task| task.phase.stage).min() {
@@ -129,8 +135,8 @@ impl Portion {
         bodies.extend(left.filter(|task| task.phase.stage == Stage::Bodies).map(|task| task.name));
         bodies.sort_unstable();
         bodies.dedup();
-        match bodies.get(TASKS_A_REQUEST) {
-            Some(_) => Portion::Bodies { last: bodies[TASKS_A_REQUEST - 1] },
+        match bodies.get(BODIES_A_REQUEST) {
+            Some(_) => Portion::Bodies { last: bodies[BODIES_A_REQUEST - 1] },
             None => Portion::All,
         }
     }
