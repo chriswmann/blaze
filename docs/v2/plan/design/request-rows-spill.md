@@ -216,9 +216,14 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
   world's `Records` and `Log` on the heap (now in its frame). Run 23: peak resident 6.39 GB (from
   7.31), at most 4.39 GB anonymous, 31 threads at the end (from 187); the heap at a request's
   start grows from 0.14 to 0.53 GB over 30 requests, about 15 MB a Names request and 7 MB a
-  Bodies request. The same 283 findings. What still leaks a request (scripts.rs `Shared`'s
-  Wasmtime engine, the members record, a proc macro's shown files) is in
-  agents/feature-requests.md.
+  Bodies request. The same 283 findings.
+- **Run 24 (2026-12-04):** also kept once a command: the lock and its plan (fetch.rs
+  `KeptLocks`), the members record, both Wasmtime runtimes (build scripts' and proc macros',
+  the latter with its loaded modules) and a fetched caller's shown files (`KeptPacks`). Peak
+  resident 6.46 GB, at most 4.25 GB anonymous, the same 283 findings, 32 min on 4 cores. The
+  heap's growth from the second request to the 30th fell from 370 MB to 311 MB (about 11 MB a
+  request); the peak did not move, as it is the Bodies stage's regions (4.3 GB committed at
+  most), not the heap. What still grows is in agents/feature-requests.md.
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).

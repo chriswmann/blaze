@@ -508,4 +508,7 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   and leaking the last request's members record (14.2 MB over 13), and fetch.rs
   `Lockfile::read`'s `Lock` and plan, boxed into the frame with their heap vectors inside
   (6.7 MB over 28). Each wants an owner the request drops, the class in "Values with drop glue
-  frozen into a frame".
+  frozen into a frame". Those three, and both Wasmtime runtimes, are kept once a command now
+  (run 24, request-rows-spill.md); the heap still grows about 11 MB a request (311 MB over 30),
+  from sites heaptrack ranks below them (`engine_check.rs` and `main.rs` allocations in the
+  request's setup, `front_load.rs` from engine_bodies.rs).
