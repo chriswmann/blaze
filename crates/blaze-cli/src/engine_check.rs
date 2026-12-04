@@ -1023,6 +1023,7 @@ fn edge_at<'l, R>(
     };
     // The head notes' words the command's requests read back, kept once for all of them.
     let head_words = crate::engine_head_notes::KeptWords::new(heap.alloc());
+    let packs = crate::body_types::KeptPacks::for_command(heap);
     // One request's options; `--fix` asks two requests of the one edge.
     let opts = || Opts {
         status,
@@ -1039,6 +1040,7 @@ fn edge_at<'l, R>(
         head_sources: crate::engine_heads_once::Sources::Job,
         frame,
         head_words: &head_words,
+        packs,
         scope_reads: crate::engine_scope_reads::ScopeReadsAs::DEFAULT,
         unreadable: None,
         body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
@@ -3237,7 +3239,7 @@ pub(crate) struct Place<'f> {
 impl<'f> Place<'f> {
     /// The fetch environment over this place (fetch.rs): the check's stages', and the start's
     /// names readers' (engine_start.rs), made the one way.
-    pub(crate) fn fetch_env(&self, clock: bstd::clock::Clock, toolchain: blaze_toolchain::ToolchainId, fs: bstd::fs::Fs, heap: &'static blaze_own::Heap) -> FetchEnv<'f> {
+    pub(crate) fn fetch_env(&self, clock: bstd::clock::Clock, toolchain: blaze_toolchain::ToolchainId, fs: bstd::fs::Fs, heap: &'static blaze_own::Heap, packs: &'static crate::body_types::KeptPacks) -> FetchEnv<'f> {
         FetchEnv {
             clock,
             checkout: self.checkout,
@@ -3258,7 +3260,7 @@ impl<'f> Place<'f> {
             // heap through it; each becomes the phase's handle when its stage takes one (`kept
             // past the phase` names which).
             heap,
-            packs: crate::body_types::KeptPacks::for_command(heap),
+            packs,
         }
     }
 }
@@ -3298,6 +3300,9 @@ pub(crate) struct Opts<'f> {
     /// The head notes' words the command's requests read back, each kept once
     /// (engine_head_notes.rs `KeptWords`).
     pub(crate) head_words: &'f crate::engine_head_notes::KeptWords,
+    /// The command's packs and shelf files, each mapped and verified once for all its requests
+    /// (body_types.rs `KeptPacks`); each request's `FetchEnv` carries it.
+    pub(crate) packs: &'static crate::body_types::KeptPacks,
     /// How a body's names reads are kept (engine_scope_reads.rs, rule 78): `Whole` until
     /// `Cells` is admitted on the acceptance projects.
     pub(crate) scope_reads: crate::engine_scope_reads::ScopeReadsAs,
@@ -4008,7 +4013,7 @@ fn checking<'f, 's: 'f>(
     // The check's last portion (engine_portion.rs): this request runs past it. A request that
     // answers without the engine (a certificate) runs no portion and ends the check.
     let after_portion = portion_out.take();
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, head_words, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, head_words, packs, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -4320,7 +4325,7 @@ fn checking<'f, 's: 'f>(
     let mut own_scoped_moved = false;
     let owned_probes = crate::scripts::SharedCommandProbes::new();
     let command_probes = shared_probes.unwrap_or(&owned_probes);
-    let mut env = place.fetch_env(phases.clock().clone(), toolchain, fs.clone(), heap);
+    let mut env = place.fetch_env(phases.clock().clone(), toolchain, fs.clone(), heap, packs);
     let wall_ns = phases.clock().wall().as_ns();
     // Helper invoked ONLY when a stored pointer's leaf table carries a `LeafKind::DepProbes` row
     // (workspaces with probe-dependent `MacroModule`s): validates live derived-fact pins / SDK /

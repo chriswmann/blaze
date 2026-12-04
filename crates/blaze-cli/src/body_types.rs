@@ -680,12 +680,16 @@ fn kept_pack_name(origin: PackOrigin) -> KeptPackName {
 /// mapped every pack again and leaked the mapping: a cold check of blaze's workspace, in
 /// portions, held each toolchain pack mapped about 90 times (0.58 GB resident in 826 maps).
 ///
-/// It keeps the toolchain shelf's pack-sized files the same way (toolchain.rs `HomeShelf`), by
-/// their names on the shelf: each names world held its shelf files' mappings in a frame that
-/// never drops them, so each request mapped the toolchain again.
+/// It keeps whole files the same way ([`KeptPacks::file`]): the toolchain shelf's pack-sized
+/// files (toolchain.rs `HomeShelf`) and the sources store's records a request's build scripts
+/// read (scripts.rs `SourcesDir`). Each request's names world and scripts held those mappings
+/// in a frame that never drops them, so each request mapped them again.
 pub struct KeptPacks {
     views: bstd::sync::Lock<blaze_hash::Map<KeptPackName, PackView<'static>, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
-    shelf: bstd::sync::Lock<blaze_hash::Map<&'static str, &'static blaze_core::Mapping, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
+    /// Whole files kept mapped, by [`kept_file_key`]. Its readers have no context to wait
+    /// under (blaze-unit-graph `Records::record`), so it is blaze-core's lock, waited for at
+    /// most [`KEPT_FILES_WAIT`].
+    files: blaze_core::lock::Lock<blaze_hash::Map<&'static str, &'static blaze_core::Mapping, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
     heap: &'static blaze_own::Heap,
 }
 
@@ -693,30 +697,30 @@ impl KeptPacks {
     /// An empty table whose rows are kept on `heap`.
     pub(crate) fn new(heap: &'static blaze_own::Heap) -> KeptPacks {
         let views = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
-        let shelf = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
-        KeptPacks { views: bstd::sync::Lock::new("body_types.kept_packs", views), shelf: bstd::sync::Lock::new("body_types.kept_shelf", shelf), heap }
+        let files = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
+        KeptPacks { views: bstd::sync::Lock::new("body_types.kept_packs", views), files: blaze_core::lock::Lock::new("body_types.kept_files", files), heap }
     }
 
-    /// The shelf file `name`'s bytes, mapped by `map` at its first read in the command and kept
-    /// mapped for the process; when two threads map it at once, the first kept wins and the
-    /// other's mapping is dropped.
-    pub(crate) fn shelf_file<E>(
-        &self,
-        cx: &Cx,
-        name: &str,
-        map: impl FnOnce() -> Result<blaze_core::Mapping, E>,
-    ) -> Result<&'static [u8], KeptShelfError<E>> {
-        if let Some(mapping) = self.shelf.lock(cx).map_err(KeptShelfError::Stopped)?.get(name).copied() {
+    /// The file `name` of `folder`'s bytes, mapped by `map` at its first read in the command and
+    /// kept mapped for the process; when two threads map it at once, the first kept wins and the
+    /// other's mapping is dropped. The table's lock is held only for a lookup or an insert, and
+    /// waited for at most [`KEPT_FILES_WAIT`].
+    pub(crate) fn file<E>(&self, folder: KeptFolder, name: &str, map: impl FnOnce() -> Result<blaze_core::Mapping, E>) -> Result<&'static [u8], KeptFileError<E>> {
+        let mut at = [0u8; KEPT_FILE_NAME_MOST];
+        let key = kept_file_key(folder, name, &mut at).ok_or(KeptFileError::NameTooLong { most: KEPT_FILE_NAME_MOST })?;
+        let busy = KeptFileError::Busy { lock: self.files.name(), waited: KEPT_FILES_WAIT };
+        if let Some(mapping) = self.files.try_lock_for(KEPT_FILES_WAIT).ok_or(busy)?.get(key).copied() {
             return Ok(mapping.bytes());
         }
-        let mapping = map().map_err(KeptShelfError::Map)?;
-        let mut kept = self.shelf.lock(cx).map_err(KeptShelfError::Stopped)?;
-        if let Some(first) = kept.get(name).copied() {
+        let mapping = map().map_err(KeptFileError::Map)?;
+        let busy = KeptFileError::Busy { lock: self.files.name(), waited: KEPT_FILES_WAIT };
+        let mut kept = self.files.try_lock_for(KEPT_FILES_WAIT).ok_or(busy)?;
+        if let Some(first) = kept.get(key).copied() {
             return Ok(first.bytes());
         }
-        let name: &'static str = blaze_own::Box::leak_static(blaze_own::AString::from_str_in(name, self.heap.alloc()).into_boxed_str());
+        let key: &'static str = blaze_own::Box::leak_static(blaze_own::AString::from_str_in(key, self.heap.alloc()).into_boxed_str());
         let mapping: &'static blaze_core::Mapping = blaze_own::Box::leak_static(blaze_own::Box::new_in(mapping, self.heap.alloc()));
-        kept.insert(name, mapping);
+        kept.insert(key, mapping);
         Ok(mapping.bytes())
     }
 
@@ -737,13 +741,53 @@ impl KeptPacks {
     }
 }
 
-/// Why [`KeptPacks::shelf_file`] gave no bytes.
+/// The folders whose whole files [`KeptPacks::file`] keeps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum KeptFolder {
+    /// The toolchain's shelf (toolchain.rs `SHELF`).
+    Shelf,
+    /// The machine's sources store (fetch.rs `SOURCES`).
+    Sources,
+}
+
+/// The longest key [`KeptPacks::file`] keeps a file by: its folder's tag and its name.
+const KEPT_FILE_NAME_MOST: usize = 256;
+
+/// The longest wait for [`KeptPacks`]'s files table, held only for a lookup or an insert.
+const KEPT_FILES_WAIT: core::time::Duration = core::time::Duration::from_secs(30);
+
+/// `name` of `folder` as its key in [`KeptPacks::file`], written into `at`; `None` when it does
+/// not fit.
+fn kept_file_key<'a>(folder: KeptFolder, name: &str, at: &'a mut [u8; KEPT_FILE_NAME_MOST]) -> Option<&'a str> {
+    let tag: &[u8] = match folder {
+        KeptFolder::Shelf => b"shelf/",
+        KeptFolder::Sources => b"sources/",
+    };
+    let len = tag.len().checked_add(name.len()).filter(|len| *len <= KEPT_FILE_NAME_MOST)?;
+    at[..tag.len()].copy_from_slice(tag);
+    at[tag.len()..len].copy_from_slice(name.as_bytes());
+    core::str::from_utf8(&at[..len]).ok()
+}
+
+/// Why [`KeptPacks::file`] gave no bytes.
 #[derive(Debug)]
-pub(crate) enum KeptShelfError<E> {
-    /// The table's lock was not reached.
-    Stopped(bstd::Stopped),
+pub(crate) enum KeptFileError<E> {
+    /// The table's lock stayed held past the wait.
+    Busy { lock: &'static str, waited: core::time::Duration },
+    /// The folder's tag and the name together are longer than a key.
+    NameTooLong { most: usize },
     /// The file was not mapped.
     Map(E),
+}
+
+impl<E: core::fmt::Display> core::fmt::Display for KeptFileError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            KeptFileError::Busy { lock, waited } => write!(f, "the command's kept files (lock `{lock}`) stayed held past {} ms", waited.as_millis()),
+            KeptFileError::NameTooLong { most } => write!(f, "the file's name is longer than the {most} bytes a kept file's key holds (body_types.rs `KEPT_FILE_NAME_MOST`)"),
+            KeptFileError::Map(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 /// `view` if it holds the files `row` names, else why not.

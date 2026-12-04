@@ -120,10 +120,7 @@ impl<'c, 'f> Shelf for HomeShelf<'c, 'f> {
         if size >= MAP_FROM {
             // The shelf's files are written once and only replaced by a rename (the toolchain's
             // install), never written in place or cut: `Dir::map_read`'s contract holds.
-            let bytes = self.packs.shelf_file(self.cx, name, || self.dir.map_read(self.cx, &path)).map_err(|e| match e {
-                crate::body_types::KeptShelfError::Stopped(stopped) => format!("the command's kept shelf files were not reached: {stopped}"),
-                crate::body_types::KeptShelfError::Map(e) => format!("{e}"),
-            })?;
+            let bytes = self.packs.file(crate::body_types::KeptFolder::Shelf, name, || self.dir.map_read(self.cx, &path)).map_err(|e| format!("{e}"))?;
             return Ok(Held(Kept::Mapped(bytes)));
         }
         let mut bytes = Bytes::new_in(self.frame, "the toolchain's shelf");

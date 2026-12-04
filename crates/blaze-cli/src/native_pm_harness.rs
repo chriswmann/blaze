@@ -2211,6 +2211,7 @@ pub fn make_item() {}
             head_sources: crate::engine_heads_once::Sources::Job,
             frame: &frame,
             head_words: &head_words,
+            packs: crate::body_types::KeptPacks::for_command(heap()),
             scope_reads: crate::engine_scope_reads::ScopeReadsAs::DEFAULT,
             unreadable: None,
             body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,

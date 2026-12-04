@@ -54,6 +54,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         head_sources: crate::engine_heads_once::Sources::Job,
         frame,
         head_words: std::boxed::Box::leak(std::boxed::Box::new(crate::engine_head_notes::KeptWords::new(blaze_own::testing::heap().alloc()))),
+        packs: crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()),
         scope_reads: crate::engine_scope_reads::ScopeReadsAs::DEFAULT,
         unreadable: None,
         body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,

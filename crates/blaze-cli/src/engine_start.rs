@@ -1025,7 +1025,7 @@ pub(crate) fn start_facts<'f>(
         laid: None,
         plant: crate::work::Sizes::USUAL.plant,
         workers: standing.workers.get(),
-        fetch_env: standing.place.fetch_env(phases.clock().clone(), standing.toolchain, fs.clone(), heap),
+        fetch_env: standing.place.fetch_env(phases.clock().clone(), standing.toolchain, fs.clone(), heap, crate::body_types::KeptPacks::for_command(heap)),
         macros: None,
         names: None,
         bodies: crate::body_types::Kept::default(),

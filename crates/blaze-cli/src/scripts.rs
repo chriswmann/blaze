@@ -388,22 +388,25 @@ impl core::fmt::Display for SetupError<'_> {
 pub(crate) struct SourcesDir<'f> {
     /// The sources store's folder as the machine names it (fetch.rs `sources_native`).
     folder: &'f str,
-    frame: &'f Frame,
+    /// The command's kept files: each record is mapped once a command, not once a request
+    /// (body_types.rs `KeptPacks::file`).
+    packs: &'static crate::body_types::KeptPacks,
 }
 
 impl<'f> Records<'f> for SourcesDir<'f> {
     fn record(&mut self, source: &blaze_fetch::SourceId<'_>) -> Option<&'f [u8]> {
         let hex = crate::fetch::key_hex(&source.key());
+        let name = core::str::from_utf8(&hex).ok()?;
         let mut path = std::string::String::with_capacity(self.folder.len() + 1 + hex.len());
         path.push_str(self.folder);
         path.push('/');
-        path.extend(hex.iter().map(|digit| char::from(*digit)));
+        path.push_str(name);
         // A record that cannot be mapped is the package's `NotFetched` (blaze-unit-graph
-        // `SourceError`), named by its package and key: the same answer a missing one gets.
-        let mapping = blaze_core::Mapping::map_file(std::path::Path::new(&path)).ok()?;
-        // Kept for the command: the view over its bytes is read by every later job.
-        let mapping: &'f blaze_core::Mapping = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(mapping, self.frame));
-        Some(mapping.bytes())
+        // `SourceError`), named by its package and key: the same answer a missing one gets. So
+        // is the kept table's lock held past its wait (body_types.rs `KEPT_FILES_WAIT`), which
+        // `Records::record` has no way to say apart: wanted, a `Records` error of its own.
+        // Kept for the process: the view over its bytes is read by every later job and request.
+        self.packs.file(crate::body_types::KeptFolder::Sources, name, || blaze_core::Mapping::map_file(std::path::Path::new(&path))).ok()
     }
 }
 
@@ -579,7 +582,7 @@ impl<'f> Scripts<'f> {
         let alloc: Alloc<'f> = env.heap.alloc();
         let _cx = cx.span("scripts: the fetched sources");
         let folder = crate::fetch::sources_native(env, frame).ok_or(SetupError::NoHome)?;
-        let dir = SourcesDir { folder: crate::work::held_str(folder.as_str(), frame), frame };
+        let dir = SourcesDir { folder: crate::work::held_str(folder.as_str(), frame), packs: env.packs };
         let sources = StoreSources::new(lock, dir, blaze_fetch::pack::PackView::open_source_put, alloc).map_err(|error| SetupError::Sources(said(frame, format_args!("{error}"))))?;
         Ok(Scripts { shared: None, graph_record, graph, wasm_graph, script_world, by_subject, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
     }
