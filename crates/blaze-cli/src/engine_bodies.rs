@@ -4312,9 +4312,9 @@ impl<'f> BodiesStage<'f> {
         StageReads { source: Some(source), ..self.reads_view() }
     }
 
-    pub(crate) fn new(scope_reads: crate::engine_scope_reads::ScopeReadsAs) -> BodiesStage<'f> {
+    pub(crate) fn new(scope_reads: crate::engine_scope_reads::ScopeReadsAs, packs: &'static crate::body_types::KeptPacks) -> BodiesStage<'f> {
         BodiesStage {
-            kept: Kept::default(),
+            kept: Kept::new(packs),
             shelf: ImplShelf::new(ImplShelfOpts {}),
             ran: Vec::new_in(Global),
             findings: None,
@@ -10888,7 +10888,7 @@ mod worker_frame_caps_tests {
         assert!(did_put1, "initial write must put BLZMEMB");
 
         // BodiesStage::open_members caches the decoded View across plan_reach / ready_reads / groups.
-        let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Cells);
+        let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Cells, crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()));
         stage.members_from(Some(k1), 42);
         let v1 = stage.open_members(&cx, &mut store, alloc).expect("first open").expect("present").expect("valid");
         let v2 = stage.open_members(&cx, &mut store, alloc).expect("second open").expect("present").expect("valid");

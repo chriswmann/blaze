@@ -747,9 +747,9 @@ fn read_back<'f>(
     // discovered in full (D160).
     let names = {
         let _cx = cx.span("names: the crate list read back");
-        let mut held = Vec::with_capacity_in(sections.list.len(), env.heap.alloc());
-        held.extend_from_slice(sections.list);
-        let held: &'static [u8] = held.leak_static();
+        // Kept once a command by its digest (body_types.rs `KeptPacks::record`): each request
+        // read it back and leaked its own copy before.
+        let held: &'static [u8] = env.packs.record(sections.list).map_err(|busy| CliError::Input { name, why: crate::work::InputWhy::Kept(busy) })?;
         let maker = crate::names::Maker::new(key, view.out, lockfile.lock, graph.member_dirs(), frame);
         crate::names::Names::of_list(held, Some(maker), env.heap.alloc())
     };

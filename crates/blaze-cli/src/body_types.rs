@@ -21,7 +21,6 @@ use bstd::fs::{Dir, ReadOnly, ReadWrite};
 use bstd::mem::Frame;
 use bstd::path::Path;
 use bstd::sync::Once;
-use std::alloc::Global;
 
 use crate::CliError;
 use crate::store::Store;
@@ -80,10 +79,12 @@ pub(crate) fn body_source(item: ContentId) -> ContentId {
 }
 
 /// The crate list of the command's `UnitGraph` and its trees, each opened once a command
-/// (`Global`, named: the command's own lifetime). `blaze run`'s parent reads its crates' records
+/// (the list's bytes kept in [`KeptPacks::record`], for the process). `blaze run`'s parent reads its crates' records
 /// in place (engine_records.rs `EngineRecords`, run_names.rs).
-#[derive(Default)]
 pub struct Kept {
+    /// The command's kept records: the list's bytes are kept there by their digest, once a
+    /// command, whichever request's stage reads them ([`KeptPacks::record`]).
+    packs: &'static KeptPacks,
     /// The crate list of the `UnitGraph` input's out and its crate list (graph_payload.rs), opened (checked
     /// whole) once a command; `None` in the list when the world could not be made.
     list: Option<(ContentId, Option<CrateList<'static>>)>,
@@ -105,7 +106,7 @@ const TREES_REFUSED: &str = "the heap refused the room for the crate list's tree
 
 impl Kept {
     /// The crate list of the `UnitGraph` input `graph`, read and opened once a command (its
-    /// bytes copied out of `scratch` into `Global`, named: the command's own lifetime). `None`:
+    /// bytes copied out of `scratch` into the command's [`KeptPacks::record`]). `None`:
     /// the graph's world could not be made (its record says why).
     pub(crate) fn list(&mut self, cx: &Cx, store: &mut dyn Store<'_>, graph: &Input, scratch: &Frame) -> Result<Option<CrateList<'static>>, CliError> {
         if let Some((out, list)) = self.list
@@ -115,9 +116,7 @@ impl Kept {
         }
         let read = crate::work::payload(cx, store, graph, scratch)?;
         let sections = read.unit_graph(graph.name)?;
-        let mut held = std::vec::Vec::with_capacity_in(sections.list.len(), Global);
-        held.extend_from_slice(sections.list);
-        let bytes: &'static [u8] = held.leak();
+        let bytes = self.packs.record(sections.list).map_err(|error| CliError::Input { name: graph.name, why: crate::work::InputWhy::Kept(error) })?;
         let list = crate::graph_payload::Sections { graph: &[], list: bytes, wasm_graph: &[] }.crates().map_err(|error| CliError::Input { name: graph.name, why: crate::work::InputWhy::Graph(error) })?;
         self.list = Some((graph.out, list));
         Ok(list)
@@ -690,15 +689,48 @@ pub struct KeptPacks {
     /// under (blaze-unit-graph `Records::record`), so it is blaze-core's lock, waited for at
     /// most [`KEPT_FILES_WAIT`].
     files: blaze_core::lock::Lock<blaze_hash::Map<&'static str, &'static blaze_core::Mapping, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
+    /// Records copied out of a request's reads and kept for the process, by their digest
+    /// ([`KeptPacks::record`]).
+    records: blaze_core::lock::Lock<blaze_hash::Map<[u8; 32], &'static [u8], blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
     heap: &'static blaze_own::Heap,
 }
 
+impl Kept {
+    /// Nothing opened yet; what is read is kept in `packs`.
+    pub(crate) fn new(packs: &'static KeptPacks) -> Kept {
+        Kept { packs, list: None, lazy_trees: None }
+    }
+}
+
 impl KeptPacks {
+    /// A copy of `bytes` kept on the heap for the process, the same one for every request that
+    /// reads the same bytes (a request's crate list, engine_units.rs and [`Kept::list`]): before
+    /// it each request copied and leaked its own, 1.6 MB a request for blaze's workspace.
+    pub(crate) fn record(&self, bytes: &[u8]) -> Result<&'static [u8], KeptRecordBusy> {
+        let key = ContentId::of("blaze-cli body_types.rs KeptPacks::record", bytes);
+        let busy = KeptRecordBusy { lock: self.records.name(), waited: KEPT_FILES_WAIT };
+        let mut kept = self.records.try_lock_for(KEPT_FILES_WAIT).ok_or(busy)?;
+        if let Some(one) = kept.get(&key.0).copied() {
+            return Ok(one);
+        }
+        let mut held = blaze_own::Vec::with_capacity_in(bytes.len(), self.heap.alloc());
+        held.extend_from_slice(bytes);
+        let one: &'static [u8] = held.leak_static();
+        kept.insert(key.0, one);
+        Ok(one)
+    }
+
     /// An empty table whose rows are kept on `heap`.
     pub(crate) fn new(heap: &'static blaze_own::Heap) -> KeptPacks {
         let views = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
         let files = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
-        KeptPacks { views: bstd::sync::Lock::new("body_types.kept_packs", views), files: blaze_core::lock::Lock::new("body_types.kept_files", files), heap }
+        let records = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
+        KeptPacks {
+            views: bstd::sync::Lock::new("body_types.kept_packs", views),
+            files: blaze_core::lock::Lock::new("body_types.kept_files", files),
+            records: blaze_core::lock::Lock::new("body_types.kept_records", records),
+            heap,
+        }
     }
 
     /// The file `name` of `folder`'s bytes, mapped by `map` at its first read in the command and
@@ -767,6 +799,19 @@ fn kept_file_key<'a>(folder: KeptFolder, name: &str, at: &'a mut [u8; KEPT_FILE_
     at[..tag.len()].copy_from_slice(tag);
     at[tag.len()..len].copy_from_slice(name.as_bytes());
     core::str::from_utf8(&at[..len]).ok()
+}
+
+/// [`KeptPacks::record`]'s table stayed held past its wait.
+#[derive(Clone, Copy, Debug)]
+pub struct KeptRecordBusy {
+    pub lock: &'static str,
+    pub waited: core::time::Duration,
+}
+
+impl core::fmt::Display for KeptRecordBusy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the command's kept records (lock `{}`) stayed held past {} ms", self.lock, self.waited.as_millis())
+    }
 }
 
 /// Why [`KeptPacks::file`] gave no bytes.

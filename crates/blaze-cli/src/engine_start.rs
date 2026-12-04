@@ -1018,6 +1018,7 @@ pub(crate) fn start_facts<'f>(
     lints: crate::lints::Lints,
 ) -> crate::work::Facts<'f, crate::sweep::FromMeta> {
     let (frame, heap) = (standing.frame, standing.heap);
+    let packs = crate::body_types::KeptPacks::for_command(heap);
     crate::work::Facts {
         stamps: crate::sweep::FromMeta::now(phases.clock()),
         rows: crate::sweep::Rows::new_in(frame),
@@ -1025,10 +1026,10 @@ pub(crate) fn start_facts<'f>(
         laid: None,
         plant: crate::work::Sizes::USUAL.plant,
         workers: standing.workers.get(),
-        fetch_env: standing.place.fetch_env(phases.clock().clone(), standing.toolchain, fs.clone(), heap, crate::body_types::KeptPacks::for_command(heap)),
+        fetch_env: standing.place.fetch_env(phases.clock().clone(), standing.toolchain, fs.clone(), heap, packs),
         macros: None,
         names: None,
-        bodies: crate::body_types::Kept::default(),
+        bodies: crate::body_types::Kept::new(packs),
         scripts: None,
         producer: standing.producers.get::<blaze_ids::producer::Whole>(),
         lints: lints.rules,

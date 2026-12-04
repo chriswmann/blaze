@@ -4777,7 +4777,7 @@ fn checking<'f, 's: 'f>(
         });
         (grains, members)
     };
-    let mut bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads));
+    let mut bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads, packs));
     bodies.grains_from(grains_record, last_serial);
     bodies.members_from(members_record, last_serial);
 
