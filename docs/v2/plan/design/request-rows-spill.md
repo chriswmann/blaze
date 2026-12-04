@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Built first (2026-12-04): a large check runs as requests of a portion each, every one committed (engine_portion.rs); the cold blaze-emit check that the kernel killed at 13.9 GB now ends at 10.5 GB. With smaller portions (Names by wave, Heads by package, Bodies 20,000) a cold check of the blaze workspace peaks at 7.31 GB, from 11.45. The interim layer is not built."
+summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Built first (2026-12-04): a large check runs as requests of a portion each, every one committed (engine_portion.rs); the cold blaze-emit check that the kernel killed at 13.9 GB now ends at 10.5 GB. With smaller portions (Names by wave, Heads by package, Bodies 20,000) a cold check of the blaze workspace peaked at 7.31 GB, from 11.45, and at 6.39 GB once each request's opened files, probes and copies are kept once a command. The interim layer is not built."
 date: 2026-12-01
 ---
 # A request's rows spilled to segments as its phases end
@@ -206,6 +206,19 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
   between Bodies requests stays at 2.2 to 2.4 GB; the heap at a request's start still grows
   from 0.15 to 0.83 GB over 28 requests, about 10 MB a Bodies request (from about 40) and
   30 to 50 MB a Names request. The same 283 findings.
+- **What each request opened, kept once a command (2026-12-04, runs 17 to 23):** a census of the
+  live process, gdb on `io_uring_setup` and `mmap`, and heaptrack found values with drop glue
+  frozen into frames (`into_bump_ref`, `Box::leak`), made again by each request: the packs and
+  shelf files each request mapped (each toolchain pack held mapped about 90 times; now once, in
+  the command's `KeptPacks`), the sources records the scripts mapped, the C probes (two io_uring
+  drivers and a root reader a request; now one `SharedCommandProbes` a command), the crate
+  list's bytes copied and leaked by two stages a request (now `KeptPacks::record`), and a names
+  world's `Records` and `Log` on the heap (now in its frame). Run 23: peak resident 6.39 GB (from
+  7.31), at most 4.39 GB anonymous, 31 threads at the end (from 187); the heap at a request's
+  start grows from 0.14 to 0.53 GB over 30 requests, about 15 MB a Names request and 7 MB a
+  Bodies request. The same 283 findings. What still leaks a request (scripts.rs `Shared`'s
+  Wasmtime engine, the members record, a proc macro's shown files) is in
+  agents/feature-requests.md.
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).

@@ -500,3 +500,12 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   for the process; then port the sites that trip it, `Shared` first (an owner the request
   drops). Found by catching `io_uring_setup` in gdb and keeping the stacks of the rings still
   open (rule 88: a standing tool for "what made each open fd" would have saved the step).
+- **Per-request heap still kept (2026-12-04, heaptrack of a cold portioned check of blaze):**
+  after the fixes of runs 17 to 23, the heap at a request's start still grows about 15 MB a
+  Names request and 7 MB a Bodies request (0.14 to 0.53 GB over 30 requests). The largest named
+  sites: a proc macro's shown files decompressed onto the heap (blaze-world procs/files.rs from
+  proc_runner.rs, 20.7 MB over 39 calls), engine_bodies.rs `BodiesStage::open_members` copying
+  and leaking the last request's members record (14.2 MB over 13), and fetch.rs
+  `Lockfile::read`'s `Lock` and plan, boxed into the frame with their heap vectors inside
+  (6.7 MB over 28). Each wants an owner the request drops, the class in "Values with drop glue
+  frozen into a frame".
