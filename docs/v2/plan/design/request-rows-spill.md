@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Built first (2026-12-04): a large check runs as requests of a portion each, every one committed (engine_portion.rs); the cold blaze-emit check that the kernel killed at 13.9 GB now ends at 10.5 GB. The interim layer is not built."
+summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Built first (2026-12-04): a large check runs as requests of a portion each, every one committed (engine_portion.rs); the cold blaze-emit check that the kernel killed at 13.9 GB now ends at 10.5 GB. With smaller portions (Names by wave, Heads by package, Bodies 20,000) a cold check of the blaze workspace peaks at 8.02 GB, from 11.45. The interim layer is not built."
 date: 2026-12-01
 ---
 # A request's rows spilled to segments as its phases end
@@ -186,7 +186,16 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
   request (from 3.33), peak resident 10.09 GB, the same findings; the Heads request now sets
   the peak. Each request's lazy trees and checkout files dropped with it: 0.76 GB at the last
   request, 0.55 GB unfreed at exit (from 4.77 before this work; agents/feature-requests.md,
-  2026-12-04). What sets the peak now is the Heads request and the first request's `Api`.
+  2026-12-04). What set the peak then was the Heads request and the first request's `Api`.
+- **Smaller portions (2026-12-04, engine_portion.rs):** Names at most 500 crates a portion by
+  dependency wave; Heads at most 40,000 tasks a portion by whole package (split by file, 4 of
+  the 118 errors were lost: a head read a head of its own package frozen in a later portion),
+  the impl tables last; Bodies 20,000 a portion, the last one too. Cold, 4 workers: about 30
+  requests, peak resident 8.02 GB (from 10.27), 1,824 s (from 1,103), the same 283 findings.
+  Each request's arena is now at most 3.1 GB (a Names portion); the Bodies requests sit at
+  about 2 GB of `Api`, 1.8 GB of chunks and 0.9 GB of frames, and the process heap grows about
+  35 MB a request. The time is the price: each request plans and opens the world again, and
+  about 38% more head tasks are entered (a head read across packages entered again).
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).
