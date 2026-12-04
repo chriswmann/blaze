@@ -446,6 +446,20 @@ impl SimFile {
         bytes
     }
 
+    /// The whole file as a read sees it, without a copy: its durable bytes while it has no
+    /// change unsynced, else them with its changes applied in `scratch` (kept for the next).
+    fn current<'s>(&'s self, scratch: &'s mut Vec<u8>) -> &'s [u8] {
+        if self.ops.is_empty() {
+            return &self.durable;
+        }
+        scratch.clear();
+        scratch.extend_from_slice(&self.durable);
+        for op in &self.ops {
+            op.apply(scratch);
+        }
+        scratch
+    }
+
     /// Its length with every change applied, without making its bytes.
     fn len(&self) -> u64 {
         self.len_after(self.ops.len())
@@ -1641,17 +1655,7 @@ impl Sim {
             // alloc: none, an empty read.
             return Ok(Vec::new());
         };
-        let bytes: &[u8] = match sim.ops.is_empty() {
-            true => &sim.durable,
-            false => {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&sim.durable);
-                for op in &sim.ops {
-                    op.apply(&mut self.scratch);
-                }
-                &self.scratch
-            }
-        };
+        let bytes = sim.current(&mut self.scratch);
         let at = usize::try_from(at).unwrap_or(usize::MAX).min(bytes.len());
         // alloc: the read's payload, which the completion carries.
         Ok(bytes[at..at.saturating_add(len).min(bytes.len())].to_vec())
@@ -2586,7 +2590,10 @@ impl Sim {
                 }
             }
             Effect::Map { file, extent, .. } => {
-                let bytes = self.contents(&file);
+                let bytes: &[u8] = match self.files.get(&file) {
+                    Some(sim) => sim.current(&mut self.scratch),
+                    None => &[],
+                };
                 let range = match extent {
                     crate::Extent::Whole => Ok(&bytes[..]),
                     // As a driver maps a range: inside the file, or refused naming it.
@@ -3667,17 +3674,7 @@ impl Sim {
             });
         }
         let sim = self.files.get(target).expect("checked above");
-        let bytes: &[u8] = match sim.ops.is_empty() {
-            true => &sim.durable,
-            false => {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&sim.durable);
-                for op in &sim.ops {
-                    op.apply(&mut self.scratch);
-                }
-                &self.scratch
-            }
-        };
+        let bytes = sim.current(&mut self.scratch);
         let start = usize::try_from(at).unwrap_or(usize::MAX).min(bytes.len());
         let avail = bytes.len() - start;
         let mut n = avail.min(dst.len());

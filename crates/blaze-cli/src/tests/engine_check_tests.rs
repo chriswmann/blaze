@@ -22,10 +22,10 @@ pub(super) fn engine(io: &Io, workers: u32) -> (std::vec::Vec<(std::string::Stri
 }
 
 /// The command's options as the tests' `check` runs (main.rs tests `check_opts`), on the checkout `ws`.
-/// Its request frame is leaked: a cap whose blocks are taken as used (engine_check.rs
-/// `REQUEST_FRAME`), one a call, as `engine_check::serve` makes one a request.
+/// Its request frame is the test's thread's ([`thread_request_frame`]); [`engine_view`] runs
+/// each check in a frame of its own instead, as `engine_check::serve` makes one a request.
 pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'static> {
-    let frame: &'static bstd::mem::Frame = std::boxed::Box::leak(std::boxed::Box::new(bstd::mem::Frame::with_reserve(engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("the request's frame")));
+    let frame = thread_request_frame();
     let producers = blaze_ids::producer::Producers::for_tests(b"test");
     engine_check::Opts {
         tools: engine_store::tools(&home::tools(&producers, lints::Lints::NONE.rules)),
@@ -87,6 +87,16 @@ pub(super) fn engine_from(io: &Io, workers: u32, fresh: bool) -> (std::vec::Vec<
     engine_opts(io, opts(io, workers, fresh))
 }
 
+/// The request frame of the test's thread, made at its first use and leaked: the frame of an
+/// [`opts`] a test hands to `engine_check::check` itself. libtest runs each test on a thread
+/// of its own, so a test leaks one, however many options it makes.
+pub(super) fn thread_request_frame() -> &'static bstd::mem::Frame {
+    thread_local! {
+        static REQUEST: &'static bstd::mem::Frame = std::boxed::Box::leak(std::boxed::Box::new(bstd::mem::Frame::with_reserve(engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("the request's frame")));
+    }
+    REQUEST.with(|frame| *frame)
+}
+
 /// [`engine_from`] with the command's options as given (`opts`, one field changed by a test).
 pub(super) fn engine_opts(io: &Io, opts: engine_check::Opts<'static>) -> (std::vec::Vec<(std::string::String, std::string::String)>, engine_check::Checked) {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -108,6 +118,11 @@ pub(super) fn boxed<T>(make: impl FnOnce() -> T) -> std::boxed::Box<T> {
 
 pub(super) fn engine_view(cx: &bstd::Cx, io: &Io, opts: engine_check::Opts<'static>, view: View) -> (std::vec::Vec<(std::string::String, std::string::String)>, engine_check::Checked) {
     let fresh = opts.fresh;
+    // The request's frame, this call's own and dropped when the check returns: a frame leaked
+    // a check kept its blocks to the process's end, and the suite run in one process grew past
+    // 13 GB (2026-12-04: 190 MB of request frames left after 31 engine tests).
+    let request = bstd::mem::Frame::with_reserve(engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("the request's frame");
+    let opts = engine_check::Opts { frame: &request, ..opts };
     let frame = cx.frame();
     let root = io.need_fs().expect("files").open_dir(cx, &Path::new("ws").expect("a path")).expect("open");
     let out = io.need_out().expect("out");
