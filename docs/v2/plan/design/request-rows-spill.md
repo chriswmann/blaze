@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Built first (2026-12-04): a large check runs as requests of a portion each, every one committed (engine_portion.rs); the cold blaze-emit check that the kernel killed at 13.9 GB now ends at 10.5 GB. With smaller portions (Names by wave, Heads by package, Bodies 20,000) a cold check of the blaze workspace peaks at 8.02 GB, from 11.45. The interim layer is not built."
+summary: "A request's finished rows leave memory: at each phase's end the engine folds that phase's rows, reader edits and moved cells into blaze-answer segments (4 B or less a read) and reads them in place for the rest of the request, so a request holds the rows in flight, not the workspace's. Measured cause: a cold `blaze check` keeps every row in the request arena (7.2 GB of cell tables before any body, then about 129 KB a body, about 35 GB over blaze's 267,565 bodies). Builds on runtime.md D5 (the rows form read in place). Built first (2026-12-04): a large check runs as requests of a portion each, every one committed (engine_portion.rs); the cold blaze-emit check that the kernel killed at 13.9 GB now ends at 10.5 GB. With smaller portions (Names by wave, Heads by package, Bodies 20,000) a cold check of the blaze workspace peaks at 7.31 GB, from 11.45. The interim layer is not built."
 date: 2026-12-01
 ---
 # A request's rows spilled to segments as its phases end
@@ -200,6 +200,12 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
   panic gone): peak resident 7.72 GB, of it at most 4.70 GB anonymous; what grows across the
   Bodies requests is file-backed (0.4 to 3.1 GB: the store's records mapped, which the kernel
   may reclaim), the anonymous part stays at 4.0 to 4.4 GB. 2,000 s, the same findings.
+- **Stood head-note words kept once a command (2026-12-04, run 16):** `Failed::of` leaked every
+  stood head note's words again each request; they now go through the command's `KeptWords`.
+  Peak resident 7.31 GB (from 7.72), at most 4.54 GB anonymous; the anonymous low point
+  between Bodies requests stays at 2.2 to 2.4 GB; the heap at a request's start still grows
+  from 0.15 to 0.83 GB over 28 requests, about 10 MB a Bodies request (from about 40) and
+  30 to 50 MB a Names request. The same 283 findings.
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).
