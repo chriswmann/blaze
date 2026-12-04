@@ -419,6 +419,11 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   refused 10240 bytes aligned to 4 for blaze_expand::tokens::Token`, with no frames (release
   build, no debug info). The check goes on and ends; no note names a panicked job. A run that
   stopped after Names did not print it.
+- **Traced (2026-12-04, symbols kept)**: a body seed freezing a head (`LazyBodySeed::seed` →
+  front2 `ensure_seeded_in` → `adt` → `macro_ty` → `expand_type_text` → blaze-expand
+  `definition_of_in` → `lex_placed` → `punct`) pushes a token past a bounded allocator (40960
+  bytes refused in that run): the freeze's scratch, whose exhaustion engine_bodies.rs
+  `FreezeResetGuard` records only when the freeze returns, not when it unwinds.
 - **Request**: (1) a caught panic names its job in a note and on the profile (rule 20); (2) a
   release profile with line tables, so a backtrace names its frames without a rebuild; (3) a
   stricter check: the allocator's refusal names the allocator (which frame or heap, its tag and
@@ -438,3 +443,11 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Request**: give a request a heap of its own that it drops (a `RequestHeap` handle whose
   lifetime the leaked borrows take, so a borrow cannot outlive the request), port the 87 sites
   to it, and add a lint that refuses `leak_static` over `heap.alloc()` outside `main`.
+- **Traced with heaptrack (2026-12-04, a release blaze built with `strip = none`)**: of 4.77 GB
+  unfreed at exit, 1.9 GB is `engine_heads::Listings` (`listing_of` 0.99, the stored listing's
+  decode 0.60, `put_rows` 0.24, `Cursor::rows` 0.09), 0.93 GB the stretch's `Records` key memo
+  and 0.40 GB `Records::new` (a `Records` boxed into the stretch's frame, which runs no drop,
+  over the process heap), 0.58 GB `CachedCheckout::load`. The `Records` and `Log` of a stretch
+  now take the frame's allocator: 0.35 GB kept a Bodies portion, from 0.57. `leak_static` is
+  not the only form: a value with heap-backed fields placed in a frame leaks the same way, so
+  the lint must also refuse `heap.alloc()` handed to a value `into_bump_ref`'d into a frame.

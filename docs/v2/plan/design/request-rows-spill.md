@@ -179,7 +179,10 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
   over the process heap; agents/feature-requests.md, 2026-12-04): 4.3 GB of the last portion's
   footprint. Settling the moved cells instead of owing each first (blaze-engine `finish`,
   2026-12-04) takes the first request's `Api` from 8.7 to 7.9 GB and the peak to 11.39 GB
-  (948 s): the heap left by each request now sets the peak.
+  (948 s): the heap left by each request now sets the peak. A stretch's `Records` and `Log`
+  in the stretch's frame instead of over the process heap (2026-12-04): 0.35 GB kept a Bodies
+  portion (from 0.57), peak resident 10.27 GB, the same findings. The rest kept is the
+  request's listings and checkouts (agents/feature-requests.md, 2026-12-04).
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).

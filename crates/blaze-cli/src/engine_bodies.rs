@@ -3774,7 +3774,6 @@ fn open_stretch_records<'n>(
     snapshot: &'n StoreSnapshot,
     expansion_keys: &'n SharedSet<Key, SharedAlloc<'static>>,
     frame: &'n Frame,
-    g: blaze_own::Alloc<'static>,
 ) -> crate::run_names::Opened<'n> {
     use core::cell::RefCell;
     let count = crates.len();
@@ -3847,12 +3846,12 @@ fn open_stretch_records<'n>(
         frame,
     ));
     let log: &'n blaze_ladder::front2::source::Log<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-        blaze_ladder::front2::source::Log::new(crate_names, g),
+        blaze_ladder::front2::source::Log::new(crate_names, alloc),
         frame,
     ));
     let keys = load.keys(frame);
     let records: &'n blaze_ladder::front2::source::Records<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-        blaze_ladder::front2::source::Records::new(keys, bodies_load, log, frame, g),
+        blaze_ladder::front2::source::Records::new(keys, bodies_load, log, frame, alloc),
         frame,
     ));
     let sources: &'n blaze_ladder::front2::body_host::Sourced<'n, crate::job_texts::JobTexts<'n>> =
@@ -6310,7 +6309,6 @@ impl<'f> BodiesStage<'f> {
                     snapshot,
                     expansion_keys,
                     frame,
-                    g,
                 )),
                 _ => None,
             };
@@ -6538,7 +6536,7 @@ impl<'f> BodiesStage<'f> {
                         (true, Some(by)) => bstd::mem::format_in!(g, "{{the expansion of `{by}!`}}"),
                         (true, None) => bstd::mem::format_in!(g, "{{a macro call}}"),
                     };
-                    let label: &'f str = blaze_own::Box::leak_static(label.into_boxed_str());
+                    let label: &'f str = frame.alloc_str(&label);
                     // The entry's bodies, each with where its findings are printed: the
                     // entry's own (`None`: from the item's start), or each body an expansion
                     // at it wrote, by its label as `check` names it (covered.rs
@@ -6549,7 +6547,7 @@ impl<'f> BodiesStage<'f> {
                     // the three are apart (a listed body with an entry is no macro's, and a
                     // walk that ends in a file is no block's): so checked once (rule 77).
                     let mut keys: Vec<ItemKey, _> = Vec::new_in(g);
-                    let mut labels: Vec<Option<Unplaced<'static>>, _> = Vec::new_in(g);
+                    let mut labels: Vec<Option<Unplaced<'f>>, _> = Vec::new_in(g);
                     // D167 (a): each key's predicted cost, made from the rows once the
                     // keys are found (below).
                     let mut costs: Vec<u32, _> = Vec::new_in(g);
@@ -6574,7 +6572,7 @@ impl<'f> BodiesStage<'f> {
                                     Some(key) => {
                                         keys.push(key);
                                         let shown = bstd::mem::format_in!(g, "{}", w.label);
-                                        let shown: &'static str = blaze_own::Box::leak_static(shown.into_boxed_str());
+                                        let shown: &'f str = frame.alloc_str(&shown);
                                         labels.push(Some(Unplaced { label: shown, words: crate::body_types::covered::WRITTEN_UNPLACED }));
                                     }
                                     None => break 'own Err("a member a macro wrote has no key of its own in its crate's records"),
@@ -6635,7 +6633,7 @@ impl<'f> BodiesStage<'f> {
                                     let from = blocks.partition_point(|b| b.owner < owner);
                                     for b in blocks[from..].iter().take_while(|b| b.owner == owner) {
                                         let shown = bstd::mem::format_in!(g, "{}", BlockLabel { entry: label, name: b.name });
-                                        let shown: &'static str = blaze_own::Box::leak_static(shown.into_boxed_str());
+                                        let shown: &'f str = frame.alloc_str(&shown);
                                         keys.push(b.key);
                                         labels.push(Some(Unplaced { label: shown, words: crate::body_types::covered::BLOCK_UNPLACED }));
                                     }
@@ -6647,11 +6645,11 @@ impl<'f> BodiesStage<'f> {
                                 let own_body = labels.get(k).copied().flatten().is_none();
                                 costs.push(if own_body { item.range.len().max(MIN_BODY_BYTES) } else { text_bytes(&items, &mut member_lens, item_len, file, *key, g) });
                             }
-                            Ok((at, &*keys.leak_static()))
+                            Ok((at, &*frame.alloc_slice_copy(&keys)))
                         }
                     };
-                    let place = Place { chain: work::item_chain_word(chain), file, item: item.range, written: &*labels.leak_static() };
-                    let costs: &'f [u32] = costs.leak_static();
+                    let place = Place { chain: work::item_chain_word(chain), file, item: item.range, written: &*frame.alloc_slice_copy(&labels) };
+                    let costs: &'f [u32] = frame.alloc_slice_copy(&costs);
                     // Each key as a program calls it, over the records it was found in.
                     let mut called: Vec<blaze_typeck::ItemKey, _> = Vec::new_in(g);
                     if let Ok((_, keys)) = found {
@@ -6709,7 +6707,7 @@ impl<'f> BodiesStage<'f> {
                             }
                         }
                     }
-                    let called: &'f [blaze_typeck::ItemKey] = called.leak_static();
+                    let called: &'f [blaze_typeck::ItemKey] = frame.alloc_slice_copy(&called);
                     if grown.is_none()
                         && let Err(grew) = EngineCheckError::push(&mut took, Took { name, label, item: found, place, unit, costs, asked: called }, "the bodies found in their crates' records (engine_bodies.rs `groups`)")
                     {
@@ -8719,7 +8717,6 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         shared.snapshot,
         shared.expansion_keys,
         frame,
-        g,
     );
     let set_records = clock.now();
     let unused: &Recorder<'_> = frame.alloc(Recorder::new(RecorderOpts { alloc: fa }));
