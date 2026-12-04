@@ -423,3 +423,18 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   release profile with line tables, so a backtrace names its frames without a rebuild; (3) a
   stricter check: the allocator's refusal names the allocator (which frame or heap, its tag and
   its reserve), not only the type.
+
+## 2026-12-04 — request data leaked to the process heap as `'static` (rule 11)
+- **Observed**: in a cold `blaze check .` run in portions (engine_portion.rs), each request that
+  runs Heads or Bodies leaves about 0.6 GB live on the process heap that no later request frees:
+  the heap at each request's start is 0.18, 0.75, 1.39, 1.97, 2.55, 3.13, 3.72, 4.29 GB (the
+  profile's Scripts line), and `kept past the phase on the heap 0.6 GB` for Heads and for each
+  Bodies portion. The single-request baseline shows the same 0.6 GB kept past Heads.
+- **Cause, as far as traced**: the Heads and Bodies stages take `g = heap.alloc()` (the process
+  heap) as "the request's heap" and keep request data in it with `leak_static` (87 sites in
+  blaze-cli: engine_heads.rs 26, engine_bodies.rs 24, body_types.rs 12, front_load.rs 10, ...;
+  e.g. engine_heads.rs `listing_of`, the decompressed records). With one request a process that
+  memory went at exit; a check in portions keeps every request's.
+- **Request**: give a request a heap of its own that it drops (a `RequestHeap` handle whose
+  lifetime the leaked borrows take, so a borrow cannot outlive the request), port the 87 sites
+  to it, and add a lint that refuses `leak_static` over `heap.alloc()` outside `main`.

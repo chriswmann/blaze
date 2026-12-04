@@ -173,7 +173,13 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
 
 - **What now sets the peak:** the first request's per-cell tables at the end of Names (6.4 GB of
   `Api`), plus its commit (2.9 GB more).
-- **Not measured yet:** `blaze check .` of blaze, cold.
+- **The workspace:** `blaze check .` of blaze, cold, 4 workers: 11 requests, 886 s, peak
+  resident 11.45 GB (profile: footprint most 12.3 GB), the same findings. Each request that runs
+  Heads or Bodies leaves about 0.6 GB on the process heap (request data kept with `leak_static`
+  over the process heap; agents/feature-requests.md, 2026-12-04): 4.3 GB of the last portion's
+  footprint. Settling the moved cells instead of owing each first (blaze-engine `finish`,
+  2026-12-04) takes the first request's `Api` from 8.7 to 7.9 GB and the peak to 11.39 GB
+  (948 s): the heap left by each request now sets the peak.
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).

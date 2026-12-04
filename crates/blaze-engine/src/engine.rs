@@ -2792,19 +2792,38 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if let Some((&phase, names)) = self.pending.first_key_value() && let Some(&name) = names.first() {
             return Err(EngineError::StillPending { phase, name });
         }
+        // The owed cells are this request's moved ones and the earlier ones, less each settled:
+        // every reader's row saw its digest, its stale count is 0. The count is exact (overlay.rs
+        // "Stale counts"): every owed cell was visited, by `new_in` (the last answer's owed
+        // cells) or by `move_cell` (this request's), a visit follows each change of the cell's
+        // digest, and every change of a reader's row since goes through `take_row` and
+        // `put_row`, which move the count; no reader is asked again here. A moved cell that is
+        // settled is never put in the owed map: the map is in the request's arena, which keeps
+        // what an insert took until the request ends (a cold Names stage moves 6.3 million).
+        let earlier = self.view.owed_cells();
+        let mut owed = 0u64;
+        let mut settled = 0u64;
         for id in self.moved.iter() {
-            self.view.owe_cell(*id, self.serial);
-        }
-        // A cell is settled when every reader's row saw its digest: its stale count is 0. The
-        // count is exact (overlay.rs "Stale counts"): every owed cell was visited, by `new_in`
-        // (the last answer's owed cells) or by `move_cell` (this request's), a visit follows each
-        // change of the cell's digest, and every change of a reader's row since goes through
-        // `take_row` and `put_row`, which move the count; no reader is asked again here.
-        let owed = self.view.owed_cells();
-        let mut settled: SVec<'a,CellId> = Vec::new_in(self.alloc);
-        for id in owed.iter() {
+            owed += 1;
             match self.view.stale_of(id) {
-                Some(0) => settled.push(*id),
+                Some(0) => {
+                    settled += 1;
+                    self.view.settle(*id);
+                }
+                Some(_) => self.view.owe_cell(*id, self.serial),
+                None => return Err(EngineError::StaleCount { cell: *id }),
+            }
+        }
+        for id in earlier.iter() {
+            if self.moved.contains(id) {
+                continue;
+            }
+            owed += 1;
+            match self.view.stale_of(id) {
+                Some(0) => {
+                    settled += 1;
+                    self.view.settle(*id);
+                }
                 Some(_) => {}
                 None => return Err(EngineError::StaleCount { cell: *id }),
             }
@@ -2812,11 +2831,8 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let (saw_calls, compared) = self.view.take_cost();
         self.report.settle.saw_calls += saw_calls;
         self.report.settle.compared += compared;
-        self.report.settle.owed = u32::try_from(owed.len()).unwrap_or(u32::MAX);
-        self.report.settle.settled = u32::try_from(settled.len()).unwrap_or(u32::MAX);
-        for id in settled.iter() {
-            self.view.settle(*id);
-        }
+        self.report.settle.owed = u32::try_from(owed).unwrap_or(u32::MAX);
+        self.report.settle.settled = u32::try_from(settled).unwrap_or(u32::MAX);
         if self.plant == Plant::OwedForgotten {
             self.view.forget_owed_cells();
         }
