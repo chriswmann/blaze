@@ -2181,6 +2181,7 @@ pub fn make_item() {}
         .expect("request frame");
         let producers = blaze_ids::producer::Producers::for_tests(b"native-pm-harness");
         let head_words = crate::engine_head_notes::KeptWords::new(heap().alloc());
+        let locks = crate::fetch::KeptLocks::new(heap());
         let opts = crate::engine_check::Opts {
             tools: crate::engine_store::tools(&crate::home::tools(
                 &producers,
@@ -2212,6 +2213,7 @@ pub fn make_item() {}
             frame: &frame,
             head_words: &head_words,
             packs: crate::body_types::KeptPacks::for_command(heap()),
+            locks: &locks,
             scope_reads: crate::engine_scope_reads::ScopeReadsAs::DEFAULT,
             unreadable: None,
             body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,

@@ -1024,6 +1024,7 @@ fn edge_at<'l, R>(
     // The head notes' words the command's requests read back, kept once for all of them.
     let head_words = crate::engine_head_notes::KeptWords::new(heap.alloc());
     let packs = crate::body_types::KeptPacks::for_command(heap);
+    let locks = crate::fetch::KeptLocks::new(heap);
     // One request's options; `--fix` asks two requests of the one edge.
     let opts = || Opts {
         status,
@@ -1041,6 +1042,7 @@ fn edge_at<'l, R>(
         frame,
         head_words: &head_words,
         packs,
+        locks: &locks,
         scope_reads: crate::engine_scope_reads::ScopeReadsAs::DEFAULT,
         unreadable: None,
         body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
@@ -3303,6 +3305,9 @@ pub(crate) struct Opts<'f> {
     /// The command's packs and shelf files, each mapped and verified once for all its requests
     /// (body_types.rs `KeptPacks`); each request's `FetchEnv` carries it.
     pub(crate) packs: &'static crate::body_types::KeptPacks,
+    /// The workspace's locks and their plans, each read once for all the command's requests
+    /// (fetch.rs `KeptLocks`); the coordinator's alone, as `units::lay` runs on it.
+    pub(crate) locks: &'f crate::fetch::KeptLocks,
     /// How a body's names reads are kept (engine_scope_reads.rs, rule 78): `Whole` until
     /// `Cells` is admitted on the acceptance projects.
     pub(crate) scope_reads: crate::engine_scope_reads::ScopeReadsAs,
@@ -4013,7 +4018,7 @@ fn checking<'f, 's: 'f>(
     // The check's last portion (engine_portion.rs): this request runs past it. A request that
     // answers without the engine (a certificate) runs no portion and ends the check.
     let after_portion = portion_out.take();
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, head_words, packs, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, head_words, packs, locks, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -5001,7 +5006,7 @@ fn checking<'f, 's: 'f>(
             }
             // PHASE-MEM-DEBT(Units): the layout's manifests on the process heap (units.rs `lay`, `heap:
             // &'static Heap`): the request's, read by every stage's plan.
-            let mut laid_here = crate::units::lay(cx, root, &stamps, &mut rows, toolchain, heap, frame, erased.handle())?;
+            let mut laid_here = crate::units::lay(cx, root, &stamps, &mut rows, toolchain, heap, locks, frame, erased.handle())?;
             let home_dir = Some(opened.home.dir());
             sweep::read_home_listing(cx, home_dir, &stamps, crate::macros::MODULE_LISTING, &mut rows, frame)?;
             sweep::read_home_listing(cx, home_dir, &stamps, crate::scripts::MODULE_LISTING, &mut rows, frame)?;

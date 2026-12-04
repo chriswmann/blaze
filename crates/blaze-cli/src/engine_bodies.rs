@@ -4424,9 +4424,9 @@ impl<'f> BodiesStage<'f> {
         let Some(held) = store.get(cx, key)? else {
             return Ok(None);
         };
-        let mut copy: Vec<u8, blaze_own::Alloc<'static>> = Vec::with_capacity_in(held.bytes.len(), g);
-        copy.extend_from_slice(held.bytes);
-        let bytes: &'static [u8] = copy.leak_static();
+        // Kept once a command by its digest (body_types.rs `KeptPacks::record`): each request's
+        // stage copied and leaked the same record before (1.1 MB a Bodies request for blaze).
+        let bytes: &'static [u8] = self.kept.packs().record(held.bytes).map_err(|_busy| CliError::Text { what: "the members record: the command's kept records (body_types.rs `KeptPacks::record`) stayed held past their wait" })?;
         let opened = match crate::engine_members_record::View::open(bytes, g) {
             Ok(view) => Ok(blaze_own::Rc::new_in(view, g)),
             Err(err) => Err(err),

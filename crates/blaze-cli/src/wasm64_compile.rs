@@ -6070,7 +6070,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
 [[package]]\nname = \"pm-plain\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"3333333333333333333333333333333333333333333333333333333333333333\"\n\n\
 [[package]]\nname = \"pm-dep-ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"4444444444444444444444444444444444444444444444444444444444444444\"\n";
         let heap = blaze_own::testing::heap();
-        let lock = crate::fetch::Lockfile::read(lock_text, heap, &frame).expect("parse lockfile");
+        let lock = crate::fetch::Lockfile::read(lock_text, heap, &crate::fetch::KeptLocks::new(heap), &frame).expect("parse lockfile");
         let rows = crate::sweep::Rows::new_in(&frame);
         let place = crate::macros::Place { home: None, checkout: "", members: None, rows: &rows };
         let empty_modules = Path::new("/nonexistent-blaze-test-modules-dir");
@@ -6218,7 +6218,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
 [[package]]\nname = \"ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n\n\
 [[package]]\nname = \"pm-dup\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"5555555555555555555555555555555555555555555555555555555555555555\"\n";
         let heap = blaze_own::testing::heap();
-        let lock = crate::fetch::Lockfile::read(lock_text, heap, &frame).expect("parse lockfile");
+        let lock = crate::fetch::Lockfile::read(lock_text, heap, &crate::fetch::KeptLocks::new(heap), &frame).expect("parse lockfile");
         let rows = crate::sweep::Rows::new_in(&frame);
         let place = crate::macros::Place { home: None, checkout: "", members: None, rows: &rows };
         let empty_modules = Path::new("/nonexistent-blaze-test-modules-dir");
@@ -7254,7 +7254,7 @@ dependencies = [
 [[package]]\nname = \"ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n\n\
 [[package]]\nname = \"pm-dep-ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"4444444444444444444444444444444444444444444444444444444444444444\"\n";
         let heap = blaze_own::testing::heap();
-        let lock = crate::fetch::Lockfile::read(lock_text, heap, &frame).expect("lockfile");
+        let lock = crate::fetch::Lockfile::read(lock_text, heap, &crate::fetch::KeptLocks::new(heap), &frame).expect("lockfile");
 
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(82, bstd::io::Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("sim cx");

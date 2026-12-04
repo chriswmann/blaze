@@ -277,7 +277,8 @@ const fn mode_byte(mode: Mode) -> u8 {
 /// ([`Scripts::open`]) and held in the request's frame to its end.
 pub(crate) struct Shared<'f> {
     result_alloc: blaze_own::SharedAlloc<'static>,
-    runtime: ScriptRuntime,
+    /// The command's one runtime (body_types.rs `KeptPacks::script_runtime`).
+    runtime: &'static ScriptRuntime,
     /// `<home>/.blaze/v2`.
     store: PathBuf,
     /// The checkout's root, resolved once at the command's edge (engine_script_reads.rs
@@ -620,7 +621,7 @@ impl<'f> Scripts<'f> {
         let alloc: Alloc<'f> = env.heap.alloc();
         let mut store = PathBuf::from(home);
         store.push(STORE_UNDER_HOME);
-        let runtime = ScriptRuntime::new(&store).map_err(|error| SetupError::Runtime(said(frame, format_args!("{error}"))))?;
+        let runtime = env.packs.script_runtime(&store).map_err(|error| SetupError::Runtime(said(frame, format_args!("{error}"))))?;
         let host = crate::graph::TRIPLE;
         // The native setting: only a script `placed` native needs it; without it that script
         // fails naming why ([`pooled`]), never run as wasm (D112). What this edge read (the

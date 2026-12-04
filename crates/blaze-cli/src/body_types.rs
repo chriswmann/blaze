@@ -692,6 +692,9 @@ pub struct KeptPacks {
     /// Records copied out of a request's reads and kept for the process, by their digest
     /// ([`KeptPacks::record`]).
     records: blaze_core::lock::Lock<blaze_hash::Map<[u8; 32], &'static [u8], blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
+    /// The build-script runtime (Wasmtime's engine and linker) and the store it was made under,
+    /// made at the command's first script setup ([`KeptPacks::script_runtime`]).
+    script_runtime: blaze_core::lock::Lock<Option<(&'static std::path::Path, &'static blaze_proc_macro::script::ScriptRuntime)>>,
     heap: &'static blaze_own::Heap,
 }
 
@@ -699,6 +702,11 @@ impl Kept {
     /// Nothing opened yet; what is read is kept in `packs`.
     pub(crate) fn new(packs: &'static KeptPacks) -> Kept {
         Kept { packs, list: None, lazy_trees: None }
+    }
+
+    /// The command's kept packs and records this was made over.
+    pub(crate) fn packs(&self) -> &'static KeptPacks {
+        self.packs
     }
 }
 
@@ -729,8 +737,25 @@ impl KeptPacks {
             views: bstd::sync::Lock::new("body_types.kept_packs", views),
             files: blaze_core::lock::Lock::new("body_types.kept_files", files),
             records: blaze_core::lock::Lock::new("body_types.kept_records", records),
+            script_runtime: blaze_core::lock::Lock::new("body_types.kept_script_runtime", None),
             heap,
         }
+    }
+
+    /// The build-script runtime under `store`, made at its first ask in the command and kept for
+    /// the process: each request's script setup (scripts.rs `Scripts::open_shared`) made its own
+    /// Wasmtime engine and linker before, frozen into the request's frame and never dropped. A
+    /// command has one home, so an ask under another store is refused naming both.
+    pub(crate) fn script_runtime(&self, store: &std::path::Path) -> Result<&'static blaze_proc_macro::script::ScriptRuntime, KeptRuntimeError> {
+        let mut kept = self.script_runtime.try_lock_for(KEPT_FILES_WAIT).ok_or(KeptRuntimeError::Busy { lock: self.script_runtime.name(), waited: KEPT_FILES_WAIT })?;
+        if let Some((under, runtime)) = *kept {
+            return if under == store { Ok(runtime) } else { Err(KeptRuntimeError::OtherStore { kept: under }) };
+        }
+        let runtime = blaze_proc_macro::script::ScriptRuntime::new(store).map_err(KeptRuntimeError::Runtime)?;
+        let runtime: &'static blaze_proc_macro::script::ScriptRuntime = blaze_own::Box::leak_static(blaze_own::Box::new_in(runtime, self.heap.alloc()));
+        let under: &'static std::path::Path = blaze_own::Box::leak_static(blaze_own::Box::new_in(store.to_path_buf(), self.heap.alloc()));
+        *kept = Some((under, runtime));
+        Ok(runtime)
     }
 
     /// The file `name` of `folder`'s bytes, mapped by `map` at its first read in the command and
@@ -811,6 +836,27 @@ pub struct KeptRecordBusy {
 impl core::fmt::Display for KeptRecordBusy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "the command's kept records (lock `{}`) stayed held past {} ms", self.lock, self.waited.as_millis())
+    }
+}
+
+/// Why [`KeptPacks::script_runtime`] gave no runtime.
+#[derive(Debug)]
+pub(crate) enum KeptRuntimeError {
+    /// The slot's lock stayed held past the wait.
+    Busy { lock: &'static str, waited: core::time::Duration },
+    /// The command's runtime was made under another store.
+    OtherStore { kept: &'static std::path::Path },
+    /// Wasmtime made no engine.
+    Runtime(blaze_proc_macro::script::RuntimeError),
+}
+
+impl core::fmt::Display for KeptRuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            KeptRuntimeError::Busy { lock, waited } => write!(f, "the command's kept build-script runtime (lock `{lock}`) stayed held past {} ms", waited.as_millis()),
+            KeptRuntimeError::OtherStore { kept } => write!(f, "the command's build-script runtime was made under the store {}, not this one", kept.display()),
+            KeptRuntimeError::Runtime(error) => write!(f, "{error}"),
+        }
     }
 }
 
@@ -1247,7 +1293,7 @@ pub(crate) fn names_world<'f>(
         return Ok(Ok(()));
     }
     if facts.laid.is_none() {
-        facts.laid = Some(crate::units::lay(cx, root, &facts.stamps, &mut facts.rows, facts.fetch_env.toolchain, facts.fetch_env.heap, frame, alloc)?);
+        facts.laid = Some(crate::units::lay(cx, root, &facts.stamps, &mut facts.rows, facts.fetch_env.toolchain, facts.fetch_env.heap, &crate::fetch::KeptLocks::new(facts.fetch_env.heap), frame, alloc)?);
     }
     let lock = facts.laid.as_ref().and_then(|laid| laid.lock.as_ref()).map(|lockfile| lockfile.lock);
     let members = crate::names::member_dirs(facts.laid.as_ref());

@@ -214,7 +214,7 @@ impl<'n> RunProcs<'n, '_> {
         let stamps = crate::sweep::FromMeta::now(&env.clock);
         let mut rows = crate::sweep::Rows::new_in(frame);
         let erased = blaze_own::Erased::new(frame);
-        let laid = crate::units::lay(cx, self.root, &stamps, &mut rows, env.toolchain, env.heap, frame, erased.handle())
+        let laid = crate::units::lay(cx, self.root, &stamps, &mut rows, env.toolchain, env.heap, &crate::fetch::KeptLocks::new(env.heap), frame, erased.handle())
             .map_err(|error| {
                 let refusal = said(format_args!("no proc-macro runner: the workspace's layout: {error}"));
                 bstd::error::ignored(error, Ignore::SaidInRefusal);

@@ -114,7 +114,7 @@ fn held_bytes(cx: &Cx, dir: &Dir<ReadWrite>, unit: &Unit<'_, '_>) -> Option<OwnV
 /// One command's `Fetch` task of the unit `c` over the lock `lock`, in the checkout `checkout`:
 /// what it did.
 fn fetch_c<'b>(io: &Io, cx: &Cx, checkout: &'static str, lock: &[u8], held: &'b bstd::mem::Frame) -> (Did<'b>, blaze_ids::ContentId) {
-    let mut lockfile = match Lockfile::read(lock, blaze_own::testing::heap(), cx.frame()) {
+    let mut lockfile = match Lockfile::read(lock, blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
         Ok(lockfile) => lockfile,
         Err(words) => panic!("the lock is refused: {}", words.as_str()),
     };
@@ -163,7 +163,7 @@ fn a_unit_in_cargos_cache_is_adopted_by_the_locks_pin_and_held() {
         Did::Need(_) => panic!("a `Fetch` task needs nothing"),
     }
 
-    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
         Ok(lockfile) => lockfile,
         Err(words) => panic!("the lock is refused: {}", words.as_str()),
     };
@@ -203,7 +203,7 @@ fn a_tampered_archive_in_cargos_cache_is_refused_and_named() {
     write(&io, &cx, "one/Cargo.lock", lock.as_str().as_bytes());
 
     let root = store(&io, &cx);
-    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
         Ok(lockfile) => lockfile,
         Err(words) => panic!("the lock is refused: {}", words.as_str()),
     };
@@ -266,7 +266,7 @@ fn a_second_worktree_fetches_and_adopts_nothing() {
     let (did, subject) = fetch_c(&io, &cx, "one", lock.as_str().as_bytes(), cx.frame());
     assert!(answered_held(&did, subject), "worktree one adopts `c` from cargo's cache");
 
-    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
         Ok(lockfile) => lockfile,
         Err(words) => panic!("the lock is refused: {}", words.as_str()),
     };
@@ -417,7 +417,7 @@ fn a_git_commit_in_cargos_git_db_is_adopted_by_the_locks_commit_and_held() {
     write(&io, &cx, "one/Cargo.lock", lock.as_str().as_bytes());
 
     let fetch_g = |checkout: &'static str| {
-        let mut lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+        let mut lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
             Ok(lockfile) => lockfile,
             Err(words) => panic!("the lock is refused: {}", words.as_str()),
         };
@@ -431,7 +431,7 @@ fn a_git_commit_in_cargos_git_db_is_adopted_by_the_locks_commit_and_held() {
     let (did, subject) = fetch_g(CHECKOUT);
     assert!(answered_held(&did, subject), "the git unit is adopted from cargo's git/db");
 
-    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
         Ok(lockfile) => lockfile,
         Err(words) => panic!("the lock is refused: {}", words.as_str()),
     };
@@ -487,7 +487,7 @@ fn a_git_db_without_the_pinned_commit_or_tampered_is_refused_and_named() {
     write(&io, &cx, "one/Cargo.lock", lock.as_str().as_bytes());
 
     let root = store(&io, &cx);
-    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+    let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
         Ok(lockfile) => lockfile,
         Err(words) => panic!("the lock is refused: {}", words.as_str()),
     };
@@ -588,7 +588,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
     let root = sources_dir(&cx, &native_env).expect("sources dir");
     let lock = git_lock_text(commit);
     {
-        let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+        let lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
             Ok(lockfile) => lockfile,
             Err(words) => panic!("lock refused: {}", words.as_str()),
         };
@@ -631,7 +631,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         // Prime `cargo_bad`'s index cache for repo `g` with an absent commit so `g-0000000000000005`
         // is indexed while `.pack` is a regular file, then swap `.pack` for a symlink.
         let other_lock = git_lock_text(Oid([0xee; 20]));
-        let other_lockfile = match Lockfile::read(other_lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+        let other_lockfile = match Lockfile::read(other_lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()) {
             Ok(lockfile) => lockfile,
             Err(words) => panic!("lock refused: {}", words.as_str()),
         };
@@ -937,4 +937,27 @@ fn dir_reserve_crash_faults_and_interleaving_dst() {
         let res: Result<Result<(), &str>, _> = dir.reserve(&cx, &Path::new("stalled").expect("key"), 4096, |_| Ok(0));
         assert!(matches!(res, Err(err) if err.stopped().is_some()), "unsettled stop returns Stopped");
     }
+}
+
+/// A command reads each lock text once: a second request's `Lockfile::read` of the same text
+/// through the command's `KeptLocks` is handed the lock read first, and a different text its
+/// own. Without the table (each read leaking its own lock and plan, 6.7 MB over a cold check of
+/// blaze) the two locks are at different addresses.
+///
+/// Expected: `test fetch::tests::the_same_lock_text_is_read_once_a_command ... ok`
+#[test]
+fn the_same_lock_text_is_read_once_a_command() {
+    let io = Io::simulated(SimWorld::new(19, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+    let heap = blaze_own::testing::heap();
+    let kept = crate::fetch::KeptLocks::new(heap);
+    let one = lock_text(&blaze_sha256::digest(b"one"));
+    let two = lock_text(&blaze_sha256::digest(b"two"));
+    let read = |text: &[u8]| match Lockfile::read(text, heap, &kept, cx.frame()) {
+        Ok(lockfile) => core::ptr::from_ref(lockfile.lock),
+        Err(words) => panic!("the lock is refused: {}", words.as_str()),
+    };
+    let first = read(one.as_str().as_bytes());
+    assert_eq!(read(one.as_str().as_bytes()), first, "the same text's second read is handed the kept lock");
+    assert_ne!(read(two.as_str().as_bytes()), first, "another text is read on its own");
 }

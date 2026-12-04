@@ -2056,7 +2056,7 @@ mod tests {
             let udp_addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("peer started");
 
             let lock = lock_for_crate(crate_name, "0.1.0", &digest);
-            let mut lockfile = Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()).expect("plan");
+            let mut lockfile = Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), cx.frame()).expect("plan");
             let planned_unit = {
                 let planned = blaze_fetch::plan::plan(lockfile.lock, blaze_own::testing::heap().alloc()).expect("plan");
                 planned.units.into_iter().find(|u| matches!(u, Unit::Crate { .. })).expect("unit")

@@ -120,6 +120,8 @@ pub fn lay<'f, 'l>(
     toolchain: blaze_toolchain::ToolchainId,
     // The process's heap, handed from `main`: the lock and its plan are kept on it.
     heap: &'static blaze_own::Heap,
+    // The command's kept locks (engine_check.rs `Opts::locks`): the lock is read once a command.
+    locks: &crate::fetch::KeptLocks,
     frame: &'f Frame,
     alloc: Alloc<'l>,
 ) -> Result<Laid<'f>, CliError> {
@@ -284,7 +286,7 @@ pub fn lay<'f, 'l>(
     };
     let lock = match lock_text {
         None => None,
-        Some(lock_text) => match crate::fetch::Lockfile::read(lock_text, heap, frame) {
+        Some(lock_text) => match crate::fetch::Lockfile::read(lock_text, heap, locks, frame) {
             Ok(lock) => Some(lock),
             Err(words) => {
                 root_made.find(crate::fetch::LOCK_UNREAD, (0, 0), &[words.as_str()]);
@@ -1327,7 +1329,7 @@ mod tests {
         root.publish(&cx, &Path::new("Cargo.lock").expect("a path"), Content::bytes(b"version = 4\n"), Durable::No).expect("write");
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), frame, erased.handle()).expect("laid");
         assert_eq!(laid.root.findings.len(), 0, "{:?}", core::str::from_utf8(&laid.root.messages));
         // The members' own lock stands in for it (graph.rs `members_lock`): the graph and the
         // names world are made from the toolchain and the member alone.
@@ -1365,7 +1367,7 @@ mod tests {
         root.publish(&cx, &Path::new("Cargo.lock").expect("a path"), Content::bytes(b"version = 4\n"), Durable::No).expect("write");
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), frame, erased.handle()).expect("laid");
         let [(_, member)] = laid.members.as_slice() else { panic!("one member") };
         assert!(member.findings.is_empty());
         // An outside dependency is the unit-graph job's to read: nothing is said of it here, but
@@ -1393,7 +1395,7 @@ mod tests {
         put("b/src/lib.rs", "");
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), frame, erased.handle()).expect("laid");
         assert!(laid.members.iter().all(|(_, member)| member.findings.is_empty()));
         assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
     }
@@ -1409,7 +1411,7 @@ mod tests {
         }
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), frame, erased.handle()).expect("laid");
         check(&laid);
     }
 
@@ -1518,7 +1520,7 @@ mod tests {
         }
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).map_err(|error| {
+        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), frame, erased.handle()).map_err(|error| {
             let words = format!("{error:?}");
             bstd::error::ignored(error, TestIgnore::AssertedByWords);
             words
@@ -1641,7 +1643,7 @@ version = \"0.1.0\"
             put("vendor/unused/src/lib.rs", "");
             let erased = blaze_own::Erased::new(frame);
             let mut rows = Rows::new_in(frame);
-            let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+            let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), frame, erased.handle()).expect("laid");
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             let heap = blaze_own::testing::heap();
             let mut tracked = blaze_own::Vec::new_in(heap.alloc());
@@ -1874,7 +1876,7 @@ version = \"0.1.0\"
         }
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &dir, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+        let laid = lay(&cx, &dir, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), &crate::fetch::KeptLocks::new(blaze_own::testing::heap()), frame, erased.handle()).expect("laid");
         assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
         for name in ["bstd/Cargo.toml", "mid/Cargo.toml"] {
             let (_, member) = laid.members.iter().find(|(at, _)| *at == Name::manifest(name.as_bytes())).expect("a member");
@@ -2205,7 +2207,7 @@ version = \"0.29.0\"
             let erased = blaze_own::Erased::new(frame);
             let mut rows = Rows::new_in(frame);
             let heap = blaze_own::testing::heap();
-            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid");
+            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, &crate::fetch::KeptLocks::new(heap), frame, erased.handle()).expect("laid");
             assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
             let units_source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             assert!(
@@ -2316,7 +2318,7 @@ version = \"0.29.0\"
         let erased = blaze_own::Erased::new(frame);
         let heap = blaze_own::testing::heap();
         let mut rows1 = Rows::new_in(frame);
-        let laid1 = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows1, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid1");
+        let laid1 = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows1, blaze_toolchain::ToolchainId([0; 32]), heap, &crate::fetch::KeptLocks::new(heap), frame, erased.handle()).expect("laid1");
         let lock1 = laid1.lock.as_ref().expect("lock1").lock;
         let parts1 = laid1.parts.as_ref().expect("parts1");
         let proc_macros = [("sqlx-macros", "0.9.0"), ("rasn-derive", "0.29.0")];
@@ -2417,7 +2419,7 @@ unibind-test-support = { path = \"../unibind-test-support\" }
             let erased = blaze_own::Erased::new(frame);
             let mut rows = Rows::new_in(frame);
             let heap = blaze_own::testing::heap();
-            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid");
+            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, &crate::fetch::KeptLocks::new(heap), frame, erased.handle()).expect("laid");
             assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             let mut macro_dirs = blaze_own::Vec::new_in(heap.alloc());
@@ -2536,7 +2538,7 @@ dev-dep = { path = \"../dev-dep\" }
             let erased = blaze_own::Erased::new(frame);
             let mut rows = Rows::new_in(frame);
             let heap = blaze_own::testing::heap();
-            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid");
+            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, &crate::fetch::KeptLocks::new(heap), frame, erased.handle()).expect("laid");
             assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             let lock = laid.lock.as_ref().expect("lock").lock;

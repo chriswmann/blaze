@@ -129,6 +129,24 @@ pub(crate) fn sources_native<'f>(env: &FetchEnv<'_>, frame: &'f Frame) -> Option
 
 const REFUSED_DOMAIN: &str = "blaze-cli fetch refused 1";
 
+/// The command's locks and their plans, each read and planned once a command by the digest of
+/// its text ([`Lockfile::read`]), kept on the process's heap: every request lays the workspace
+/// out again, and each read and leaked its own lock and plan before (heaptrack, a cold check of
+/// blaze in 28 requests: 6.7 MB). The lock and plan hold the heap's thread-bound allocator, so
+/// the table is not `Sync`: it is the command's coordinator's (engine_check.rs `Opts::locks`),
+/// and a `RefCell`.
+pub(crate) struct KeptLocks {
+    by_text: core::cell::RefCell<blaze_hash::Map<[u8; 32], (&'static Lock<'static>, &'static plan::Plan<'static, 'static>), blaze_hash::FixedState, Alloc<'static>>>,
+}
+
+impl KeptLocks {
+    /// An empty table whose rows are kept on `heap`.
+    pub(crate) fn new(heap: &'static blaze_own::Heap) -> KeptLocks {
+        let map = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.alloc(), capacity: None });
+        KeptLocks { by_text: core::cell::RefCell::new(map) }
+    }
+}
+
 /// The lock's units, planned once a command.
 pub struct Lockfile<'f> {
     /// The lock's text, as read: the `UnitGraph` task's source reads it (graph.rs).
@@ -178,24 +196,33 @@ impl<'f> Lockfile<'f> {
     /// The lock's text planned. A refusal is `Err` with its words, which the caller makes a
     /// [`LOCK_UNREAD`] finding.
     ///
-    /// The lock and the plan are kept in the command's frame for the command: the machine
-    /// borrows the units, and both live as long as the request does. Their owners are on the
-    /// process's `heap` (the machine's allocator must be the units'), so they go with the process.
-    pub fn read(text: &'f [u8], heap: &'static blaze_own::Heap, frame: &'f Frame) -> Result<Lockfile<'f>, bstd::mem::String<&'f Frame>> {
-        let lock = match Lock::read(text, heap.alloc()) {
-            Ok(lock) => lock,
-            Err(refused) => return Err(bstd::mem::format_in!(frame, "{refused}")),
-        };
-        let lock: &'f Lock<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(lock, frame));
-        let planned = match plan::plan(lock, heap.alloc()) {
-            Ok(planned) => planned,
-            Err(refused) => {
-                let mut words = blaze_own::String::new_in(heap.alloc());
-                blaze_text::Writes::show(&mut words, &refused);
-                return Err(bstd::mem::String::from_str_in(words.as_str(), frame));
+    /// The lock and the plan are read and planned once a command, by the digest of `text`, and
+    /// kept on the process's `heap` in `kept` (the machine's allocator must be the units'), so
+    /// they go with the process; every later request with the same text reads them again.
+    pub(crate) fn read(text: &'f [u8], heap: &'static blaze_own::Heap, kept: &KeptLocks, frame: &'f Frame) -> Result<Lockfile<'f>, bstd::mem::String<&'f Frame>> {
+        let key = ContentId::of("blaze-cli fetch.rs KeptLocks", text).0;
+        let found = kept.by_text.borrow().get(&key).copied();
+        let (lock, planned) = match found {
+            Some(both) => both,
+            None => {
+                let lock = match Lock::read(text, heap.alloc()) {
+                    Ok(lock) => lock,
+                    Err(refused) => return Err(bstd::mem::format_in!(frame, "{refused}")),
+                };
+                let lock: &'static Lock<'static> = blaze_own::Box::leak_static(blaze_own::Box::new_in(lock, heap.alloc()));
+                let planned = match plan::plan(lock, heap.alloc()) {
+                    Ok(planned) => planned,
+                    Err(refused) => {
+                        let mut words = blaze_own::String::new_in(heap.alloc());
+                        blaze_text::Writes::show(&mut words, &refused);
+                        return Err(bstd::mem::String::from_str_in(words.as_str(), frame));
+                    }
+                };
+                let planned: &'static plan::Plan<'static, 'static> = blaze_own::Box::leak_static(blaze_own::Box::new_in(planned, heap.alloc()));
+                kept.by_text.borrow_mut().insert(key, (lock, planned));
+                (lock, planned)
             }
         };
-        let planned: &'f plan::Plan<'f, 'static> = std::boxed::Box::leak(std::boxed::Box::new_in(planned, frame));
         let units: &'f [Unit<'f, 'static>] = &planned.units;
         Ok(Lockfile {
             text,
