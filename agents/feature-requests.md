@@ -461,3 +461,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   0.04 GB a Bodies portion; heaptrack's unfreed at exit 0.55 GB, from 3.22 (no site above
   0.1 GB: `engine_head_notes::Failed::of` 0.09, `TokenStream::push_whole` 0.09); peak
   resident 10.17 GB under heaptrack; the same findings.
+- **Still leaked a request (2026-12-04)**: `engine_head_notes::Failed::of` parses every stood
+  head note of the last answer again each request and keeps each string with `leak` over the
+  process heap (`Refused`'s fields are `&'static str`): part of the about 35 MB a request the
+  heap still grows. Request: give `Refused` the request's lifetime and its strings the request's
+  frame.
+- **The caught `lex_placed` panic (2026-12-04)**: a Bodies worker's freeze scratch
+  (engine_bodies.rs `FREEZE_SCRATCH`, address space only) was 256 MiB, and one dependency's
+  freeze ran out of it lexing macro definitions (`definition_of_in` lexes a definition at
+  every call). At 1 GiB the cold check of blaze runs with no panic, the same findings. Still
+  wanted: a definition lexed once a freeze, and a refusal by name instead of a panic when the
+  scratch is full (rule 3).

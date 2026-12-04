@@ -196,6 +196,10 @@ Measured: `blaze check crates/blaze-emit --workers 1`, cold (empty store), 4 cor
   about 2 GB of `Api`, 1.8 GB of chunks and 0.9 GB of frames, and the process heap grows about
   35 MB a request. The time is the price: each request plans and opens the world again, and
   about 38% more head tasks are entered (a head read across packages entered again).
+  With the Bodies workers' freeze scratch at 1 GiB of address space (the caught `lex_placed`
+  panic gone): peak resident 7.72 GB, of it at most 4.70 GB anonymous; what grows across the
+  Bodies requests is file-backed (0.4 to 3.1 GB: the store's records mapped, which the kernel
+  may reclaim), the anonymous part stays at 4.0 to 4.4 GB. 2,000 s, the same findings.
 - **Seen in both portioned runs:** one panic on the main thread, caught, with no job named and
   no frames ("the allocator refused 10240 bytes aligned to 4 for `blaze_expand::tokens::Token`";
   agents/feature-requests.md, 2026-12-04).

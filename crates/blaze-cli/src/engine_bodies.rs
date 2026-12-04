@@ -779,8 +779,10 @@ const HEADS_STRETCH_KEEP: usize = 8 << 20;
 /// Virtual address-space reservation for a Bodies worker's reusable dependency-head freeze
 /// scratch frame ([`LazyBodySeed`]'s `SeededHeads`), reset and trimmed back to
 /// [`WorkerFrameCaps::freeze_scratch_keep`] after every freeze call so cold dependency head freezes
-/// never churn the `Global` heap.
-const FREEZE_SCRATCH: usize = 256 << 20;
+/// never churn the `Global` heap. Address space only: what a freeze commits is trimmed after it.
+/// At 256 MiB one dependency's freeze in a cold check of blaze ran out lexing macro definitions
+/// (`lex_placed` under `expand_type_text`), a panic every run (agents/feature-requests.md).
+const FREEZE_SCRATCH: usize = 1 << 30;
 const FREEZE_SCRATCH_KEEP: usize = 4 << 20;
 
 /// Baseline worker count where per-worker frame retention caps remain at full Mac working-set
