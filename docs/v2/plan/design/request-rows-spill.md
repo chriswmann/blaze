@@ -128,6 +128,15 @@ unreadable, reported and answered in full (rule 26).
    page writer, the reach shards and their checks, the page-only `Unreadable` variants.
    `PagesAnswer` is a test's adapter over an in-memory `Kept` (`kept_of` reads one from a rows
    answer, `put_kept` writes one).
+   - Fixed after the switch (2026-12-04): the ready edit's places start from the stored
+     answer's (it plans only the files it woke); a file's stored plan digest is made from its
+     rows' stored keys, so an answer under other tools enters what its producers moved
+     (blaze-engine `stored_plan_digest`); a segment the store lacks opens as `Missing` (a hole);
+     the profile's `stored answer rows asked` line is the rows form's (`RowsAnswer::asked_with`,
+     distinct tasks over both readings of the root; plan reads are not asks).
+   - blaze-cli's tests are at their pre-D5 baseline (11 known failures and the wasm64
+     root-permission test). One test process over the whole suite still passes the cgroup's
+     memory limit (13.9 GB); split, every test runs.
 5. Left: blaze-engine's page form (pages.rs's encoder, decoder, `Root`, the header shards and
    `StoredPages`), which no blaze-cli code reads now; and the toolchain base keeps rows no request
    makes (the page form retired a stale toolchain `CrateScope` by its file; its test wrote pages

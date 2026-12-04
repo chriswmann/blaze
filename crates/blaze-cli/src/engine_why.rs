@@ -291,7 +291,7 @@ fn walk<'m, 'a>(
                 let definer = names.label(read.of)?;
                 line(text, format_args!("{label}: entered in request {n}{latest}: a read moved: {definer}'s {cell} (to {})", ContentIdShown(now.0)));
                 seen.push(at);
-                if seen.contains(&read.of) {
+                if seen.scan_for(&read.of).is_some() {
                     break;
                 }
                 at = read.of;

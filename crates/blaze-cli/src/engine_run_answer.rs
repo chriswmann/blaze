@@ -20,8 +20,7 @@
 //! - a file the check planned no body task of (a features-skipped target's): its place in the
 //!   root (`Root::places`, engine_check.rs `PLACE_SKIPPED`), so the walk does not open it.
 
-use blaze_drive::{Cell, Key, Name, Tool};
-use blaze_engine::CellId;
+use blaze_drive::{Cell, Name, Tool};
 use blaze_ids::ContentId;
 use bstd::cx::Cx;
 

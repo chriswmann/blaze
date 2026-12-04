@@ -1801,9 +1801,9 @@ impl Answered for RowsFolded<'_, '_> {
         if let Some(delta) = self.work.readers.edits_of(cell) {
             for (reader, added) in delta.iter() {
                 match (added, out.binary_search(&reader)) {
-                    (true, Err(at)) => out.insert(at, reader),
+                    (true, Err(at)) => out.insert_shift(at, reader),
                     (false, Ok(at)) => {
-                        out.remove(at);
+                        out.remove_shift(at);
                     }
                     _ => {}
                 }
