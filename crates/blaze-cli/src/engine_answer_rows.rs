@@ -363,17 +363,17 @@ pub(crate) struct RowsAnswer<'a> {
     plans: u64,
     findings: u64,
     counters: Counters,
-    /// The rows asked of this answer by kind ([`RowsAnswer::asked`]): the profile's `stored
+    /// The rows asked of this answer by kind ([`RowsAnswer::asked_with`]): the profile's `stored
     /// answer rows asked` line.
     asked: Asked<'a>,
 }
 
-/// A request's rows asked of a rows answer by kind: each kind's asks (repeats included) and its
-/// distinct tasks, one bit a task id so a repeat is told apart without a map (rule 18: sized
-/// by the answer's dictionary, fixed when opened).
+/// A request's rows asked of a rows answer by kind: each kind's asks (repeats included), and
+/// one bit a task id asked, so distinct tasks are told apart without a map, also across two
+/// readings of one root ([`RowsAnswer::asked_with`]; rule 18: sized by the answer's
+/// dictionary, fixed when opened).
 struct Asked<'a> {
     asks: [AtomicU64; blaze_drive::key::KINDS],
-    distinct: [AtomicU64; blaze_drive::key::KINDS],
     seen: Vec<AtomicU64, SharedAlloc<'a>>,
 }
 
@@ -382,27 +382,20 @@ impl<'a> Asked<'a> {
         let words = usize::try_from(tasks.div_ceil(64)).unwrap_or(usize::MAX);
         let mut seen = Vec::with_capacity_in(words, alloc);
         seen.extend((0..words).map(|_| AtomicU64::new(0)));
-        Asked { asks: core::array::from_fn(|_| AtomicU64::new(0)), distinct: core::array::from_fn(|_| AtomicU64::new(0)), seen }
+        Asked { asks: core::array::from_fn(|_| AtomicU64::new(0)), seen }
     }
 
     fn ask(&self, task: TaskId, kind: blaze_drive::Kind) {
-        let at = kind.index();
-        Counters::add(&self.asks[at], 1);
+        Counters::add(&self.asks[kind.index()], 1);
         let (word, bit) = (usize::try_from(task.0 / 64).unwrap_or(usize::MAX), 1u64 << (task.0 % 64));
-        if let Some(word) = self.seen.get(word)
-            && word.fetch_or(bit, Ordering::Relaxed) & bit == 0
-        {
-            Counters::add(&self.distinct[at], 1);
+        if let Some(word) = self.seen.get(word) {
+            word.fetch_or(bit, Ordering::Relaxed);
         }
-    }
-
-    fn get(&self) -> AskedByKind {
-        AskedByKind { asks: core::array::from_fn(|at| self.asks[at].load(Ordering::Relaxed)), distinct: core::array::from_fn(|at| self.distinct[at].load(Ordering::Relaxed)) }
     }
 }
 
 /// The rows a request asked of its stored answer, by kind: each kind's asks and distinct tasks
-/// ([`RowsAnswer::asked`]); two answers' (the engine's and the readers') add.
+/// ([`RowsAnswer::asked_with`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct AskedByKind {
     pub(crate) asks: [u64; blaze_drive::key::KINDS],
@@ -412,13 +405,6 @@ pub(crate) struct AskedByKind {
 impl Default for AskedByKind {
     fn default() -> AskedByKind {
         AskedByKind { asks: [0; blaze_drive::key::KINDS], distinct: [0; blaze_drive::key::KINDS] }
-    }
-}
-
-impl core::ops::Add for AskedByKind {
-    type Output = AskedByKind;
-    fn add(self, other: AskedByKind) -> AskedByKind {
-        AskedByKind { asks: core::array::from_fn(|at| self.asks[at] + other.asks[at]), distinct: core::array::from_fn(|at| self.distinct[at] + other.distinct[at]) }
     }
 }
 
@@ -523,9 +509,41 @@ impl<'a> RowsAnswer<'a> {
         self.bytes
     }
 
-    /// The rows asked of this answer so far, by kind.
-    pub(crate) fn asked(&self) -> AskedByKind {
-        self.asked.get()
+    /// The rows asked of this answer and of `other` (another reading of the same root: one task
+    /// dictionary) so far, by kind: asks added, distinct tasks over both readings' union.
+    pub(crate) fn asked_with(&self, other: Option<&RowsAnswer<'_>>) -> AskedByKind {
+        let mut out = AskedByKind::default();
+        for at in 0..blaze_drive::key::KINDS {
+            out.asks[at] = self.asked.asks[at].load(Ordering::Relaxed) + other.map_or(0, |other| other.asked.asks[at].load(Ordering::Relaxed));
+        }
+        let words = self.asked.seen.len().max(other.map_or(0, |other| other.asked.seen.len()));
+        for word in 0..words {
+            let mine = self.asked.seen.get(word).map_or(0, |one| one.load(Ordering::Relaxed));
+            let theirs = other.and_then(|other| other.asked.seen.get(word)).map_or(0, |one| one.load(Ordering::Relaxed));
+            let mut bits = mine | theirs;
+            while bits != 0 {
+                let bit = u64::from(bits.trailing_zeros());
+                bits &= bits - 1;
+                let task = TaskId(u32::try_from(u64::try_from(word).unwrap_or(u64::MAX) * 64 + bit).unwrap_or(u32::MAX));
+                if let Some(name) = self.view.name(task) {
+                    out.distinct[name.kind.index()] += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// `task`'s plan claim as its file's stored plan digest reads it (blaze-engine pages.rs
+    /// `stored_plan_digest`): its row's key, phase and source when it stands for `file` (not owed,
+    /// not another file's). A plan read, as the page form's file plan record was: its bytes are
+    /// counted, never a row ask ([`RowsAnswer::asked_with`] tells the rows asked).
+    fn plan_claim(&self, task: TaskId, file: TaskId) -> Result<Option<(Key, Phase, ContentId)>, LastError> {
+        Counters::add(&self.counters.bytes, self.rows_segments * PROBE_BYTES + ROW_BYTES);
+        let Some(row) = self.view.row(task) else { return Ok(None) };
+        if row.file() != file || self.view.is_owed(task) {
+            return Ok(None);
+        }
+        Ok(Some((row.key(), Phase::new(stage_of(row.stage())?, row.wave()), row.source())))
     }
 
     fn row_view(&self, task: TaskId) -> Option<RowView<'_>> {
@@ -2193,11 +2211,7 @@ impl RowHeaders for RowsHeld<'_, '_> {
         let mut members: Vec<blaze_engine::pages::StoredMember, SharedAlloc<'_>> = Vec::with_capacity_in(tasks.len(), alloc);
         for task in tasks.iter() {
             let name = self.rows.name(*task).ok_or(LastError::NoName { what: "a task a file's plan lists", id: 0 })?;
-            let claim = match self.rows.row(*task)? {
-                Some(row) if row.file == file && !self.rows.view().is_owed(*task) => Some((row.key, row.phase, row.source)),
-                _ => None,
-            };
-            members.push((name, claim));
+            members.push((name, self.rows.plan_claim(*task, at)?));
         }
         members.sort_unstable_by_key(|(name, _)| *name);
         Ok(blaze_engine::pages::stored_plan_digest(file, &members, alloc))

@@ -5826,7 +5826,7 @@ fn checking<'f, 's: 'f>(
             let readers = last.as_ref().map_or_else(blaze_engine::Touched::default, |opened| opened.rows.touched());
             blaze_engine::Touched { rows: engine.rows + readers.rows, reads: engine.reads + readers.reads, readers: engine.readers + readers.readers, bytes: engine.bytes + readers.bytes }
         };
-        let asked = finished.answer.last().asked() + last.as_ref().map_or_else(crate::engine_answer_rows::AskedByKind::default, |opened| opened.rows.asked());
+        let asked = finished.answer.last().asked_with(last.as_ref().map(|opened| &opened.rows));
         let stored_keys = crate::engine_answer_rows::StoredKeys::of(&saved, touched, asked);
         // Pin or O(1)-renew `<answer_root>.grains` and `<answer_root>.members`: skip rewriting the
         // 32-byte root record when this checkout's own root already names the exact same key, and
