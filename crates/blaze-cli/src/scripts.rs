@@ -535,7 +535,7 @@ impl<'f> Scripts<'f> {
         };
         let mut shelf = {
             let _cx = cx.span("scripts: toolchain shelf opened");
-            crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
+            crate::toolchain::HomeShelf::open(cx, &env.fs, home, env.packs, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
         };
         let mut packages = MembersOnly { members: member_slice, lock: lock_ref, bump };
         let listed = {

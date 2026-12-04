@@ -3698,6 +3698,11 @@ fn check_live<'f, 's: 'f>(
     mut reuse_store: Option<&mut Option<crate::store::Opened>>,
     teardown: crate::store::StoreTeardown,
 ) -> Result<Checked, CliError> {
+    // The command's probes, one for every request: a request's scripts setup keeps the C-probe
+    // setting it read (scripts.rs `Shared::c_probes`, in a frame that never drops it), so probes
+    // made per request left two io_uring drivers and a root reader open per request.
+    let owned_probes = crate::scripts::SharedCommandProbes::new();
+    let shared_probes = Some(shared_probes.unwrap_or(&owned_probes));
     // The last portion run, `None` before the first: each request runs past it.
     let mut portion: Option<crate::engine_portion::Portion> = None;
     let checked = check_once(cx, fs, host, rng, args, net, root, &opts, shown, phases, out, err, live, lazy_sdk, shared_probes, reuse_store.as_deref_mut(), teardown, &mut portion)?;

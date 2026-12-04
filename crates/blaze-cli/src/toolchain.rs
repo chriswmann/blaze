@@ -8,7 +8,6 @@
 //! blaze-toolchain's: the manifest by `PINNED`, a pack only when a task needs a toolchain
 //! crate's text.
 
-use blaze_core::Mapping;
 use blaze_toolchain::shelf::Shelf;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, Fs, ReadOnly};
@@ -46,6 +45,9 @@ pub struct HomeShelf<'c, 'f> {
     dir: Dir<ReadOnly>,
     cx: &'c Cx,
     frame: &'f Frame,
+    /// The command's kept files: a pack-sized file is mapped once a command, whatever frame
+    /// holds what is read from it (body_types.rs `KeptPacks`).
+    packs: &'static crate::body_types::KeptPacks,
 }
 
 /// A file read from the shelf: its mapping, or, under [`MAP_FROM`] bytes, its bytes in the
@@ -53,7 +55,7 @@ pub struct HomeShelf<'c, 'f> {
 pub struct Held<'f>(Kept<'f>);
 
 enum Kept<'f> {
-    Mapped(Mapping),
+    Mapped(&'static [u8]),
     Read(Bytes<'f>),
 }
 
@@ -68,7 +70,7 @@ impl Held<'_> {
 impl core::fmt::Debug for Held<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match &self.0 {
-            Kept::Mapped(m) => write!(f, "{} bytes mapped from the shelf", m.bytes().len()),
+            Kept::Mapped(m) => write!(f, "{} bytes mapped from the shelf", m.len()),
             Kept::Read(b) => write!(f, "{} bytes from the shelf", b.len()),
         }
     }
@@ -77,7 +79,7 @@ impl core::fmt::Debug for Held<'_> {
 impl AsRef<[u8]> for Held<'_> {
     fn as_ref(&self) -> &[u8] {
         match &self.0 {
-            Kept::Mapped(m) => m.bytes(),
+            Kept::Mapped(m) => m,
             Kept::Read(b) => b.as_slice(),
         }
     }
@@ -86,12 +88,12 @@ impl AsRef<[u8]> for Held<'_> {
 impl<'c, 'f> HomeShelf<'c, 'f> {
     /// The shelf under `home` (absolute, as the driver gave it), through the effect layer's
     /// home capability (`Fs::home`): the one way a command reaches a folder outside its root.
-    pub fn open(cx: &'c Cx, fs: &Fs, home: &str, frame: &'f Frame) -> Result<HomeShelf<'c, 'f>, ShelfError> {
+    pub fn open(cx: &'c Cx, fs: &Fs, home: &str, packs: &'static crate::body_types::KeptPacks, frame: &'f Frame) -> Result<HomeShelf<'c, 'f>, ShelfError> {
         let place = format!("{}/{SHELF}", home.trim_end_matches('/'));
         let failed = |said: String| ShelfError { place: place.clone(), said };
         let folder = Path::new(SHELF).map_err(|e| failed(format!("{e}")))?;
         let dir = fs.home(cx, home, &folder).map_err(|e| failed(format!("{e}")))?.read_only();
-        Ok(HomeShelf { dir, cx, frame })
+        Ok(HomeShelf { dir, cx, frame, packs })
     }
 
     fn path(&self, name: &str) -> Result<Path, String> {
@@ -118,8 +120,11 @@ impl<'c, 'f> Shelf for HomeShelf<'c, 'f> {
         if size >= MAP_FROM {
             // The shelf's files are written once and only replaced by a rename (the toolchain's
             // install), never written in place or cut: `Dir::map_read`'s contract holds.
-            let mapping = self.dir.map_read(self.cx, &path).map_err(|e| format!("{e}"))?;
-            return Ok(Held(Kept::Mapped(mapping)));
+            let bytes = self.packs.shelf_file(self.cx, name, || self.dir.map_read(self.cx, &path)).map_err(|e| match e {
+                crate::body_types::KeptShelfError::Stopped(stopped) => format!("the command's kept shelf files were not reached: {stopped}"),
+                crate::body_types::KeptShelfError::Map(e) => format!("{e}"),
+            })?;
+            return Ok(Held(Kept::Mapped(bytes)));
         }
         let mut bytes = Bytes::new_in(self.frame, "the toolchain's shelf");
         bytes.try_reserve(usize::try_from(size).map_err(|_| "a file past this machine's address space".to_string())?).map_err(|e| format!("{e}"))?;
@@ -154,7 +159,7 @@ mod tests {
         // The simulation keeps the home beneath its one root (`Fs::home`).
         let path = Path::new(&format!("u/me/{SHELF}/{id}")).expect("a path");
         fs.root().publish(&cx, &path, Content::bytes(&manifest), Durable::No).expect("write");
-        let mut home = HomeShelf::open(&cx, &fs, "/u/me", frame).expect("the shelf");
+        let mut home = HomeShelf::open(&cx, &fs, "/u/me", crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()), frame).expect("the shelf");
         let opened = shelf::open_manifest(&mut home, id).expect("the manifest");
         assert_eq!(opened.as_ref(), &manifest[..]);
         let other = ToolchainId([3; 32]);
@@ -180,7 +185,7 @@ mod tests {
             let path = Path::new(&format!("u/me/{SHELF}/{name}")).expect("a path");
             fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No).expect("write");
         }
-        let mut home = HomeShelf::open(&cx, &fs, "/u/me", frame).expect("the shelf");
+        let mut home = HomeShelf::open(&cx, &fs, "/u/me", crate::body_types::KeptPacks::for_command(blaze_own::testing::heap()), frame).expect("the shelf");
         let before = frame.used();
         let held = home.read(&big_name, large.len() as u64).expect("the large file");
         assert!(held.mapped(), "a file of {} bytes is held as its mapping", large.len());

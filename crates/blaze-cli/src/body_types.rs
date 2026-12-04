@@ -679,15 +679,45 @@ fn kept_pack_name(origin: PackOrigin) -> KeptPackName {
 /// its `FetchEnv` (fetch.rs `FetchEnv::packs`). Before it (to 2026-12-04) each request's trees
 /// mapped every pack again and leaked the mapping: a cold check of blaze's workspace, in
 /// portions, held each toolchain pack mapped about 90 times (0.58 GB resident in 826 maps).
+///
+/// It keeps the toolchain shelf's pack-sized files the same way (toolchain.rs `HomeShelf`), by
+/// their names on the shelf: each names world held its shelf files' mappings in a frame that
+/// never drops them, so each request mapped the toolchain again.
 pub struct KeptPacks {
     views: bstd::sync::Lock<blaze_hash::Map<KeptPackName, PackView<'static>, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
+    shelf: bstd::sync::Lock<blaze_hash::Map<&'static str, &'static blaze_core::Mapping, blaze_hash::FixedState, blaze_own::SharedAlloc<'static>>>,
+    heap: &'static blaze_own::Heap,
 }
 
 impl KeptPacks {
     /// An empty table whose rows are kept on `heap`.
     pub(crate) fn new(heap: &'static blaze_own::Heap) -> KeptPacks {
         let views = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
-        KeptPacks { views: bstd::sync::Lock::new("body_types.kept_packs", views) }
+        let shelf = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState::default(), alloc: heap.shared(), capacity: None });
+        KeptPacks { views: bstd::sync::Lock::new("body_types.kept_packs", views), shelf: bstd::sync::Lock::new("body_types.kept_shelf", shelf), heap }
+    }
+
+    /// The shelf file `name`'s bytes, mapped by `map` at its first read in the command and kept
+    /// mapped for the process; when two threads map it at once, the first kept wins and the
+    /// other's mapping is dropped.
+    pub(crate) fn shelf_file<E>(
+        &self,
+        cx: &Cx,
+        name: &str,
+        map: impl FnOnce() -> Result<blaze_core::Mapping, E>,
+    ) -> Result<&'static [u8], KeptShelfError<E>> {
+        if let Some(mapping) = self.shelf.lock(cx).map_err(KeptShelfError::Stopped)?.get(name).copied() {
+            return Ok(mapping.bytes());
+        }
+        let mapping = map().map_err(KeptShelfError::Map)?;
+        let mut kept = self.shelf.lock(cx).map_err(KeptShelfError::Stopped)?;
+        if let Some(first) = kept.get(name).copied() {
+            return Ok(first.bytes());
+        }
+        let name: &'static str = blaze_own::Box::leak_static(blaze_own::AString::from_str_in(name, self.heap.alloc()).into_boxed_str());
+        let mapping: &'static blaze_core::Mapping = blaze_own::Box::leak_static(blaze_own::Box::new_in(mapping, self.heap.alloc()));
+        kept.insert(name, mapping);
+        Ok(mapping.bytes())
     }
 
     /// A command's table, kept on `heap` for the process: what `Place::fetch_env` hands down.
@@ -705,6 +735,15 @@ impl KeptPacks {
     fn keep(&self, cx: &Cx, origin: PackOrigin, view: PackView<'static>) -> Result<PackView<'static>, bstd::Stopped> {
         Ok(*self.views.lock(cx)?.entry(kept_pack_name(origin)).or_insert(view))
     }
+}
+
+/// Why [`KeptPacks::shelf_file`] gave no bytes.
+#[derive(Debug)]
+pub(crate) enum KeptShelfError<E> {
+    /// The table's lock was not reached.
+    Stopped(bstd::Stopped),
+    /// The file was not mapped.
+    Map(E),
 }
 
 /// `view` if it holds the files `row` names, else why not.
