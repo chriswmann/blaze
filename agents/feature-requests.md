@@ -427,3 +427,27 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   (2) no producer of native script binaries: `script_modules.rs` self-compiles only wasm64 on a
   miss, and `script.bin` records come only from the interim cargo builder, for
   `aarch64-apple-darwin`.
+- **Both pieces built (2026-12-07)**: (1) `shuffle` (through the red zone) and `pause`, so
+  openssl-sys's build script builds with no stubs and prints `cargo:rustc-link-lib=ssl` and
+  `crypto` when run by hand; (2) a native producer: on a `RanAs::Native` miss,
+  `script_modules.rs` calls `wasm64_compile::compile_native_build_script`, which compiles the
+  script's closure for `crate::graph::TRIPLE` (`SelfTarget::Host`: own crate-key domains and
+  sysroot cache folder, `native-sysroot-v1/<triple>/`), walks it into Sota records
+  (`native_script.rs`) and writes an ELF through blaze-export, published as `script.bin`
+  (`0o555`) and `bin-sha256`.
+- **Still not reached by a real command**: every script runs in `Mode::Check`
+  (`scripts.rs` `MODE`), where `toolchain::placement` places a native closure as wasm, so
+  openssl-sys still runs as wasm. D235's next step is placement native in every mode on Linux.
+- **Found while building (2)**: (a) the native module lookup ignored `deps`
+  (`module_of_native_files` passed `None`), so a record made over other build-dependencies
+  matched (rule 21); it now takes the asked `deps`. (b) No module identity (wasm or native)
+  holds the code builder's producer id, and the lookups match only listed lines, so a record
+  made by an older code generator still matches (rule 21). (c) In a native closure, dependency
+  build scripts still run as wasm with the host's cfgs (`run_dep_build_script`).
+- **(d) found by the test**: an executable written with no native image (`ProgramIn::natives:
+  None`) names only libc and libm, so the first unwind symbol (`_Unwind_DeleteException`) fails
+  at load (exit 127). The self-compile kept no link tables, and its sysroot cache no `links`
+  section; a host cache now keeps `links.bin` per crate, and the image is made from the tables
+  (std's `unwind` names `libgcc_s.so.1`). Nothing checks that an exported ELF's undefined
+  symbols are each defined by a library it names: a check at export would have named the
+  symbol instead of the loader.

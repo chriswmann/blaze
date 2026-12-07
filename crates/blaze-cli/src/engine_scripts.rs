@@ -2020,11 +2020,8 @@ impl<'f> ScriptsStage<'f> {
                 deps,
                 expected_probes,
             };
-            let compile = if wanted.ran_as == crate::scripts::RanAs::Wasm {
-                queue.ensure_compile_inputs(cx, store, graph_key, handles)?
-            } else {
-                None
-            };
+            // Either runner self-compiles on a miss (wasm64, or the host's executable, D235).
+            let compile = queue.ensure_compile_inputs(cx, store, graph_key, handles)?;
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, compile }), drive));
         }
         let Some(side) = handles.side else {

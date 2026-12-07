@@ -18,7 +18,7 @@ blaze-bytes	0	0	0	3
 blaze-cad-out	0	0	0	1
 blaze-cas	8	0	36	60
 blaze-check	54	0	0	37
-blaze-cli	1	0	266	117
+blaze-cli	1	0	266	116
 blaze-columns	0	0	0	3
 blaze-consteval	0	0	0	3
 blaze-core	836	0	236	233

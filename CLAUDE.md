@@ -30,8 +30,13 @@ The arm64 piece is deleted once the x86_64 one works (a whole port, rule 24).
 Decision (2026-12-07, D235 in `docs/v2/plan/decisions.json`): build scripts run native under the
 Linux hermetic runner in every mode, not as wasm; spawned programs (pkg-config, the pinned clang)
 run for real inside the sandbox over granted roots, and a run's key holds every file it read.
-Proc macros stay wasm. This reverses D215 and D92 for build scripts on this fork. Not built yet:
-the placement, the x86_64 `linux-host` sysroot and per-file read tracing are still to do.
+Proc macros stay wasm. This reverses D215 and D92 for build scripts on this fork. Built: a
+native script missing from the module store is self-compiled for the host
+(`wasm64_compile::compile_native_build_script`: the closure compiled for `x86_64-unknown-linux-gnu`,
+Sota records, an ELF from blaze-export with each crate's link table, published as `script.bin`);
+the ignored test `build_script_compiled_for_the_host_runs_natively` runs one. Not built yet: the
+placement (every script still runs in `Mode::Check`, so pure-Rust and cc-using scripts run as
+wasm), the x86_64 `linux-host` sysroot and per-file read tracing.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).

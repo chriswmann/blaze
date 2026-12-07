@@ -141,9 +141,11 @@ pub(crate) struct Wanted<'w> {
     pub expected_probes: Option<crate::wasm64_compile::Hex64>,
 }
 
-/// One build-script module lookup & on-miss `wasm64` self-compile: looks up
-/// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`, and on a `RanAs::Wasm` miss
-/// self-compiles the build script directly via `blaze-lir -> wasm64-blaze-wasip1` (zero `rustc`).
+/// One build-script module lookup & on-miss self-compile: looks up
+/// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`; on a `RanAs::Wasm` miss
+/// self-compiles the build script via `blaze-lir -> wasm64-blaze-wasip1`, and on a
+/// `RanAs::Native` miss into an executable of the host through Sota and blaze-export (D235;
+/// zero `rustc` either way).
 pub(crate) fn run<'b>(
     cx: &Cx,
     home: Option<&str>,
@@ -163,7 +165,7 @@ pub(crate) fn run<'b>(
     let host = crate::graph::TRIPLE;
     let (found, digest_file) = match ran_as {
         RanAs::Wasm => (blaze_proc_macro::script_unit::module_of_files_and_deps(&store, package, version, features, files, deps), "wasm-sha256"),
-        RanAs::Native => (blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files), "bin-sha256"),
+        RanAs::Native => (blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files, deps), "bin-sha256"),
     };
     let unread = |error: &blaze_proc_macro::script_unit::ModuleLookupError| {
         let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");
@@ -174,6 +176,26 @@ pub(crate) fn run<'b>(
         Err(error) => return Ok(unread(&error)),
     };
     let Some(record) = found else {
+        if ran_as == RanAs::Native
+            && let Some(inputs) = compile
+        {
+            let _compile_cx = cx.span("script module: compile build.rs for the host");
+            return Ok(match crate::wasm64_compile::compile_native_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps) {
+                Ok(bin_sha256) => {
+                    let mut made = Made::new_in(name, held);
+                    made.out = ContentId::of(OUT_DOMAIN, bin_sha256.as_str().as_bytes());
+                    Did::Done(made)
+                }
+                Err(why) => {
+                    let words = bstd::mem::format_in!(held, "the build script of {package} {version}: compiling it for the host failed: {why}");
+                    if why.is_hole() {
+                        Did::Hole(refused("the host sysroot/module store could not be read"), held_str(words.as_str(), held))
+                    } else {
+                        Did::FailedSaying(refused("build-script compilation for the host failed"), held_str(words.as_str(), held))
+                    }
+                }
+            });
+        }
         if ran_as == RanAs::Wasm
             && let Some(inputs) = compile
         {
