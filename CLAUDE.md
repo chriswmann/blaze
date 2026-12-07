@@ -27,6 +27,12 @@ Decision (2026-11-29): arm64 and macOS code stays in the tree as the reference i
 is no longer built, tested or released. Each x86_64 piece is written beside its arm64 counterpart.
 The arm64 piece is deleted once the x86_64 one works (a whole port, rule 24).
 
+Decision (2026-12-07, D235 in `docs/v2/plan/decisions.json`): build scripts run native under the
+Linux hermetic runner in every mode, not as wasm; spawned programs (pkg-config, the pinned clang)
+run for real inside the sandbox over granted roots, and a run's key holds every file it read.
+Proc macros stay wasm. This reverses D215 and D92 for build scripts on this fork. Not built yet:
+the placement, the x86_64 `linux-host` sysroot and per-file read tracing are still to do.
+
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).
 No blaze can build blaze on x86_64 yet: the Fast tier and the ELF writer emit only arm64.

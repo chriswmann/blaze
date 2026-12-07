@@ -419,3 +419,11 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Request**: a declared native-library input (headers, `.pc` and `.so` digests in the key), the
   pkg-config fact answered from it, `cc -E` answered by the pinned clang over it, and its libraries
   linked.
+- **Step 1 of D235 (2026-12-07)**: openssl-sys 0.9.104's `build/` (with cc 1.13.0, pkg-config
+  0.3.34, vcpkg 0.2.15) builds as an x86-64 executable with `blaze build --release` in 42 s on 4
+  cores (20,614 functions, 4 stubs). Run with a cargo-like environment, it prints its
+  `OPENSSL_*` probes and exits 125 at `Swizzle::concat_swizzle` (the x64 selector refuses
+  `shuffle`). Two missing pieces: (1) `Op::Shuffle` in the Sota x86-64 selector on baseline SSE2;
+  (2) no producer of native script binaries: `script_modules.rs` self-compiles only wasm64 on a
+  miss, and `script.bin` records come only from the interim cargo builder, for
+  `aarch64-apple-darwin`.
