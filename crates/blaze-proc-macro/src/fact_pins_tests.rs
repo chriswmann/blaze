@@ -103,9 +103,21 @@ fn fact_pins_reads_are_answered_again_under_todays_pins() {
 
 #[test]
 fn linux_arm64_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_vers() {
+    linux_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_vers("aarch64-unknown-linux-gnu");
+}
+
+/// Issue 2: x86_64 Linux had no pins, so every derived fact (openssl-sys's
+/// `pkg-config --libs --cflags openssl`) was refused with "the command gave no pins".
+#[test]
+fn linux_x86_64_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_vers() {
+    linux_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_vers("x86_64-unknown-linux-gnu");
+}
+
+fn linux_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_vers(host: &str) {
     let alloc = blaze_own::testing::heap().alloc();
-    let setting = command_spawn_setting("aarch64-unknown-linux-gnu", alloc).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(setting, linux_pinned_setting("aarch64-unknown-linux-gnu", alloc).unwrap_or_else(|e| panic!("{e}")));
+    let setting = command_spawn_setting(host, alloc).unwrap_or_else(|e| panic!("{e}"));
+    assert!(setting.pins.is_some(), "{host} has no fact pins");
+    assert_eq!(setting, linux_pinned_setting(host, alloc).unwrap_or_else(|e| panic!("{e}")));
     let script = script(CMode::Deferred, None, setting);
     let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script));
 
@@ -113,7 +125,7 @@ fn linux_arm64_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_ve
     let (code, stdout, _) = reply(&sandbox.reply);
     let stdout = String::from_utf8(stdout).expect("utf-8");
     assert_eq!(code, 0);
-    assert!(stdout.contains("Target: aarch64-unknown-linux-gnu\n"), "{stdout}");
+    assert!(stdout.contains(&format!("Target: {host}\n")), "{stdout}");
 
     sandbox.spawn(&shim(&LIBUSB, false, &[], None, b"", [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
     assert_eq!(reply(&sandbox.reply).0, 1);

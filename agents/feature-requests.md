@@ -401,3 +401,21 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   smoke, and the fix in the Scripts/Names admission (`one_phase`); (2) the smoke gives each
   project a fresh `HOME` holding only the toolchain shelf, or blaze has one named variable for
   the home, which the smoke sets.
+
+## 2026-12-07 — a crate that needs the host's OpenSSL cannot be checked on x86_64 (issue 2)
+- **Fixed**: x86_64 Linux had no derived-fact pins (`command_spawn_setting` named only
+  `aarch64-unknown-linux-gnu`), so openssl-sys's `pkg-config --libs --cflags openssl` was refused
+  with "the command gave no pins for derived facts". The pinned Linux hosts now have one list,
+  `blaze_build_script::fact_pins::linux_triple`.
+- **Observed after the fix** (`blaze check` of a crate depending on `openssl-sys = "=0.9.104"`):
+  pkg-config answers "not found" (no `.pc` file is visible to the facts), and the script exits
+  101 with "Could not find directory of OpenSSL installation". `OPENSSL_DIR=/usr` in the
+  command's environment does not reach the script.
+- **Walls still ahead, each a design choice**: (1) the host's `.pc` files are not an input (D192
+  allows only a short named list from the machine; the Linux `linux-host` sysroot is one, and
+  `pins/clang.json` has `null` for x86_64's sysroot); (2) after pkg-config succeeds, openssl-sys
+  runs `cc -E build/expando.c` and parses its output for the OpenSSL version, and `check` defers C
+  compiles and answers them with empty output; (3) `-lssl -lcrypto` must reach the ELF link.
+- **Request**: a declared native-library input (headers, `.pc` and `.so` digests in the key), the
+  pkg-config fact answered from it, `cc -E` answered by the pinned clang over it, and its libraries
+  linked.

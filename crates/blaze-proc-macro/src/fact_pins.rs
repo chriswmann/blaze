@@ -147,16 +147,16 @@ pub fn linux_pinned_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSet
 }
 
 /// The command's spawn setting (chosen once per command beside its executor): for a macOS host,
-/// the derived facts' pins from the host's userland, read here; for a pinned Linux host, the
-/// derived facts' pins from `pins/clang.json` (no Apple userland); a read or a pin that fails stops
-/// the command naming it. Any other host gets [`SpawnSetting::off`] and each fact is refused by
-/// name at its spawn.
+/// the derived facts' pins from the host's userland, read here; for a pinned Linux host
+/// ([`fact_pins::linux_triple`]), the derived facts' pins from `pins/clang.json` (no Apple
+/// userland); a read or a pin that fails stops the command naming it. Any other host gets
+/// [`SpawnSetting::off`] and each fact is refused by name at its spawn.
 pub fn command_spawn_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {
     if host.ends_with("-apple-darwin") {
         let text = read_apple_userland(alloc)?;
         return pinned_setting(host, &text, alloc);
     }
-    if host == "aarch64-unknown-linux-gnu" {
+    if fact_pins::linux_triple(host).is_some() {
         return linux_pinned_setting(host, alloc);
     }
     Ok(SpawnSetting::off())
