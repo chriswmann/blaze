@@ -43,6 +43,14 @@ pub(super) trait Confiner {
 
     /// The child's use now, where the OS reads it while it runs.
     fn meter(&mut self, pid: i32) -> Result<Option<Usage>, Fault>;
+
+    /// A traced run (D235): one wait of up to `left` on the trace listener and the child's
+    /// open `pipes`, then each call the child is stopped in recorded and let go on. `false`
+    /// when the run is not traced: nothing was waited on, and the port waits on the pipes as
+    /// before.
+    fn service(&mut self, _pipes: &[blaze_sys::Fd], _left: Duration) -> Result<bool, Fault> {
+        Ok(false)
+    }
 }
 
 /// The child's streams as the spec captures them: a pipe for what is kept, `/dev/null` else;
@@ -125,6 +133,21 @@ impl<'s, 'a, C: Confiner> NativePort<'s, 'a, C> {
         }
     }
 
+    /// The confiner's trace served until `until` over the open pipes ([`Confiner::service`]):
+    /// whether the run is traced.
+    fn serve(&mut self, until: Duration) -> Result<bool, Fault> {
+        let mut fds = [blaze_sys::Fd::new(-1); 2];
+        let mut open = 0;
+        for pipe in [&self.stdout, &self.stderr].into_iter().flatten() {
+            if let Some(slot) = fds.get_mut(open) {
+                *slot = pipe.fd();
+                open += 1;
+            }
+        }
+        let left = until.saturating_sub(self.now());
+        self.confiner.service(fds.get(..open).unwrap_or(&[]), left)
+    }
+
     /// One read of `stream`'s pipe until `until`: bytes, or the pipe closed (dropped), or nothing.
     fn read_one(&mut self, stream: Stream, until: Deadline) -> Result<bool, Fault> {
         let pipe = match stream {
@@ -170,14 +193,20 @@ impl<C: Confiner> Port for NativePort<'_, '_, C> {
     fn wait(&mut self, until: Duration) -> Result<(), Fault> {
         loop {
             let now = self.now();
-            let slice = Deadline::at(until.min(now.saturating_add(SLICE)));
+            let slice_end = until.min(now.saturating_add(SLICE));
+            // A traced child is stopped in each traced call until it is let go: the wait is the
+            // trace's poll (the listener and the pipes together), and every other wait below a
+            // look, so no call waits on a slice.
+            let traced = self.serve(slice_end)?;
+            let slice = Deadline::at(if traced { self.now().min(slice_end) } else { slice_end });
             if self.read_one(Stream::Stdout, slice)? || self.read_one(Stream::Stderr, slice)? {
                 return Ok(());
             }
             let piped = self.stdout.is_some() || self.stderr.is_some();
             if let Some(run) = self.run.take() {
-                // While a pipe is open, a look (the deadline now); after, a wait to `until`.
-                let by = if piped { Deadline::at(now) } else { Deadline::at(until.max(now)) };
+                // While a pipe is open or the run is traced, a look (the deadline now); after, a
+                // wait to `until`.
+                let by = if piped || traced { Deadline::at(now) } else { Deadline::at(until.max(now)) };
                 match run.wait(by).map_err(Fault::Run)? {
                     Waited::Ended(exit) => {
                         self.ended = Some(exit);
@@ -190,7 +219,7 @@ impl<C: Confiner> Port for NativePort<'_, '_, C> {
                 self.pending = Some(Pending::Exited(exit));
                 return Ok(());
             }
-            if self.now() >= until || (!piped && self.run.is_some()) {
+            if self.now() >= until || (!piped && self.run.is_some() && !traced) {
                 return Ok(());
             }
         }

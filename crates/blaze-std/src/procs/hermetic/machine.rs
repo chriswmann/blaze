@@ -453,7 +453,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
         }
         match (self.state, self.exit, self.checked) {
             (State::Ended, Some(exit), Some(reads)) => {
-                Ok(HermeticRun { exit, outputs: self.outputs, stdout: self.stdout, stderr: self.stderr, reads })
+                Ok(HermeticRun { exit, outputs: self.outputs, stdout: self.stdout, stderr: self.stderr, reads, traced: AVec::new_in(self.alloc) })
             }
             (state, _, _) => Err(Fault::Machine { state, event: "finish" }),
         }

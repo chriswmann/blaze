@@ -222,6 +222,11 @@ impl DeadlineFd {
         Ok(DeadlineFd { fd, what })
     }
 
+    /// The descriptor, for a poll that waits on it beside others (a traced run's listener).
+    pub fn fd(&self) -> Fd {
+        Fd::new(self.fd.as_raw_fd())
+    }
+
     /// Up to `into.len()` bytes by `deadline` on `clock`.
     pub fn read_some(&self, into: &mut [u8], deadline: Deadline, clock: &impl Clock) -> Result<Read, ChannelError> {
         loop {

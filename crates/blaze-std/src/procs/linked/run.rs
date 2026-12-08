@@ -600,6 +600,12 @@ impl ServedEnd {
 }
 
 impl OutPipe {
+    /// The pipe's descriptor, for a poll that waits on it beside others (a traced run's
+    /// listener, procs/hermetic/landlock.rs).
+    pub(crate) fn fd(&self) -> blaze_sys::Fd {
+        self.fd.fd()
+    }
+
     /// Up to `into.len()` bytes by `deadline` (capped by the starting task's): [`Read::Closed`]
     /// once the child and all it started have closed the pipe.
     pub fn read(&self, into: &mut [u8], deadline: Deadline) -> Result<Read, RunError> {

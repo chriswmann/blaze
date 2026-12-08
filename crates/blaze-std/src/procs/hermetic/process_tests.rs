@@ -180,8 +180,8 @@ fn said(output: &std::process::Output, confinement: &str) -> String {
     lines[0].into()
 }
 
-/// Native world helper shared by macOS process tests (no duplicated `std` / `Vec` sites).
-#[cfg(target_os = "macos")]
+/// Native world helper shared by the process tests (no duplicated `std` / `Vec` sites).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn native_io(out: &str) -> crate::io::Io {
     crate::io::Io::native(crate::io::NativeWorld {
         root: Path::new(out),
@@ -203,6 +203,21 @@ fn native_io(out: &str) -> crate::io::Io {
 /// streams and the confinement it ran under ([`super::confinement`]).
 #[cfg(target_os = "macos")]
 fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str)], helpers: &[&str], reads: &[&str]) -> String {
+    run_shipped_with(folder, program, args, env, helpers, reads, false).0
+}
+
+/// [`run_shipped`], traced when `traced` ([`super::Hermetic::run_traced`]): its standard
+/// output and the paths it looked up, each with how.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_shipped_with(
+    folder: &Folder,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    helpers: &[&str],
+    reads: &[&str],
+    traced: bool,
+) -> (String, StdVec<(super::TracedCall, String)>) {
     let out = folder.path("out");
     let mut list = StdVec::new();
     for _ in reads {
@@ -238,14 +253,41 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     let confinement = super::confinement(&spec, &NoPackages, heap()).unwrap();
     let confinement = String::from_utf8_lossy(&confinement).into_owned();
     let hermetic = super::Hermetic::new(super::HermeticCapOpts { spawner, clock });
-    let ran = match hermetic.run(&cx, &spec, &NoPackages, heap()) {
+    let ran = if traced { hermetic.run_traced(&cx, &spec, &NoPackages, heap()) } else { hermetic.run(&cx, &spec, &NoPackages, heap()) };
+    let ran = match ran {
         Ok(ran) => ran,
         Err(error) => panic!("{program}: the run was refused: {error}; it was to run under:\n{confinement}"),
     };
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert_eq!(ran.exit, crate::procs::Exit::Exited(0), "{program}: ended {:?}; stdout {stdout:?}; stderr {stderr:?}; it ran under:\n{confinement}", ran.exit);
-    stdout
+    let paths = ran.traced.iter().map(|read| (read.call, String::from(read.path.as_str()))).collect();
+    (stdout, paths)
+}
+
+#[cfg(target_os = "linux")]
+blaze_sim::kind_test! {
+    /// D235: a traced run reports the paths its child looked up, through the shipped path:
+    /// this binary reading a file inside its roots and one absent there are each an open of
+    /// that absolute path, and the run is unchanged (`D177 READ OK`, then `REFUSED NotFound`).
+    /// CONTROL (rule 23): the same run untraced reports nothing. Prints the traced count.
+    process fn a_traced_run_reports_what_its_child_opened() {
+        let folder = Folder::new("traced");
+        let exe = this_binary();
+        let exe_folder = std::path::Path::new(&exe).parent().unwrap().to_str().unwrap().to_owned();
+        let inside_folder = folder.path("inside");
+        let reads = [inside_folder.as_str(), exe_folder.as_str()];
+        for (name, word) in [("inside/inside.txt", "D177 READ OK"), ("inside/absent.txt", "D177 READ REFUSED NotFound")] {
+            let path = folder.path(name);
+            let (said, traced) = run_shipped_with(&folder, &exe, &CHILD_ARGS, &[(ATTEMPT, path.as_str())], &[], &reads, true);
+            let words: StdVec<&str> = said.lines().filter_map(marked).collect();
+            assert_eq!(words, [word], "this binary said {said:?}");
+            assert!(traced.iter().any(|(call, at)| *call == super::TracedCall::Open && *at == path), "{path} is not among the traced: {traced:?}");
+            std::println!("traced {} paths for {name}", traced.len());
+            let (_, untraced) = run_shipped_with(&folder, &exe, &CHILD_ARGS, &[(ATTEMPT, path.as_str())], &[], &reads, false);
+            assert!(untraced.is_empty(), "CONTROL: an untraced run reported {untraced:?}");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -401,7 +443,7 @@ blaze_sim::kind_test! {
                 #[expect(unsafe_code, reason = "pre_exec confinement entry between fork and exec, with its SAFETY")]
                 unsafe {
                     command.pre_exec(move || {
-                        let confine = blaze_sys::linux::confine::ChildConfine { ruleset: blaze_sys::Fd::new(ruleset), filter: &filter, limits: &limits, exec_fd: None };
+                        let confine = blaze_sys::linux::confine::ChildConfine { ruleset: blaze_sys::Fd::new(ruleset), filter: &filter, limits: &limits, exec_fd: None, trace: None };
                         blaze_sys::linux::confine::enter(&confine)
                             .map_err(|(_, errno)| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
                     });

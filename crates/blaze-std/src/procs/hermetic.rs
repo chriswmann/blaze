@@ -1363,7 +1363,33 @@ pub struct HermeticRun<'a> {
     pub stdout: AVec<'a, u8>,
     pub stderr: AVec<'a, u8>,
     pub reads: Reads<'a>,
+    /// What the child looked up by name, in the order it did, when the run was traced
+    /// ([`Hermetic::run_traced`]); empty otherwise.
+    pub traced: AVec<'a, TracedRead<'a>>,
 }
+
+/// What a traced call learned of its path (D235; blaze-sys `linux::trace::Call`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum TracedCall {
+    /// An open: the file's content, or that it is absent.
+    Open,
+    /// A look (stat, access, readlink): what is there, or that nothing is.
+    Look,
+    /// A folder listed: its names.
+    List,
+}
+
+/// One path a traced child looked up: absolute, its `.` and `..` folded by spelling (no
+/// symlink is followed), and how.
+#[derive(Debug)]
+pub struct TracedRead<'a> {
+    pub call: TracedCall,
+    pub path: blaze_own::AString<'a>,
+}
+
+/// The most paths one traced run reports (rule 18): past it the run is refused,
+/// [`Fault::TracedOver`].
+pub const MOST_TRACED: u32 = 1 << 16;
 
 /// The rule a refusal is by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1441,6 +1467,8 @@ pub enum Fault {
     ReadListFull(Full),
     Report(ReportError),
     OutputsOver { most: u32 },
+    /// A traced run looked up more than [`MOST_TRACED`] paths.
+    TracedOver { most: u32 },
     /// The caller's files ([`RootFiles`]) failed.
     Files(FilesError),
     /// A host call failed (rule 3: named, never retried).
@@ -1483,6 +1511,7 @@ impl Fault {
             | Fault::HostStopped { .. }
             | Fault::PlanOver { .. }
             | Fault::OutputsOver { .. }
+            | Fault::TracedOver { .. }
             | Fault::ReadListFull(_) => {
                 Rule::BoundedProgress
             }
@@ -1713,23 +1742,39 @@ impl Hermetic {
                 if let Program::Records { .. } = spec.program() {
                     return Err(HermeticError::new(name, Fault::RecordsNeedExecution));
                 }
-                self.run_inputs(cx, spec, files, alloc)
+                self.run_inputs(cx, spec, files, false, alloc)
             }
         }
     }
 
+    /// [`Hermetic::run`] at [`Level::Inputs`], with every path the child looks up by name
+    /// reported in [`HermeticRun::traced`] (D235: Linux, seccomp user notification; blaze-sys
+    /// `linux::trace`). A report, not a guard: the confinement is the same as `run`'s. No other
+    /// level or OS traces: asking is [`Fault::NoBackend`] naming why.
+    pub fn run_traced<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a>, files: &dyn RootFiles, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+        let name = spec.program().name();
+        match (spec.level(), spec.program()) {
+            (Level::Execution, _) => Err(HermeticError::new(name, Fault::NoBackend { os: "a traced run is Level::Inputs only" })),
+            (Level::Inputs, Program::Records { .. }) => Err(HermeticError::new(name, Fault::RecordsNeedExecution)),
+            (Level::Inputs, _) => self.run_inputs(cx, spec, files, true, alloc),
+        }
+    }
+
     #[cfg(target_os = "macos")]
-    fn run_inputs<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a>, files: &dyn RootFiles, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    fn run_inputs<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a>, files: &dyn RootFiles, traced: bool, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+        if traced {
+            return Err(HermeticError::new(spec.program().name(), Fault::NoBackend { os: "macOS traces no run (D235: Linux only)" }));
+        }
         seatbelt::run(&self.spawner, &self.clock, cx, spec, files, alloc)
     }
 
     #[cfg(target_os = "linux")]
-    fn run_inputs<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a>, files: &dyn RootFiles, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
-        landlock::run(&self.spawner, &self.clock, cx, spec, files, alloc)
+    fn run_inputs<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a>, files: &dyn RootFiles, traced: bool, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+        landlock::run(&self.spawner, &self.clock, cx, spec, files, traced, alloc)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn run_inputs<'a>(&self, _cx: &Cx, spec: &'a HermeticSpec<'a>, _files: &dyn RootFiles, _alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    fn run_inputs<'a>(&self, _cx: &Cx, spec: &'a HermeticSpec<'a>, _files: &dyn RootFiles, _traced: bool, _alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
         Err(HermeticError::new(spec.program().name(), Fault::NoBackend { os: "neither Linux nor macOS" }))
     }
 }

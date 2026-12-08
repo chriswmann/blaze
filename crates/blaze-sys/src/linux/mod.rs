@@ -54,6 +54,7 @@ pub mod task;
 /// The socket calls `posix::net` needs beyond `net`'s: whole message headers, batches,
 /// option bytes.
 pub mod sock;
+pub mod trace;
 mod uring;
 mod wait;
 
@@ -91,7 +92,7 @@ pub use net::{
 pub use process::{
     Children, CloneArgs, CloneFlags, Cloned, Disposition, Ended, MaskHow, Prctl, Rusage,
     SeccompFlags, SockFilter, Waited, WaitOptions, clone3_process, exit_group, exit_thread,
-    getpid, kill, pidfd_open, prctl, rt_sigaction, rt_sigprocmask, seccomp_filter, thread_name,
+    getpid, kill, pidfd_open, prctl, rt_sigaction, rt_sigprocmask, seccomp_filter, seccomp_listener, thread_name,
     wait4_now, waitid,
 };
 pub use uring::{

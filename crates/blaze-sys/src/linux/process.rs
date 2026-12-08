@@ -497,6 +497,27 @@ pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), 
     .map(|_| ())
 }
 
+/// `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER)`: `filter` added as
+/// [`seccomp_filter`] adds it, and the listener for its `SECCOMP_RET_USER_NOTIF` answers
+/// returned (closed on exec: [`super::trace::send_listener`] hands it to the parent first).
+/// Called in a child between `clone` and `execve`, so the descriptor is a bare [`Fd`].
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn seccomp_listener(filter: &[SockFilter]) -> Result<Fd, Errno> {
+    /// `SECCOMP_SET_MODE_FILTER`.
+    const SET_MODE_FILTER: usize = 1;
+    /// `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
+    const NEW_LISTENER: usize = 8;
+    let len = match u16::try_from(filter.len()) {
+        Ok(len @ 1..=4096) => len,
+        _ => return Err(Errno::Inval),
+    };
+    let program = SockFprog { len, filter: filter.as_ptr() };
+    // SAFETY: as `seccomp_filter`: a live `sock_fprog` the kernel copies and does not keep.
+    let fd = raw::check(unsafe { raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, NEW_LISTENER, core::ptr::from_ref(&program) as usize) })?;
+    i32::try_from(fd).map(Fd::new).map_err(|_| Errno::Inval)
+}
+
 /// How `rt_sigprocmask` changes the thread's mask.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MaskHow {

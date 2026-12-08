@@ -28,12 +28,14 @@
 use core::ffi::CStr;
 
 use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec, planted::NoPlant};
+use core::time::Duration;
+
 use blaze_sys::{
-    Fd,
+    Fd, Timespec,
     linux::{
-        AccessFs, AccessNet, CWD, OpenFlags, OwnedFd, PathBeneath, RulesetAttr, SockFilter,
-        confine::{self, ChildConfine, Filter, MOST_FILTER, Resource, Rlimit},
-        landlock_abi, landlock_add_rule_path, landlock_create_ruleset, openat, pread, readlinkat,
+        AccessFs, AccessNet, CWD, OpenFlags, OwnedFd, PathBeneath, PollEvents, PollFd, RulesetAttr, SockFilter,
+        confine::{self, ChildConfine, Filter, MOST_FILTER, Resource, Rlimit, TraceHandoff},
+        landlock_abi, landlock_add_rule_path, landlock_create_ruleset, openat, ppoll, pread, readlinkat, trace,
     },
 };
 
@@ -43,7 +45,7 @@ use super::inode_record::{
 };
 
 use super::{
-    Access, Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, StartView, Usage, Why,
+    Access, Budget, Fault, HermeticError, HermeticRun, HermeticSpec, MOST_TRACED, Plan, Program, RootFiles, StartView, TracedCall, TracedRead, Usage, Why,
     native::{Confiner, NativePort, run_spec},
     run_through,
 };
@@ -106,6 +108,7 @@ impl Prepared {
             filter: self.filter.get(..self.filter_len).unwrap_or(&[]),
             limits: &self.limits,
             exec_fd: self.exec_fd,
+            trace: None,
         }
     }
 }
@@ -2075,16 +2078,34 @@ pub(super) fn run<'a>(
     cx: &Cx,
     spec: &'a HermeticSpec<'a>,
     files: &dyn RootFiles,
+    traced: bool,
     alloc: Alloc<'a>,
 ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
-    let mut port = NativePort::new(spawner, clock, cx, alloc, Landlock);
-    run_through(spec, &mut port, files, &SYSTEM, alloc, NoPlant)
+    let landlock = Landlock { trace: traced.then(|| Tracer { listener: None, reads: OwnVec::new_in(alloc), alloc }) };
+    let mut port = NativePort::new(spawner, clock, cx, alloc, landlock);
+    let mut ran = run_through(spec, &mut port, files, &SYSTEM, alloc, NoPlant)?;
+    if let Some(tracer) = port.confiner.trace.take() {
+        ran.traced = tracer.reads;
+    }
+    Ok(ran)
 }
 
-/// The Linux confiner: the plan prepared here, entered by blaze-core's start in the child.
-struct Landlock;
+/// The Linux confiner: the plan prepared here, entered by blaze-core's start in the child;
+/// with a [`Tracer`] when the run is traced.
+struct Landlock<'a> {
+    trace: Option<Tracer<'a>>,
+}
 
-impl Confiner for Landlock {
+/// A traced run's parent half (D235, blaze-sys `linux::trace`): the listener the child sent,
+/// and the paths its calls named.
+struct Tracer<'a> {
+    /// `None` before the start, and after the listener hung up (every traced thread ended).
+    listener: Option<OwnedFd>,
+    reads: OwnVec<TracedRead<'a>, Alloc<'a>>,
+    alloc: Alloc<'a>,
+}
+
+impl Confiner for Landlock<'_> {
     fn start(&mut self, spawner: &Spawner, cx: &Cx, start: &StartView<'_>, streams: Streams, alloc: Alloc<'_>) -> Result<Started<Run>, Fault> {
         let spec = start.spec;
         let plan = start.plan()?;
@@ -2092,16 +2113,227 @@ impl Confiner for Landlock {
             return Err(Fault::RecordsNeedExecution);
         };
         let prepared = prepare_with_exec(plan, spec.budget(), spec.starts_programs(), spec.verified_exec_fd(), Some(alloc))?;
-        // `prepared` (the ruleset descriptor, the filter, the limits, and any verified exec fd)
-        // lives until the start returns, by which time the child has exec'd (CLONE_VFORK) and
-        // holds its own domain.
-        spawner.start_confined(cx, &run_spec(path, spec.args(), start, streams), &prepared.confine()).map_err(Fault::Run)
+        let run = run_spec(path, spec.args(), start, streams);
+        let Some(tracer) = self.trace.as_mut() else {
+            // `prepared` (the ruleset descriptor, the filter, the limits, and any verified exec
+            // fd) lives until the start returns, by which time the child has exec'd
+            // (CLONE_VFORK) and holds its own domain.
+            return spawner.start_confined(cx, &run, &prepared.confine()).map_err(Fault::Run);
+        };
+        // The child sends its listener over `child` before its `execve` (blaze-sys
+        // `linux::confine::enter`); both ends close on exec, and the parent's is read once the
+        // start returns, when the message is already queued (CLONE_VFORK).
+        let host = |call: &'static str| move |errno: blaze_sys::Errno| Fault::Host { call, code: errno.raw() };
+        let [parent, child] = blaze_sys::linux::sock::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0).map_err(host("socketpair (the trace listener's hand-off)"))?;
+        let mut trace_filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
+        let mut confine = prepared.confine();
+        confine.trace = Some(TraceHandoff { filter: confine::build_trace(&mut trace_filter), socket: child.fd() });
+        let started = spawner.start_confined(cx, &run, &confine).map_err(Fault::Run)?;
+        drop(child);
+        tracer.listener = Some(trace::recv_listener(parent.fd()).map_err(host("recvmsg (the traced child's listener)"))?);
+        Ok(started)
     }
 
     /// Nothing is read while it runs: the kernel holds CPU (`RLIMIT_CPU`: `SIGXCPU`, a budget
     /// stop) and address space (`RLIMIT_AS`: the child's allocation fails).
     fn meter(&mut self, _pid: i32) -> Result<Option<Usage>, Fault> {
         Ok(None)
+    }
+
+    fn service(&mut self, pipes: &[Fd], left: Duration) -> Result<bool, Fault> {
+        let Some(tracer) = self.trace.as_mut() else { return Ok(false) };
+        tracer.serve(pipes, left)?;
+        Ok(true)
+    }
+}
+
+/// `SOCK_CLOEXEC`.
+const SOCK_CLOEXEC: i32 = 0x8_0000;
+const SOCK_STREAM: i32 = 1;
+const AF_UNIX: i32 = 1;
+
+impl<'a> Tracer<'a> {
+    /// One poll of the listener and `pipes` for up to `left`; then every call the child is
+    /// stopped in, recorded and let go on, until none is waiting.
+    fn serve(&mut self, pipes: &[Fd], left: Duration) -> Result<(), Fault> {
+        let host = |call: &'static str| move |errno: blaze_sys::Errno| Fault::Host { call, code: errno.raw() };
+        let mut polls = [PollFd::new(Fd::new(-1), PollEvents::IN); 3];
+        let mut count = 0;
+        for fd in self.listener.as_ref().map(OwnedFd::fd).into_iter().chain(pipes.iter().copied()) {
+            if let Some(slot) = polls.get_mut(count) {
+                *slot = PollFd::new(fd, PollEvents::IN);
+                count += 1;
+            }
+        }
+        let wait = Timespec { sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX), nsec: i64::from(left.subsec_nanos()) };
+        match ppoll(polls.get_mut(..count).unwrap_or(&mut []), Some(wait), None) {
+            Ok(_) | Err(blaze_sys::Errno::Intr) => {}
+            Err(errno) => return Err(host("ppoll (a traced run's listener and pipes)")(errno)),
+        }
+        let Some(listener) = self.listener.as_ref().map(OwnedFd::fd) else { return Ok(()) };
+        let found = polls.first().map_or(PollEvents::NONE, PollFd::found);
+        if !found.contains(PollEvents::IN) {
+            if found.contains(PollEvents::HUP) || found.contains(PollEvents::ERR) {
+                self.listener = None;
+            }
+            return Ok(());
+        }
+        // Every call waiting now, each looked for with a zero wait: bounded by MOST_TRACED
+        // (each turn records one path or lets one call go).
+        loop {
+            let mut notif = trace::Notif::default();
+            match trace::recv(listener, &mut notif) {
+                Ok(()) => {}
+                // The thread ended between the poll and the receive.
+                Err(blaze_sys::Errno::NoEnt) => {}
+                Err(errno) => return Err(host("ioctl SECCOMP_IOCTL_NOTIF_RECV")(errno)),
+            }
+            if notif.id != 0 {
+                let path = self.path_of(&notif)?;
+                if trace::still_waiting(listener, notif.id).map_err(host("ioctl SECCOMP_IOCTL_NOTIF_ID_VALID"))?
+                    && let Some((call, path)) = path
+                {
+                    if self.reads.len() >= MOST_TRACED as usize {
+                        return Err(Fault::TracedOver { most: MOST_TRACED });
+                    }
+                    self.reads.push(TracedRead { call, path });
+                }
+                trace::resume(listener, notif.id).map_err(host("ioctl SECCOMP_IOCTL_NOTIF_SEND"))?;
+            }
+            let mut again = [PollFd::new(listener, PollEvents::IN)];
+            let ready = ppoll(&mut again, Some(Timespec { sec: 0, nsec: 0 }), None).map_err(host("ppoll (a traced run's listener)"))?;
+            if ready == 0 || !again[0].found().contains(PollEvents::IN) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The absolute path `notif`'s call names, its `.` and `..` folded by spelling, and what
+    /// is learned of it; `None` for a call that names no file (an empty path with
+    /// `AT_EMPTY_PATH`, a pointer the call itself will fault on, a descriptor of no path).
+    fn path_of(&self, notif: &trace::Notif) -> Result<Option<(TracedCall, blaze_own::AString<'a>)>, Fault> {
+        let Some((call, names)) = trace::traced(notif.data.nr) else { return Ok(None) };
+        let call = match call {
+            trace::Call::Open => TracedCall::Open,
+            trace::Call::Look => TracedCall::Look,
+            trace::Call::List => TracedCall::List,
+        };
+        let pid = i32::try_from(notif.pid).map_err(|_| Fault::Host { call: "a traced thread's id", code: 0 })?;
+        let arg = |at: usize| notif.data.args.get(at).copied().unwrap_or(0);
+        let mut base = [0u8; 4096];
+        let mut named = [0u8; 4096];
+        let (base, rest): (&[u8], &[u8]) = match names {
+            trace::Names::At { dir, path } => {
+                let rest = match trace::read_path(pid, arg(path), &mut named) {
+                    Ok(rest) => rest,
+                    Err(errno) => return unread(errno),
+                };
+                if rest.is_empty() {
+                    return Ok(None);
+                }
+                if rest.first() == Some(&b'/') {
+                    (&[], rest)
+                } else {
+                    let dirfd = dir.map(|at| arg(at) as u32 as i32).unwrap_or(trace::AT_FDCWD);
+                    match proc_link(pid, dirfd, &mut base) {
+                        Ok(Some(base)) => (base, rest),
+                        Ok(None) => return Ok(None),
+                        Err(errno) => return unread(errno),
+                    }
+                }
+            }
+            trace::Names::Fd { fd } => match proc_link(pid, arg(fd) as u32 as i32, &mut base) {
+                Ok(Some(base)) => (base, &[]),
+                Ok(None) => return Ok(None),
+                Err(errno) => return unread(errno),
+            },
+        };
+        let mut path = blaze_own::AString::new_in(self.alloc);
+        for part in base.split(|&b| b == b'/').chain(rest.split(|&b| b == b'/')) {
+            match part {
+                b"" | b"." => {}
+                b".." => {
+                    let cut = path.rfind('/').unwrap_or(0);
+                    path.truncate(cut);
+                }
+                part => {
+                    let part = core::str::from_utf8(part).map_err(|_| Fault::Host { call: "a traced path that is not UTF-8", code: 0 })?;
+                    path.push('/');
+                    path.push_str(part);
+                }
+            }
+        }
+        if path.is_empty() {
+            path.push('/');
+        }
+        Ok(Some((call, path)))
+    }
+}
+
+/// A traced call whose path could not be read: no file, when the call itself faults on the
+/// pointer or its thread is gone; any other refusal is named (rule 3: a trace that cannot read
+/// a path cannot report the run's reads).
+fn unread<T>(errno: blaze_sys::Errno) -> Result<Option<T>, Fault> {
+    match errno {
+        blaze_sys::Errno::Fault | blaze_sys::Errno::Srch | blaze_sys::Errno::NoEnt => Ok(None),
+        errno => Err(Fault::Host { call: "process_vm_readv or readlink (a traced call's path)", code: errno.raw() }),
+    }
+}
+
+/// What `/proc/<pid>/cwd` (for `AT_FDCWD`) or `/proc/<pid>/fd/<fd>` links to: `None` when it
+/// is no path (a pipe, a socket, an anonymous inode).
+fn proc_link(pid: i32, fd: i32, into: &mut [u8; 4096]) -> Result<Option<&[u8]>, blaze_sys::Errno> {
+    let mut name = [0u8; 48];
+    let mut at = 0;
+    let mut put = |bytes: &[u8]| {
+        for &b in bytes {
+            if let Some(slot) = name.get_mut(at) {
+                *slot = b;
+                at += 1;
+            }
+        }
+    };
+    put(b"/proc/");
+    put(Decimal::of(i64::from(pid)).digits());
+    if fd == trace::AT_FDCWD {
+        put(b"/cwd");
+    } else {
+        put(b"/fd/");
+        put(Decimal::of(i64::from(fd)).digits());
+    }
+    put(b"\0");
+    let path = CStr::from_bytes_until_nul(&name).map_err(|_| blaze_sys::Errno::NameTooLong)?;
+    let link = readlinkat(CWD, blaze_sys::Path::new(path), into)?;
+    Ok(if link.first() == Some(&b'/') { Some(link) } else { None })
+}
+
+/// A non-negative id's decimal digits, on the stack (a pid or a descriptor in a `/proc`
+/// path; a negative one names no entry, and its digits are its magnitude's).
+struct Decimal {
+    digits: [u8; 20],
+    start: usize,
+}
+
+impl Decimal {
+    fn of(value: i64) -> Decimal {
+        let mut digits = [0u8; 20];
+        let mut start = digits.len();
+        let mut n = value.unsigned_abs();
+        while start > 0 {
+            start -= 1;
+            if let Some(slot) = digits.get_mut(start) {
+                *slot = b"0123456789".get(usize::try_from(n % 10).unwrap_or(0)).copied().unwrap_or(b'0');
+            }
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        Decimal { digits, start }
+    }
+
+    fn digits(&self) -> &[u8] {
+        self.digits.get(self.start..).unwrap_or(&[])
     }
 }
 
