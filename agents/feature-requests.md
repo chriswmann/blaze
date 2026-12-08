@@ -487,3 +487,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   `readelf -d` says "no .dynamic section in the dynamic segment" (it reads `PT_DYNAMIC` fine)
   and tools that go by sections (objdump, `readelf -S`) see little. The loader needs none of it;
   `.dynamic`, `.dynsym`, `.dynstr`, `.rela.dyn` and the rest belong in the table.
+- **Bug (found 2026-12-08, twice)**: the hello-world smoke's body-edit step exits 125 with the
+  store's `SweptUnder` ("a root of this commit names the record ..., which another process's
+  cleanup slice replaced since"), once on PR #5's tree and once on this branch's (`920ebd31`),
+  both on 4 cores with one command at a time. The refusal folded three conditions into one
+  message (rounds spent, not mapped here, a pointer record), so neither occurrence says which;
+  `StoreError::SweptUnder` now carries `why: Swept`. A stricter check: an error variant per
+  condition, so one message cannot stand for several causes.
