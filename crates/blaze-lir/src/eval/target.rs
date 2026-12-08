@@ -17,8 +17,9 @@ use crate::Op;
 mod tests;
 
 /// The link names the evaluator runs as no effect: blaze-build `Target::link_name` of each of
-/// `ALL`.
-pub(super) const NO_EFFECT: [&[u8]; 4] = [b"llvm.aarch64.isb", b"llvm.aarch64.dmb", b"llvm.aarch64.dsb", b"llvm.aarch64.hint"];
+/// `ALL` (barriers and hints of one immediate), then `Target::X86Pause` (no operand).
+pub(super) const NO_EFFECT: [&[u8]; 5] =
+    [b"llvm.aarch64.isb", b"llvm.aarch64.dmb", b"llvm.aarch64.dsb", b"llvm.aarch64.hint", b"llvm.x86.sse2.pause"];
 
 /// Reflected IEEE 802.3 CRC-32 polynomial (`crc32b`/`crc32x`).
 const CRC32_IEEE_POLY: u32 = 0xEDB8_8320;

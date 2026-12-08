@@ -720,6 +720,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Unreachable
                 | Op::Splat
                 | Op::Extract
+                | Op::Shuffle
                 | Op::ReduceAdd
                 | Op::ReduceAnd
                 | Op::ReduceOr
@@ -777,6 +778,13 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     Op::Fadd | Op::Fsub | Op::Fmul => vfp,
                     Op::Fma => vfp && has_fma,
                     Op::Fmuladd => vfp,
+                    // Gathered through the red zone (the emitter's `Op::Shuffle`): 128-bit
+                    // operands and result only.
+                    Op::Shuffle => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let a_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at)));
+                        vw == VecW::W128 && is_vec128_ty(a_ty) == Some((vsize, vfp))
+                    }
                     Op::Select => {
                         let at = to_idx(at_u32(view.data, inst));
                         is_vec_mask_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at)))).is_some()
@@ -805,6 +813,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             let tok = if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
+            } else if name == b"llvm.x86.sse2.pause" {
+                argc == 0 && ty == Ty::NONE
             } else if has_avx2 && name == b"blaze.neon.tbl16" && argc == 2 {
                 is_vec128_ty(ty) == Some((0, false))
                     && is_vec128_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)))) == Some((0, false))
@@ -2897,6 +2907,40 @@ pub(crate) fn emit_sota_x64<'a>(
                                 what: "unsupported x86-64 vector target_intrinsic",
                             });
                         }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Shuffle => {
+                        // A 128-bit shuffle by a constant mask (check_x64_subset: both operands
+                        // and the result 128-bit, one lane type). SSE2 has no general byte
+                        // permute (`pshufb` is SSSE3), so the lanes are gathered through memory:
+                        // `a` then `b` stored at `[rsp - 32]`, each result lane copied through
+                        // `r10` to `[rsp - 48]`, the result loaded from there.
+                        //
+                        // ASSUMPTION: the 48 bytes below `rsp` are the SysV x86-64 red zone
+                        // (System V AMD64 ABI 3.2.2: 128 bytes below `rsp` that signal and
+                        // interrupt handlers leave alone). Nothing between the stores and the
+                        // load calls, pushes or moves `rsp`, and this function's own frame
+                        // (spills, saved registers) is all at or above `rsp`.
+                        const RED_A: i32 = -32;
+                        const RED_OUT: i32 = -48;
+                        let at = to_idx(at_u32(view.data, inst));
+                        let a_v = at_u32(view.extra, at);
+                        let b_v = at_u32(view.extra, at + 1);
+                        let lanes = to_idx(at_u32(view.extra, at + 2));
+                        let lane_bytes = 1u8 << vsize;
+                        let va = load_vec(&mut code, a_v, XMM15)?;
+                        x64::movdqu_store(&mut code, va, RSP, RED_A);
+                        let vb = load_vec(&mut code, b_v, XMM15)?;
+                        x64::movdqu_store(&mut code, vb, RSP, RED_A + 16);
+                        for lane in 0..lanes {
+                            let from = at_u32(view.extra, at + 3 + lane);
+                            let from_off = RED_A + i32_of(from).wrapping_mul(i32::from(lane_bytes));
+                            let to_off = RED_OUT + i32_of(lane).wrapping_mul(i32::from(lane_bytes));
+                            x64::load_disp(&mut code, lane_bytes, R10, RSP, from_off);
+                            x64::store_disp(&mut code, lane_bytes, R10, RSP, to_off);
+                        }
+                        let (vd, sp) = dst_vec(inst)?;
+                        x64::movdqu_load(&mut code, vd, RSP, RED_OUT);
                         store_vec_spill(&mut code, vd, sp);
                     }
                     _ => {
@@ -5780,6 +5824,8 @@ pub(crate) fn emit_sota_x64<'a>(
                         let ptr_v = at_u32(view.extra, at + 2);
                         let rptr = load_gpr(&mut code, ptr_v, R10)?;
                         x64::prefetcht0(&mut code, rptr, 0);
+                    } else if name == b"llvm.x86.sse2.pause" {
+                        x64::pause(&mut code);
                     } else {
                         return Err(TierError::Refused {
                             tier: TIER,

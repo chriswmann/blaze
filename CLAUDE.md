@@ -44,9 +44,9 @@ Known gaps, as found in the tree:
   caught, and an uncaught one exits 101. The executable has a `.symtab`, so gdb and `nm` name
   its functions. Functions the Sota x86-64 selector refuses become unbuilt stubs, which print
   their reason and exit 125 when called (`strings <exe> | grep 'called unbuilt function'`).
-  hello's remaining stubs, none reached by it: vector `shuffle` (`concat_swizzle`) and `pause`
-  (`llvm.x86.sse2.pause`, refused by blaze-build's intrinsics). memchr's `static FN`, vector
-  `bitmask`, and i128 parameters and arithmetic are built now.
+  hello builds with no stubs (2026-12-07): 128-bit vector `shuffle` (gathered through the red
+  zone on baseline SSE2) and `pause` (`llvm.x86.sse2.pause`) are built now, as are memchr's
+  `static FN`, vector `bitmask`, and i128 parameters and arithmetic.
 
   Other gaps: compound parameters, non-C conventions, explicit tail calls of stacked
   arguments, and no x86-64 decoder, so `no_address_word` checks only the site forms. The
@@ -82,7 +82,7 @@ Known gaps, as found in the tree:
   and so does `native_so.rs` (a native image's shared object).
 - **A real project builds and runs (2026-11-30): `chriswmann/ccsbl`** (clap, strum, thiserror,
   tracing, tempfile; 56 crates). `blaze build --release` writes a 16 MB executable (37,265
-  functions, 4 stubs: `concat_swizzle`'s vector `shuffle`) whose scripts and error paths behave
+  functions, 4 stubs then: `concat_swizzle`'s vector `shuffle`, built since 2026-12-07) whose scripts and error paths behave
   as its README says; `blaze run` runs it, and `blaze test` passes its 44 tests. The export
   LTO path stops the build at the first function the x86-64 selector refuses (no stub there),
   so a project's reached code must all be in the selector.
