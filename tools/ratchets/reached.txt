@@ -87,7 +87,7 @@ crates/blaze-native	0	crates/blaze-code,crates/blaze-hash,crates/blaze-leb128,cr
 crates/blaze-own	0	crates/blaze-check,crates/blaze-memchr
 crates/blaze-phf	0	-
 crates/blaze-pins	0	-
-crates/blaze-proc-macro	3	crates/blaze-apple-sdk,crates/blaze-base-tools,crates/blaze-build-script,crates/blaze-core,crates/blaze-expand,crates/blaze-fetch,crates/blaze-format,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-mem,crates/blaze-own,crates/blaze-pins,crates/blaze-record,crates/blaze-roots,crates/blaze-sha256,crates/blaze-spawn,crates/blaze-std,crates/blaze-unit-graph,crates/blaze-wasi
+crates/blaze-proc-macro	3	crates/blaze-apple-sdk,crates/blaze-base-tools,crates/blaze-build-script,crates/blaze-core,crates/blaze-expand,crates/blaze-fetch,crates/blaze-format,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-mem,crates/blaze-native,crates/blaze-own,crates/blaze-pins,crates/blaze-record,crates/blaze-roots,crates/blaze-sha256,crates/blaze-spawn,crates/blaze-std,crates/blaze-unit-graph,crates/blaze-wasi
 crates/blaze-producers	0	crates/blaze-ids,crates/blaze-own,crates/blaze-toml
 crates/blaze-query	0	-
 crates/blaze-queue	0	crates/blaze-check,crates/blaze-own,crates/blaze-spin

@@ -259,8 +259,8 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
 /// run key holds the layout word, so an old home's record is made again, never read as this
 /// one. This layout's sonames round-trip, and out of order they are refused.
 #[test]
-fn a_bzbsout7_record_is_refused_and_sonames_round_trip() {
-    let alloc = Alloc::global();
+fn a_previous_layout_record_is_refused_and_sonames_round_trip() {
+    let alloc = blaze_own::testing::heap().alloc();
     let mut out = Outputs::new_in(OUT, alloc);
     out.link_libs.push(String::from_str_in("ssl", alloc));
     for (name, soname) in [("crypto", "libcrypto.so.3"), ("ssl", "libssl.so.3")] {
