@@ -1017,3 +1017,106 @@ fn memset_fills_exactly_its_bytes() {
         assert!(dst[len..].iter().all(|&b| b == 0x11), "nothing past len {len} written");
     }
 }
+
+/// `f(a, b, out)`: `s = shuffle(*a, *b, first)`, `t = shuffle(s, *a, second)`, then `out[0..16]
+/// = s` and `out[16..32] = t`, of `<lanes x elem>` (128 bits); `t` reads `s`, so one shuffle's
+/// result is the next one's operand.
+fn shuffle_pair_of(elem: blaze_lir::Scalar, lanes: u32, first: &[u32], second: &[u32]) -> Func<A> {
+    let v = Ty::vector(elem, lanes).expect("a vector type");
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (pa, pb, out) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::PTR));
+    let (x, y) = (b.load(v, Flags::NONE, pa, 0, MemAttrs::default()), b.load(v, Flags::NONE, pb, 0, MemAttrs::default()));
+    let s = b.shuffle(v, x, y, first);
+    let t = b.shuffle(v, s, x, second);
+    b.store(Flags::NONE, s, out, 0, MemAttrs::default());
+    b.store(Flags::NONE, t, out, 16, MemAttrs::default());
+    b.ret(&[]);
+    b.finish_checked().expect("builds")
+}
+
+/// The lanes `mask` names of `a` then `b`, each `lane_bytes` wide: what a shuffle means.
+fn shuffled(a: &[u8; 16], b: &[u8; 16], mask: &[u32], lane_bytes: usize) -> [u8; 16] {
+    let mut both = [0u8; 32];
+    both[..16].copy_from_slice(a);
+    both[16..].copy_from_slice(b);
+    let mut out = [0u8; 16];
+    for (lane, &from) in mask.iter().enumerate() {
+        let from = from as usize * lane_bytes;
+        out[lane * lane_bytes..(lane + 1) * lane_bytes].copy_from_slice(&both[from..from + lane_bytes]);
+    }
+    out
+}
+
+/// A 128-bit `shuffle` (baseline SSE2, no `pshufb`) gives the lanes its mask names, for 8-, 16-,
+/// 32- and 64-bit integer lanes and 32- and 64-bit float lanes, over fixed masks (identity,
+/// reverse, a rotate across both operands as `concat_swizzle` makes, one lane repeated) and
+/// pseudo-random ones.
+#[test]
+fn shuffle_gives_the_lanes_its_mask_names() {
+    use blaze_lir::Scalar;
+    let a: [u8; 16] = core::array::from_fn(|i| i as u8 + 1);
+    let b: [u8; 16] = core::array::from_fn(|i| 0xA0 + i as u8);
+    let mut seed = 0x9E37_79B9u32;
+    for (elem, lanes) in [(Scalar::I8, 16u32), (Scalar::I16, 8), (Scalar::I32, 4), (Scalar::I64, 2), (Scalar::F32, 4), (Scalar::F64, 2)] {
+        let lane_bytes = 16 / lanes as usize;
+        let mut masks: blaze_own::Vec<blaze_own::Vec<u32, A>, A> = blaze_own::Vec::new_in(heap());
+        let mut push = |f: &dyn Fn(u32) -> u32| {
+            let mut m = blaze_own::Vec::new_in(heap());
+            (0..lanes).for_each(|k| m.push(f(k)));
+            masks.push(m);
+        };
+        push(&|k| k);
+        push(&|k| lanes - 1 - k);
+        push(&|k| (k + 1) % (2 * lanes));
+        push(&|k| (k + lanes - 1) % (2 * lanes));
+        push(&|_| lanes);
+        for _ in 0..6 {
+            let start = seed;
+            push(&|k| start.wrapping_mul(2_654_435_761).wrapping_add(k.wrapping_mul(40_503)).rotate_left(k) % (2 * lanes));
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        }
+        for first in masks.iter() {
+            for second in masks.iter() {
+                let exec = placed(&shuffle_pair_of(elem, lanes, first, second));
+                let mut out = [0x55u8; 32];
+                call3(&exec, a.as_ptr() as u64, b.as_ptr() as u64, out.as_mut_ptr() as u64);
+                let s = shuffled(&a, &b, first, lane_bytes);
+                let t = shuffled(&s, &a, second, lane_bytes);
+                bstd::test::assert_eq!(&out[..16], &s[..], show_with(|o| _ = o.int(lanes).str(" lanes: the first shuffle")));
+                bstd::test::assert_eq!(&out[16..], &t[..], show_with(|o| _ = o.int(lanes).str(" lanes: the second shuffle, of the first's result")));
+            }
+        }
+    }
+}
+
+/// `f(x) = { pause(); x + 1 }`: core's `hint::spin_loop` on x86-64.
+fn pause_then_increment() -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let void = b.sig(Conv::C, Variadic::No, &[], &[]);
+    let id = b.intrinsic("llvm.x86.sse2.pause", void);
+    b.target_intrinsic(id, &[]);
+    let one = b.iconst(Ty::I64, 1);
+    let y = b.binary(Op::Add, Flags::NONE, x, one);
+    b.ret(&[y]);
+    b.finish_checked().expect("builds")
+}
+
+/// `llvm.x86.sse2.pause` is encoded as `pause` (`F3 90`) and changes nothing else.
+#[test]
+fn pause_is_a_hint_and_nothing_else() {
+    let func = pause_then_increment();
+    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
+    let emitted = Sota::standalone().emit(verified, &NoNames, X86_64_LINUX, heap()).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
+    assert!(emitted.code.windows(2).any(|w| w == [0xf3, 0x90]), "no pause in {:02x?}", emitted.code.as_slice());
+    let exec = placed(&func);
+    bstd::test::assert_eq!(call1(&exec, 41), 42);
+}

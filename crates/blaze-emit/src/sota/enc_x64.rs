@@ -767,6 +767,11 @@ pub(crate) fn ud2<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0x0b]);
 }
 
+/// `pause` (`F3 90`): the spin-wait hint (SSE2; on older processors `rep nop`, a no-op).
+pub(crate) fn pause<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0x90]);
+}
+
 /// `rep movsb` (`F3 A4`): copies `rcx` bytes from `[rsi]` to `[rdi]`, upward (the direction flag
 /// is clear across calls, System V AMD64 3.2.1), leaving `rsi`, `rdi` past them and `rcx` 0.
 pub(crate) fn rep_movsb<A: Allocator>(buf: &mut Vec<u8, A>) {

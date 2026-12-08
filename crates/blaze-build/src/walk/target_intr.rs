@@ -65,6 +65,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             Target::Sha2(f) => self.sha2_intrinsic(e, list, t, f),
             Target::Crc32(f) => self.crc32_intrinsic(e, list, t, f),
             Target::Pmull(f) => self.pmull_intrinsic(e, list, t, f),
+            // The spin-wait hint: `fn()`, no operand, no result.
+            Target::X86Pause => {
+                if !list.is_empty() {
+                    return Err(BuildError::Target { target: t, expr: Some(e), why: "llvm.x86.sse2.pause expects no argument" });
+                }
+                if self.live {
+                    intrinsics::target::build_pause(&mut self.b);
+                }
+                self.push_val(V::None, None);
+                Ok(())
+            }
             Target::Wasm64MemoryGrow => {
                 let &[mem_arg, pages_arg] = list else {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "llvm.wasm.memory.grow.i64 expects (u32, usize)" });

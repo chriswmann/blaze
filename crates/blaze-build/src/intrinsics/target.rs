@@ -83,6 +83,10 @@ pub enum Target {
     Aarch64Dsb,
     /// `llvm.aarch64.hint`: a hint instruction, `hint #imm` (`yield` is `hint #1`).
     Aarch64Hint,
+    /// `llvm.x86.sse2.pause`: the spin-wait hint, `pause` (stdarch `x86/sse2.rs` `_mm_pause`,
+    /// which core's `hint::spin_loop` calls on x86-64). `fn()`, no immediate and no result;
+    /// built by [`build_pause`].
+    X86Pause,
     /// `llvm.wasm.memory.grow.i64`: WebAssembly `memory64` `memory.grow` `(mem: u32, pages: usize) -> usize`.
     Wasm64MemoryGrow,
     /// `llvm.wasm.memory.size.i64`: WebAssembly `memory64` `memory.size` `(mem: u32) -> usize`.
@@ -157,6 +161,9 @@ pub fn named(link_name: &str) -> Result<Target, UnknownTarget> {
     if link_name == "llvm.wasm.memory.grow.i64" {
         return Ok(Target::Wasm64MemoryGrow);
     }
+    if link_name == "llvm.x86.sse2.pause" {
+        return Ok(Target::X86Pause);
+    }
     if link_name == "llvm.wasm.memory.size.i64" {
         return Ok(Target::Wasm64MemorySize);
     }
@@ -171,6 +178,7 @@ impl Target {
             Target::Aarch64Dmb => "llvm.aarch64.dmb",
             Target::Aarch64Dsb => "llvm.aarch64.dsb",
             Target::Aarch64Hint => "llvm.aarch64.hint",
+            Target::X86Pause => "llvm.x86.sse2.pause",
             Target::Wasm64MemoryGrow => "llvm.wasm.memory.grow.i64",
             Target::Wasm64MemorySize => "llvm.wasm.memory.size.i64",
             Target::Float(call) => call.link_name(),
@@ -207,6 +215,9 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         Target::Wasm64MemoryGrow | Target::Wasm64MemorySize => {
             return Err(BuildError::Target { target: t, expr: None, why: "a wasm64 memory intrinsic built as a barrier (a build bug)" });
         }
+        Target::X86Pause => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`pause` takes no immediate: built by build_pause (a build bug)" });
+        }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
     // `ty` answers `Ty::NONE` for a value past the function's, so the index below is in range
@@ -221,4 +232,12 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
     let id = b.intrinsic(t.link_name(), sig);
     b.target_intrinsic(id, &[imm]);
     Ok(())
+}
+
+/// Builds a call of [`Target::X86Pause`]: declares it once per function as `fn()` in `Conv::C`,
+/// then emits `target_intrinsic` with no operand.
+pub fn build_pause<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    let id = b.intrinsic(Target::X86Pause.link_name(), sig);
+    b.target_intrinsic(id, &[]);
 }
