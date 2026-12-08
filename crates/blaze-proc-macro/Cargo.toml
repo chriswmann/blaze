@@ -41,6 +41,9 @@ blaze-build-script.workspace = true
 blaze-base-tools = { workspace = true, optional = true }
 # The pinned nightly in a module's key and the clang pin table (pins/, read at compile time).
 blaze-pins.workspace = true
+# `host_reads::sonames`: which `rustc-link-lib` names are host libraries (`libraries::source`)
+# and the `DT_SONAME` of each one's shared object (`soname`), both sans-IO (D235).
+blaze-native.workspace = true
 # The macOS SDK's version from its `SDKSettings.json`: the native runs' key holds it (native_unit.rs).
 blaze-apple-sdk.workspace = true
 # `TokenStream`, `Produced`, `ProcDiagnostic`, `TokenOrigin`, `lex`: the hook's types.

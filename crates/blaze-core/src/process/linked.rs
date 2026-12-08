@@ -179,6 +179,7 @@ impl LinkOp {
                     Step::NoNewPrivs => "confining it before its program ran: prctl(PR_SET_NO_NEW_PRIVS) (D177)",
                     Step::Limit(_) => "confining it before its program ran: prlimit64 of a resource limit (D177)",
                     Step::Landlock => "confining it before its program ran: landlock_restrict_self (D177)",
+                    Step::Trace => "tracing it before its program ran: seccomp(NEW_LISTENER) and its listener's hand-off to the parent (D235)",
                     Step::Seccomp => "confining it before its program ran: seccomp(SET_MODE_FILTER) (D177)",
                 }
             }

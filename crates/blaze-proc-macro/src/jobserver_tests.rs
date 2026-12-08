@@ -157,7 +157,7 @@ fn overlapping_runs_of_same_key_use_disjoint_work_dirs_and_clean_up() {
         let mut guard_a0 = crate::native_unit::RunWorkGuard::new(&work_dir, alloc);
         let out_a0 = crate::native_unit::fresh_folder(&work_dir, out_a0_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out a0");
         guard_a0.push_dir(blaze_own::AString::from_str_in(out_a0_rel.as_str(), alloc));
-        let _facts_a0 = crate::native_facts::prepare(&placed, &work_dir, rk_a0.as_str(), None, alloc).expect("facts a0");
+        let _facts_a0 = crate::native_facts::prepare(&placed, &work_dir, rk_a0.as_str(), None, "x86_64-unknown-linux-gnu", &blaze_build_script::probe::Table::EMPTY, &[], alloc).expect("facts a0");
         guard_a0.push_dir(blaze_own::format_in!(alloc, "facts/{}", rk_a0.as_str()));
         guard_a0.push_file(blaze_own::AString::from_str_in(lock_a0_rel.as_str(), alloc));
 
@@ -170,14 +170,14 @@ fn overlapping_runs_of_same_key_use_disjoint_work_dirs_and_clean_up() {
         let mut guard_a1 = crate::native_unit::RunWorkGuard::new(&work_dir, alloc);
         let _out_a1 = crate::native_unit::fresh_folder(&work_dir, out_a1_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out a1");
         guard_a1.push_dir(blaze_own::AString::from_str_in(out_a1_rel.as_str(), alloc));
-        let _facts_a1 = crate::native_facts::prepare(&placed, &work_dir, rk_a1.as_str(), None, alloc).expect("facts a1");
+        let _facts_a1 = crate::native_facts::prepare(&placed, &work_dir, rk_a1.as_str(), None, "x86_64-unknown-linux-gnu", &blaze_build_script::probe::Table::EMPTY, &[], alloc).expect("facts a1");
         guard_a1.push_dir(blaze_own::format_in!(alloc, "facts/{}", rk_a1.as_str()));
         guard_a1.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", rk_a1.as_str()));
 
         let mut guard_b0 = crate::native_unit::RunWorkGuard::new(&work_dir, alloc);
         let _out_b0 = crate::native_unit::fresh_folder(&work_dir, out_b0_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out b0");
         guard_b0.push_dir(blaze_own::AString::from_str_in(out_b0_rel.as_str(), alloc));
-        let _facts_b0 = crate::native_facts::prepare(&placed, &work_dir, rk_b0.as_str(), None, alloc).expect("facts b0");
+        let _facts_b0 = crate::native_facts::prepare(&placed, &work_dir, rk_b0.as_str(), None, "x86_64-unknown-linux-gnu", &blaze_build_script::probe::Table::EMPTY, &[], alloc).expect("facts b0");
         guard_b0.push_dir(blaze_own::format_in!(alloc, "facts/{}", rk_b0.as_str()));
         guard_b0.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", rk_b0.as_str()));
 

@@ -420,7 +420,7 @@ exit 1
         let alloc = heap.alloc();
         let pins = pins();
         let setting = SpawnSetting::facts_only(pins.clone());
-        let run = native_facts::prepare(exe.to_str().unwrap(), dir.0.to_str().unwrap(), "unit", Some(&pins), alloc).unwrap();
+        let run = native_facts::prepare(exe.to_str().unwrap(), dir.0.to_str().unwrap(), "unit", Some(&pins), crate::graph::TRIPLE, &blaze_build_script::probe::Table::EMPTY, &[], alloc).unwrap();
         let log = Path::new(&run.log_dir).join(LOG_FILE);
         let read = libusb_probe(&pins, alloc);
         let mut cells = ReadList::new_in(heap.shared());
@@ -452,7 +452,7 @@ exit 1
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let pins = pins();
-        let run = native_facts::prepare(exe.to_str().unwrap(), dir.0.to_str().unwrap(), "unit", Some(&pins), alloc).unwrap();
+        let run = native_facts::prepare(exe.to_str().unwrap(), dir.0.to_str().unwrap(), "unit", Some(&pins), crate::graph::TRIPLE, &blaze_build_script::probe::Table::EMPTY, &[], alloc).unwrap();
         let log = Path::new(&run.log_dir).join(blaze_build_script::fact_shim::LOG_FILE);
         fs::write(&log, format!("a{SUBJECT}\0")).unwrap();
         fs::write(&log, b"").unwrap();

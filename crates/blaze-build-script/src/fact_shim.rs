@@ -29,12 +29,28 @@
 //! to a shared cache). Sans-IO: the binary and the runner do the IO.
 #![blaze::sans_io]
 
+use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_text::{PutDisplay as _, Writes as _};
 
-use crate::facts::{self, Pins};
+use crate::{
+    facts::{self, Pins},
+    probe, probe_ask,
+};
 
-/// The programs the shim answers as, by `argv[0]`'s last component. Sorted.
+/// The programs the shim answers as from the fact pins, by `argv[0]`'s last component. Sorted.
 pub const PROGRAMS: [&str; 3] = ["pkg-config", "pkgconf", "sw_vers"];
+
+/// The programs the shim answers as from the run's key's answers ([`ANSWERS_FILE`]: the pinned
+/// nightly's version text and the side's probe table, `probe::answers_id` in the run's key, as
+/// the wasm path answers them, spawn_route.rs `Route::Rustc` and `Route::CargoVersion`). Their
+/// questions are no reads: the key already holds every answer they can get (D235). Sorted.
+pub const KEYED: [&str; 2] = ["cargo", "rustc"];
+
+/// Under the run's facts folder: the keyed answers' file ([`encode_answers`]).
+pub const ANSWERS_FILE: &str = "answers";
+
+const ANSWERS_HEAD: &str = "blaze rustc answers 1\n";
 
 /// The shim binary's file name.
 pub const SHIM_NAME: &str = "blaze-fact-shim";
@@ -68,6 +84,9 @@ pub enum ShimError {
     PinsTrailing,
     /// A log entry with no kind byte, no NUL end, or a subject not UTF-8.
     LogEntry { at: usize },
+    /// The answers file has no head, no `host` line, or a row that is not `<64 hex> <0|1>`,
+    /// sorted: the line's byte offset.
+    Answers { at: usize },
 }
 
 impl core::fmt::Display for ShimError {
@@ -77,6 +96,7 @@ impl core::fmt::Display for ShimError {
             ShimError::PinsField { field } => write!(f, "the fact shim's {PINS_FILE} file: field `{field}` is missing or malformed (D112)"),
             ShimError::PinsTrailing => write!(f, "the fact shim's {PINS_FILE} file has bytes after its last field (D112)"),
             ShimError::LogEntry { at } => write!(f, "the fact shim's {LOG_DIR}/{LOG_FILE}: entry at byte {at} is malformed (D112)"),
+            ShimError::Answers { at } => write!(f, "the fact shim's {ANSWERS_FILE} file: the line at byte {at} is malformed (D235)"),
         }
     }
 }
@@ -140,6 +160,134 @@ pub fn decode_pins(text: &str) -> Result<Option<Pins<'_>>, ShimError> {
     Ok(Some(Pins { clang_version_text: values[0], macos_product_version: values[1], macos_build_version: values[2] }))
 }
 
+/// The keyed answers a run's shim reads ([`ANSWERS_FILE`]): the run's host (rustc's default
+/// target and `-vV`'s `host:` line) and its side's probe table rows, sorted by key.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answers<'t, 'a> {
+    pub host: &'t str,
+    pub rows: AVec<'a, (ContentId, bool)>,
+}
+
+/// The answers file's text for a run on `host` with `table`: the head, `host <triple>`, then
+/// each row as `<key hex> <0|1>`, in the table's (sorted) order.
+pub fn encode_answers(host: &str, table: &probe::Table<'_>, out: &mut AString<'_>) {
+    out.push_str(ANSWERS_HEAD);
+    out.push_str("host ");
+    out.push_str(host);
+    out.push('\n');
+    for row in table.rows {
+        out.hex_bytes(&row.key.0).str(if row.accepted { " 1\n" } else { " 0\n" });
+    }
+}
+
+/// The answers [`encode_answers`] wrote; anything else is refused at the line it breaks.
+pub fn decode_answers<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Answers<'t, 'a>, ShimError> {
+    let rest = text.strip_prefix(ANSWERS_HEAD).ok_or(ShimError::Answers { at: 0 })?;
+    let mut at = ANSWERS_HEAD.len();
+    let (line, mut rest) = rest.split_once('\n').ok_or(ShimError::Answers { at })?;
+    let host = line.strip_prefix("host ").filter(|host| !host.is_empty()).ok_or(ShimError::Answers { at })?;
+    at += line.len() + 1;
+    let mut rows: AVec<'a, (ContentId, bool)> = Vec::new_in(alloc);
+    while !rest.is_empty() {
+        let bad = ShimError::Answers { at };
+        let (line, after) = rest.split_once('\n').ok_or(bad)?;
+        let (hex, accepted) = line.split_once(' ').ok_or(bad)?;
+        let key = ContentId(blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|_| bad)?);
+        let accepted = match accepted {
+            "1" => true,
+            "0" => false,
+            _ => return Err(bad),
+        };
+        if let Some(&(last, _)) = rows.last()
+            && last >= key
+        {
+            return Err(bad);
+        }
+        rows.push((key, accepted));
+        at += line.len() + 1;
+        rest = after;
+    }
+    Ok(Answers { host, rows })
+}
+
+/// The shim's answer to `argv0 args..`, a program of [`KEYED`], from the run's `answers`:
+/// `rustc`'s version forms and try-compiles as the wasm path answers them
+/// (blaze-proc-macro script_sandbox.rs `Route::Rustc`), `cargo`'s version. A try-compile's
+/// input is read by the driver through `input` (stdin, or a file under the working folder). A
+/// question no answer covers is refused by name (rule 3): the run then fails naming it.
+pub fn ask_keyed<'a>(
+    argv0: &str,
+    args: &[&str],
+    answers: Option<&Answers<'_, '_>>,
+    input: &mut dyn FnMut(probe_ask::Snippet<'_>) -> Result<AVec<'a, u8>, AString<'a>>,
+    alloc: Alloc<'a>,
+) -> Reply<'a> {
+    let name = program_name(argv0);
+    let mut subject = String::from_str_in(name, alloc);
+    for arg in args {
+        subject.push('\n');
+        subject.push_str(arg);
+    }
+    let refuse = |subject: AString<'a>, why: &dyn Fn(&mut AString<'a>)| refused(name, args, "D235, rule 3", subject, why, alloc);
+    let said = |code: i32, stdout: AString<'a>, stderr: AString<'a>, subject: AString<'a>| Reply { code, stdout, stderr, answered: true, subject };
+    let Some(answers) = answers else {
+        return refuse(subject, &|o| {
+            o.str("the run's ").str(ANSWERS_FILE).str(" file was not given");
+        });
+    };
+    match name {
+        "cargo" if probe::is_cargo_version(name, args) => said(0, probe::cargo_version(alloc), String::new_in(alloc), subject),
+        "cargo" => refuse(subject, &|o| {
+            o.str("only cargo's version is answered; blaze runs no cargo (rule 1)");
+        }),
+        "rustc" => match probe_ask::classify(args, alloc) {
+            Err(no) => refuse(subject, &|o| {
+                o.str("argument ").int(no.at).str(" is not read: ").put_display(&no.why);
+            }),
+            Ok(probe_ask::Ask::Version { verbose }) => said(0, probe::version(verbose, answers.host, alloc), String::new_in(alloc), subject),
+            Ok(probe_ask::Ask::Print { what, .. }) => refuse(subject, &|o| {
+                o.str("`--print ").str(what).str("` is not answered yet (as on the wasm path)");
+            }),
+            Ok(probe_ask::Ask::Compile(compile)) => {
+                let bytes = match input(compile.input) {
+                    Ok(bytes) => bytes,
+                    Err(why) => {
+                        return refuse(subject, &|o| {
+                            o.str("the try-compile's input: ").str(why.as_str());
+                        });
+                    }
+                };
+                let mut rows: AVec<'_, probe::Row> = Vec::with_capacity_in(answers.rows.len(), alloc);
+                rows.extend(answers.rows.iter().map(|&(key, accepted)| probe::Row { key, accepted }));
+                let answered = probe_ask::answer(&compile, answers.host, &bytes, &probe::Table { rows: &rows });
+                match answered.verdict {
+                    probe_ask::Verdict::Accepted(_) => said(0, String::new_in(alloc), String::new_in(alloc), subject),
+                    probe_ask::Verdict::Rejected(rejection) => said(1, String::new_in(alloc), rejection.stderr(&compile, &bytes, alloc), subject),
+                    probe_ask::Verdict::Unanswered(_) => refuse(subject, &|o| {
+                        o.str("no pinned row answers this try-compile for ").str(answered.target).str(" (its key ").hex_bytes(&answered.key.0).byte(b')');
+                    }),
+                }
+            }
+        },
+        _ => refuse(subject, &|o| {
+            o.str("`").str(name).str("` is not a program the keyed answers cover (fact_shim::KEYED)");
+        }),
+    }
+}
+
+/// The reply refusing `name args..` under `ruling`: `stderr` names the question and `why`.
+fn refused<'a>(name: &str, args: &[&str], ruling: &str, subject: AString<'a>, why: &dyn Fn(&mut AString<'a>), alloc: Alloc<'a>) -> Reply<'a> {
+    let mut stderr = String::new_in(alloc);
+    stderr.str(SHIM_NAME).str(": `").str(name);
+    for arg in args {
+        stderr.byte(b' ').str(arg);
+    }
+    stderr.str("` refused (").str(ruling).str("): ");
+    why(&mut stderr);
+    stderr.byte(b'\n');
+    Reply { code: REFUSED_CODE, stdout: String::new_in(alloc), stderr, answered: false, subject }
+}
+
 /// What the shim prints and exits with for one question, and the log's subject.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply<'a> {
@@ -173,29 +321,27 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
             s
         }
     };
-    let refuse = |why: core::fmt::Arguments<'_>, subject: AString<'a>| -> Reply<'a> {
-        use core::fmt::Write;
-        let mut stderr = String::new_in(alloc);
-        let _ = write!(stderr, "{SHIM_NAME}: `{name}");
-        for arg in args {
-            stderr.push(' ');
-            stderr.push_str(arg);
-        }
-        let _ = writeln!(stderr, "` refused (D112 interim, rule 3): {why}");
-        Reply { code: REFUSED_CODE, stdout: String::new_in(alloc), stderr, answered: false, subject }
-    };
+    let refuse = |subject: AString<'a>, why: &dyn Fn(&mut AString<'a>)| refused(name, args, "D112 interim, rule 3", subject, why, alloc);
     let Some(fact) = question else {
         if !PROGRAMS.contains(&name) {
-            return refuse(format_args!("`{name}` is not a program the fact shim answers (fact_shim::PROGRAMS)"), subject);
+            return refuse(subject, &|o| {
+                o.str("`").str(name).str("` is not a program the fact shim answers (fact_shim::PROGRAMS)");
+            });
         }
-        return refuse(format_args!("not a question the pinned facts table answers (blaze_build_script::facts)"), subject);
+        return refuse(subject, &|o| {
+            o.str("not a question the pinned facts table answers (blaze_build_script::facts)");
+        });
     };
     let Some(pins) = pins else {
-        return refuse(format_args!("no pinned fact: the command gave no fact pins (brief P)"), subject);
+        return refuse(subject, &|o| {
+            o.str("no pinned fact: the command gave no fact pins (brief P)");
+        });
     };
     match facts::answer(&fact, pins, alloc) {
         Ok(answer) => Reply { code: answer.code, stdout: answer.stdout, stderr: answer.stderr, answered: true, subject },
-        Err(refused) => refuse(format_args!("{refused}"), subject),
+        Err(no) => refuse(subject, &|o| {
+            o.put_display(&no);
+        }),
     }
 }
 
@@ -275,6 +421,47 @@ mod tests {
         assert_eq!(&*entries, &[(true, "sw_vers\n-productVersion"), (false, "sw_vers\n-productVersion")]);
         assert_eq!(log_entries(b"xsw_vers\0", alloc).err(), Some(ShimError::LogEntry { at: 0 }));
         println!("fact shim: sw_vers answered 27.0.1; no pins: 127 by name");
+    }
+
+    /// D235: a native script's `rustc` and `cargo` are answered from the run's keyed answers as
+    /// the wasm path answers them: `-vV` names the host, `cargo -V` the pinned cargo, anyhow's
+    /// pinned try-compile is accepted by the table's row. CONTROL (rule 23): with the rows
+    /// taken away, the same try-compile is refused by name, never guessed. The answers file
+    /// round-trips. Prints "keyed: rustc -vV host x86_64-unknown-linux-gnu; anyhow probe 0,
+    /// without rows 127".
+    #[test]
+    fn rustc_and_cargo_are_answered_from_the_keyed_answers() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let host = "x86_64-unknown-linux-gnu";
+        let rows = crate::probe::pinned_rows(host, crate::pinned::TEMPO, alloc);
+        let table = crate::probe::Table { rows: &rows };
+        let mut text = String::new_in(alloc);
+        super::encode_answers(host, &table, &mut text);
+        let answers = super::decode_answers(text.as_str(), alloc).expect("the answers file reads back");
+        assert_eq!(answers.rows.len(), rows.len(), "every row round-trips");
+        let mut no_input = |_: crate::probe_ask::Snippet<'_>| Err(String::from_str_in("no input", alloc));
+        let version = super::ask_keyed("/run/bin/rustc", &["-vV"], Some(&answers), &mut no_input, alloc);
+        assert_eq!((version.code, version.answered), (0, true), "rustc -vV is answered");
+        assert!(version.stdout.as_str().contains("host: x86_64-unknown-linux-gnu\n"), "-vV names the host");
+        let cargo = super::ask_keyed("cargo", &["-V"], Some(&answers), &mut no_input, alloc);
+        assert_eq!((cargo.code, cargo.answered), (0, true), "cargo -V is answered");
+
+        let anyhow = crate::pinned::TEMPO.iter().find(|known| known.probe.starts_with("anyhow")).expect("anyhow's pinned probe");
+        let mut args = Vec::new_in(alloc);
+        args.extend_from_slice(anyhow.args);
+        args.push("-");
+        let mut snippet = |_: crate::probe_ask::Snippet<'_>| {
+            let mut bytes = Vec::new_in(alloc);
+            bytes.extend_from_slice(anyhow.snippet.as_bytes());
+            Ok(bytes)
+        };
+        let probed = super::ask_keyed("rustc", &args, Some(&answers), &mut snippet, alloc);
+        assert!(anyhow.accepted, "anyhow's pinned probe is an accepted one");
+        assert_eq!((probed.code, probed.answered), (0, true), "the pinned try-compile is answered");
+        let empty = super::Answers { host, rows: Vec::new_in(alloc) };
+        let unanswered = super::ask_keyed("rustc", &args, Some(&empty), &mut snippet, alloc);
+        assert_eq!((unanswered.code, unanswered.answered), (REFUSED_CODE, false), "CONTROL: no rows, refused");
+        println!("keyed: rustc -vV host {host}; anyhow probe {}, without rows {}", probed.code, unanswered.code);
     }
 
     /// The shim's programs are the facts table's own: each is read as a question by

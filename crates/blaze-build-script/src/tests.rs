@@ -255,6 +255,32 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
     assert_eq!(OutputsRef::open(&relative).err(), Some(RecordError::OutDir { at: 8 }));
 }
 
+/// The previous layout (`bzbsout7`, no sonames section) is another layout, refused whole: the
+/// run key holds the layout word, so an old home's record is made again, never read as this
+/// one. This layout's sonames round-trip, and out of order they are refused.
+#[test]
+fn a_previous_layout_record_is_refused_and_sonames_round_trip() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Outputs::new_in(OUT, alloc);
+    out.link_libs.push(String::from_str_in("ssl", alloc));
+    for (name, soname) in [("crypto", "libcrypto.so.3"), ("ssl", "libssl.so.3")] {
+        out.sonames.push((String::from_str_in(name, alloc), String::from_str_in(soname, alloc)));
+    }
+    let mut bytes = Vec::new_in(alloc);
+    out.encode(&mut bytes);
+    let opened = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("this layout opens: {e:?}"));
+    assert!(opened.sonames().eq([("crypto", "libcrypto.so.3"), ("ssl", "libssl.so.3")]));
+    assert!(opened.to_owned(alloc) == out);
+    let mut previous = Vec::new_in(alloc);
+    previous.extend_from_slice(&bytes);
+    previous[..8].copy_from_slice(b"bzbsout7");
+    assert!(OutputsRef::open(&previous).err() == Some(RecordError::Layout));
+    out.sonames.swap(0, 1);
+    let mut unsorted = Vec::new_in(alloc);
+    out.encode(&mut unsorted);
+    assert!(matches!(OutputsRef::open(&unsorted).err(), Some(RecordError::Sonames { .. })));
+}
+
 /// The `OUT_DIR` of the tests' records: the shape `env` gives a unit.
 const OUT: &str = "/target/debug/build/x-0123456789abcdef/out";
 

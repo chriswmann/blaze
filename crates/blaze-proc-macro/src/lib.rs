@@ -43,6 +43,8 @@ pub mod hook;
 #[cfg(feature = "runtime")]
 pub mod host;
 #[cfg(feature = "runtime")]
+pub mod host_reads;
+#[cfg(feature = "runtime")]
 pub mod jobserver;
 #[cfg(feature = "runtime")]
 pub mod native_c;

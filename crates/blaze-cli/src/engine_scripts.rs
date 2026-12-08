@@ -1393,7 +1393,7 @@ impl<'f> ScriptsStage<'f> {
         // reads, from the crate list's runs table (names.rs `NamesWorld::script_runs` and its
         // `ListFacts` wrote it from the graph): the runs the world's crates read, never every
         // unit of the graph on both sides, and no graph decoded to plan them.
-        for (name, source) in crate::scripts::parts(names.script_keys(), crate::scripts::sdk_identity(env)) {
+        for (name, source) in crate::scripts::parts(names.script_keys(), crate::scripts::sysroot_identity(env)) {
             if let Some((allowed_scripts, _, _)) = &scoped_sets
                 && !allowed_scripts.contains(&name)
             {
@@ -2020,11 +2020,8 @@ impl<'f> ScriptsStage<'f> {
                 deps,
                 expected_probes,
             };
-            let compile = if wanted.ran_as == crate::scripts::RanAs::Wasm {
-                queue.ensure_compile_inputs(cx, store, graph_key, handles)?
-            } else {
-                None
-            };
+            // Either runner self-compiles on a miss (wasm64, or the host's executable, D235).
+            let compile = queue.ensure_compile_inputs(cx, store, graph_key, handles)?;
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, compile }), drive));
         }
         let Some(side) = handles.side else {

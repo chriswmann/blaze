@@ -173,16 +173,26 @@ pub fn module_of_native(store: &Path, name: &str, version: &str, features: &[&st
     module_where(store, name, version, features, Some(host), None, None)
 }
 
-/// [`module_of_native`] with optional `files <sha256>` identity line for path packages.
-/// Prefers an exact `files <sha256>` match when present; falls back to an untagged native
-/// bootstrap record (`blaze build-script module native 1`, which `placed_in_store` selects via
-/// `module_of_native`) when no `files`-tagged native record exists.
-pub fn module_of_native_files(store: &Path, name: &str, version: &str, features: &[&str], host: &str, files: Option<&str>) -> Result<Option<PathBuf>, ModuleLookupError> {
-    if let Some(found) = module_where(store, name, version, features, Some(host), files, None)? {
+/// [`module_of_native`] with optional `files <sha256>` identity line for path packages and the
+/// `deps <sha256>` line of a script with build-dependencies (`script_deps_digest`, rule 21: a
+/// record made over other build-dependencies is not this ask's). Prefers an exact `files
+/// <sha256>` match when present; falls back to an untagged native bootstrap record (`blaze
+/// build-script module native 1`, [`module_of_native`]'s record) when no
+/// `files`-tagged native record exists.
+pub fn module_of_native_files(
+    store: &Path,
+    name: &str,
+    version: &str,
+    features: &[&str],
+    host: &str,
+    files: Option<&str>,
+    deps: Option<&str>,
+) -> Result<Option<PathBuf>, ModuleLookupError> {
+    if let Some(found) = module_where(store, name, version, features, Some(host), files, deps)? {
         return Ok(Some(found));
     }
     if files.is_some() {
-        return module_where(store, name, version, features, Some(host), None, None);
+        return module_where(store, name, version, features, Some(host), None, deps);
     }
     Ok(None)
 }
@@ -899,8 +909,8 @@ pub fn prepare_viewing_on<'a>(
     Ok(Prepared { loaded, script, env })
 }
 
-/// `script`'s outputs, run as wasm, or native when [`placed`] says so for the setting's mode
-/// (D65, D69). The choice is made here, before
+/// `script`'s outputs, run where [`placed`] says (native in every mode, D235). The choice is
+/// made here, before
 /// anything runs, and is in the run's key; a failure either way is returned, never tried the
 /// other way (rule 3).
 #[allow(clippy::too_many_arguments)]
@@ -918,7 +928,7 @@ pub fn outputs<'a>(
     if unit.kind != UnitKind::BuildScript {
         return Err(UnitScriptError::NotAScript { unit: script });
     }
-    match crate::native_unit::placed_in_store(setting.store, graph, script, setting.mode, setting.host, alloc) {
+    match placed(graph, script, alloc) {
         Runner::Wasm => {
             let prepared = prepare(runtime, setting, graph, script, tree, root, deps, alloc)?;
             runtime.run(&prepared.loaded, prepared.script, &prepared.env, alloc).map_err(UnitScriptError::Script)
@@ -971,7 +981,7 @@ pub fn outputs_viewing_on<'a>(
     if unit.kind != UnitKind::BuildScript {
         return Err(UnitScriptError::NotAScript { unit: script });
     }
-    match crate::native_unit::placed_in_store(setting.store, graph, script, setting.mode, setting.host, alloc) {
+    match placed(graph, script, alloc) {
         Runner::Wasm => {
             let file_area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
             let viewed = dep_mount::view_with_area(&tree, Some(&file_area), producers, deps, alloc)
@@ -1354,14 +1364,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store);
         let host = "aarch64-apple-darwin";
         let native1_dir = store.join("build-script/modules/existing-native-1");
-        std::fs::create_dir_all(&native1_dir).expect("create native 1 dir");
-        std::fs::write(
-            native1_dir.join("identity"),
-            format!("{}\nname reth-mdbx-sys\nversion 2.11.0\nfeatures \ntarget {host}\n", super::NATIVE_BOOTSTRAP_HEADER),
-        )
-        .expect("write native 1 identity");
-        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None).expect("lookup native 1");
-        assert_eq!(hit, Some(native1_dir));
+        let deps_dir = store.join("build-script/modules/with-deps");
+        for (dir, identity) in [
+            (&native1_dir, format!("{}\nname reth-mdbx-sys\nversion 2.11.0\nfeatures \ntarget {host}\n", super::NATIVE_BOOTSTRAP_HEADER)),
+            (&deps_dir, format!("{}\nname reth-mdbx-sys\nversion 2.11.0\nfeatures \ndeps ab\ntarget {host}\n", super::NATIVE_MODULE_HEADER)),
+        ] {
+            std::fs::create_dir_all(dir).expect("create a module dir");
+            std::fs::write(dir.join("identity"), identity).expect("write a module identity");
+        }
+        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None).expect("lookup native 1");
+        bstd::test::assert_eq!(hit, Some(native1_dir.clone()), "the bootstrap record answers an ask with no deps");
+        // Rule 21: a record is found only for the `deps` line it was made over (the lookup
+        // ignored `deps` before): neither record answers an ask over other build-dependencies.
+        let other_deps = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, Some("cd")).expect("lookup with other deps");
+        bstd::test::assert_eq!(other_deps, None, "a record without the asked deps line was found");
+        let with_deps = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, Some("ab")).expect("lookup with deps");
+        bstd::test::assert_eq!(with_deps, Some(deps_dir), "the record with the asked deps line answers");
+        let still = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None).expect("lookup without deps");
+        bstd::test::assert_eq!(still, Some(native1_dir), "a record with a deps line does not answer an ask with none");
 
         let _ = std::fs::remove_dir_all(&store);
     }

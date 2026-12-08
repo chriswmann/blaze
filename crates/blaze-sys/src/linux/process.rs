@@ -482,6 +482,26 @@ flag_set! {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), Errno> {
+    install_filter(filter, flags.bits() as usize).map(|_| ())
+}
+
+/// `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER)`: `filter` added as
+/// [`seccomp_filter`] adds it, and the listener for its `SECCOMP_RET_USER_NOTIF` answers
+/// returned (closed on exec: [`super::trace::send_listener`] hands it to the parent first, and
+/// the child closes its own with [`super::close`]).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn seccomp_listener(filter: &[SockFilter]) -> Result<OwnedFd, Errno> {
+    /// `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
+    const NEW_LISTENER: usize = 8;
+    owned(install_filter(filter, NEW_LISTENER)?)
+}
+
+/// `seccomp(SECCOMP_SET_MODE_FILTER, flags, filter)`: what the kernel returned (0, or the
+/// listener's number with `SECCOMP_FILTER_FLAG_NEW_LISTENER`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn install_filter(filter: &[SockFilter], flags: usize) -> Result<usize, Errno> {
     /// `SECCOMP_SET_MODE_FILTER`.
     const SET_MODE_FILTER: usize = 1;
     let len = match u16::try_from(filter.len()) {
@@ -491,10 +511,7 @@ pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), 
     let program = SockFprog { len, filter: filter.as_ptr() };
     // SAFETY: `program` is a live `sock_fprog` naming `len` live instructions; the kernel
     // copies them and keeps no pointer.
-    raw::check(unsafe {
-        raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, flags.bits() as usize, core::ptr::from_ref(&program) as usize)
-    })
-    .map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, flags, core::ptr::from_ref(&program) as usize) })
 }
 
 /// How `rt_sigprocmask` changes the thread's mask.

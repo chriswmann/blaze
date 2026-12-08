@@ -18,8 +18,8 @@
 //! - the run: `script_unit::outputs_given`, served the records of its `links` closure's runs
 //!   made earlier in this process (`DEP_<LINKS>_*` and their files, wasm or native alike).
 //!
-//! With `native <shelf> <sdk> <fact shim>` first, a script placed native for `check` (D112:
-//! toolchain.rs `NATIVE_EVERY_MODE`, chosen by `native_unit::placed` alone) runs in the
+//! With `native <shelf> <sdk> <fact shim>` first, every script (D235, chosen by
+//! `native_unit::placed` alone) runs in the
 //! Seatbelt native runner with the pinned clang unpacked on `<shelf>` and the macOS SDK
 //! `<sdk>`, its host binary from the interim builder's `native` mode in
 //! `<blaze store>/build-script/modules`, its work under `<blaze store>/native-work/tempo_scripts`;
@@ -288,9 +288,8 @@ fn main() {
     };
 
     let runtime = script_runtime(&store);
-    // `check`'s placement: C requests deferred; the bindgen class (D69's NATIVE_EVERY_MODE)
-    // runs native with `native <shelf> <sdk> <fact shim>` (D112), and is refused by name
-    // without it. The runner (the shim placed, the jobserver with a token for each core but the
+    // Every script runs native with `native <shelf> <sdk> <fact shim>` (D235), and is refused
+    // by name without it. The runner (the shim placed, the jobserver with a token for each core but the
     // script's own) is opened by the shared setup, as `blaze` opens it.
     let work = store.join("native-work/tempo_scripts");
     let work = work.to_str().unwrap_or_else(|| panic!("{}: not UTF-8", work.display())).to_owned();
@@ -413,10 +412,10 @@ fn main() {
             }
             given.push(GivenRun { script: input, links, outputs, tree: blaze_own::Share::share(tree), root: blaze_own::Share::share(root), direct });
         }
-        // The one choice point (D112), made by the run itself: said here for the census.
-        if let Runner::Native { because } = placed(graph, script, setting.mode, alloc) {
+        // The one choice point (D235), made by the run itself: said here for the census.
+        if let Runner::Native { because } = placed(graph, script, alloc) {
             let because = &units[because.index()];
-            println!("  native (its closure holds {} {}, D112)", because.name.as_str(), because.version.as_str());
+            println!("  native (because of {} {}, D235)", because.name.as_str(), because.version.as_str());
         }
         let started = Instant::now();
         let ran = match outputs_given(&runtime, &setting, graph, script, None, blaze_own::Share::share(&tree), blaze_own::Share::share(&folder), &given, alloc) {

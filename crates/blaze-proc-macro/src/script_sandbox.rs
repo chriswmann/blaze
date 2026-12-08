@@ -895,6 +895,11 @@ pub fn file_answer(bytes: &[u8]) -> ContentId {
     digest(bytes)
 }
 
+/// [`file_answer`] for bytes that come in parts: fed whole, it finishes to the same digest.
+pub fn file_hasher() -> blaze_ids::Hasher {
+    blaze_ids::Hasher::new("blaze build-script read")
+}
+
 /// The answer a run records for a `stat:` read: a folder's is its kind alone (the [`Filestat`]
 /// handed out says size 0 and no time, inode or count, so nothing inside it is observed); a
 /// file's is its kind and size.

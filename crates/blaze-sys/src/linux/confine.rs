@@ -109,6 +109,16 @@ pub struct ChildConfine<'a> {
     pub filter: &'a [SockFilter],
     pub limits: &'a [(Resource, Rlimit)],
     pub exec_fd: Option<Fd>,
+    /// When the child's reads are traced (D235, [`super::trace`]): the trace filter
+    /// ([`build_trace`]) and the child's end of the socket its listener is sent over.
+    pub trace: Option<TraceHandoff<'a>>,
+}
+
+/// What a traced child installs and where it sends the listener.
+#[derive(Clone, Copy)]
+pub struct TraceHandoff<'a> {
+    pub filter: &'a [SockFilter],
+    pub socket: Fd,
 }
 
 /// Which step of [`enter`] the kernel refused.
@@ -117,11 +127,15 @@ pub enum Step {
     NoNewPrivs,
     Limit(Resource),
     Landlock,
+    /// The trace filter's install or its listener's hand-off to the parent.
+    Trace,
     Seccomp,
 }
 
-/// In the child, before `execve`: the module's four steps, in order. A refusal names the step;
+/// In the child, before `execve`: the module's steps, in order. A refusal names the step;
 /// the child then writes it to its error pipe and exits, and its program never runs (rule 9).
+/// A traced child installs the trace filter and sends its listener after Landlock and before
+/// the deny filter, so neither the install nor the send is refused or traced.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn enter(confine: &ChildConfine<'_>) -> Result<(), (Step, Errno)> {
@@ -130,8 +144,45 @@ pub fn enter(confine: &ChildConfine<'_>) -> Result<(), (Step, Errno)> {
         prlimit(0, resource, limit).map_err(|errno| (Step::Limit(resource), errno))?;
     }
     super::landlock_restrict_self(confine.ruleset).map_err(|errno| (Step::Landlock, errno))?;
+    if let Some(trace) = confine.trace {
+        let listener = super::seccomp_listener(trace.filter).map_err(|errno| (Step::Trace, errno))?;
+        let sent = super::trace::send_listener(trace.socket, listener.fd());
+        // The parent holds its copy from the message (or the send failed and the run is
+        // refused); the child's own is closed either way, before its program runs.
+        let closed = super::close(listener);
+        sent.map_err(|errno| (Step::Trace, errno))?;
+        closed.map_err(|errno| (Step::Trace, errno))?;
+    }
     super::seccomp_filter(confine.filter, super::SeccompFlags::NONE).map_err(|errno| (Step::Seccomp, errno))?;
     Ok(())
+}
+
+/// `SECCOMP_RET_USER_NOTIF`: the call stopped until the listener answers.
+const RET_USER_NOTIF: u32 = 0x7fc0_0000;
+
+/// The trace filter's instructions in `out` (D235): each call of [`super::trace::TRACED`] goes
+/// to the listener; everything else, and any call of another architecture or the x32 ABI
+/// (which the deny filter kills), is allowed by this filter. Returns the instructions written.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn build_trace(out: &mut [SockFilter; MOST_FILTER]) -> &[SockFilter] {
+    let mut at = 0;
+    let mut put = |instruction: SockFilter| {
+        if let Some(slot) = out.get_mut(at) {
+            *slot = instruction;
+            at += 1;
+        }
+    };
+    put(stmt(LD_W_ABS, DATA_ARCH));
+    put(jump(JEQ_K, AUDIT_ARCH, 1, 0));
+    put(stmt(RET_K, RET_ALLOW));
+    put(stmt(LD_W_ABS, DATA_NR));
+    for (nr, _, _) in super::trace::TRACED {
+        put(jump(JEQ_K, nr, 0, 1));
+        put(stmt(RET_K, RET_USER_NOTIF));
+    }
+    put(stmt(RET_K, RET_ALLOW));
+    out.get(..at).unwrap_or(&[])
 }
 
 // Classic BPF (linux/filter.h, linux/seccomp.h).
@@ -1059,7 +1110,7 @@ pub fn enter_test_sandbox(
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
     let filter_slice = build_test(&mut filter);
     let limits = [(Resource::Core, Rlimit { soft: 0, hard: 0 })];
-    let confine = ChildConfine { ruleset: ruleset.fd(), filter: filter_slice, limits: &limits, exec_fd: None };
+    let confine = ChildConfine { ruleset: ruleset.fd(), filter: filter_slice, limits: &limits, exec_fd: None, trace: None };
     enter(&confine).map_err(|(step, errno)| TestConfineError::Enter { step, errno })?;
     Ok(temp_mount)
 }

@@ -387,6 +387,15 @@ pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
     if space > c_uint::MAX as usize { c_uint::MAX } else { space as c_uint }
 }
 
+/// `CMSG_LEN(sizeof(int))` as Linux's `cmsg_len`: an `SCM_RIGHTS` message of one descriptor.
+#[cfg(target_os = "linux")]
+pub const ONE_FD_LEN: size_t = CMSG_HEADER + size_of::<c_int>();
+
+/// `CMSG_SPACE(sizeof(int))`: the control buffer an `SCM_RIGHTS` message of one descriptor
+/// takes, padding included.
+#[cfg(target_os = "linux")]
+pub const ONE_FD_SPACE: usize = CMSG_HEADER + cmsg_align(size_of::<c_int>());
+
 /// `CMSG_FIRSTHDR(mhdr)`: the first control message of `mhdr`'s buffer, or null when the
 /// buffer cannot hold a header.
 /// replaces libc::CMSG_FIRSTHDR

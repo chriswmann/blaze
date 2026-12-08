@@ -151,3 +151,49 @@ fn linux_arm64_no_c_input_writes_elf_so() {
         .unwrap_or_else(|e| panic!("linux BNL2 descriptor unread: {e:?}"));
     assert_eq!((desc.words, desc.inits, desc.pointers, names.len()), (0, 0, 0, 0));
 }
+
+/// The outputs record of a script that printed `rustc-link-lib=ssl`, holding `soname` for it
+/// when its run found the host's `libssl.so` (blaze-proc-macro `host_reads::sonames`).
+fn ssl_record<'a>(soname: Option<&str>, alloc: Alloc<'a>) -> AVec<'a, u8> {
+    let mut outputs = blaze_build_script::outputs::Outputs::new_in("/out", alloc);
+    outputs.link_libs.push(blaze_own::AString::from_str_in("ssl", alloc));
+    if let Some(soname) = soname {
+        outputs.sonames.push((blaze_own::AString::from_str_in("ssl", alloc), blaze_own::AString::from_str_in(soname, alloc)));
+    }
+    let mut bytes = AVec::new_in(alloc);
+    outputs.encode(&mut bytes);
+    bytes
+}
+
+/// D235: on Linux a library outside glibc's table is linked by the soname its script's record
+/// holds, so the image's key moves with that soname alone; with none held, the link refuses
+/// the library by name rather than guess `libssl.so`.
+#[test]
+fn a_host_library_links_by_the_soname_its_record_holds() {
+    use blaze_build_script::outputs::OutputsRef;
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let bump = erased.bump();
+    let alloc = bump.alloc();
+    let producers = Producers::for_tests(b"native_links_host_library");
+    let producer = producers.get::<Whole>();
+    let table = table_of("pub fn main() {}\n", bump);
+    let links = links_of(&table, alloc);
+    let (three, four, none) = (ssl_record(Some("libssl.so.3"), alloc), ssl_record(Some("libssl.so.4"), alloc), ssl_record(None, alloc));
+    fn opened(bytes: &[u8]) -> OutputsRef<'_> {
+        OutputsRef::open(bytes).unwrap_or_else(|e| panic!("the record opens: {e:?}"))
+    }
+    // One record id for all three: only the soname differs between the keys.
+    let id = blaze_ids::ContentId::of("native_links_tests ssl record", b"one");
+    let three = [ProgramCrate { package: "app", outputs: Some((id, opened(&three))), links: &links }];
+    let four = [ProgramCrate { package: "app", outputs: Some((id, opened(&four))), links: &links }];
+    let none = [ProgramCrate { package: "app", outputs: Some((id, opened(&none))), links: &links }];
+    let three = program_key(&three, &[], Platform::LinuxX86_64, &producer, alloc);
+    let four = program_key(&four, &[], Platform::LinuxX86_64, &producer, alloc);
+    let refused = program_key(&none, &[], Platform::LinuxX86_64, &producer, alloc);
+    assert!(three.is_ok() && four.is_ok() && three != four, "the soname is in the image's key: {three:?} {four:?}");
+    assert!(
+        matches!(refused, Err(super::NativeError::NoSoname { package: "app", library: blaze_native::libraries::Library { name: "ssl", .. } })),
+        "no soname held: {refused:?}"
+    );
+}

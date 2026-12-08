@@ -40,6 +40,9 @@ use blaze_ladder::symbols::static_symbol;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::{AVec, Alloc, Bump, Erased, Vec as OwnVec};
+use blaze_text::{PutDisplay as _, PutFmtDebug as _, Writes as _, text_in};
+
+use crate::native_script::{NativeEmitError, debugged, head};
 use blaze_proc_macro::module::{Exported, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
 use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
@@ -1107,6 +1110,24 @@ fn wasm64_builder(id: ToolchainId, producers: &Producers) -> Builder {
     }
 }
 
+/// The builder of a build script compiled for the host (D235): the host's machine, Cargo's
+/// profile for build scripts (overflow checks on, `panic = "unwind"`), and the script package's
+/// edition.
+fn host_builder(id: ToolchainId, producers: &Producers, edition: edition::PackageEdition, words: Alloc<'static>) -> Result<Builder, SelfCompileError> {
+    let machine = crate::run_parent::machine().map_err(|why| debugged!("the host's machine", None, &why, words))?;
+    let producer: ProducerId<CodeBuilder> = producers.get::<CodeBuilder>();
+    Builder {
+        machine,
+        tier: TierName::Reference,
+        settings: Settings::baseline(OverflowChecks::On, blaze_ladder::run::Panic::Unwind),
+        toolchain: id,
+        producer,
+        edition,
+    }
+    .emits()
+    .map_err(|why| debugged!("the host builder emits no code", None, &why, words).into())
+}
+
 fn sorted_features_match(unit: &Unit<'_>, want_sorted: &[&str]) -> bool {
     if unit.features.len() != want_sorted.len() {
         return false;
@@ -1470,6 +1491,76 @@ pub(crate) fn compile_build_script(
     )
 }
 
+/// Compiles the build-script unit `script_id` (`package version features`) for the host (D235)
+/// and publishes its executable in `<store>/build-script/modules/<key>`, the record
+/// `script_unit::module_of_native_files` finds with `files` and `deps`; returns its `bin-sha256`.
+/// The identity's `files` line is computed here and must equal the asked `files` (the lookup's
+/// own), and its `deps` line is the asked `deps`, the digest the lookup and the run key hold.
+#[expect(clippy::too_many_arguments, reason = "the native build-script entry: cx, store, inputs, unit id, and the lookup's identity parts")]
+pub(crate) fn compile_native_build_script(
+    cx: &bstd::cx::Cx,
+    store: &Path,
+    inputs: CompileInputs<'_>,
+    script_id: UnitId,
+    package: &str,
+    version: &str,
+    features: &[&str],
+    files: Option<&str>,
+    deps: Option<&str>,
+) -> Result<Hex64, SelfCompileError> {
+    let words = inputs.heap.alloc();
+    let refused = |what: &str| -> SelfCompileError {
+        NativeEmitError { words: text_in(words, |o| head(o, "compiling a build script for the host", None).str(package).str(" ").str(version).str(": ").str(what)) }.into()
+    };
+    let Some(checkout) = inputs.checkout else {
+        return Err(refused("no on-disk checkout"));
+    };
+    let frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other).map_err(|_| refused("reserving its frame"))?;
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let decoded = blaze_unit_graph::record::decode(inputs.graph, alloc)
+        .map_err(|e| refused(text_in(alloc, |o| o.str("the unit graph does not decode at byte ").int(e.at).str(": ").str(e.why)).as_str()))?;
+    let lock = Lock::read(inputs.lock, alloc).map_err(|e| refused(text_in(alloc, |o| o.str("Cargo.lock does not parse: ").put_display(&e)).as_str()))?;
+    let mut want_sorted: AVec<'_, &str> = OwnVec::with_capacity_in(features.len(), alloc);
+    want_sorted.extend_from_slice(features);
+    want_sorted.sort_unstable();
+    let script_id = select_build_script_unit(&decoded.graph, script_id, package, version, &want_sorted, &frame)?;
+    let unit = decoded.graph.units.get(script_id.index()).ok_or_else(|| refused("its unit is not in the unit graph"))?;
+    let files_digest = member_script_files_digest(checkout, inputs.members, unit.package, unit.root.as_str(), unit.name.as_str(), inputs.heap.alloc())?;
+    if files_digest.as_deref() != files {
+        let differ = text_in(alloc, |o| o.str("its files digest ").debug(&files_digest.as_deref()).str(" is not the asked ").debug(&files));
+        return Err(refused(differ.as_str()));
+    }
+    let built = compile_build_script_native(
+        cx,
+        store,
+        &decoded.graph,
+        &lock,
+        checkout,
+        inputs.members,
+        &inputs.producers,
+        inputs.heap,
+        DepScriptProbes::from_inputs(inputs),
+        script_id,
+        0,
+    )?;
+    let identity = text_in(alloc, |o| {
+        o.str(script_unit::NATIVE_MODULE_HEADER).str("\nname ").str(package).str("\nversion ").str(version).str("\nfeatures ").join(want_sorted.iter(), ",").str("\n");
+        if let Some(hex) = files {
+            o.str("files ").str(hex).str("\n");
+        }
+        if let Some(hex) = deps {
+            o.str("deps ").str(hex).str("\n");
+        }
+        o.str("target ").str(crate::graph::TRIPLE).str("\ntoolchain ").str(blaze_toolchain::PINNED.hex().as_str()).str("\nbuilder blaze-native\n")
+    });
+    let key = Hex64::from_bytes(blaze_sha256::digest(identity.as_bytes()));
+    let bin_sha256 = Hex64::from_bytes(blaze_sha256::digest(&built.image));
+    publish_native_build_script(store, key, identity.as_str(), &built.image, bin_sha256, words)
+        .map_err(|e| refused(text_in(alloc, |o| o.str("publishing its module: ").put_display(&e)).as_str()))?;
+    Ok(bin_sha256)
+}
+
 /// The files digest of path package `pkg_id`: `None` when it is no member or path package of
 /// the checkout (its key row is then its lock pin), an error when its files cannot be listed or
 /// read (the digest would miss them, rule 21).
@@ -1705,7 +1796,7 @@ fn ensure_build_script_unit(
         CompileMode::BuildScript,
         depth,
     )?
-    .wasm;
+    .image;
 
     if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
         revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
@@ -1863,12 +1954,12 @@ fn ensure_proc_macro_unit(
             if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
                 revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
             }
-            let wasm_sha256 = sha256_hex(&built.wasm);
+            let wasm_sha256 = sha256_hex(&built.image);
             publish_proc_macro_module(
                 store,
                 &mod_key,
                 &id_text,
-                &built.wasm,
+                &built.image,
                 &wasm_sha256,
                 &built.macros,
                 PROC_MACRO_DECLS_GLOBAL,
@@ -2016,12 +2107,12 @@ pub(crate) fn compile_proc_macro(
     let (key, id_text) = identity.with_id(|id| {
         (blaze_proc_macro::module::module_key(id), blaze_proc_macro::module::identity(id))
     });
-    let wasm_sha256 = sha256_hex(&built.wasm);
+    let wasm_sha256 = sha256_hex(&built.image);
     publish_proc_macro_module(
         store,
         &key,
         &id_text,
-        &built.wasm,
+        &built.image,
         &wasm_sha256,
         &built.macros,
         PROC_MACRO_DECLS_GLOBAL,
@@ -2036,8 +2127,80 @@ enum CompileMode {
     ProcMacro,
 }
 
-struct CompiledWasm64 {
-    wasm: std::vec::Vec<u8>,
+/// What a self-compile makes code for: a `wasm64-blaze-wasip1` module run under Wasmtime, or
+/// an executable of the host (`crate::graph::TRIPLE`) run natively under the hermetic runner
+/// (D235). Each names its target's triple, extra cfgs and key domains, so a crate compiled for
+/// one is never a record of the other (rule 21).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelfTarget {
+    Wasm64,
+    Host,
+}
+
+impl SelfTarget {
+    fn triple(self) -> &'static str {
+        match self {
+            SelfTarget::Wasm64 => WASM64_TARGET,
+            SelfTarget::Host => crate::graph::TRIPLE,
+        }
+    }
+
+    fn extra_cfgs(self) -> &'static [(&'static str, Option<&'static str>)] {
+        match self {
+            SelfTarget::Wasm64 => WASM64_TARGET_EXTRA_CFGS,
+            SelfTarget::Host => &[],
+        }
+    }
+
+    /// The domain of a unit crate's key (wasm64's is unchanged since its records were made).
+    fn unit_key_domain(self) -> &'static str {
+        match self {
+            SelfTarget::Wasm64 => "blaze wasm64 unit 2",
+            SelfTarget::Host => "blaze native unit 1",
+        }
+    }
+
+    /// The domain of a toolchain crate's key.
+    fn tc_key_domain(self) -> &'static str {
+        match self {
+            SelfTarget::Wasm64 => "blaze wasm64 tc unit",
+            SelfTarget::Host => "blaze native tc unit 1",
+        }
+    }
+
+    /// Folds the target into a crate key's bytes: wasm64's extra cfgs as before, the host's
+    /// triple and none (the host's cfgs are its toolchain's, read by triple).
+    fn fold_key(self, key: &mut OwnVec<u8, Alloc<'_>>) {
+        if self == SelfTarget::Host {
+            key.extend_from_slice(b"\0target\0");
+            key.extend_from_slice(self.triple().as_bytes());
+        }
+        fold_extra_cfgs_bytes(key, self.extra_cfgs());
+    }
+
+    /// Whether the target's image is linked natively, so each crate's link table is kept (and a
+    /// sysroot cache entry holds `links.bin`).
+    fn keeps_links(self) -> bool {
+        self == SelfTarget::Host
+    }
+
+    /// The directory under the store holding this target's solved sysroot records.
+    fn sysroot_dir(self, store: &Path, tc_id: ToolchainId, producers: &Producers, alloc: Alloc<'_>) -> PathBuf {
+        match self {
+            SelfTarget::Wasm64 => store.join("wasm64-sysroot-v2").join(wasm64_sysroot_dir_name(tc_id, producers, alloc).as_str()),
+            SelfTarget::Host => {
+                let cfgs = [("blaze_self_target", Some(self.triple()))];
+                let name = wasm64_sysroot_dir_name_with_cfgs(tc_id, producers, &cfgs, alloc);
+                store.join("native-sysroot-v1").join(self.triple()).join(name.as_str())
+            }
+        }
+    }
+}
+
+/// A self-compiled unit: its image (a wasm64 module, or the host's executable) and, for a proc
+/// macro, its exported macros.
+struct Compiled {
+    image: AVec<'static, u8>,
     macros: std::vec::Vec<Exported>,
 }
 
@@ -2721,16 +2884,64 @@ fn compile_unit_to_wasm64(
     root_unit: UnitId,
     mode: CompileMode,
     depth: u8,
-) -> Result<CompiledWasm64, SelfCompileError> {
+) -> Result<Compiled, SelfCompileError> {
+    compile_unit(cx, store, graph, pre_wasm_graph, lock, checkout, members, producers, heap, dep_probes, root_unit, mode, SelfTarget::Wasm64, depth)
+}
+
+/// Compiles the build script `root_unit` of the host's unit graph `graph` into an executable of
+/// the host (D235): its closure is the host graph's (the host is the target on this fork), and
+/// the executable is written by blaze-export from the Sota records of every function it reaches.
+#[expect(clippy::too_many_arguments, reason = "mirrors compile_unit_to_wasm64 inputs")]
+fn compile_build_script_native(
+    cx: &bstd::cx::Cx,
+    store: &Path,
+    graph: &UnitGraph<'_>,
+    lock: &Lock<'_>,
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
+    members: &[(LockId, &str, blaze_world::PathKind)],
+    producers: &Producers,
+    heap: &'static blaze_own::Heap,
+    dep_probes: DepScriptProbes<'_>,
+    root_unit: UnitId,
+    depth: u8,
+) -> Result<Compiled, SelfCompileError> {
+    compile_unit(cx, store, graph, Some(graph), lock, checkout, members, producers, heap, dep_probes, root_unit, CompileMode::BuildScript, SelfTarget::Host, depth)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-program self-compilation over cx, store, graph, pre-resolved target graph, lock, checkout, members, dep_probes, root unit, mode, target, and recursion depth"
+)]
+fn compile_unit(
+    cx: &bstd::cx::Cx,
+    store: &Path,
+    graph: &UnitGraph<'_>,
+    pre_wasm_graph: Option<&UnitGraph<'_>>,
+    lock: &Lock<'_>,
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
+    members: &[(LockId, &str, blaze_world::PathKind)],
+    producers: &Producers,
+    heap: &'static blaze_own::Heap,
+    dep_probes: DepScriptProbes<'_>,
+    root_unit: UnitId,
+    mode: CompileMode,
+    target: SelfTarget,
+    depth: u8,
+) -> Result<Compiled, SelfCompileError> {
+    if target == SelfTarget::Host && mode != CompileMode::BuildScript {
+        return Err(SelfCompileError::Failed("a proc macro is compiled to wasm64 only (D235: proc macros stay wasm)".into()));
+    }
     // 0. Reuse the pre-resolved `wasm64-blaze-wasip1` host-unit graph from `graph_payload` when
     //    available (Rule 30: one resolution shared with `script_deps_digest` and `macros.rs`),
-    //    or resolve on demand when invoked without one.
+    //    or resolve on demand when invoked without one. The host's graph is the caller's own
+    //    (`compile_build_script_native`), its root the unit itself.
     let resolve_frame = Frame::with_reserve(64 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::Failed("failed to reserve wasm64 resolve frame".into()))?;
     let resolve_erased = Erased::new(&resolve_frame);
     let resolve_alloc = resolve_erased.handle();
     let owned_wasm_graph: Option<UnitGraph<'_>>;
     let (wasm_graph, wasm_root_unit): (&UnitGraph<'_>, UnitId) = match pre_wasm_graph {
+        Some(wg) if target == SelfTarget::Host => (wg, root_unit),
         Some(wg) => {
             let root_id = locate_root_in_wasm_graph(graph, wg, root_unit, mode, resolve_alloc)?;
             (wg, root_id)
@@ -2888,6 +3099,7 @@ fn compile_unit_to_wasm64(
         pm_hook.as_ref(),
         &dep_pm_keys_by_unit,
         mode,
+        target,
         depth,
         &frame,
         &infer_frame,
@@ -2982,15 +3194,17 @@ fn compile_unit_in<'a>(
     pm_hook: Option<&'a blaze_proc_macro::hook::ProcMacros<'a>>,
     dep_pm_keys_by_unit: &blaze_own::BTreeMap<UnitId, CrateItemKey, Alloc<'_>>,
     mode: CompileMode,
+    target: SelfTarget,
     depth: u8,
     frame: &'a Frame,
     infer_frame: &'a Frame,
     arena: &'a Arena,
     bump: Bump<'a>,
-) -> Result<CompiledWasm64, SelfCompileError> {
+) -> Result<Compiled, SelfCompileError> {
     let alloc = bump.alloc();
+    let triple = target.triple();
 
-    // 1. Open pinned `wasm64-blaze-wasip1` toolchain from `<store>/toolchain`.
+    // 1. Open the pinned toolchain's `triple` from `<store>/toolchain`.
     let tc_id = blaze_toolchain::PINNED;
     let shelf_path = store.join("toolchain");
     let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
@@ -2999,11 +3213,11 @@ fn compile_unit_in<'a>(
     let manifest_bytes: &[u8] = bump.alloc_slice_copy(manifest_file.as_ref());
     let tc_view = ToolchainView::open(manifest_bytes, tc_id)
         .map_err(|e| std::format!("invalid toolchain manifest {tc_id}: {e}"))?;
-    let sys = blaze_toolchain::sysroot(&tc_view, WASM64_TARGET, false)
-        .ok_or_else(|| std::format!("pinned toolchain {tc_id} lacks target `{WASM64_TARGET}`"))?;
+    let sys = blaze_toolchain::sysroot(&tc_view, triple, false)
+        .ok_or_else(|| std::format!("pinned toolchain {tc_id} lacks target `{triple}`"))?;
     let all_tc: std::vec::Vec<_> = tc_view
-        .units(WASM64_TARGET)
-        .ok_or_else(|| std::format!("toolchain {tc_id} has no units for `{WASM64_TARGET}`"))?
+        .units(triple)
+        .ok_or_else(|| std::format!("toolchain {tc_id} has no units for `{triple}`"))?
         .collect();
 
     let needs_bstd = unit_closure_needs_bstd(graph, unit_order);
@@ -3011,8 +3225,8 @@ fn compile_unit_in<'a>(
     mark_wasm64_sysroot(&all_tc, sys, needs_bstd, &mut keep_tc, alloc);
 
     let mut tc_cfg_owned: std::vec::Vec<(std::string::String, Option<std::string::String>)> =
-        blaze_toolchain::target_cfg(&tc_view, WASM64_TARGET)
-            .ok_or_else(|| std::format!("toolchain {tc_id} has no cfg for `{WASM64_TARGET}`"))?
+        blaze_toolchain::target_cfg(&tc_view, triple)
+            .ok_or_else(|| std::format!("toolchain {tc_id} has no cfg for `{triple}`"))?
             .map(|(n, v)| (n.to_owned(), v.map(str::to_owned)))
             .collect();
     tc_cfg_owned.sort_unstable();
@@ -3051,8 +3265,8 @@ fn compile_unit_in<'a>(
             key_bytes.extend_from_slice(f.as_bytes());
             key_bytes.push(0);
         }
-        fold_extra_cfgs_bytes(&mut key_bytes, WASM64_TARGET_EXTRA_CFGS);
-        let key = CrateItemKey(ContentId::of("blaze wasm64 tc unit", key_bytes.as_slice()));
+        target.fold_key(&mut key_bytes);
+        let key = CrateItemKey(ContentId::of(target.tc_key_domain(), key_bytes.as_slice()));
         tc_at[u] = tc_units.len();
         tc_names.push(krate.lib.to_owned());
         let raw_deps: &[(&str, usize)] = if is_pm {
@@ -3090,7 +3304,7 @@ fn compile_unit_in<'a>(
         for (n, v) in &tc_cfg_owned {
             cfg_refs.push((n.as_str(), v.as_deref()));
         }
-        scan_wasm64_feature_rows(WASM64_TARGET, &tc_units, &tc_at, cfg_refs.as_slice(), arena, alloc)
+        scan_wasm64_feature_rows(triple, &tc_units, &tc_at, cfg_refs.as_slice(), arena, alloc)
             .map_err(|e| SelfCompileError::Failed(e.as_str().into()))?
     } else {
         OwnVec::new_in(alloc)
@@ -3263,8 +3477,8 @@ fn compile_unit_in<'a>(
             key_buf.push(0);
             key_buf.extend_from_slice(f.as_bytes());
         }
-        fold_extra_cfgs_bytes(&mut key_buf, WASM64_TARGET_EXTRA_CFGS);
-        let crate_key = CrateItemKey(ContentId::of("blaze wasm64 unit 2", key_buf.as_slice()));
+        target.fold_key(&mut key_buf);
+        let crate_key = CrateItemKey(ContentId::of(target.unit_key_domain(), key_buf.as_slice()));
 
         let env = CrateEnv::of(
             EnvFacts {
@@ -3417,15 +3631,14 @@ fn compile_unit_in<'a>(
         frame,
     ));
     let par = CompilePar::new()?;
-    let sysroot_dir = store
-        .join("wasm64-sysroot-v2")
-        .join(wasm64_sysroot_dir_name(tc_id, producers, alloc).as_str());
-    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump).map_err(SelfCompileError::SysrootCache)?;
+    let sysroot_dir = target.sysroot_dir(store, tc_id, producers, alloc);
+    let keeps_links = target.keeps_links();
+    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), keeps_links, bump).map_err(SelfCompileError::SysrootCache)?;
     let sysroot_guard = if sysroot_kept.has_missing() {
         // A poisoned lock guards nothing (the `()` it holds has no state a panic could have
         // torn): the single flight goes on.
         let guard = SYSROOT_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump).map_err(SelfCompileError::SysrootCache)?;
+        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), keeps_links, bump).map_err(SelfCompileError::SysrootCache)?;
         if sysroot_kept.has_missing() { Some(guard) } else { None }
     } else {
         None
@@ -3488,12 +3701,21 @@ fn compile_unit_in<'a>(
         origins: OwnVec::with_capacity_in(crates.len(), alloc),
         unread: FirstUnread::new(),
     };
+    // Each crate's link table (blaze-ladder native_links.rs), by crate, when the target's image
+    // links natively (`keeps_links`): the host executable's native image is made from them.
+    let mut link_tables: AVec<'_, &'a [u8]> = OwnVec::with_capacity_in(if keeps_links { crates.len() } else { 0 }, alloc);
     for (krate, entry) in solved.iter().enumerate() {
         let tc_pack = (krate >= tc_base).then(|| tc_units[krate - tc_base].pack);
         kept.tc_packs.push(tc_pack);
         match entry {
             Solved::Solved(scope) => {
                 let c = scope.names;
+                if keeps_links {
+                    let mut table: AVec<'_, u8> = OwnVec::new_in(alloc);
+                    blaze_ladder::native_links::scope_table(c, &mut table, bump)
+                        .map_err(|e| NativeEmitError { words: text_in(heap.alloc(), |o| head(o, "a crate's link table", None).put_display(&c.name).str(": ").put_fmt_debug(&e)) })?;
+                    link_tables.push(bump.alloc_slice_copy(&table));
+                }
                 if let Some(fresh) = fresh_sysroot.get(&krate) {
                     kept.names.push(aligned(&fresh.names, bump));
                     kept.items.push(aligned(&fresh.items, bump));
@@ -3531,7 +3753,8 @@ fn compile_unit_in<'a>(
                 {
                     let exp_bytes = encode_expansions_table(&e_map, &o_map);
                     let key_hex_buf = blaze_hex::encode_array::<32, 64>(&crates[krate].key.0.0);
-                    publish_sysroot_crate(&sysroot_dir, hex_str(&key_hex_buf), fresh, &exp_bytes).map_err(SelfCompileError::SysrootCache)?;
+                    let links = if keeps_links { link_tables.last().copied() } else { None };
+                    publish_sysroot_crate(&sysroot_dir, hex_str(&key_hex_buf), fresh, &exp_bytes, links).map_err(SelfCompileError::SysrootCache)?;
                 }
                 kept.expansions.push(e_map);
                 kept.origins.push(o_map);
@@ -3545,6 +3768,14 @@ fn compile_unit_in<'a>(
                 })?;
                 kept.names.push(cached.names);
                 kept.items.push(cached.items);
+                if keeps_links {
+                    // `open_entry` read `links.bin` for a host cache, or refused the entry.
+                    let table = cached.links.ok_or_else(|| {
+                        let words = text_in(alloc, |o| o.str("cached sysroot crate at ").put_display(&cached.dir.display()).str(" holds no link table"));
+                        SelfCompileError::StoreError(words.as_str().into())
+                    })?;
+                    link_tables.push(table);
+                }
                 // Toolchain files are served directly from `tc_packs[krate]` (zero extra copy).
                 kept.files.push(blaze_own::BTreeMap::new_in(alloc));
                 let mut e_map = blaze_own::BTreeMap::new_in(alloc);
@@ -3579,6 +3810,7 @@ fn compile_unit_in<'a>(
             pos_of("std"),
             pos_of("proc_macro"),
             pos_of("panic_abort"),
+            pos_of("panic_unwind"),
             pos_of("bstd"),
             pos_of("blaze_std"),
         ]
@@ -3600,25 +3832,39 @@ fn compile_unit_in<'a>(
         Records::new(keys, load, log, infer_frame, alloc),
         frame,
     ));
-    let module_name = graph.units[root_unit.index()].name.as_str();
+    let root = &graph.units[root_unit.index()];
+    let (module_name, root_edition) = (root.name.as_str(), root.edition);
     let pm_crate_key = crates.first().map(|c| c.key);
     let body_sources: &'a Sourced<'a, Wasm64Sources<'a, 'a>> =
         blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Sourced(sources), frame));
-    let wasm = emit_wasm64_from_records(
-        records,
-        infer_frame,
-        lang_crates,
-        body_sources,
-        tc_id,
-        producers,
-        mode,
-        shim_idx,
-        module_name,
-        pm_crate_key,
-        alloc,
-        heap.alloc(),
-    )
-    .map_err(|err| {
+    let emitted = match target {
+        SelfTarget::Wasm64 => emit_wasm64_from_records(
+            records,
+            infer_frame,
+            lang_crates,
+            body_sources,
+            tc_id,
+            producers,
+            mode,
+            shim_idx,
+            module_name,
+            pm_crate_key,
+            alloc,
+            heap.alloc(),
+        ),
+        SelfTarget::Host => host_builder(tc_id, producers, root_edition, heap.alloc()).and_then(|builder| {
+            let mut outputs: AVec<'_, Option<&[u8]>> = OwnVec::with_capacity_in(crates.len(), alloc);
+            for krate in 0..crates.len() {
+                outputs.push(unit_order.get(krate).and_then(|uid| dep_script_bytes.get(uid).copied()));
+            }
+            let links = crate::native_script::CrateLinkTables { packages: crate_names, tables: link_tables.as_slice(), outputs: outputs.as_slice() };
+            let whole = producers.get::<blaze_ids::producer::Whole>();
+            crate::native_script::emit_native_from_records(records, infer_frame, lang_crates, body_sources, &builder, SelfCompileGrant, &links, whole, module_name, heap)
+                .map(|(image, _)| image)
+                .map_err(SelfCompileError::from)
+        }),
+    };
+    let image = emitted.map_err(|err| {
         // A file or origins the table seams met unread is the cause named first (the emit's
         // own error may be that read's `None`).
         if let Err(unread) = sources.unread.check(module_name).and_then(|()| load.unread.check(module_name)) {
@@ -3640,7 +3886,7 @@ fn compile_unit_in<'a>(
     })?;
     sources.unread.check(module_name)?;
     load.unread.check(module_name)?;
-    Ok(CompiledWasm64 { wasm, macros: exported_macros })
+    Ok(Compiled { image, macros: exported_macros })
 }
 
 #[expect(clippy::too_many_arguments, reason = "ties NamesRecords<'n> lifetime cleanly to &records")]
@@ -3657,7 +3903,7 @@ fn emit_wasm64_from_records<'n>(
     pm_crate_key: Option<CrateItemKey>,
     alloc: Alloc<'n>,
     heap_alloc: Alloc<'static>,
-) -> Result<std::vec::Vec<u8>, SelfCompileError> {
+) -> Result<AVec<'static, u8>, SelfCompileError> {
     let nr = NamesRecords { records, frame: infer_frame, lang_crates, body_sources: Some(body_sources) };
     let builder = wasm64_builder(tc_id, producers);
 
@@ -3801,49 +4047,66 @@ fn emit_wasm64_from_records<'n>(
         }
     }
 
-    Ok(wasm_out.as_slice().to_vec())
+    Ok(wasm_out)
 }
 
 #[derive(Debug)]
 enum PublishModuleOp {
-    CreateDir(std::path::PathBuf),
+    CreateDir(PathBuf),
     WriteFile(&'static str),
-    Publish(std::path::PathBuf),
+    Publish(PathBuf),
 }
 
 #[derive(Debug)]
-struct PublishModuleError {
-    op: PublishModuleOp,
-    source: std::io::Error,
+enum PublishModuleError {
+    /// A folder or file of the stage could not be made, or the stage not published.
+    Io { op: PublishModuleOp, source: std::io::Error },
+    /// The stage's executable file `name` could not be made `0o555` (`why`: test_bins.rs
+    /// `chmod_path`'s error, reflected), or its path is not UTF-8 (`None`): blaze-sys takes the
+    /// path as text.
+    Executable { name: &'static str, why: Option<blaze_own::String<Alloc<'static>>> },
 }
 
 impl core::fmt::Display for PublishModuleError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match &self.op {
-            PublishModuleOp::CreateDir(path) => write!(f, "create {}: {}", path.display(), self.source),
-            PublishModuleOp::WriteFile(name) => write!(f, "write {name}: {}", self.source),
-            PublishModuleOp::Publish(path) => write!(f, "publish {}: {}", path.display(), self.source),
+        match self {
+            PublishModuleError::Io { op: PublishModuleOp::CreateDir(path), source } => write!(f, "create {}: {source}", path.display()),
+            PublishModuleError::Io { op: PublishModuleOp::WriteFile(name), source } => write!(f, "write {name}: {source}"),
+            PublishModuleError::Io { op: PublishModuleOp::Publish(path), source } => write!(f, "publish {}: {source}", path.display()),
+            PublishModuleError::Executable { name, why } => {
+                f.write_str("make ")?;
+                f.write_str(name)?;
+                f.write_str(" executable: ")?;
+                f.write_str(why.as_ref().map_or("the stage's path is not UTF-8", |why| why.as_str()))
+            }
         }
     }
 }
 
-fn ensure_module_dir(path: std::path::PathBuf) -> Result<std::path::PathBuf, PublishModuleError> {
+fn ensure_module_dir(path: PathBuf) -> Result<PathBuf, PublishModuleError> {
     match std::fs::create_dir_all(&path) {
         Ok(()) => Ok(path),
-        Err(source) => Err(PublishModuleError { op: PublishModuleOp::CreateDir(path), source }),
+        Err(source) => Err(PublishModuleError::Io { op: PublishModuleOp::CreateDir(path), source }),
     }
 }
 
+/// Publishes `files` as the record `<store>/<subdir>/modules/<key>` by one rename of a staged
+/// folder. `digest` names the file whose presence marks a published record (written last by
+/// nothing: the rename publishes all at once); `executable`'s file, when there is one, is made
+/// `0o555` in the stage (its error's words in the `Alloc` given with it), so a native
+/// `script.bin` is never seen writable or unrunnable.
 fn publish_staged_module(
     store: &Path,
     subdir: &str,
     key: &str,
+    digest: &'static str,
     files: &[(&'static str, &[u8])],
+    executable: Option<(&'static str, Alloc<'static>)>,
 ) -> Result<(), PublishModuleError> {
     let base = ensure_module_dir(store.join(subdir).join("modules"))?;
     let stage_root = ensure_module_dir(store.join(subdir).join(".stage"))?;
     let final_dir = base.join(key);
-    if final_dir.join("wasm-sha256").is_file() {
+    if final_dir.join(digest).is_file() {
         return Ok(());
     }
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -3852,21 +4115,27 @@ fn publish_staged_module(
     // writes it, so a fresh folder is made and one there already is refused.
     let stage = match std::fs::create_dir(&stage) {
         Ok(()) => stage,
-        Err(source) => return Err(PublishModuleError { op: PublishModuleOp::CreateDir(stage), source }),
+        Err(source) => return Err(PublishModuleError::Io { op: PublishModuleOp::CreateDir(stage), source }),
     };
     for &(name, bytes) in files {
         std::fs::write(stage.join(name), bytes)
-            .map_err(|source| PublishModuleError { op: PublishModuleOp::WriteFile(name), source })?;
+            .map_err(|source| PublishModuleError::Io { op: PublishModuleOp::WriteFile(name), source })?;
+    }
+    if let Some((name, words)) = executable {
+        let path = stage.join(name);
+        let path = path.to_str().ok_or(PublishModuleError::Executable { name, why: None })?;
+        crate::test_bins::chmod_path(path, 0o555, words)
+            .map_err(|why| PublishModuleError::Executable { name, why: Some(text_in(words, |o| o.put_fmt_debug(&why))) })?;
     }
     if let Err(source) = std::fs::rename(&stage, &final_dir) {
-        let published = final_dir.join("wasm-sha256").is_file();
+        let published = final_dir.join(digest).is_file();
         // Harmless discard: the stage is this call's own and named by no record; one left by
         // a failed removal is garbage no reader opens. The outcome is `published`.
         let _ = std::fs::remove_dir_all(&stage);
         if published {
             return Ok(());
         }
-        return Err(PublishModuleError { op: PublishModuleOp::Publish(final_dir), source });
+        return Err(PublishModuleError::Io { op: PublishModuleOp::Publish(final_dir), source });
     }
     Ok(())
 }
@@ -3883,11 +4152,30 @@ fn publish_build_script_module(
         store,
         "build-script",
         key,
+        "wasm-sha256",
         &[
             ("identity", identity.as_bytes()),
             ("module.wasm", wasm),
             ("wasm-sha256", digest_line.as_bytes()),
         ],
+        None,
+    )
+}
+
+/// Publishes a build script's host executable as `<store>/build-script/modules/<key>`: its
+/// `identity`, `script.bin` (`0o555`) and `bin-sha256`, the files native lookups and runs read
+/// (blaze-proc-macro `script_unit::module_of_native_files`, `native_unit`).
+fn publish_native_build_script(store: &Path, key: Hex64, identity: &str, bin: &[u8], bin_sha256: Hex64, words: Alloc<'static>) -> Result<(), PublishModuleError> {
+    let mut digest_line = [b'\n'; 65];
+    let (hex, _newline) = digest_line.split_at_mut(64);
+    hex.copy_from_slice(bin_sha256.as_str().as_bytes());
+    publish_staged_module(
+        store,
+        "build-script",
+        key.as_str(),
+        "bin-sha256",
+        &[("identity", identity.as_bytes()), ("script.bin", bin), ("bin-sha256", &digest_line)],
+        Some(("script.bin", words)),
     )
 }
 
@@ -3925,6 +4213,7 @@ fn publish_proc_macro_module(
         store,
         "proc-macro",
         key,
+        "wasm-sha256",
         &[
             ("identity", identity.as_bytes()),
             ("module.wasm", wasm),
@@ -3932,6 +4221,7 @@ fn publish_proc_macro_module(
             ("macros", macros_text.as_bytes()),
             ("decls", decls_line.as_bytes()),
         ],
+        None,
     )
 }
 
@@ -3944,6 +4234,9 @@ struct CachedSysrootCrate<'a> {
     names: &'a [u8],
     items: &'a [u8],
     expansions: &'a [u8],
+    /// The crate's link table (blaze-ladder native_links.rs form), kept by a host target's
+    /// cache alone (`links.bin`): the host executable's native image is made from it.
+    links: Option<&'a [u8]>,
 }
 
 #[derive(Default)]
@@ -3972,21 +4265,24 @@ impl<'a> Wasm64SysrootKept<'a> {
     /// it cannot be read (entries are published whole by one rename, so a file missing from one
     /// is damage, never a miss), or its folder cannot be looked at. The records' own bytes are
     /// checked where they are read (`resolve_kept`'s read-list check, `decode_expansions_table`).
-    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], bump: Bump<'a>) -> Result<Self, SysrootCacheError> {
+    /// `links`: whether each entry holds its crate's link table (`links.bin`, a host target's
+    /// cache: [`SelfTarget::keeps_links`]).
+    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], links: bool, bump: Bump<'a>) -> Result<Self, SysrootCacheError> {
         let mut loaded = std::vec::Vec::with_capacity(crates.len());
         for (krate, input) in crates.iter().enumerate() {
             if krate < tc_base {
                 loaded.push(None);
                 continue;
             }
-            loaded.push(Self::open_entry(sysroot_dir.join(hex_str(&blaze_hex::encode_array::<32, 64>(&input.key.0.0))), bump)?);
+            loaded.push(Self::open_entry(sysroot_dir.join(hex_str(&blaze_hex::encode_array::<32, 64>(&input.key.0.0))), links, bump)?);
         }
         Ok(Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) })
     }
 
     /// One entry, the folder `dir`: `Ok(None)` (a miss) when it is not there, its six records
-    /// when it is, an error naming the path otherwise (a file of it missing included).
-    fn open_entry(dir: PathBuf, bump: Bump<'a>) -> Result<Option<CachedSysrootCrate<'a>>, SysrootCacheError> {
+    /// (seven with `links`) when it is, an error naming the path otherwise (a file of it missing
+    /// included).
+    fn open_entry(dir: PathBuf, links: bool, bump: Bump<'a>) -> Result<Option<CachedSysrootCrate<'a>>, SysrootCacheError> {
         match std::fs::metadata(&dir) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -4002,6 +4298,7 @@ impl<'a> Wasm64SysrootKept<'a> {
         let names = read_file("names.bin")?;
         let items = read_file("items.bin")?;
         let expansions = read_file("expansions.bin")?;
+        let links = if links { Some(&*bump.alloc_slice_copy(&read_file("links.bin")?)) } else { None };
         Ok(Some(CachedSysrootCrate {
             exports: aligned(&exports, bump),
             inner: aligned(&inner, bump),
@@ -4009,6 +4306,7 @@ impl<'a> Wasm64SysrootKept<'a> {
             names: aligned(&names, bump),
             items: aligned(&items, bump),
             expansions: bump.alloc_slice_copy(&expansions),
+            links,
             dir,
         }))
     }
@@ -4162,11 +4460,13 @@ fn sysroot_write_err(path: &Path, what: &'static str, error: std::io::Error) -> 
     SysrootCacheError { path: path.to_path_buf(), why: SysrootCacheWhy::Write { what, error } }
 }
 
+/// `links`: the crate's link table, written as `links.bin` (a host target's cache), or `None`.
 fn publish_sysroot_crate(
     sysroot_dir: &Path,
     key_hex: &str,
     fresh: &FreshSysrootCrate,
     expansions: &[u8],
+    links: Option<&[u8]>,
 ) -> Result<(), SysrootCacheError> {
     let final_dir = sysroot_dir.join(key_hex);
     // Each of the three is kept by the resolve of a solved crate (`Kept::made`, `names`,
@@ -4201,7 +4501,10 @@ fn publish_sysroot_crate(
         ("names.bin", fresh.names.as_slice()),
         ("items.bin", fresh.items.as_slice()),
         ("expansions.bin", expansions),
-    ] {
+    ]
+    .into_iter()
+    .chain(links.map(|links| ("links.bin", links)))
+    {
         std::fs::write(stage.join(name), bytes).map_err(|error| sysroot_write_err(&stage, name, error))?;
     }
     if let Err(error) = std::fs::rename(&stage, &final_dir) {
@@ -4721,26 +5024,7 @@ mod tests {
     #[test]
     #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
     fn wasm64_compile_build_script_with_real_toolchain_excludes_bstd_and_emits_valid_wasm64() {
-        let home = std::env::var("HOME").expect("HOME must be set for installed toolchain test");
-        let real_shelf = PathBuf::from(home).join(".blaze/v2/toolchain");
-        let tc_id = blaze_toolchain::PINNED;
-        assert!(
-            real_shelf.join(tc_id.to_string()).exists(),
-            "pinned toolchain {tc_id} missing under {}",
-            real_shelf.display()
-        );
-
-        let tmp = std::env::temp_dir().join(std::format!(
-            "blaze-wasm64-no-ambient-bstd-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let checkout_dir = tmp.join("checkout");
-        let store_dir = tmp.join("store");
-        std::fs::create_dir_all(&checkout_dir).expect("checkout dir");
-        std::fs::create_dir_all(&store_dir).expect("store dir");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_shelf, store_dir.join("toolchain")).expect("symlink toolchain");
+        let (tmp, checkout_dir, store_dir) = installed_toolchain_scratch("blaze-wasm64-no-ambient-bstd");
         std::fs::write(
             checkout_dir.join("Cargo.toml"),
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -4800,14 +5084,14 @@ mod tests {
         )
         .expect("build.rs compiles cleanly to wasm64 without bstd");
 
-        let checked = check_wasm64(&compiled.wasm).expect("valid wasm64");
+        let checked = check_wasm64(&compiled.image).expect("valid wasm64");
         assert!(checked.memory64, "emitted module must use memory64");
 
         // Verify the persisted sysroot cache contains ONLY the minimal Rust sysroot closure
         // (never bstd / sonic-rs) under its producer-keyed directory.
         let sysroot_dir = store_dir
             .join("wasm64-sysroot-v2")
-            .join(super::wasm64_sysroot_dir_name(tc_id, &producers, heap.alloc()).as_str());
+            .join(super::wasm64_sysroot_dir_name(blaze_toolchain::PINNED, &producers, heap.alloc()).as_str());
         let cached_count = std::fs::read_dir(&sysroot_dir)
             .expect("read wasm64-sysroot-v2")
             .filter_map(Result::ok)
@@ -4818,7 +5102,7 @@ mod tests {
             "expected minimal Rust sysroot cache (~15 crates, zero bstd/sonic-rs), got {cached_count}"
         );
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop_scratch(&tmp);
     }
 
     /// The derive the CARGO_PKG_NAME tests compile: real `std`, read through `std::env::var`
@@ -4887,6 +5171,122 @@ pub fn pkg_name(_input: TokenStream) -> TokenStream {
         Arc::new(crate::proc_env::unit_package(&env, blaze_proc_macro::sandbox::Files::Listed(Arc::from([]))).expect("the caller's package"))
     }
 
+    /// A build script reading `OUT_DIR`, using a `BTreeMap`, formatting and writing a file.
+    const NATIVE_SCRIPT: &str = "use std::collections::BTreeMap;\n\
+fn main() {\n\
+    let out = std::env::var(\"OUT_DIR\").expect(\"OUT_DIR is set\");\n\
+    let mut seen: BTreeMap<&str, u32> = BTreeMap::new();\n\
+    for lib in [\"ssl\", \"crypto\", \"ssl\"] {\n\
+        *seen.entry(lib).or_insert(0) += 1;\n\
+    }\n\
+    for (lib, n) in &seen {\n\
+        println!(\"cargo:rustc-link-lib={lib}\");\n\
+        println!(\"cargo:warning={lib} seen {n}\");\n\
+    }\n\
+    std::fs::write(format!(\"{out}/made.txt\"), \"made natively\").expect(\"OUT_DIR is writable\");\n\
+}\n";
+
+    /// D235: a build script self-compiled for the host (`compile_build_script_native`: Sota
+    /// records written by blaze-export) is an x86-64 ELF that runs: its stdout is the script's
+    /// directives, in `BTreeMap` order, and it writes into `OUT_DIR`. Planted control: the same
+    /// executable without `OUT_DIR` panics and exits 101, so the output above is the compiled
+    /// script's own (a stub or an empty program could not tell the two runs apart).
+    /// Prints `native build script: 2 link lines, OUT_DIR written, unset OUT_DIR exits 101`.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
+    fn build_script_compiled_for_the_host_runs_natively() {
+        let (tmp, checkout_dir, store_dir) = installed_toolchain_scratch("blaze-native-script");
+        let out_dir = tmp.join("out");
+        let manifest = "[package]\nname = \"native_script_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        for (path, text) in [(checkout_dir.join("Cargo.toml"), manifest), (checkout_dir.join("build.rs"), NATIVE_SCRIPT), (out_dir.join(".keep"), "")] {
+            write_creating(&path, text.as_bytes());
+        }
+
+        let frame = Frame::with_reserve(16 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let lock_text = "version = 4\n\n[[package]]\nname = \"native_script_pkg\"\nversion = \"0.1.0\"\n";
+        let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
+        let mut unit = make_unit(0, "native_script_pkg", "build_script_build", UnitKind::BuildScript, "2021", &[], a);
+        unit.root = Text::from_str_in("build.rs", a);
+        let graph = make_graph(std::vec![unit], a);
+        let checkout = blaze_proc_macro::script_sandbox::RealRoot::of_start(&checkout_dir, blaze_own::planted::NoPlant).expect("open checkout");
+        let members = [(LockId(0), "", blaze_world::PathKind::Member)];
+        let producers = Producers::for_tests(b"native-build-script-test");
+        let heap = blaze_own::testing::heap();
+        let io = bstd::test::native(&checkout_dir).expect("native io");
+        let cx = io.cx(core::time::Duration::from_secs(600), bstd::mem::TASK_FRAME).expect("root cx");
+        let compiled = compile_build_script_native(&cx, &store_dir, &graph, &lock, &checkout, &members, &producers, heap, DepScriptProbes::default(), UnitId(0), 0)
+            .unwrap_or_else(|why| panic!("the build script compiles for the host: {why}"));
+        bstd::test::assert_eq!(compiled.image.get(..4), Some(&b"\x7fELF"[..]), "the image is an ELF");
+        bstd::test::assert_eq!(compiled.image.get(18..20), Some(&62u16.to_le_bytes()[..]), "e_machine is EM_X86_64");
+
+        // Run the record as a lookup finds it: published, its `script.bin` made `0o555`.
+        let key = Hex64::from_bytes(blaze_sha256::digest(b"native build script test identity"));
+        let digest = Hex64::from_bytes(blaze_sha256::digest(&compiled.image));
+        publish_native_build_script(&store_dir, key, "native build script test identity", &compiled.image, digest, heap.alloc())
+            .unwrap_or_else(|why| panic!("publishing the module: {why}"));
+        let bin = store_dir.join("build-script/modules").join(key.as_str()).join("script.bin");
+        let run = |out_dir: Option<&Path>| {
+            let mut command = std::process::Command::new(&bin);
+            command.env_clear();
+            if let Some(out_dir) = out_dir {
+                command.env("OUT_DIR", out_dir);
+            }
+            command.output().expect("spawn script.bin")
+        };
+        let ran = run(Some(&out_dir));
+        fn text(bytes: &[u8]) -> &str {
+            core::str::from_utf8(bytes).unwrap_or("<not UTF-8>")
+        }
+        bstd::test::assert_eq!((ran.status.code(), text(&ran.stderr)), (Some(0), ""), "the script exits 0, quietly");
+        bstd::test::assert_eq!(
+            text(&ran.stdout),
+            "cargo:rustc-link-lib=crypto\ncargo:warning=crypto seen 1\ncargo:rustc-link-lib=ssl\ncargo:warning=ssl seen 2\n",
+            "the script's directives, in BTreeMap order"
+        );
+        bstd::test::assert_eq!(std::fs::read(out_dir.join("made.txt")).ok().as_deref(), Some(&b"made natively"[..]), "the script wrote OUT_DIR/made.txt");
+
+        let control = run(None);
+        bstd::test::assert_eq!(control.status.code(), Some(101), "planted control: with no OUT_DIR the script panics");
+        drop_scratch(&tmp);
+        println!("native build script: 2 link lines, OUT_DIR written, unset OUT_DIR exits 101");
+    }
+
+    /// A scratch tree for a test against the installed toolchain, `(tmp, tmp/checkout,
+    /// tmp/store)`, the store's `toolchain` a link to `$HOME/.blaze/v2/toolchain`, which must
+    /// hold the pinned toolchain. A tree left by an earlier run of the same process id is
+    /// removed first.
+    fn installed_toolchain_scratch(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let home = std::env::var("HOME").expect("HOME must be set for installed toolchain test");
+        let shelf = PathBuf::from(home).join(".blaze/v2/toolchain");
+        bstd::test::assert_eq!(shelf.join(blaze_toolchain::PINNED.hex().as_str()).exists(), true, "the pinned toolchain is on the shelf");
+        let tmp = std::env::temp_dir().join(std::format!("{name}-{}", std::process::id()));
+        if tmp.exists() {
+            drop_scratch(&tmp);
+        }
+        let (checkout_dir, store_dir) = (tmp.join("checkout"), tmp.join("store"));
+        for dir in [&checkout_dir, &store_dir] {
+            std::fs::create_dir_all(dir).expect("create a scratch dir");
+        }
+        std::os::unix::fs::symlink(shelf, store_dir.join("toolchain")).expect("symlink toolchain");
+        (tmp, checkout_dir, store_dir)
+    }
+
+    /// Removes a test's scratch tree.
+    fn drop_scratch(tmp: &Path) {
+        std::fs::remove_dir_all(tmp).expect("remove the test's scratch tree");
+    }
+
+    /// Writes `bytes` to `path`, creating its folder.
+    fn write_creating(path: &Path, bytes: &[u8]) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).expect("create the file's folder");
+        }
+        std::fs::write(path, bytes).expect("write a scratch file");
+    }
+
     /// A derive reading `CARGO_PKG_NAME`, self-compiled to wasm64 with the reactor shim and
     /// run in the host runtime, called from crates `alpha` and `beta`: each expansion names its
     /// own caller, the read is recorded with its digest, an unset name reads not-set and is
@@ -4904,16 +5304,8 @@ pub fn pkg_name(_input: TokenStream) -> TokenStream {
     #[test]
     #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
     fn derive_reading_cargo_pkg_name_sees_each_callers_own_name() {
-        let home = std::env::var("HOME").expect("HOME must be set for installed toolchain test");
-        let real_shelf = PathBuf::from(home).join(".blaze/v2/toolchain");
-        let tmp = std::env::temp_dir().join(std::format!("blaze-wasm64-pkg-name-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let checkout_dir = tmp.join("checkout");
-        let store_dir = tmp.join("store");
+        let (tmp, checkout_dir, store_dir) = installed_toolchain_scratch("blaze-wasm64-pkg-name");
         std::fs::create_dir_all(checkout_dir.join("src")).expect("checkout dir");
-        std::fs::create_dir_all(&store_dir).expect("store dir");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_shelf, store_dir.join("toolchain")).expect("symlink toolchain");
         std::fs::write(
             checkout_dir.join("Cargo.toml"),
             "[package]\nname = \"pkg_name_derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
@@ -4940,22 +5332,22 @@ pub fn pkg_name(_input: TokenStream) -> TokenStream {
         let compiled = compile_unit_to_wasm64(&cx, &store_dir, &graph, None, &lock, &checkout, &members, &producers, heap, DepScriptProbes::default(), UnitId(0), CompileMode::ProcMacro, 0)
             .expect("the derive self-compiles to wasm64");
         assert!(
-            imports_func(&compiled.wasm, "blaze_proc_macro_64", "env_var").expect("import section reads"),
+            imports_func(&compiled.image, "blaze_proc_macro_64", "env_var").expect("import section reads"),
             "the module's environment reader must import blaze_proc_macro_64.env_var"
         );
         assert!(
-            !exports_func(&compiled.wasm, "getenv").expect("export section reads"),
+            !exports_func(&compiled.image, "getenv").expect("export section reads"),
             "no shim `getenv` export: a second definition std's call never reaches (form 11's cause)"
         );
         assert!(
-            !imports_func(&compiled.wasm, "wasi_snapshot_preview1_64", "environ_get").expect("import section reads"),
+            !imports_func(&compiled.image, "wasi_snapshot_preview1_64", "environ_get").expect("import section reads"),
             "no environ list: the host answers each name"
         );
 
         let module_dir = tmp.join("module");
         std::fs::create_dir_all(&module_dir).expect("module dir");
-        std::fs::write(module_dir.join("module.wasm"), &compiled.wasm).expect("write module.wasm");
-        let digest = blaze_proc_macro::module::sha256_hex(&compiled.wasm);
+        std::fs::write(module_dir.join("module.wasm"), &compiled.image).expect("write module.wasm");
+        let digest = blaze_proc_macro::module::sha256_hex(&compiled.image);
         let record = blaze_proc_macro::module::ModuleRecord {
             key: digest.clone(),
             name: "pkg_name_derive".to_owned(),
@@ -4990,7 +5382,7 @@ pub fn pkg_name(_input: TokenStream) -> TokenStream {
         let planted = expand(caller_of("pkg_name_derive", a));
         assert!(sees_caller(&planted, "alpha").is_err(), "the planted control (macro crate's own name for caller alpha) must be refused");
         eprintln!("pkg-name derive: alpha sees \"alpha\", beta sees \"beta\", planted control refused");
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop_scratch(&tmp);
     }
 
     #[test]
@@ -5228,7 +5620,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let alloc = erased.handle();
 
         // Missing: a miss.
-        let missing = Wasm64SysrootKept::open_entry(sysroot_dir.join("absent"), bump).expect("a missing entry is no error");
+        let missing = Wasm64SysrootKept::open_entry(sysroot_dir.join("absent"), false, bump).expect("a missing entry is no error");
         assert!(missing.is_none(), "a missing entry is a miss");
 
         // CONTROL: a whole entry opens, and its expansions table decodes.
@@ -5238,17 +5630,29 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         o_map.insert(LibKey(ContentId([7; 32])), &b"or"[..]);
         let table = encode_expansions_table(&e_map, &o_map);
         let fresh = FreshSysrootCrate { exports: std::vec![1], inner: std::vec![2], read: std::vec![3], names: std::vec![4], items: std::vec![5] };
-        publish_sysroot_crate(&sysroot_dir, "whole", &fresh, &table).expect("publish");
-        let whole = Wasm64SysrootKept::open_entry(sysroot_dir.join("whole"), bump).expect("a whole entry opens").expect("present");
+        publish_sysroot_crate(&sysroot_dir, "whole", &fresh, &table, None).expect("publish");
+        let whole = Wasm64SysrootKept::open_entry(sysroot_dir.join("whole"), false, bump).expect("a whole entry opens").expect("present");
         let mut e_back = blaze_own::BTreeMap::new_in(alloc);
         let mut o_back = blaze_own::BTreeMap::new_in(alloc);
         decode_expansions_table(whole.expansions, &mut e_back, &mut o_back).expect("the table decodes");
         assert_eq!(e_back.get(&LibKey(ContentId([7; 32]))).copied(), Some("fn x() {}"));
+        bstd::test::assert_eq!(whole.links, None, "a wasm64 entry keeps no link table");
+
+        // A host entry keeps its link table; a host read of an entry without one is damage,
+        // named by its file, never an empty table.
+        publish_sysroot_crate(&sysroot_dir, "linked", &fresh, &table, Some(b"BZLK")).expect("publish");
+        let linked = Wasm64SysrootKept::open_entry(sysroot_dir.join("linked"), true, bump).expect("a host entry opens").expect("present");
+        bstd::test::assert_eq!(linked.links, Some(&b"BZLK"[..]), "a host entry keeps its link table");
+        match Wasm64SysrootKept::open_entry(sysroot_dir.join("whole"), true, bump) {
+            Err(SysrootCacheError { path, why: SysrootCacheWhy::Read(_) }) => bstd::test::assert_eq!(path, sysroot_dir.join("whole").join("links.bin"), "the error names links.bin"),
+            Err(other) => panic!("an entry without links.bin read for the host: expected the read error, got {other}"),
+            Ok(_) => panic!("an entry without links.bin was read for the host"),
+        }
 
         // A file missing from an entry that is there: the typed error naming that file.
-        publish_sysroot_crate(&sysroot_dir, "torn", &fresh, &table).expect("publish");
+        publish_sysroot_crate(&sysroot_dir, "torn", &fresh, &table, None).expect("publish");
         std::fs::remove_file(sysroot_dir.join("torn").join("read.bin")).expect("tear the entry");
-        match Wasm64SysrootKept::open_entry(sysroot_dir.join("torn"), bump) {
+        match Wasm64SysrootKept::open_entry(sysroot_dir.join("torn"), false, bump) {
             Err(SysrootCacheError { path, why: SysrootCacheWhy::Read(error) }) => {
                 assert_eq!(path, sysroot_dir.join("torn").join("read.bin"), "the error names the missing file");
                 assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
@@ -5271,7 +5675,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
 
         // An incomplete solve is refused by name, never left unpublished in silence.
         let empty = FreshSysrootCrate { exports: std::vec![1], items: std::vec![5], ..FreshSysrootCrate::default() };
-        match publish_sysroot_crate(&sysroot_dir, "incomplete", &empty, &table) {
+        match publish_sysroot_crate(&sysroot_dir, "incomplete", &empty, &table, None) {
             Err(SysrootCacheError { why: SysrootCacheWhy::Incomplete { what: "names" }, .. }) => {}
             other => panic!("an incomplete solve: expected Incomplete names, got {other:?}"),
         }
@@ -5346,6 +5750,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: None,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap: blaze_own::testing::heap(),
@@ -5480,6 +5885,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: None,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap: blaze_own::testing::heap(),
@@ -6090,6 +6496,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("sim fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: None,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
@@ -6237,6 +6644,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("sim fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: None,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
@@ -7102,6 +7510,7 @@ dependencies = [
             toolchain: blaze_toolchain::PINNED,
             fs,
             sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: None,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
@@ -7273,6 +7682,7 @@ dependencies = [
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: None,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             heap,
@@ -7413,7 +7823,7 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         )
         .expect("proc-macro compiles cleanly to wasm64 via production compile_unit_to_wasm64");
 
-        let checked = check_wasm64(&compiled.wasm).expect("valid wasm64");
+        let checked = check_wasm64(&compiled.image).expect("valid wasm64");
         assert!(checked.memory64);
 
         // Verify the emitted wasm64 module imports `blaze_proc_macro_64::env_var`.
@@ -7432,44 +7842,44 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
             }
         };
         let mut pos = 8usize;
-        while pos < compiled.wasm.len() {
-            let sec_id = compiled.wasm[pos];
+        while pos < compiled.image.len() {
+            let sec_id = compiled.image[pos];
             pos += 1;
-            let sec_len = usize::try_from(read_leb(&compiled.wasm, &mut pos)).expect("sec len");
+            let sec_len = usize::try_from(read_leb(&compiled.image, &mut pos)).expect("sec len");
             let sec_end = pos + sec_len;
             if sec_id == 2 {
-                let count = read_leb(&compiled.wasm, &mut pos);
+                let count = read_leb(&compiled.image, &mut pos);
                 for _ in 0..count {
-                    let mlen = usize::try_from(read_leb(&compiled.wasm, &mut pos)).expect("mlen");
-                    let module = core::str::from_utf8(&compiled.wasm[pos..pos + mlen]).expect("mod");
+                    let mlen = usize::try_from(read_leb(&compiled.image, &mut pos)).expect("mlen");
+                    let module = core::str::from_utf8(&compiled.image[pos..pos + mlen]).expect("mod");
                     pos += mlen;
-                    let flen = usize::try_from(read_leb(&compiled.wasm, &mut pos)).expect("flen");
-                    let field = core::str::from_utf8(&compiled.wasm[pos..pos + flen]).expect("fld");
+                    let flen = usize::try_from(read_leb(&compiled.image, &mut pos)).expect("flen");
+                    let field = core::str::from_utf8(&compiled.image[pos..pos + flen]).expect("fld");
                     pos += flen;
                     if module == "blaze_proc_macro_64" && field == "env_var" {
                         has_env_var_import = true;
                     }
-                    let kind = compiled.wasm[pos];
+                    let kind = compiled.image[pos];
                     pos += 1;
                     match kind {
                         0x00 => {
-                            let _ = read_leb(&compiled.wasm, &mut pos);
+                            let _ = read_leb(&compiled.image, &mut pos);
                         }
                         0x01 => {
                             pos += 1;
-                            let fl = compiled.wasm[pos];
+                            let fl = compiled.image[pos];
                             pos += 1;
-                            let _ = read_leb(&compiled.wasm, &mut pos);
+                            let _ = read_leb(&compiled.image, &mut pos);
                             if fl & 1 != 0 {
-                                let _ = read_leb(&compiled.wasm, &mut pos);
+                                let _ = read_leb(&compiled.image, &mut pos);
                             }
                         }
                         0x02 => {
-                            let fl = compiled.wasm[pos];
+                            let fl = compiled.image[pos];
                             pos += 1;
-                            let _ = read_leb(&compiled.wasm, &mut pos);
+                            let _ = read_leb(&compiled.image, &mut pos);
                             if fl & 1 != 0 {
-                                let _ = read_leb(&compiled.wasm, &mut pos);
+                                let _ = read_leb(&compiled.image, &mut pos);
                             }
                         }
                         0x03 => pos += 2,
@@ -7487,8 +7897,8 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
 
         // Execute LIVE through `blaze_proc_macro::host::Runtime`!
         let mod_dir = scratch.mkdir("mod");
-        scratch.write("mod/module.wasm", &compiled.wasm);
-        let digest = sha256_hex(&compiled.wasm);
+        scratch.write("mod/module.wasm", &compiled.image);
+        let digest = sha256_hex(&compiled.image);
         let record = blaze_proc_macro::module::ModuleRecord {
             key: digest.clone(),
             name: "demo_pm".into(),

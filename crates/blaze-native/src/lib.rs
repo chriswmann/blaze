@@ -35,6 +35,7 @@ pub mod libraries;
 pub mod macho;
 pub mod object;
 pub mod resolve;
+pub mod soname;
 pub mod synthetic;
 pub mod tbd;
 pub mod unwind;
@@ -47,4 +48,16 @@ pub enum Platform {
     LinuxArm64,
     /// ELF x86-64 (System V AMD64), glibc (docs/v2/plan/design/x86-64.md, step 4).
     LinuxX86_64,
+}
+
+impl Platform {
+    /// The platform of the target `triple`; `None` for a target no native image is written for.
+    pub fn of_triple(triple: &str) -> Option<Platform> {
+        match triple {
+            "aarch64-apple-darwin" => Some(Platform::MacosArm64),
+            "aarch64-unknown-linux-gnu" => Some(Platform::LinuxArm64),
+            "x86_64-unknown-linux-gnu" => Some(Platform::LinuxX86_64),
+            _ => None,
+        }
+    }
 }

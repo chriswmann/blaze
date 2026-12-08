@@ -596,7 +596,7 @@ fn box_err(error: ExportCliError, heap: &'static blaze_own::Heap) -> CliError {
 }
 
 /// Host target platform for `blaze export`.
-fn host_platform() -> Option<Platform> {
+pub(crate) fn host_platform() -> Option<Platform> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some(Platform::MacosArm64)
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
@@ -975,7 +975,7 @@ const MAX_STUB_MSG: usize = 512;
 
 /// Builds a canonical position-free `CodeRecord` for an unbuilt cold callee that writes `message`
 /// to stderr (fd 2) and terminates with exit status 125 (`program::NOT_RUN`).
-fn make_unbuilt_stub_record<'a>(
+pub(crate) fn make_unbuilt_stub_record<'a>(
     symbol: CodeSymbol,
     message: &str,
     frame: &Frame,
@@ -1061,7 +1061,7 @@ fn make_unbuilt_stub_record<'a>(
 }
 
 /// Maps `blaze_ladder::run::special::Roots` to `blaze_export::Entry`.
-fn entry_of_roots(roots: &Roots<'_>) -> Entry {
+pub(crate) fn entry_of_roots(roots: &Roots<'_>) -> Entry {
     if let Some(shim) = roots.shim() {
         return Entry::LangStart { lang_start: shim.lang_start.symbol, main: shim.main.symbol };
     }
@@ -1122,7 +1122,7 @@ fn datum_to_export<'a>(target: Target, view: &DatumView<'a>, bump: Bump<'a>, hea
 /// Materializes a `CodeView` into a position-free `CodeView`. When `view.positions() == 0`,
 /// returns `view` directly with zero copies. Otherwise resolves every item-relative position row
 /// against `source` and encodes a fresh canonical position-free `CodeRecord` in `bump`.
-fn materialize_positionless<'a>(
+pub(crate) fn materialize_positionless<'a>(
     symbol: CodeSymbol,
     view: CodeView<'a>,
     mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
@@ -1234,7 +1234,7 @@ fn materialize_positionless<'a>(
 /// Decodes `datum_bytes` and appends it to `data` if `target` has not been seen yet (O(1) set
 /// deduplication, fixing the quadratic `binary_search` + `insert_shift` bottleneck).
 #[expect(clippy::too_many_arguments, reason = "datum deduplication helper over caller-owned vectors, hash set, and allocators")]
-fn push_datum<'a>(
+pub(crate) fn push_datum<'a>(
     data: &mut AVec<'a, Data<'a>>,
     seen_data: &mut Set<Target, FixedState, Alloc<'a>>,
     tls_count: &mut usize,
@@ -1258,7 +1258,7 @@ fn push_datum<'a>(
 
 /// Checks whether a `CodeView` references any Rust thread-local symbol (`Space::Tls`,
 /// `tls_getter_symbol`, or `tls_desc_symbol`).
-fn code_touches_tls(view: &CodeView<'_>, getter: CodeSymbol, descriptor: CodeSymbol) -> bool {
+pub(crate) fn code_touches_tls(view: &CodeView<'_>, getter: CodeSymbol, descriptor: CodeSymbol) -> bool {
     for i in 0..view.targets() {
         let t = view.target(i);
         match t.space {

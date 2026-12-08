@@ -1,5 +1,5 @@
 {
-  "comment": "D65/D69: the pinned C toolchain native build scripts run with (clang, libclang, llvm-ar), the LLVM project's own release of the LLVM version llvm.json pins (23.1.4) until our fork's archive carries a clang (.github/scripts/llvm.py). Read by blaze_build_script::native::pin. `sysroots`: the C library headers per target; macOS takes the machine's SDK by version and the headers read (D69), Linux ARM64 uses the host `/usr` sysroot (`linux-host`, keyed by `include/features.h`) until a standalone glibc sysroot archive is pinned, Linux x86_64 has none pinned yet (null).",
+  "comment": "D65/D69: the pinned C toolchain native build scripts run with (clang, libclang, llvm-ar), the LLVM project's own release of the LLVM version llvm.json pins (23.1.4) until our fork's archive carries a clang (.github/scripts/llvm.py). Read by blaze_build_script::native::pin. `sysroots`: the C library headers per target; macOS takes the machine's SDK by version and the headers read (D69), Linux ARM64 and x86_64 (D235) use the host `/usr` sysroot (`linux-host`, keyed by `include/features.h`) until a standalone glibc sysroot archive is pinned.",
   "version": "23.1.4",
   "version_text_comment": "Brief P: what the pinned clang prints as its first `--version` line is `clang version <version> (<repository> <revision>)`; both read from the macOS archive's bin/clang-23 (its baked VCS repository and revision). Read by blaze_build_script::fact_pins.",
   "repository": "https://github.com/llvm/llvm-project",
@@ -25,7 +25,12 @@
   "sysroots": {
     "aarch64-apple-darwin": "macos-sdk",
     "aarch64-unknown-linux-gnu": "linux-host",
-    "x86_64-unknown-linux-gnu": null
+    "x86_64-unknown-linux-gnu": "linux-host"
+  },
+  "library_folders_comment": "D235: where a `linux-host` target's native build script runs look for the host shared object `lib<N>.so` of each `rustc-link-lib` outside glibc's table (blaze_native::libraries::Source::Host), in this order: GNU ld's built-in SEARCH_DIRs for the target on Debian and Ubuntu (`ld --verbose`). Each file looked at is a host read of the run's key, and the first found gives the soname its outputs record holds (blaze_proc_macro::host_reads::sonames). Read by blaze_build_script::toolchain::library_folders.",
+  "library_folders": {
+    "aarch64-unknown-linux-gnu": "/usr/local/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/local/lib64 /lib64 /usr/lib64 /usr/local/lib /lib /usr/lib /usr/aarch64-linux-gnu/lib64 /usr/aarch64-linux-gnu/lib",
+    "x86_64-unknown-linux-gnu": "/usr/local/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu64 /usr/local/lib64 /lib64 /usr/lib64 /usr/local/lib /lib /usr/lib /usr/x86_64-linux-gnu/lib64 /usr/x86_64-linux-gnu/lib"
   },
   "shelf_programs_comment": "shelf-pins: each program placed on a host's shelf, pinned one by one beside the archive's digest: per program row, `member` is its path in the archive and `sha256` the member's own SHA-256; its place on the shelf is the member without the archive's top folder (one of blaze_build_script::toolchain::SHELF_MEMBERS). The step that places a program checks the extracted member against its row and refuses it by name when no row pins it or the digest differs (blaze_build_script::shelf_pins::place_member). A host tool's `shelf` names one of these rows. `names` is sorted and each row's last field.",
   "shelf_programs": {
@@ -144,7 +149,15 @@
       "names": ""
     },
     "x86_64-unknown-linux-gnu": {
-      "names": ""
+      "pkg-config": {
+        "path": "/usr/bin/pkgconf",
+        "reads": "/usr/local/lib/pkgconfig /usr/share/pkgconfig",
+        "runs": "",
+        "needed_by": "openssl-sys",
+        "runs_out_dir": "no",
+        "interim": "D235: the host's real pkg-config, run inside the native script's sandbox; every file it opens or looks at outside the run's keyed folders is a traced host read of the record (its .pc files, libpkgconf, libc), answered again by each command. /usr/lib is granted to every run already (Landlock's SYSTEM)."
+      },
+      "names": "pkg-config"
     }
   }
 }

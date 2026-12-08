@@ -3,7 +3,7 @@ use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
 use super::{
-    CInputs, ClangPin, Mode, NATIVE_EVERY_MODE, PinError, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads,
+    CInputs, ClangPin, PinError, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads,
     for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate, headers_digest, nix_dynamic_linker_in_flags,
     placement, shelf_missing_for, sysroot,
 };
@@ -31,13 +31,15 @@ fn the_pin_table_holds_both_archives() {
     assert_eq!(clang_pin(PIN, "x86_64-pc-windows-msvc"), Err(PinError::NoRow { target: "x86_64-pc-windows-msvc" }));
 }
 
-/// macOS takes the machine's SDK, Linux ARM64 uses the host `/usr` sysroot, and Linux x86_64
-/// remains unpinned (`null`: a typed refusal).
+/// macOS takes the machine's SDK; Linux ARM64 and x86_64 (D235) use the host `/usr` sysroot; a
+/// row of `null` is a typed refusal.
 #[test]
-fn linux_has_no_sysroot_pinned_yet() {
+fn sysroot_rows_per_target() {
     assert_eq!(sysroot(PIN, "aarch64-apple-darwin"), Ok(Sysroot::MacosSdk));
     assert_eq!(sysroot(PIN, "aarch64-unknown-linux-gnu"), Ok(Sysroot::LinuxHost));
-    let refused = sysroot(PIN, "x86_64-unknown-linux-gnu").expect_err("no sysroot is pinned for x86_64");
+    assert_eq!(sysroot(PIN, "x86_64-unknown-linux-gnu"), Ok(Sysroot::LinuxHost));
+    let null = r#"{"sysroots": {"x86_64-unknown-linux-gnu": null}}"#;
+    let refused = sysroot(null, "x86_64-unknown-linux-gnu").expect_err("a null row is refused");
     assert_eq!(refused, PinError::NoSysroot { target: "x86_64-unknown-linux-gnu" });
     assert!(refused.to_string().contains("no sysroot pinned for x86_64-unknown-linux-gnu"), "{refused}");
 }
@@ -96,32 +98,18 @@ fn bindgen_is_told_the_shelf_resource_dir() {
     assert_eq!(clang_major("{}"), Err(PinError::NoVersion));
 }
 
-/// D69 (3): native for build and run; check keeps wasm but for the five that give nothing so.
+/// D235: every script is native; a closure of the toolchain class names its crate as the
+/// cause, a pure-Rust one names the script.
 #[test]
-fn the_mode_decides_the_runner() {
-    let native = Runner::Native { because: UnitId(3) };
-    let wasm = crate::native::Closure { runner: Runner::Wasm, no_wasm: None };
-    let spawns = crate::native::Closure { runner: native, no_wasm: None };
-    let no_wasm = crate::native::Closure { runner: native, no_wasm: Some(UnitId(3)) };
-    assert!(NATIVE_EVERY_MODE.is_sorted());
-    assert!(crate::native::NO_WASM_CLASS.is_sorted());
-    assert!(crate::native::TOOLCHAIN_CLASS.is_sorted());
-    for mode in [Mode::Check, Mode::Build, Mode::Run] {
-        assert_eq!(placement(wasm, mode, "sha3-asm"), Runner::Wasm);
-        assert_eq!(placement(spawns, mode, "sha3-asm"), native);
-        // turso's pg_query: bindgen in its closure, native in every mode, by no name.
-        assert_eq!(placement(no_wasm, mode, "pg_query"), native);
-    }
-    assert_eq!(placement(spawns, Mode::Check, "zstd-sys"), Runner::Wasm);
-    assert_eq!(placement(spawns, Mode::Build, "zstd-sys"), native);
-    assert_eq!(placement(spawns, Mode::Run, "zstd-sys"), native);
-    // CONTROL (rule 23): pg_query's name with a closure that compiles to wasm checks as wasm:
-    // the closure's class, not the name, placed it.
-    assert_eq!(placement(spawns, Mode::Check, "pg_query"), Runner::Wasm);
-    // N7: libusb1-sys checks as wasm (no sw_vers there; pkg-config from the pins) and builds
-    // native (its C compile).
-    assert_eq!(placement(spawns, Mode::Check, "libusb1-sys"), Runner::Wasm);
-    assert_eq!(placement(spawns, Mode::Build, "libusb1-sys"), native);
+fn every_script_is_placed_native() {
+    let script = UnitId(7);
+    let toolchain = Runner::Native { because: UnitId(3) };
+    let pure = crate::native::Closure { runner: Runner::Wasm, no_wasm: None };
+    let spawns = crate::native::Closure { runner: toolchain, no_wasm: None };
+    let no_wasm = crate::native::Closure { runner: toolchain, no_wasm: Some(UnitId(3)) };
+    assert_eq!(placement(pure, script), Runner::Native { because: script }, "a pure-Rust script runs native, naming itself");
+    assert_eq!(placement(spawns, script), toolchain, "a cc-using script names the toolchain crate");
+    assert_eq!(placement(no_wasm, script), toolchain, "a bindgen script names the toolchain crate");
 }
 
 #[test]

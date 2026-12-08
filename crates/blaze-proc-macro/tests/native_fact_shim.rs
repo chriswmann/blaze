@@ -83,7 +83,8 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
 
     // The command's edge, then the run: the shim (this binary) placed, a facts folder made.
     let shim = native_facts::place_shim(&work, &exe).unwrap_or_else(|e| panic!("{e}"));
-    let facts: ShimRun = native_facts::prepare(&shim, &work, "k", pins, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let facts: ShimRun =
+        native_facts::prepare(&shim, &work, "k", pins, "x86_64-unknown-linux-gnu", &blaze_build_script::probe::Table::EMPTY, &[], alloc).unwrap_or_else(|e| panic!("{e}"));
 
     let mut vars = Vec::new_in(alloc);
     let pair = |n: &str, v: &str| {

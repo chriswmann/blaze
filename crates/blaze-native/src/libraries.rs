@@ -13,8 +13,12 @@
 //!   ([`StubPath`]); the caller reads it through the file system it was handed and
 //!   [`StubPath::linked`] takes the install name from its bytes. A library whose stub is missing
 //!   (a header-only framework such as `Kernel`) is refused by that read, naming the path asked.
-//! - Linux: glibc's sonames, a fixed table; a name outside it is refused by name (`Unknown`),
-//!   never guessed as `lib<name>.so`; `stdc++` waits on the owner (`Undecided`).
+//! - Linux: glibc's sonames, a fixed table. A name outside it is the host's shared object
+//!   `lib<name>.so` ([`Source::Host`], D235): its soname is a FACT OF THAT FILE, its `DT_SONAME`
+//!   ([`crate::soname`]), never guessed from the name. The build script's run that names the
+//!   library reads it in the host's library folders (blaze-proc-macro `host_reads::sonames`, each
+//!   file a host read of the run's key) and its outputs record holds `name -> soname`; the link
+//!   takes it from there ([`host_linked`]). `stdc++` waits on the owner (`Undecided`).
 //!
 //! A [`Linked`] is the proof a library was resolved: the resolver and the writers take it, and
 //! nothing checks a library's name twice (rule 74).
@@ -43,10 +47,8 @@ pub struct Library<'a> {
 /// Why a library name has no install name on the platform.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LibraryError<'a> {
-    /// Linux: the name is not in glibc's table (NATIVE.md 3.5): nothing guesses a soname for it.
-    Unknown { platform: Platform, kind: LibraryKind, name: &'a str },
-    /// macOS: the name cannot be one file's name in the SDK (empty, or with a `/`, a `\` or a
-    /// NUL in it): the stub's path would name another file.
+    /// The name cannot be one file's name (empty, `.`, `..`, or with a `/`, a `\` or a NUL in
+    /// it): the stub's (macOS) or shared object's (Linux) path would name another file.
     Name { kind: LibraryKind, name: &'a str },
     /// `framework=` on a platform other than macOS (Reference: "only valid for macOS targets").
     FrameworkOffMac { name: &'a str },
@@ -75,7 +77,8 @@ const MACOS_LIBRARIES: &str = "usr/lib";
 const MACOS_FRAMEWORKS: &str = "System/Library/Frameworks";
 
 /// A library resolved to the install name its load command carries (a soname on Linux): made
-/// only by [`source`] (Linux) or [`StubPath::linked`] (macOS, from the SDK's stub).
+/// only by [`source`] (glibc's), [`host_linked`] (the host's shared object's) or
+/// [`StubPath::linked`] (macOS, from the SDK's stub).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Linked<'a> {
     library: Library<'a>,
@@ -107,6 +110,9 @@ pub enum Source<'a> {
     Linked(Linked<'a>),
     /// Stated by the SDK's stub at this path (macOS).
     Stub(StubPath<'a>),
+    /// Stated by the host's shared object [`host_file`] in one of its library folders (Linux,
+    /// outside glibc's table): its `DT_SONAME` is the install name ([`host_linked`]).
+    Host { library: Library<'a>, platform: Platform },
 }
 
 impl<'a> Source<'a> {
@@ -115,8 +121,21 @@ impl<'a> Source<'a> {
         match self {
             Source::Linked(linked) => linked.library,
             Source::Stub(at) => at.library,
+            Source::Host { library, .. } => *library,
         }
     }
+}
+
+/// The file GNU ld links `-l<N>` against on Linux, `lib<N>.so`, as its three parts.
+pub fn host_file(name: &str) -> [&str; 3] {
+    ["lib", name, ".so"]
+}
+
+/// The library a [`Source::Host`] names on `platform`, linked under `soname`: the `DT_SONAME`
+/// its shared object states ([`crate::soname::soname`]), read by the build script's run that
+/// named it and held in that run's record.
+pub fn host_linked<'a>(library: Library<'a>, platform: Platform, soname: &'a str) -> Linked<'a> {
+    Linked { library, platform, install: soname }
 }
 
 /// The SDK's text stub of one library: [`StubPath::folder`] under the SDK's root, then
@@ -197,7 +216,8 @@ pub fn source(platform: Platform, library: Library<'_>) -> Result<Source<'_>, Li
             }
             match find(LINUX, library.name) {
                 Some(soname) => Ok(Source::Linked(Linked { library, platform, install: soname })),
-                None => Err(LibraryError::Unknown { platform, kind: library.kind, name: library.name }),
+                None if !file_name_ok(library.name) => Err(LibraryError::Name { kind: library.kind, name: library.name }),
+                None => Ok(Source::Host { library, platform }),
             }
         }
     }

@@ -14,7 +14,7 @@ blaze-emit	2409
 blaze-ladder	2964
 blaze-launcher	10
 blaze-lint	522
-blaze-proc-macro	862
+blaze-proc-macro	851
 blaze-producers	17
 blaze-ssh	19
 blaze-tokens	42

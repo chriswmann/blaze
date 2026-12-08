@@ -38,6 +38,9 @@ pub(crate) const REPLY_FILES: &str = "/blaze/facts/reply/";
 pub(crate) const SHIM_FILE: &str = "/blaze/facts/bin/blaze-fact-shim";
 pub(crate) const PINS_FILE: &str = "/blaze/facts/pins";
 pub(crate) const EXECUTOR_FILE: &str = "/blaze/facts/executor";
+/// A host file a native run's tracer saw it read (D235), under its host-read subject
+/// (`blaze_proc_macro::host_reads`): the one name here that is answered from a host path.
+pub(crate) const HOST_FILES: &str = "/blaze/facts/host/";
 
 /// The command reads the pins once, however many question files share them. These are the
 /// same pins used by ScriptSetup::open before a script can receive a successful reply.
@@ -214,6 +217,13 @@ impl<'a> FactFiles<'a> {
     }
 
     fn read(&mut self, path: &str, alloc: blaze_own::Alloc<'_>) -> Result<ContentId, CliError> {
+        if let Some(subject) = path.strip_prefix(HOST_FILES) {
+            // The same answer the run recorded just after it ran (host_reads.rs).
+            return match blaze_proc_macro::host_reads::answer(subject, alloc) {
+                Ok(answer) => Ok(answer.unwrap_or(crate::engine_script_reads::NONE)),
+                Err(why) => Err(CliError::HostRead { subject: blaze_proc_macro::host_reads::named(subject), why: why.0 }),
+            };
+        }
         if let Some(subject) = path.strip_prefix(REPLY_FILES)
             && let Some(parsed) = blaze_build_script::facts::parse_cc_probe_subject(subject)
             && let Some(key_hex) = subject.rsplit('\n').next()

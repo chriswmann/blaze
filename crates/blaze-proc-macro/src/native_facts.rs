@@ -19,11 +19,11 @@
 //! run in the deterministic sandbox. Plain `std::fs` here, as native_unit's folders: these are
 //! the native runner's own folders on this machine, never a record's bytes.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use blaze_build_script::fact_shim::{self, BIN_DIR, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROGRAMS, REFUSED_CODE, SHIM_NAME};
+use blaze_build_script::fact_shim::{self, ANSWERS_FILE, BIN_DIR, FOLDER_VAR, KEYED, LOG_DIR, LOG_FILE, PINS_FILE, PROGRAMS, REFUSED_CODE, SHIM_NAME};
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Heap, String, Vec};
 
@@ -140,9 +140,25 @@ pub struct ShimRun {
     _lease: Arc<std::fs::File>,
 }
 
-/// A fresh facts folder for the run keyed `key_hex` under `work`, answering from `pins`
-/// (`None`: every question is refused by name).
-pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, alloc: Alloc<'_>) -> Result<ShimRun, NativeFactsError> {
+/// A fresh facts folder for the run keyed `key_hex` under `work`, answering facts from `pins`
+/// (`None`: every fact question is refused by name) and `rustc`/`cargo` from the run's key's
+/// answers: `host` and `table` (D235, [`fact_shim::KEYED`]), the same the key's
+/// `probe::answers_id` holds. A program one of the run's granted `tools` is (its row's name, or
+/// its program's file name: pkg-config's row is `/usr/bin/pkgconf`) gets no link: the script
+/// starts the real tool, whose reads its traced run keys (D235), never the shim's answer.
+#[expect(clippy::too_many_arguments, reason = "the run's folder: each argument one input of it")]
+pub fn prepare(
+    shim: &str,
+    work: &str,
+    key_hex: &str,
+    pins: Option<&FactPins>,
+    host: &str,
+    table: &blaze_build_script::probe::Table<'_>,
+    tools: &[blaze_build_script::host_tools::HostTool<'_>],
+    alloc: Alloc<'_>,
+) -> Result<ShimRun, NativeFactsError> {
+    let granted = |program: &&str| tools.iter().any(|tool| tool.name == *program || tool.path.rsplit('/').next() == Some(*program));
+    let linked = || PROGRAMS.iter().chain(KEYED.iter()).filter(move |program| !granted(program));
     let parent = blaze_own::format_in!(alloc, "{work}/facts");
     std::fs::create_dir_all(parent.as_str()).map_err(files(parent.as_str()))?;
     // The child sees this folder on PATH. Keep it stable for a given run key, and hold the
@@ -165,20 +181,26 @@ pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, a
     std::fs::copy(shim, snapshot.as_str()).map_err(files(shim))?;
     let bin = format!("{folder}/{BIN_DIR}");
     let log_dir = format!("{folder}/{LOG_DIR}");
-    std::fs::create_dir_all(&bin).map_err(files(&bin))?;
-    std::fs::create_dir_all(&log_dir).map_err(files(&log_dir))?;
+    for dir in [&bin, &log_dir] {
+        std::fs::create_dir_all(dir).map_err(files(dir))?;
+    }
     let log = blaze_own::format_in!(alloc, "{log_dir}/{LOG_FILE}");
     std::fs::File::create_new(log.as_str()).map_err(files(log.as_str()))?;
-    for program in PROGRAMS {
+    for program in linked() {
         let link = format!("{bin}/{program}");
         std::os::unix::fs::symlink(snapshot.as_str(), &link).map_err(files(&link))?;
     }
-    let mut text = String::new_in(alloc);
+    let mut pins_text = String::new_in(alloc);
     let borrowed = pins.map(FactPins::as_pins);
-    fact_shim::encode_pins(borrowed.as_ref(), &mut text);
-    let pins_path = format!("{folder}/{PINS_FILE}");
-    std::fs::write(&pins_path, text.as_bytes()).map_err(files(&pins_path))?;
-    let links = PROGRAMS.iter().map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
+    fact_shim::encode_pins(borrowed.as_ref(), &mut pins_text);
+    let mut answers_text = String::new_in(alloc);
+    fact_shim::encode_answers(host, table, &mut answers_text);
+    // The shim's two inputs: the command's fact pins and the run's key's answers (D235).
+    for (file, text) in [(PINS_FILE, &pins_text), (ANSWERS_FILE, &answers_text)] {
+        let path = format!("{folder}/{file}");
+        std::fs::write(&path, text.as_bytes()).map_err(files(&path))?;
+    }
+    let links = linked().map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
     Ok(ShimRun { shim: snapshot.as_str().to_owned(), bin, log_dir, links, folder, _lease: Arc::new(lease) })
 }
 
@@ -213,6 +235,15 @@ pub fn reads(run: &ShimRun, pins: Option<&FactPins>, alloc: Alloc<'_>) -> Result
     let mut asked = Asked::default();
     let mut saw_image = false;
     for &(answered, logged) in entries.iter() {
+        // A keyed question (`rustc`, `cargo`) is no read: the run's key holds every answer it
+        // can get (`fact_shim::KEYED`). A refused one still fails the run, naming it.
+        let program = logged.split('\n').next().unwrap_or("");
+        if KEYED.contains(&program) {
+            if !answered {
+                asked.refused.push(logged.replace('\n', " "));
+            }
+            continue;
+        }
         let (subject, digest) = if let Some(text) = logged.strip_prefix(REPLY_V1) {
             let (subject, digest) = receipt(text).filter(|_| answered)
                 .ok_or_else(|| NativeFactsError::Receipt { path: path.clone(), subject: logged.to_owned() })?;
@@ -258,28 +289,75 @@ pub fn shim_main(heap: &Heap) -> i32 {
         Err(_) => return say_refused("an argument is not UTF-8"),
     };
     let Some((argv0, rest)) = argv.split_first() else { return say_refused("no argv[0]") };
-    let args: std::vec::Vec<&str> = rest.iter().map(|a| a.as_str()).collect();
+    let mut args = Vec::with_capacity_in(rest.len(), alloc);
+    args.extend(rest.iter().map(|a| a.as_str()));
     let Some(folder) = std::env::var_os(FOLDER_VAR) else {
         return say_refused(&format!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
     };
     let folder = std::path::PathBuf::from(folder);
-    let text = match std::fs::read_to_string(folder.join(PINS_FILE)) {
+    // A program of KEYED reads the run's key's answers; any other, the command's fact pins.
+    let keyed = KEYED.contains(&fact_shim::program_name(argv0));
+    let file = if keyed { ANSWERS_FILE } else { PINS_FILE };
+    let text = match std::fs::read_to_string(folder.join(file)) {
         Ok(text) => text,
-        Err(e) => return say_refused(&format!("`{argv0}`: {}: {e}", folder.join(PINS_FILE).display())),
+        Err(e) => return say_refused(&format!("`{argv0}`: {}: {e}", folder.join(file).display())),
     };
-    let pins = match fact_shim::decode_pins(&text) {
-        Ok(pins) => pins,
-        Err(e) => return say_refused(&format!("`{argv0}`: {e}")),
+    let replied = if keyed {
+        fact_shim::decode_answers(&text, alloc).map(|answers| fact_shim::ask_keyed(argv0, &args, Some(&answers), &mut |snippet| snippet_input(snippet, alloc), alloc))
+    } else {
+        fact_shim::decode_pins(&text).map(|pins| fact_shim::ask(argv0, &args, pins.as_ref(), alloc))
     };
-    let mut reply = fact_shim::ask(argv0, &args, pins.as_ref(), alloc);
-    let printed = (|| -> std::io::Result<()> {
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(reply.stdout.as_bytes())?;
-        stdout.flush()?;
-        let mut stderr = std::io::stderr().lock();
-        stderr.write_all(reply.stderr.as_bytes())?;
-        stderr.flush()
-    })();
+    match replied {
+        Ok(reply) => deliver(argv0, &folder, reply, alloc),
+        Err(e) => say_refused(&format!("`{argv0}`: {e}")),
+    }
+}
+
+/// A keyed try-compile's input (`rustc`, D235): stdin, or the file it names (relative to the
+/// working folder), read whole up to [`MOST_INPUT`] bytes (rule 18); more is refused.
+fn snippet_input<'a>(snippet: blaze_build_script::probe_ask::Snippet<'_>, alloc: Alloc<'a>) -> Result<blaze_own::AVec<'a, u8>, blaze_own::AString<'a>> {
+    let path = match snippet {
+        blaze_build_script::probe_ask::Snippet::Stdin => "/dev/stdin",
+        blaze_build_script::probe_ask::Snippet::File(path) => path,
+    };
+    let unread = |why: &str| {
+        let mut text = String::with_capacity_in(path.len() + 2 + why.len(), alloc);
+        text.push_str(path);
+        text.push_str(": ");
+        text.push_str(why);
+        text
+    };
+    let mut file = std::fs::File::open(path).map_err(|error| blaze_own::format_in!(alloc, "{path}: {error}"))?;
+    let mut out = Vec::new_in(alloc);
+    let mut chunk = [0u8; 4096];
+    // Bounded by MOST_INPUT: each turn adds at least one byte or ends.
+    loop {
+        let read = file.read(&mut chunk).map_err(|error| blaze_own::format_in!(alloc, "{path}: {error}"))?;
+        let Some(bytes) = chunk.get(..read) else { return Err(unread("read past its buffer")) };
+        if bytes.is_empty() {
+            return Ok(out);
+        }
+        out.extend_from_slice(bytes);
+        if out.len() > MOST_INPUT {
+            return Err(unread("more than 1 MiB, the most a try-compile's input is read (rule 18)"));
+        }
+    }
+}
+
+/// The largest try-compile input read (rule 18): a probe snippet is a few lines.
+const MOST_INPUT: usize = 1 << 20;
+
+/// Prints `reply`, logs its question (a pkg-config reply with the digest delivered), and
+/// returns its exit code; a failure to print or log is a refusal.
+fn deliver<'a>(argv0: &str, folder: &Path, mut reply: fact_shim::Reply<'a>, alloc: Alloc<'a>) -> i32 {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    let printed = stdout
+        .write_all(reply.stdout.as_bytes())
+        .and_then(|()| stdout.flush())
+        .and_then(|()| stderr.write_all(reply.stderr.as_bytes()))
+        .and_then(|()| stderr.flush());
+    drop((stdout, stderr));
     if printed.is_err() {
         reply.answered = false;
     } else if reply.answered && pkg_config(reply.subject.as_str()) {
