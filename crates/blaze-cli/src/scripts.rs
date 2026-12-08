@@ -2012,6 +2012,12 @@ pub(crate) fn admit_reads_with_probes<'a>(
             let mut path = Subject::from_str_in(crate::sweep::REPLY_FILES, result_alloc);
             path.push_str(subject);
             file(path, digest);
+        } else if ran_as == RanAs::Native && blaze_proc_macro::host_reads::is_host(subject) {
+            // A host file a native run's tracer saw it read (D235): the next command answers
+            // its subject again (sweep.rs `HOST_FILES`); nothing there is its own answer.
+            let mut path = Subject::from_str_in(crate::sweep::HOST_FILES, result_alloc);
+            path.push_str(subject);
+            file(path, read.digest.unwrap_or(reads::NONE));
         }
     }
     if !receipts.is_empty() {
@@ -2031,7 +2037,8 @@ pub(crate) fn admit_reads_with_probes<'a>(
     let tree_reads = observed.iter().filter_map(|read| {
         let subject = read.subject.as_str();
         let executor = ran_as == RanAs::Wasm && blaze_build_script::host_tools::spawn_receipt(subject).is_some();
-        (!executor && !blaze_proc_macro::spawn_route::is_fact_reply(subject, alloc) && !(subject == image_subject && ran_as == RanAs::Native)).then_some((subject, read.digest))
+        let host = ran_as == RanAs::Native && blaze_proc_macro::host_reads::is_host(subject);
+        (!executor && !host &&!blaze_proc_macro::spawn_route::is_fact_reply(subject, alloc) && !(subject == image_subject && ran_as == RanAs::Native)).then_some((subject, read.digest))
     });
     match checkout_prefix {
         Some("") => reads::collect_reads(tree_reads, plant, status, cells).map_err(AdmitError::Unkept),

@@ -472,4 +472,5 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   delete it then (rule 24).
 - **Mistake (rule 72)**: three Rust edits this session were made with `sed`/a Python replace
   (literal token swaps in test files, then fact_shim.rs's refusals rewritten to blaze-text). A
-  hook refusing shell writes to `*.rs` would catch it.
+  hook refusing shell writes to `*.rs` would catch it. A fourth (2026-12-08): a field's type in
+  native_script.rs qualified with `sed -i`, the hook still not there.

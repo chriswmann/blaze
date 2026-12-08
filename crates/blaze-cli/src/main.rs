@@ -220,6 +220,10 @@ pub enum CliError {
     /// `blaze-fact-shim` beside blaze is there but could not be read to digest it, while the
     /// sweep followed a native build-script probe (sweep.rs): the OS's reason kept.
     FactShim { kind: std::io::ErrorKind },
+    /// A host file a native build script read (D235, `blaze_proc_macro::host_reads`) cannot be
+    /// read again while the sweep rechecks it: its subject's last 150 bytes, and the system's
+    /// reason.
+    HostRead { subject: blaze_own::fixed::FixedString<160>, why: &'static str },
     /// SDK resolution failed while following a saved `cc-probe` read, preserving the full
     /// `SdkRefused` diagnostic (path, xcrun status, or underlying I/O error).
     Sdk(blaze_own::String<blaze_own::SharedAlloc<'static>>),
@@ -370,6 +374,12 @@ impl fmt::Display for CliError {
             CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of .blaze/v2/at), of this build's form, is malformed: {error}"),
             CliError::Text { what } => write!(f, "{what}"),
             CliError::FactShim { kind } => write!(f, "cannot read blaze-fact-shim beside blaze while following a native build-script probe: {kind} (sweep.rs)"),
+            CliError::HostRead { subject, why } => {
+                for part in [subject.as_str(), ": a host file a native build script read cannot be read again to recheck its record (sweep.rs): ", why] {
+                    f.write_str(part)?;
+                }
+                Ok(())
+            }
             CliError::Sdk(why) => write!(f, "{why}"),
             CliError::Program(error) => write!(f, "the program: {error}"),
             CliError::Ran { command, error } => write!(f, "blaze {command}: {error}"),

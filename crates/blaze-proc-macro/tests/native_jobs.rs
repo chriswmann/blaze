@@ -319,6 +319,8 @@ fn cert_scenario<'a>(
             laid_folders: &[],
             shim: None,
             pins: None,
+            host: "x86_64-unknown-linux-gnu",
+            table: blaze_build_script::probe::Table::EMPTY,
             ran: &ran,
             asked: &asked,
         },

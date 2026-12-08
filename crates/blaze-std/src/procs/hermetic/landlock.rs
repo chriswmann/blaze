@@ -27,6 +27,7 @@
 
 use core::ffi::CStr;
 
+use blaze_int::Int;
 use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec, planted::NoPlant};
 use core::time::Duration;
 
@@ -2165,7 +2166,7 @@ impl<'a> Tracer<'a> {
                 count += 1;
             }
         }
-        let wait = Timespec { sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX), nsec: i64::from(left.subsec_nanos()) };
+        let wait = Timespec::from_duration(left);
         match ppoll(polls.get_mut(..count).unwrap_or(&mut []), Some(wait), None) {
             Ok(_) | Err(blaze_sys::Errno::Intr) => {}
             Err(errno) => return Err(host("ppoll (a traced run's listener and pipes)")(errno)),
@@ -2193,7 +2194,7 @@ impl<'a> Tracer<'a> {
                 if trace::still_waiting(listener, notif.id).map_err(host("ioctl SECCOMP_IOCTL_NOTIF_ID_VALID"))?
                     && let Some((call, path)) = path
                 {
-                    if self.reads.len() >= MOST_TRACED as usize {
+                    if self.reads.len() >= MOST_TRACED.widen_to::<usize>() {
                         return Err(Fault::TracedOver { most: MOST_TRACED });
                     }
                     self.reads.push(TracedRead { call, path });
@@ -2218,8 +2219,14 @@ impl<'a> Tracer<'a> {
             trace::Call::Look => TracedCall::Look,
             trace::Call::List => TracedCall::List,
         };
-        let pid = i32::try_from(notif.pid).map_err(|_| Fault::Host { call: "a traced thread's id", code: 0 })?;
+        let pid = notif.pid;
         let arg = |at: usize| notif.data.args.get(at).copied().unwrap_or(0);
+        // A descriptor argument is a C `int`: the register's low 32 bits; `AT_FDCWD` names the
+        // working folder.
+        let fd_at = |at: usize| {
+            let fd = arg(at).truncate_to::<u32>();
+            (fd.cast_signed() != trace::AT_FDCWD).then_some(fd)
+        };
         let mut base = [0u8; 4096];
         let mut named = [0u8; 4096];
         let (base, rest): (&[u8], &[u8]) = match names {
@@ -2234,15 +2241,15 @@ impl<'a> Tracer<'a> {
                 if rest.first() == Some(&b'/') {
                     (&[], rest)
                 } else {
-                    let dirfd = dir.map(|at| arg(at) as u32 as i32).unwrap_or(trace::AT_FDCWD);
-                    match proc_link(pid, dirfd, &mut base) {
+                    match proc_link(pid, dir.and_then(fd_at), &mut base) {
                         Ok(Some(base)) => (base, rest),
                         Ok(None) => return Ok(None),
                         Err(errno) => return unread(errno),
                     }
                 }
             }
-            trace::Names::Fd { fd } => match proc_link(pid, arg(fd) as u32 as i32, &mut base) {
+            // `getdents64` of `AT_FDCWD` is no listing: the call fails on its own.
+            trace::Names::Fd { fd } => match fd_at(fd).map_or(Ok(None), |fd| proc_link(pid, Some(fd), &mut base)) {
                 Ok(Some(base)) => (base, &[]),
                 Ok(None) => return Ok(None),
                 Err(errno) => return unread(errno),
@@ -2280,9 +2287,9 @@ fn unread<T>(errno: blaze_sys::Errno) -> Result<Option<T>, Fault> {
     }
 }
 
-/// What `/proc/<pid>/cwd` (for `AT_FDCWD`) or `/proc/<pid>/fd/<fd>` links to: `None` when it
+/// What `/proc/<pid>/cwd` (`fd` `None`) or `/proc/<pid>/fd/<fd>` links to: `None` when it
 /// is no path (a pipe, a socket, an anonymous inode).
-fn proc_link(pid: i32, fd: i32, into: &mut [u8; 4096]) -> Result<Option<&[u8]>, blaze_sys::Errno> {
+fn proc_link(pid: u32, fd: Option<u32>, into: &mut [u8; 4096]) -> Result<Option<&[u8]>, blaze_sys::Errno> {
     let mut name = [0u8; 48];
     let mut at = 0;
     let mut put = |bytes: &[u8]| {
@@ -2293,48 +2300,20 @@ fn proc_link(pid: i32, fd: i32, into: &mut [u8; 4096]) -> Result<Option<&[u8]>, 
             }
         }
     };
+    let mut digits = [0u8; 20];
     put(b"/proc/");
-    put(Decimal::of(i64::from(pid)).digits());
-    if fd == trace::AT_FDCWD {
-        put(b"/cwd");
-    } else {
-        put(b"/fd/");
-        put(Decimal::of(i64::from(fd)).digits());
+    put(super::machine::decimal(u64::from(pid), &mut digits).as_bytes());
+    match fd {
+        None => put(b"/cwd"),
+        Some(fd) => {
+            put(b"/fd/");
+            put(super::machine::decimal(u64::from(fd), &mut digits).as_bytes());
+        }
     }
     put(b"\0");
     let path = CStr::from_bytes_until_nul(&name).map_err(|_| blaze_sys::Errno::NameTooLong)?;
     let link = readlinkat(CWD, blaze_sys::Path::new(path), into)?;
     Ok(if link.first() == Some(&b'/') { Some(link) } else { None })
-}
-
-/// A non-negative id's decimal digits, on the stack (a pid or a descriptor in a `/proc`
-/// path; a negative one names no entry, and its digits are its magnitude's).
-struct Decimal {
-    digits: [u8; 20],
-    start: usize,
-}
-
-impl Decimal {
-    fn of(value: i64) -> Decimal {
-        let mut digits = [0u8; 20];
-        let mut start = digits.len();
-        let mut n = value.unsigned_abs();
-        while start > 0 {
-            start -= 1;
-            if let Some(slot) = digits.get_mut(start) {
-                *slot = b"0123456789".get(usize::try_from(n % 10).unwrap_or(0)).copied().unwrap_or(b'0');
-            }
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        Decimal { digits, start }
-    }
-
-    fn digits(&self) -> &[u8] {
-        self.digits.get(self.start..).unwrap_or(&[])
-    }
 }
 
 #[cfg(test)]

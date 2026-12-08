@@ -117,6 +117,9 @@ pub struct NativeScriptRun<'a> {
     /// Files its compiles read outside the sysroot and the package (the toolchain's own
     /// headers are not listed by `-MD`): none expected.
     pub other_reads: usize,
+    /// What its traced run read outside every folder its key covers, each answered just after
+    /// the run ([`crate::host_reads`], D235): keyed reads the next command answers again.
+    pub host_reads: AVec<'a, crate::script_sandbox::Read>,
     pub stderr: std::vec::Vec<u8>,
     pub wall: Duration,
 }
@@ -153,6 +156,10 @@ pub enum NativeScriptError {
     /// The script left something in `OUT_DIR` that is not a plain file or a folder (a link, a
     /// socket): the record holds files only, and a link's target is not the script's output.
     NotAFile { folder: std::string::String, name: std::string::String, kind: bstd::fs::EntryKind },
+    /// A host file the traced run read, `path`, could not be answered just after it (D235):
+    /// the system's reason `why`. The script and the path are held by their last 150 bytes
+    /// ([`crate::host_reads::named`]).
+    HostRead { program: blaze_own::fixed::FixedString<160>, path: blaze_own::fixed::FixedString<160>, why: &'static str },
 }
 
 impl core::fmt::Display for NativeScriptError {
@@ -195,6 +202,12 @@ impl core::fmt::Display for NativeScriptError {
                 write!(f, "{program}: the build script's environment has no `{name}`, which cargo always sets for a build script (decision D96: no default root is shown)")
             }
             NativeScriptError::Jobs { program, error } => write!(f, "{program}: {error}"),
+            NativeScriptError::HostRead { program, path, why } => {
+                for part in [program.as_str(), ": ", path.as_str(), ": a host file the traced run read cannot be read again to key its record (D235): ", why] {
+                    f.write_str(part)?;
+                }
+                Ok(())
+            }
             NativeScriptError::NotAFile { folder, name, kind } => write!(
                 f,
                 "{folder}/{name}: the build script left a {kind:?} in OUT_DIR, not a file or a folder; its outputs record holds files only (a link's target is not its output), so it is refused (rule 3)"
@@ -1009,11 +1022,28 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         None => None,
     };
     let started = Instant::now();
-    let ran = hermetic.run(&cx, &spec, &files, alloc);
+    // D235: on Linux every open, look-up and listing of the script and what it starts is traced
+    // (seccomp user notification), so what it read on the host is a keyed read. macOS has no
+    // tracer: its runs stay untraced, as before.
+    let ran = if hermetic.traces() { hermetic.run_traced(&cx, &spec, &files, alloc) } else { hermetic.run(&cx, &spec, &files, alloc) };
     if let Some(lent) = lent {
         lent.end().map_err(|error| NativeScriptError::Jobs { program: program(), error })?;
     }
     let ran = ran.map_err(|error| NativeScriptError::Refused { program: program(), fault: error.fault })?;
+    // Answered at once, before anything on the host can move. The folders whose files the key
+    // already covers are not host reads: the package (or the confined workspace), `OUT_DIR`,
+    // the shelf, the dependencies' folders, and the fact shim's and jobserver's channels. The
+    // sysroot and a granted tool's folders are host reads: neither is keyed by its files.
+    let mut keyed: AVec<'_, &str> = Vec::new_in(alloc);
+    keyed.extend_from_slice(&[c.package, c.out_dir, c.shelf.dir]);
+    keyed.extend_from_slice(script.reads);
+    if let Some(confined) = script.confined {
+        keyed.push(confined.workspace);
+    }
+    keyed.extend_from_slice(&channels);
+    let mut host_reads = Vec::new_in(alloc);
+    crate::host_reads::host_reads(&ran.traced, &keyed, &mut host_reads, alloc)
+        .map_err(|(path, why)| NativeScriptError::HostRead { program: crate::host_reads::named(script.program), path: crate::host_reads::named(path), why: why.0 })?;
     let ran = Ran { exit: ran.exit, stdout: ran.stdout.to_vec(), stderr: ran.stderr.to_vec() };
     let wall = started.elapsed();
     if ran.exit != Exit::Exited(0) {
@@ -1102,5 +1132,5 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     }
     let mut keyed: std::vec::Vec<(&str, [u8; 32])> = headers.iter().map(|(p, d)| (p.as_str(), *d)).collect();
     let digest = headers_digest(&mut keyed);
-    Ok(NativeScriptRun { outputs, rerun_if_changed, headers: digest, headers_read: headers.len(), other_reads, stderr: ran.stderr, wall })
+    Ok(NativeScriptRun { outputs, rerun_if_changed, headers: digest, headers_read: headers.len(), other_reads, host_reads, stderr: ran.stderr, wall })
 }

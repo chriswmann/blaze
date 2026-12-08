@@ -29,11 +29,11 @@ use super::{
     sock::{recvmsg_header, sendmsg_header},
     task::{RemoteSlice, process_vm_readv},
 };
-use crate::posix::net::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET, msghdr};
+use crate::posix::net::{CMSG_DATA, CMSG_FIRSTHDR, ONE_FD_LEN, ONE_FD_SPACE, SCM_RIGHTS, SOL_SOCKET, msghdr};
 use crate::{Errno, Fd};
 
 /// The calls a traced child reports, by what the parent learns of the path.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     /// An open (`open`, `openat`, `openat2`): the file's content, or that it is absent.
     Open,
@@ -45,7 +45,7 @@ pub enum Call {
 }
 
 /// Where a call's path is in its arguments.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Names {
     /// A path at argument `path`, relative to the folder open at argument `dir` (`AT_FDCWD`
     /// for the working folder), or to the working folder when `dir` is `None`.
@@ -87,7 +87,8 @@ pub const TRACED: [(u32, Call, Names); 8] = [
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn traced(nr: i32) -> Option<(Call, Names)> {
-    let nr = u32::try_from(nr).ok()?;
+    // A negative number is no call's: its bits match none of the table's.
+    let nr = nr.cast_unsigned();
     TRACED.iter().find(|(number, _, _)| *number == nr).map(|&(_, call, names)| (call, names))
 }
 
@@ -95,7 +96,7 @@ pub fn traced(nr: i32) -> Option<(Call, Names)> {
 pub const AT_FDCWD: i32 = -100;
 
 /// `struct seccomp_data` (linux/seccomp.h).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct SeccompData {
     pub nr: i32,
@@ -105,7 +106,7 @@ pub struct SeccompData {
 }
 
 /// `struct seccomp_notif`: one call the child is stopped in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct Notif {
     /// The notification's id, for [`still_waiting`] and [`resume`].
@@ -144,7 +145,7 @@ const FLAG_CONTINUE: u32 = 1;
 pub fn send_listener(socket: Fd, listener: Fd) -> Result<(), Errno> {
     #[repr(C, align(8))]
     struct Control([u8; 24]);
-    const SPACE: usize = CMSG_SPACE(size_of::<i32>() as u32) as usize;
+    const SPACE: usize = ONE_FD_SPACE;
     const _: () = assert!(SPACE <= 24);
     let mut control = Control([0; 24]);
     let mut byte = [0u8];
@@ -160,7 +161,7 @@ pub fn send_listener(socket: Fd, listener: Fd) -> Result<(), Errno> {
     }
     // SAFETY: the header and its one `int` lie within `control`, sized by `CMSG_SPACE`.
     unsafe {
-        (*header).cmsg_len = CMSG_LEN(size_of::<i32>() as u32) as usize;
+        (*header).cmsg_len = ONE_FD_LEN;
         (*header).cmsg_level = SOL_SOCKET;
         (*header).cmsg_type = SCM_RIGHTS;
         CMSG_DATA(header).cast::<i32>().write_unaligned(listener.raw());
@@ -198,7 +199,7 @@ pub fn recv_listener(socket: Fd) -> Result<OwnedFd, Errno> {
     // SAFETY: a header the kernel wrote within `control`; its data is one `int` when it is an
     // `SCM_RIGHTS` message of one descriptor's length.
     let fd = unsafe {
-        if (*header).cmsg_level != SOL_SOCKET || (*header).cmsg_type != SCM_RIGHTS || (*header).cmsg_len != CMSG_LEN(size_of::<i32>() as u32) as usize {
+        if (*header).cmsg_level != SOL_SOCKET || (*header).cmsg_type != SCM_RIGHTS || (*header).cmsg_len != ONE_FD_LEN {
             return Err(Errno::Inval);
         }
         CMSG_DATA(header).cast::<i32>().read_unaligned()
@@ -241,8 +242,10 @@ pub fn resume(listener: Fd, id: u64) -> Result<(), Errno> {
 /// The NUL-terminated path at `address` in thread `pid`, read page by page (a path may end
 /// just before an unmapped page): the bytes before the NUL. [`Errno::NameTooLong`] when
 /// `into` fills before one.
-pub fn read_path<'i>(pid: i32, address: u64, into: &'i mut [u8; 4096]) -> Result<&'i [u8], Errno> {
+pub fn read_path<'i>(pid: u32, address: u64, into: &'i mut [u8; 4096]) -> Result<&'i [u8], Errno> {
     const PAGE: u64 = 4096;
+    // A thread id is under the kernel's `PID_MAX_LIMIT` (2^22): its bits are the same `pid_t`.
+    let pid = pid.cast_signed();
     let mut at = 0usize;
     let mut from = address;
     while at < into.len() {

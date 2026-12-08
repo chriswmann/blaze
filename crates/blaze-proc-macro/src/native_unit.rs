@@ -645,6 +645,8 @@ pub fn native_outputs<'a>(
     }
     // The facts the script asked (N7), each with the pins' answer now (`None` where refused).
     reads.extend(asked.reads);
+    // The host files its traced run read (D235), each with its answer just after the run.
+    reads.extend(ran.host_reads);
     Ok(ScriptRun { outputs: ran.outputs, base, reads, fuel: 0, peak_memory: 0, spawns: 0 })
 }
 

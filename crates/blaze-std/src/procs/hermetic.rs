@@ -51,6 +51,10 @@ mod report;
 mod sim;
 
 #[cfg(target_os = "linux")]
+mod host_file;
+#[cfg(target_os = "linux")]
+pub use host_file::{HostFile, MOST_HOST_BYTES, MOST_HOST_ENTRIES, host_file};
+#[cfg(target_os = "linux")]
 mod landlock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native;
@@ -1369,7 +1373,7 @@ pub struct HermeticRun<'a> {
 }
 
 /// What a traced call learned of its path (D235; blaze-sys `linux::trace::Call`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TracedCall {
     /// An open: the file's content, or that it is absent.
     Open,
@@ -1381,7 +1385,6 @@ pub enum TracedCall {
 
 /// One path a traced child looked up: absolute, its `.` and `..` folded by spelling (no
 /// symlink is followed), and how.
-#[derive(Debug)]
 pub struct TracedRead<'a> {
     pub call: TracedCall,
     pub path: blaze_own::AString<'a>,
@@ -1758,6 +1761,12 @@ impl Hermetic {
             (Level::Inputs, Program::Records { .. }) => Err(HermeticError::new(name, Fault::RecordsNeedExecution)),
             (Level::Inputs, _) => self.run_inputs(cx, spec, files, true, alloc),
         }
+    }
+
+    /// Whether this host's runs are traced by [`Hermetic::run_traced`] (Linux's, D235); a caller
+    /// asks here rather than spelling the host itself.
+    pub const fn traces(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 
     #[cfg(target_os = "macos")]

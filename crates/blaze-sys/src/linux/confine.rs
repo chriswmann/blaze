@@ -146,11 +146,12 @@ pub fn enter(confine: &ChildConfine<'_>) -> Result<(), (Step, Errno)> {
     super::landlock_restrict_self(confine.ruleset).map_err(|errno| (Step::Landlock, errno))?;
     if let Some(trace) = confine.trace {
         let listener = super::seccomp_listener(trace.filter).map_err(|errno| (Step::Trace, errno))?;
-        let sent = super::trace::send_listener(trace.socket, listener);
-        // SAFETY: `listener` is this child's own descriptor, just made; the parent holds its
-        // copy from the message (or the send failed and the run is refused below).
-        let _closed = unsafe { raw::syscall1(super::nr::CLOSE, listener.raw() as usize) };
+        let sent = super::trace::send_listener(trace.socket, listener.fd());
+        // The parent holds its copy from the message (or the send failed and the run is
+        // refused); the child's own is closed either way, before its program runs.
+        let closed = super::close(listener);
         sent.map_err(|errno| (Step::Trace, errno))?;
+        closed.map_err(|errno| (Step::Trace, errno))?;
     }
     super::seccomp_filter(confine.filter, super::SeccompFlags::NONE).map_err(|errno| (Step::Seccomp, errno))?;
     Ok(())
