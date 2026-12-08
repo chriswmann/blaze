@@ -494,3 +494,11 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   message (rounds spent, not mapped here, a pointer record), so neither occurrence says which;
   `StoreError::SweptUnder` now carries `why: Swept`. A stricter check: an error variant per
   condition, so one message cannot stand for several causes.
+  Found under it: the smoke's "fresh home" was never fresh. It set a fresh `BLAZE_HOME` and
+  passed the machine's `HOME`, but blaze's home is `HOME` alone (blaze-core home.rs), so every
+  smoke used the machine's one store, with its kept test results and every other blaze
+  process's cleanup slices. Twelve smokes of one binary in a row: the first passed, the other
+  eleven failed `hello test` ("1 reused from kept results"). The smoke now gives each run a
+  fresh `HOME` with only the toolchain shelf linked in; three in a row then passed. Whether
+  `SweptUnder` recurs in an unshared store is open. A stricter check: a variable no program
+  reads (`BLAZE_HOME` for blaze) refused where it is set.

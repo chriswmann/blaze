@@ -12,7 +12,8 @@
 //! format is defined here once: `land.py` asks this script (`verify`) and never reads it itself.
 //!
 //! Each project is built in a copy of its fixture (harness/v2/versus/<name>: the manifest and
-//! lock files; the source is written here) under a fresh `BLAZE_HOME`, and each step is one
+//! lock files; the source is written here) under a fresh `HOME` (so a store of its own, blaze's
+//! one store being under HOME; only the machine's toolchain shelf is linked in), and each step is one
 //! child process run with an environment built from nothing, under a deadline at which its
 //! whole process group is killed (`blaze_script::child`): a hang ends as `TIMEOUT`, never as a
 //! hang of this script. A step that fails is reported with what makes it debuggable without a
@@ -34,9 +35,9 @@ A run (the quote on standard output and in <work>/quote.txt; what went wrong on 
     projects  which fixtures of harness/v2/versus, of "hello" and "six" (["hello"])
     tree      the checkout the binary was built from, whose tree the quote names (".")
 
-Per project, in a fresh BLAZE_HOME, each step one child under a deadline (cold 180 s, the rest
-60 s; the whole process group is killed at it), with only HOME, PATH, TERM=dumb, LANG=C.UTF-8
-and BLAZE_HOME set:
+Per project, in a fresh HOME (a store of its own; the machine's toolchain shelf linked in as
+.blaze/v2/toolchain), each step one child under a deadline (cold 180 s, the rest 60 s; the whole
+process group is killed at it), with only HOME, PATH, TERM=dumb and LANG=C.UTF-8 set:
 
     cold       `blaze run`: exit 0 and the program's line
     no-op      `blaze run` again, nothing changed: the same line
@@ -542,22 +543,33 @@ struct Smoke {
     blaze: PathBuf,
     work: PathBuf,
     root: PathBuf,
-    /// This script's own HOME and PATH, the only variables handed on.
-    home_dir: OsString,
+    /// The machine's toolchain shelf (`$HOME/.blaze/v2/toolchain` of this script's own HOME),
+    /// linked into each run's fresh home: the one thing of the machine's home a run reads.
+    shelf: PathBuf,
+    /// This script's own PATH, handed on.
     path: OsString,
 }
 
 impl Smoke {
-    /// A child's whole environment: nothing inherited but HOME (the toolchain blaze fetched is
-    /// the machine's) and PATH (the C driver).
-    fn env<'a>(&'a self, home: &'a Path) -> [(&'static str, &'a OsStr); 5] {
+    /// A child's whole environment: nothing inherited but PATH (the C driver), and HOME the
+    /// run's fresh home ([`Smoke::fresh_home`]): blaze's one store is under HOME (blaze-core
+    /// home.rs), so a home shared with the machine would share its store, its kept test
+    /// results and its other processes' cleanup.
+    fn env<'a>(&'a self, home: &'a Path) -> [(&'static str, &'a OsStr); 4] {
         [
-            ("HOME", self.home_dir.as_os_str()),
+            ("HOME", home.as_os_str()),
             ("PATH", self.path.as_os_str()),
             ("TERM", OsStr::new("dumb")),
             ("LANG", OsStr::new("C.UTF-8")),
-            ("BLAZE_HOME", home.as_os_str()),
         ]
+    }
+
+    /// A home of its own for one project's run: empty but for `.blaze/v2/toolchain`, a link to
+    /// the machine's shelf (as blaze-cli's own tests make one).
+    fn fresh_home(&self, home: &Path) -> Result<(), String> {
+        let v2 = home.join(".blaze").join("v2");
+        std::fs::create_dir_all(&v2).map_err(|e| format!("{}: {e}", v2.display()))?;
+        std::os::unix::fs::symlink(&self.shelf, v2.join("toolchain")).map_err(|e| format!("{}: {e}", v2.join("toolchain").display()))
     }
 
     fn argv(&self, words: &[&str]) -> Vec<String, Global> {
@@ -656,7 +668,7 @@ impl Smoke {
             eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), path.display());
             print_tail(&path);
         }
-        let serve = home.join("v2").join("serve.log");
+        let serve = home.join(".blaze").join("v2").join("serve.log");
         if serve.is_file() {
             eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), serve.display());
             print_tail(&serve);
@@ -671,7 +683,7 @@ impl Smoke {
     fn project(&self, project: &str, lines: &mut Vec<Line, Global>, failures: &mut Vec<String, Global>) {
         let dir = self.work.join(project);
         let home = self.work.join(format!("{project}-home"));
-        if let Err(why) = std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display())).and_then(|()| self.make(project, &dir)) {
+        if let Err(why) = self.fresh_home(&home).and_then(|()| self.make(project, &dir)) {
             fail(SCRIPT, &format!("{project}: the project could not be made: {why}"));
         }
         // The chain step that failed, when one has: the chain's later steps are skipped.
@@ -817,13 +829,17 @@ fn smoke(it: &Run) -> ! {
         fail(SCRIPT, &format!("the work directory {}: {e}", work.display()));
     }
     let work = canon("work", &it.work);
-    #[allow(clippy::disallowed_methods, reason = "a script hands its own HOME and PATH to the blaze it runs, and nothing else")]
+    #[allow(clippy::disallowed_methods, reason = "a script hands its own PATH and its HOME's toolchain shelf to the blaze it runs, and nothing else")]
     let (home_dir, path) = (std::env::var_os("HOME"), std::env::var_os("PATH"));
-    let (Some(home_dir), Some(path)) = (home_dir, path) else { fail(SCRIPT, "HOME and PATH are set: the blaze under test gets both and nothing else") };
+    let (Some(home_dir), Some(path)) = (home_dir, path) else { fail(SCRIPT, "HOME and PATH are set: the blaze under test gets PATH and HOME's toolchain shelf, and nothing else") };
+    let shelf = PathBuf::from(home_dir).join(".blaze").join("v2").join("toolchain");
+    if !shelf.is_dir() {
+        fail(SCRIPT, &format!("{} is not a folder: the toolchain shelf a run's home links to (CLAUDE.md, \"Bootstrap on x86_64\")", shelf.display()));
+    }
     let (tree, dirty) = named_tree(&root).unwrap_or_else(|why| fail(SCRIPT, &why));
     let binary = hex(&sha256_file(&blaze).unwrap_or_else(|why| fail(SCRIPT, &why)));
     let cores = std::thread::available_parallelism().map_or(0, |it| u32::try_from(it.get()).unwrap_or(u32::MAX));
-    let run = Smoke { blaze, work: work.clone(), root, home_dir, path };
+    let run = Smoke { blaze, work: work.clone(), root, shelf, path };
     let (mut lines, mut failures) = (Vec::new_in(Global), Vec::new_in(Global));
     for project in &it.projects {
         run.project(project, &mut lines, &mut failures);
