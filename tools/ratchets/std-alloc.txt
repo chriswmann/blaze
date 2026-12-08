@@ -65,7 +65,7 @@ blaze-new	26	1	0	45
 blaze-own	56	0	0	38
 blaze-pg	0	0	7	38
 blaze-preview	0	0	0	1
-blaze-proc-macro	405	1	0	971
+blaze-proc-macro	402	1	0	970
 blaze-protocol	2	1	0	41
 blaze-queue	0	0	3	0
 blaze-radix	1	1	0	22

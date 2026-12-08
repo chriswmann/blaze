@@ -107,7 +107,7 @@ blaze-pg	13
 blaze-phf	40
 blaze-pins	1
 blaze-preview	30
-blaze-proc-macro	441
+blaze-proc-macro	440
 blaze-producers	25
 blaze-protocol	20
 blaze-queue	9

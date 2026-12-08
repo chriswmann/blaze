@@ -20,7 +20,7 @@ blaze-body-lower	12
 blaze-borrow	67
 blaze-bstd-convert	356
 blaze-build	104
-blaze-build-script	63
+blaze-build-script	61
 blaze-bytes	1
 blaze-bzip2	28
 blaze-c	2
@@ -95,7 +95,7 @@ blaze-own	49
 blaze-parquet	5
 blaze-pins	3
 blaze-preview	20
-blaze-proc-macro	379
+blaze-proc-macro	377
 blaze-producers	2
 blaze-protocol	1
 blaze-radix	1

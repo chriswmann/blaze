@@ -19,7 +19,7 @@
 //! run in the deterministic sandbox. Plain `std::fs` here, as native_unit's folders: these are
 //! the native runner's own folders on this machine, never a record's bytes.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -168,8 +168,9 @@ pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, h
     std::fs::copy(shim, snapshot.as_str()).map_err(files(shim))?;
     let bin = format!("{folder}/{BIN_DIR}");
     let log_dir = format!("{folder}/{LOG_DIR}");
-    std::fs::create_dir_all(&bin).map_err(files(&bin))?;
-    std::fs::create_dir_all(&log_dir).map_err(files(&log_dir))?;
+    for dir in [&bin, &log_dir] {
+        std::fs::create_dir_all(dir).map_err(files(dir))?;
+    }
     let log = blaze_own::format_in!(alloc, "{log_dir}/{LOG_FILE}");
     std::fs::File::create_new(log.as_str()).map_err(files(log.as_str()))?;
     for program in PROGRAMS.iter().chain(KEYED.iter()) {
@@ -275,7 +276,8 @@ pub fn shim_main(heap: &Heap) -> i32 {
         Err(_) => return say_refused("an argument is not UTF-8"),
     };
     let Some((argv0, rest)) = argv.split_first() else { return say_refused("no argv[0]") };
-    let args: std::vec::Vec<&str> = rest.iter().map(|a| a.as_str()).collect();
+    let mut args = Vec::with_capacity_in(rest.len(), alloc);
+    args.extend(rest.iter().map(|a| a.as_str()));
     let Some(folder) = std::env::var_os(FOLDER_VAR) else {
         return say_refused(&format!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
     };
@@ -301,7 +303,6 @@ pub fn shim_main(heap: &Heap) -> i32 {
 /// A keyed try-compile's input (`rustc`, D235): stdin, or the file it names (relative to the
 /// working folder), read whole up to [`MOST_INPUT`] bytes (rule 18); more is refused.
 fn snippet_input<'a>(snippet: blaze_build_script::probe_ask::Snippet<'_>, alloc: Alloc<'a>) -> Result<blaze_own::AVec<'a, u8>, blaze_own::AString<'a>> {
-    use std::io::Read as _;
     let path = match snippet {
         blaze_build_script::probe_ask::Snippet::Stdin => "/dev/stdin",
         blaze_build_script::probe_ask::Snippet::File(path) => path,
@@ -313,13 +314,12 @@ fn snippet_input<'a>(snippet: blaze_build_script::probe_ask::Snippet<'_>, alloc:
         text.push_str(why);
         text
     };
-    let failed = |error: std::io::Error| blaze_own::format_in!(alloc, "{path}: {error}");
-    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let mut file = std::fs::File::open(path).map_err(|error| blaze_own::format_in!(alloc, "{path}: {error}"))?;
     let mut out = Vec::new_in(alloc);
     let mut chunk = [0u8; 4096];
     // Bounded by MOST_INPUT: each turn adds at least one byte or ends.
     loop {
-        let read = file.read(&mut chunk).map_err(failed)?;
+        let read = file.read(&mut chunk).map_err(|error| blaze_own::format_in!(alloc, "{path}: {error}"))?;
         let Some(bytes) = chunk.get(..read) else { return Err(unread("read past its buffer")) };
         if bytes.is_empty() {
             return Ok(out);
@@ -337,14 +337,14 @@ const MOST_INPUT: usize = 1 << 20;
 /// Prints `reply`, logs its question (a pkg-config reply with the digest delivered), and
 /// returns its exit code; a failure to print or log is a refusal.
 fn deliver<'a>(argv0: &str, folder: &Path, mut reply: fact_shim::Reply<'a>, alloc: Alloc<'a>) -> i32 {
-    let printed = (|| -> std::io::Result<()> {
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(reply.stdout.as_bytes())?;
-        stdout.flush()?;
-        let mut stderr = std::io::stderr().lock();
-        stderr.write_all(reply.stderr.as_bytes())?;
-        stderr.flush()
-    })();
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    let printed = stdout
+        .write_all(reply.stdout.as_bytes())
+        .and_then(|()| stdout.flush())
+        .and_then(|()| stderr.write_all(reply.stderr.as_bytes()))
+        .and_then(|()| stderr.flush());
+    drop((stdout, stderr));
     if printed.is_err() {
         reply.answered = false;
     } else if reply.answered && pkg_config(reply.subject.as_str()) {
