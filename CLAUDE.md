@@ -65,8 +65,13 @@ Built 2026-12-08: a Linux `-l<name>` outside glibc's table (`Source::Host`) link
 `library_folders`); each look is a `host:` read and the found name is held in the record's
 `sonames` (`bzbsout8`). The ladder takes a host search folder but looks for no archive in it.
 `blaze build --release` and `blaze run` of a project using openssl-sys link `libssl.so.3` and
-`libcrypto.so.3` and run; changing a library's soname reruns the script and relinks. Not built
-yet: `rustc --print`.
+`libcrypto.so.3` and run; changing a library's soname reruns the script and relinks.
+
+Built 2026-12-08: the fact shim answers `rustc --print cfg` (with `--target`, `--color`,
+`--error-format`, `--diagnostic-width`) from `pins/answers/rustc.json`, which the answers key
+holds (`probe::print_cfg`); the child's `RUSTC_BOOTSTRAP=-1` prints a stable release's cfgs. Its
+output matches the pinned rustc's on five targets. Any other `--print`, or a flag that moves the
+cfgs, is refused and fails the run.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).

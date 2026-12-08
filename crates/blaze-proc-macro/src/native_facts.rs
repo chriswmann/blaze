@@ -23,6 +23,7 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
+use blaze_build_script::probe;
 use blaze_build_script::fact_shim::{self, ANSWERS_FILE, BIN_DIR, FOLDER_VAR, KEYED, LOG_DIR, LOG_FILE, PINS_FILE, PROGRAMS, REFUSED_CODE, SHIM_NAME};
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Heap, String, Vec};
@@ -291,7 +292,17 @@ pub fn shim_main(heap: &Heap) -> i32 {
     let Some((argv0, rest)) = argv.split_first() else { return say_refused("no argv[0]") };
     let mut args = Vec::with_capacity_in(rest.len(), alloc);
     args.extend(rest.iter().map(|a| a.as_str()));
-    let Some(folder) = std::env::var_os(FOLDER_VAR) else {
+    // The environment, read once: the run's folder, and the release the child's
+    // RUSTC_BOOTSTRAP makes the pinned nightly act as.
+    let (mut folder, mut release) = (None, probe::Release::Nightly);
+    for (name, value) in std::env::vars_os() {
+        if name == FOLDER_VAR {
+            folder = Some(value);
+        } else if name == probe::BOOTSTRAP_VAR && value == probe::STABLE_BOOTSTRAP {
+            release = probe::Release::Stable;
+        }
+    }
+    let Some(folder) = folder else {
         return say_refused(&format!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
     };
     let folder = std::path::PathBuf::from(folder);
@@ -303,7 +314,8 @@ pub fn shim_main(heap: &Heap) -> i32 {
         Err(e) => return say_refused(&format!("`{argv0}`: {}: {e}", folder.join(file).display())),
     };
     let replied = if keyed {
-        fact_shim::decode_answers(&text, alloc).map(|answers| fact_shim::ask_keyed(argv0, &args, Some(&answers), &mut |snippet| snippet_input(snippet, alloc), alloc))
+        fact_shim::decode_answers(&text, alloc)
+            .map(|answers| fact_shim::ask_keyed(argv0, &args, Some(&answers), release, &mut |snippet| snippet_input(snippet, alloc), alloc))
     } else {
         fact_shim::decode_pins(&text).map(|pins| fact_shim::ask(argv0, &args, pins.as_ref(), alloc))
     };

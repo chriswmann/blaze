@@ -64,9 +64,10 @@ pub const BASE_TOOLS_PATH: &str = "pins/base-tools.json";
 /// `pins/base-tools.json` as checked in: read by blaze-base-tools `pins`, whose set's digest is
 /// in the key of every step that ran one of its programs.
 pub const BASE_TOOLS_JSON: &str = include_str!("../../../pins/base-tools.json");
-/// Read at compile time only; never in a value a program keeps (the facts below copy out the
-/// few bytes they need).
-const ANSWERS_JSON: &str = include_str!("../../../pins/answers/rustc.json");
+/// `pins/answers/rustc.json` as checked in: read at compile time for the version facts below,
+/// and by blaze-build-script `probe::print_cfg` (the `--print cfg` lines of a target), whose
+/// digest is in every build script's answers id (`probe::answers_id`).
+pub const ANSWERS_JSON: &str = include_str!("../../../pins/answers/rustc.json");
 
 /// A downloaded file's pin: its SHA-256, 64 lower-case hex digits, and its size in bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -212,13 +212,16 @@ pub fn decode_answers<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Answers
 
 /// The shim's answer to `argv0 args..`, a program of [`KEYED`], from the run's `answers`:
 /// `rustc`'s version forms and try-compiles as the wasm path answers them
-/// (blaze-proc-macro script_sandbox.rs `Route::Rustc`), `cargo`'s version. A try-compile's
+/// (blaze-proc-macro script_sandbox.rs `Route::Rustc`), `rustc --print cfg` from the pinned
+/// answers ([`probe::print_cfg`]; `bootstrap` is the child's `RUSTC_BOOTSTRAP`, whose `-1`
+/// makes the nightly print a stable release's cfgs), `cargo`'s version. A try-compile's
 /// input is read by the driver through `input` (stdin, or a file under the working folder). A
 /// question no answer covers is refused by name (rule 3): the run then fails naming it.
 pub fn ask_keyed<'a>(
     argv0: &str,
     args: &[&str],
     answers: Option<&Answers<'_, '_>>,
+    release: probe::Release,
     input: &mut dyn FnMut(probe_ask::Snippet<'_>) -> Result<AVec<'a, u8>, AString<'a>>,
     alloc: Alloc<'a>,
 ) -> Reply<'a> {
@@ -245,9 +248,25 @@ pub fn ask_keyed<'a>(
                 o.str("argument ").int(no.at).str(" is not read: ").put_display(&no.why);
             }),
             Ok(probe_ask::Ask::Version { verbose }) => said(0, probe::version(verbose, answers.host, alloc), String::new_in(alloc), subject),
-            Ok(probe_ask::Ask::Print { what, .. }) => refuse(subject, &|o| {
-                o.str("`--print ").str(what).str("` is not answered yet (as on the wasm path)");
-            }),
+            Ok(probe_ask::Ask::Print { .. }) => match crate::probe_check::read_line(args, alloc) {
+                Err(no) => refuse(subject, &|o| {
+                    o.str("argument ").int(no.at).str(" of a `--print` line is not read: ").put_display(&no.why);
+                }),
+                Ok(crate::probe_check::Line::Print { what: crate::probe_check::PrintKind::Cfg, target }) => {
+                    match probe::print_cfg(blaze_pins::ANSWERS_JSON, target.unwrap_or(answers.host), release, alloc) {
+                        Ok(printed) => said(0, printed, String::new_in(alloc), subject),
+                        Err(why) => refuse(subject, &|o| {
+                            o.str("`--print cfg` for ").str(target.unwrap_or(answers.host)).str(": ").str(why.what());
+                        }),
+                    }
+                }
+                Ok(crate::probe_check::Line::Print { what, .. }) => refuse(subject, &|o| {
+                    o.str("`--print ").str(what.text()).str("` is not answered yet (only `cfg` is)");
+                }),
+                Ok(_) => refuse(subject, &|o| {
+                    o.str("a `--print` line read as another question");
+                }),
+            },
             Ok(probe_ask::Ask::Compile(compile)) => {
                 let bytes = match input(compile.input) {
                     Ok(bytes) => bytes,
@@ -440,10 +459,10 @@ mod tests {
         let answers = super::decode_answers(text.as_str(), alloc).expect("the answers file reads back");
         assert_eq!(answers.rows.len(), rows.len(), "every row round-trips");
         let mut no_input = |_: crate::probe_ask::Snippet<'_>| Err(String::from_str_in("no input", alloc));
-        let version = super::ask_keyed("/run/bin/rustc", &["-vV"], Some(&answers), &mut no_input, alloc);
+        let version = super::ask_keyed("/run/bin/rustc", &["-vV"], Some(&answers), crate::probe::Release::Nightly, &mut no_input, alloc);
         assert_eq!((version.code, version.answered), (0, true), "rustc -vV is answered");
         assert!(version.stdout.as_str().contains("host: x86_64-unknown-linux-gnu\n"), "-vV names the host");
-        let cargo = super::ask_keyed("cargo", &["-V"], Some(&answers), &mut no_input, alloc);
+        let cargo = super::ask_keyed("cargo", &["-V"], Some(&answers), crate::probe::Release::Nightly, &mut no_input, alloc);
         assert_eq!((cargo.code, cargo.answered), (0, true), "cargo -V is answered");
 
         let anyhow = crate::pinned::TEMPO.iter().find(|known| known.probe.starts_with("anyhow")).expect("anyhow's pinned probe");
@@ -455,13 +474,62 @@ mod tests {
             bytes.extend_from_slice(anyhow.snippet.as_bytes());
             Ok(bytes)
         };
-        let probed = super::ask_keyed("rustc", &args, Some(&answers), &mut snippet, alloc);
+        let probed = super::ask_keyed("rustc", &args, Some(&answers), crate::probe::Release::Nightly, &mut snippet, alloc);
         assert!(anyhow.accepted, "anyhow's pinned probe is an accepted one");
         assert_eq!((probed.code, probed.answered), (0, true), "the pinned try-compile is answered");
         let empty = super::Answers { host, rows: Vec::new_in(alloc) };
-        let unanswered = super::ask_keyed("rustc", &args, Some(&empty), &mut snippet, alloc);
+        let unanswered = super::ask_keyed("rustc", &args, Some(&empty), crate::probe::Release::Nightly, &mut snippet, alloc);
         assert_eq!((unanswered.code, unanswered.answered), (REFUSED_CODE, false), "CONTROL: no rows, refused");
         println!("keyed: rustc -vV host {host}; anyhow probe {}, without rows {}", probed.code, unanswered.code);
+    }
+
+    /// `rustc --print cfg` is what the pinned rustc prints (its output on x86_64 Linux, quoted
+    /// whole as captured on 2026-12-08), for the host when no `--target` is given and for the
+    /// one named; `RUSTC_BOOTSTRAP=-1` prints a stable release's (no nightly-only cfg, no
+    /// `overflow_checks` or `ub_checks`). CONTROL: a flag that moves the cfgs (`-C
+    /// target-feature`, `--cfg`), another `--print`, and a target with no pinned row are each
+    /// refused by name, never answered as the plain line.
+    #[test]
+    fn print_cfg_is_what_the_pinned_rustc_prints() {
+        const HOST_CFG: &str = "debug_assertions\nfmt_debug=\"full\"\noverflow_checks\npanic=\"unwind\"\nrelocation_model=\"pic\"\n\
+target_abi=\"\"\ntarget_arch=\"x86_64\"\ntarget_endian=\"little\"\ntarget_env=\"gnu\"\ntarget_family=\"unix\"\n\
+target_feature=\"fxsr\"\ntarget_feature=\"sse\"\ntarget_feature=\"sse2\"\ntarget_feature=\"x87\"\n\
+target_has_atomic\ntarget_has_atomic=\"16\"\ntarget_has_atomic=\"32\"\ntarget_has_atomic=\"64\"\ntarget_has_atomic=\"8\"\ntarget_has_atomic=\"ptr\"\n\
+target_has_atomic_load_store\ntarget_has_atomic_load_store=\"16\"\ntarget_has_atomic_load_store=\"32\"\ntarget_has_atomic_load_store=\"64\"\ntarget_has_atomic_load_store=\"8\"\ntarget_has_atomic_load_store=\"ptr\"\n\
+target_has_atomic_primitive_alignment=\"16\"\ntarget_has_atomic_primitive_alignment=\"32\"\ntarget_has_atomic_primitive_alignment=\"64\"\ntarget_has_atomic_primitive_alignment=\"8\"\ntarget_has_atomic_primitive_alignment=\"ptr\"\n\
+target_has_reliable_f128\ntarget_has_reliable_f16\ntarget_has_reliable_f16_math\ntarget_has_threads\ntarget_object_format=\"elf\"\n\
+target_os=\"linux\"\ntarget_pointer_width=\"64\"\ntarget_thread_local\ntarget_vendor=\"unknown\"\nub_checks\nunix\n";
+        const HOST_CFG_STABLE: &str = "debug_assertions\npanic=\"unwind\"\n\
+target_abi=\"\"\ntarget_arch=\"x86_64\"\ntarget_endian=\"little\"\ntarget_env=\"gnu\"\ntarget_family=\"unix\"\n\
+target_feature=\"fxsr\"\ntarget_feature=\"sse\"\ntarget_feature=\"sse2\"\n\
+target_has_atomic=\"16\"\ntarget_has_atomic=\"32\"\ntarget_has_atomic=\"64\"\ntarget_has_atomic=\"8\"\ntarget_has_atomic=\"ptr\"\n\
+target_has_atomic_primitive_alignment=\"16\"\ntarget_has_atomic_primitive_alignment=\"32\"\ntarget_has_atomic_primitive_alignment=\"64\"\ntarget_has_atomic_primitive_alignment=\"8\"\ntarget_has_atomic_primitive_alignment=\"ptr\"\n\
+target_os=\"linux\"\ntarget_pointer_width=\"64\"\ntarget_vendor=\"unknown\"\nunix\n";
+        let alloc = blaze_own::testing::heap().alloc();
+        let host = "x86_64-unknown-linux-gnu";
+        let answers = super::Answers { host, rows: Vec::new_in(alloc) };
+        let mut no_input = |_: crate::probe_ask::Snippet<'_>| Err(String::from_str_in("no input", alloc));
+        use crate::probe::Release::{Nightly, Stable};
+        let mut ask = |args: &[&str], release| super::ask_keyed("rustc", args, Some(&answers), release, &mut no_input, alloc);
+        for args in [&["--print", "cfg"][..], &["--print=cfg"], &["--print", "cfg", "--target", host]] {
+            let printed = ask(args, Nightly);
+            assert!((printed.code, printed.answered) == (0, true), "{args:?}: {}", printed.stderr.as_str());
+            assert!(printed.stdout.as_str() == HOST_CFG, "{args:?}:\n{}", printed.stdout.as_str());
+        }
+        let stable = ask(&["--print", "cfg"], Stable);
+        assert!(stable.stdout.as_str() == HOST_CFG_STABLE, "RUSTC_BOOTSTRAP=-1:\n{}", stable.stdout.as_str());
+        let wasm = ask(&["--print", "cfg", "--target", "wasm32-unknown-unknown"], Nightly);
+        assert!(wasm.code == 0 && wasm.stdout.as_str().contains("panic=\"abort\"\n") && wasm.stdout.as_str().contains("target_arch=\"wasm32\"\n"));
+        for args in [
+            &["--print", "cfg", "-C", "target-feature=+avx2"][..],
+            &["--print", "cfg", "--cfg", "foo"],
+            &["--print", "sysroot"],
+            &["--print", "cfg", "--target", "riscv64gc-unknown-linux-gnu"],
+        ] {
+            let refused = ask(args, Nightly);
+            assert!((refused.code, refused.answered) == (REFUSED_CODE, false), "CONTROL: {args:?} answered:\n{}", refused.stdout.as_str());
+        }
+        println!("print cfg: {} lines, {} stable", HOST_CFG.lines().count(), HOST_CFG_STABLE.lines().count());
     }
 
     /// The shim's programs are the facts table's own: each is read as a question by
