@@ -480,5 +480,25 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   (`-lssl`, `-lcrypto`) checks but does not link. The Linux analogue of macOS's `.tbd` stubs:
   read `DT_SONAME` from `lib<name>.so` in the script's `rustc-link-search` folders and key that
   file's digest in the link.
-  Built over the pinned GNU ld folders (`pins/clang.json` `library_folders`); the script's own
-  `rustc-link-search` folders are not searched yet.
+  Built over the script's own host search folders, then the pinned GNU ld folders
+  (`pins/clang.json` `library_folders`). The ladder had refused every search folder outside
+  `OUT_DIR` (`SearchOutsideOutDir`); a host folder is now taken, searched for no archive.
+- **Missing (found 2026-12-08)**: an exported ELF's section table holds only `.text`, so
+  `readelf -d` says "no .dynamic section in the dynamic segment" (it reads `PT_DYNAMIC` fine)
+  and tools that go by sections (objdump, `readelf -S`) see little. The loader needs none of it;
+  `.dynamic`, `.dynsym`, `.dynstr`, `.rela.dyn` and the rest belong in the table.
+- **Bug (found 2026-12-08, twice)**: the hello-world smoke's body-edit step exits 125 with the
+  store's `SweptUnder` ("a root of this commit names the record ..., which another process's
+  cleanup slice replaced since"), once on PR #5's tree and once on this branch's (`920ebd31`),
+  both on 4 cores with one command at a time. The refusal folded three conditions into one
+  message (rounds spent, not mapped here, a pointer record), so neither occurrence says which;
+  `StoreError::SweptUnder` now carries `why: Swept`. A stricter check: an error variant per
+  condition, so one message cannot stand for several causes.
+  Found under it: the smoke's "fresh home" was never fresh. It set a fresh `BLAZE_HOME` and
+  passed the machine's `HOME`, but blaze's home is `HOME` alone (blaze-core home.rs), so every
+  smoke used the machine's one store, with its kept test results and every other blaze
+  process's cleanup slices. Twelve smokes of one binary in a row: the first passed, the other
+  eleven failed `hello test` ("1 reused from kept results"). The smoke now gives each run a
+  fresh `HOME` with only the toolchain shelf linked in; three in a row then passed. Whether
+  `SweptUnder` recurs in an unshared store is open. A stricter check: a variable no program
+  reads (`BLAZE_HOME` for blaze) refused where it is set.

@@ -1157,7 +1157,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
             .map_err(|_| NativeScriptError::NoLibraryFolders { program: named(script.program), target: named(target) })?;
         let mut folders: AVec<'_, &str> = Vec::new_in(alloc);
         folders.extend(pinned);
-        crate::host_reads::sonames(&mut outputs, platform, &folders, &mut host_reads, alloc)
+        crate::host_reads::sonames(&mut outputs, platform, &keyed, &folders, &mut host_reads, alloc)
             .map_err(|(path, why)| NativeScriptError::HostLibrary { program: named(script.program), path: named(path.as_str()), why: why.what() })?;
         host_reads.sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
         host_reads.dedup_by(|a, b| a.subject == b.subject);

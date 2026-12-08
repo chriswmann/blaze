@@ -5,6 +5,7 @@
 //! record and the command's recheck (blaze-cli `sweep.rs`) call the same [`answer`], over bstd's
 //! [`host_file`] (links followed, as the run's opens followed them).
 
+use blaze_build_script::instr::SearchKind;
 use blaze_build_script::outputs::Outputs;
 use blaze_ids::ContentId;
 use blaze_native::Platform;
@@ -123,14 +124,24 @@ fn dylib_named(line: &str) -> Option<&str> {
 }
 
 /// Each host library `outputs` names (a shared `rustc-link-lib` outside glibc's table:
-/// blaze-native `Source::Host`), looked for as `lib<N>.so` in `folders`, in order, as GNU ld
-/// looks (D235). Each path looked at is a host read added to `into` ([`OPENED`], answered as
-/// [`answer`] answers it, so the next command's recheck agrees), and the first file found gives
-/// the library's soname, its `DT_SONAME`, held in `outputs.sonames` (sorted, distinct). A
-/// library in no folder gets none, and its absences are the reads: the link refuses it by name
-/// if it reaches it (a script may name a library it also builds into `OUT_DIR`, which the link
-/// takes first). The path found and why, when it gives no soname.
-pub fn sonames<'a>(outputs: &mut Outputs<'a>, platform: Platform, folders: &[&str], into: &mut impl Extend<Read>, alloc: Alloc<'a>) -> Result<(), (AString<'a>, Unlinked)> {
+/// blaze-native `Source::Host`), looked for as `lib<N>.so` in order, as GNU ld looks (D235):
+/// first in the script's own `rustc-link-search` folders, in the order it printed them (rustc
+/// passes every kind but `framework` to the linker as `-L`), then in `pinned`, the linker's
+/// own folders. A search folder that is relative or under a `keyed` root (the package,
+/// `OUT_DIR`) is not a host folder and is not looked in: the link reads those itself. Each path
+/// looked at is a host read added to `into` ([`OPENED`], answered as [`answer`] answers it, so
+/// the next command's recheck agrees), and the first file found gives the library's soname, its
+/// `DT_SONAME`, held in `outputs.sonames` (sorted, distinct). A library in no folder gets none,
+/// and its absences are the reads: the link refuses it by name if it reaches it (a script may
+/// name a library it also builds into `OUT_DIR`, which the link takes first). The path found
+/// and why, when it gives no soname.
+pub fn sonames<'a>(outputs: &mut Outputs<'a>, platform: Platform, keyed: &[&str], pinned: &[&str], into: &mut impl Extend<Read>, alloc: Alloc<'a>) -> Result<(), (AString<'a>, Unlinked)> {
+    let mut searched: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    for (kind, folder) in outputs.link_search.iter() {
+        if *kind != SearchKind::Framework && folder.starts_with('/') && !keyed.iter().any(|root| under(folder, root)) {
+            searched.push(String::from_str_in(folder, alloc));
+        }
+    }
     let mut wanted: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for line in outputs.link_libs.iter() {
         if let Some(name) = dylib_named(line)
@@ -142,7 +153,7 @@ pub fn sonames<'a>(outputs: &mut Outputs<'a>, platform: Platform, folders: &[&st
     wanted.sort_unstable();
     wanted.dedup();
     for name in wanted.iter() {
-        for folder in folders {
+        for folder in searched.iter().map(|folder| folder.as_str()).chain(pinned.iter().copied()) {
             let [lib, stem, so] = libraries::host_file(name.as_str());
             let path = [folder.trim_end_matches('/'), "/", lib, stem, so].concat();
             // The whole file, in the run's allocator: its section headers are at its end.
@@ -250,22 +261,29 @@ mod tests {
     }
 
     /// Only a shared library outside glibc's table is looked for (not a static one, glibc's
-    /// `c`, a verbatim name or a rename), once, in each folder in order; each look is a read
-    /// answered as [`answer`] answers it, and a library found nowhere gets no soname.
+    /// `c`, a verbatim name or a rename), once, in each folder in order: the script's own host
+    /// search folders first (not a framework, relative or keyed one), then the pinned ones; each
+    /// look is a read answered as [`answer`] answers it, and a library found nowhere gets no
+    /// soname.
     #[test]
     fn only_host_libraries_are_looked_for_and_each_look_is_a_read() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
+        let manifest = env!("CARGO_MANIFEST_DIR");
         let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
         let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin");
+        let keyed = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
         let mut outputs = Outputs::new_in("/out", alloc);
         for line in ["ssl", "static=foo", "c", "dylib:+verbatim=libx.so", "dylib=ssl", "y:z"] {
             outputs.link_libs.push(AString::from_str_in(line, alloc));
         }
+        for (kind, folder) in [(SearchKind::Framework, src), (SearchKind::Native, "lib"), (SearchKind::All, keyed), (SearchKind::Native, manifest)] {
+            outputs.link_search.push((kind, AString::from_str_in(folder, alloc)));
+        }
         let mut reads = Vec::new_in(alloc);
-        let folders = [src, bin];
-        assert!(sonames(&mut outputs, Platform::LinuxX86_64, &folders, &mut reads, alloc).is_ok());
+        assert!(sonames(&mut outputs, Platform::LinuxX86_64, &[keyed], &[src, bin], &mut reads, alloc).is_ok());
         // One look a folder, in order, each at `<folder>/libssl.so`.
+        let folders = [manifest, src, bin];
         assert!(reads.len() == folders.len());
         for (read, folder) in reads.iter().zip(folders) {
             assert!(read.subject.strip_prefix(OPENED).and_then(|path| path.strip_prefix(folder)) == Some("/libssl.so"), "{}", read.subject);
