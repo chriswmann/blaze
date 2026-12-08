@@ -480,5 +480,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   (`-lssl`, `-lcrypto`) checks but does not link. The Linux analogue of macOS's `.tbd` stubs:
   read `DT_SONAME` from `lib<name>.so` in the script's `rustc-link-search` folders and key that
   file's digest in the link.
-  Built over the pinned GNU ld folders (`pins/clang.json` `library_folders`); the script's own
-  `rustc-link-search` folders are not searched yet.
+  Built over the script's own host search folders, then the pinned GNU ld folders
+  (`pins/clang.json` `library_folders`). The ladder had refused every search folder outside
+  `OUT_DIR` (`SearchOutsideOutDir`); a host folder is now taken, searched for no archive.
+- **Missing (found 2026-12-08)**: an exported ELF's section table holds only `.text`, so
+  `readelf -d` says "no .dynamic section in the dynamic segment" (it reads `PT_DYNAMIC` fine)
+  and tools that go by sections (objdump, `readelf -S`) see little. The loader needs none of it;
+  `.dynamic`, `.dynsym`, `.dynstr`, `.rela.dyn` and the rest belong in the table.

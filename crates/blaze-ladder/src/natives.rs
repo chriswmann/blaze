@@ -19,9 +19,14 @@
 //!   and `test` hand the built record instead (blaze-cli native_runner_c.rs: the requests run,
 //!   `c_tasks::built` clears them), so this fires only where they were not run: a crate the
 //!   runner does not take yet, or a platform with no pinned clang and SDK.
-//! - A search path is taken only under the script's OUT_DIR (the directory itself, or a path
-//!   `OutputsRef::file_at` answers for); any other, of any kind, is `SearchOutsideOutDir`.
-//!   `native=` and `all=` (and no kind) paths are searched for archives, in print order.
+//! - A search path under the script's OUT_DIR (the directory itself, or a path
+//!   `OutputsRef::file_at` answers for) is searched for archives when it is `native=`, `all=`
+//!   or of no kind, in print order. An absolute path elsewhere is a host folder: no archive is
+//!   looked for there (a `static=` library only there is `StaticNotFound`), and its shared
+//!   libraries were looked for by the script's run (`Source::Host`, by `DT_SONAME`). A relative
+//!   path or one with `..` is `SearchOutsideOutDir`. Known difference from GNU ld: a
+//!   `-l<N>` whose `lib<N>.so` is in a host folder printed before an OUT_DIR folder holding
+//!   `lib<N>.a` links the archive (ld would take the shared library).
 //! - `static=NAME`: `lib<NAME>.a` (`NAME` itself with `+verbatim`) under one of the crate's
 //!   search paths, else `StaticNotFound`. The default kind and `dylib=NAME`: as the linker's `-l`
 //!   search, a static input when that file exists (c-kzg's second `ckzg` line), else a library
@@ -424,13 +429,16 @@ fn parse_link_lib<'a>(package: &'a str, line: &'a str) -> Result<Request<'a>, Na
     Ok(request)
 }
 
-/// The crate's archive search directories, relative to its OUT_DIR, in print order; every
-/// search path of any kind must be under OUT_DIR.
+/// The crate's archive search directories, relative to its OUT_DIR, in print order. A search
+/// path under OUT_DIR is searched for archives; an absolute one elsewhere is a host folder,
+/// where no archive is looked for (its shared libraries were looked for by the script's run,
+/// blaze-proc-macro host_reads.rs `sonames`, and reach the link as `Source::Host`); a relative
+/// one, or one with `..`, is `SearchOutsideOutDir`.
 fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut AVec<'a, &'a str>) -> Result<(), NativeError<'a>> {
     let out_dir = outputs.out_dir();
     for (kind, path) in outputs.link_search() {
         let outside = NativeError::SearchOutsideOutDir { package, path };
-        if path.split('/').any(|part| part == "..") {
+        if !path.starts_with('/') || path.split('/').any(|part| part == "..") {
             return Err(outside);
         }
         let relative = if path == out_dir {
@@ -438,7 +446,7 @@ fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut AVec<'
         } else {
             // `file_at` answers exactly for `OUT_DIR/..`: the rest after the separator.
             if outputs.file_at(path).is_none() {
-                return Err(outside);
+                continue;
             }
             path.get(out_dir.len() + 1..).ok_or(outside)?
         };
@@ -853,10 +861,10 @@ mod tests {
         assert_eq!(asked, [(Library { kind: LibraryKind::Dylib, name: "c" }, "c-kzg@2.1.8")]);
     }
 
-    /// NATIVE.md 3.2: "A search path is accepted only when `OutputsRef::file_at` answers for it
-    /// (under the script's OUT_DIR); any other path is refused `SearchOutsideOutDir`". `/outside`
-    /// starts with `/out` but is not under it; `..` leaves it; `/out/lib` is under it and its
-    /// archive is found.
+    /// An archive is looked for only under the script's OUT_DIR; an absolute folder elsewhere is
+    /// a host folder, taken but searched for no archive, so `static=z` there is not found;
+    /// `/outside` starts with `/out` but is not under it; `..` and a relative path are refused;
+    /// `/out/lib` is under OUT_DIR and its archive is found.
     ///
     /// Prints `test natives::tests::search_outside_out_dir_refused ... ok`.
     #[test]
@@ -870,21 +878,28 @@ mod tests {
         let producer = producers.get::<Whole>();
         let links = links("", bump);
         let installs = linked(&[("c", LIBSYSTEM)], alloc);
+        enum Want {
+            Refused,
+            NotFound,
+            Found,
+        }
         let cases = [
-            ("/usr/lib", "cargo:rustc-link-search=native=/usr/lib\ncargo:rustc-link-lib=static=z\n", true),
-            ("/outside", "cargo:rustc-link-search=native=/outside\ncargo:rustc-link-lib=static=z\n", true),
-            ("/out/../etc", "cargo:rustc-link-search=native=/out/../etc\ncargo:rustc-link-lib=static=z\n", true),
-            ("/out/lib", "cargo:rustc-link-search=native=/out/lib\ncargo:rustc-link-lib=static=z\n", false),
+            ("/usr/lib", Want::NotFound),
+            ("/outside", Want::NotFound),
+            ("/out/../etc", Want::Refused),
+            ("lib", Want::Refused),
+            ("/out/lib", Want::Found),
         ];
-        for (path, printed, refused) in cases {
-            let bytes = record(printed, &[("lib/libz.a", ARCHIVE)], alloc);
+        for (path, want) in cases {
+            let printed = ["cargo:rustc-link-search=native=", path, "\ncargo:rustc-link-lib=static=z\n"].concat();
+            let bytes = record(&printed, &[("lib/libz.a", ARCHIVE)], alloc);
             let outputs = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
             let crates = [CrateNative { package: "libz-sys@1.1.22", outputs: Some((ContentId([1; 32]), outputs)), links: &links }];
             let got = native_key(&NativeInputs { platform: Platform::MacosArm64, producer: &producer, crates: &crates, installs: &installs }, alloc);
-            if refused {
-                assert_eq!(got, Err(NativeError::SearchOutsideOutDir { package: "libz-sys@1.1.22", path }), "{path}");
-            } else {
-                assert!(got.is_ok(), "{path}: {got:?}");
+            match want {
+                Want::Refused => assert_eq!(got, Err(NativeError::SearchOutsideOutDir { package: "libz-sys@1.1.22", path }), "{path}"),
+                Want::NotFound => assert_eq!(got, Err(NativeError::StaticNotFound { package: "libz-sys@1.1.22", name: "z" }), "{path}"),
+                Want::Found => assert!(got.is_ok(), "{path}: {got:?}"),
             }
         }
     }
