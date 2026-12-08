@@ -942,6 +942,27 @@ pub(crate) enum LinuxSysrootError<'f> {
     SymlinkLoop { path: &'f str },
     /// Reading `path` (e.g. `nix-support/libc-cflags`) failed with a real I/O or UTF-8 error.
     ReadFile { path: &'f str, why: &'f str },
+    /// No candidate (`/usr`, `NIX_CFLAGS_COMPILE`, the C compiler on `PATH`) holds the marker
+    /// header: a native build script has no C library headers to be keyed by (D235).
+    NotFound,
+}
+
+/// The Linux host sysroot a command's native build scripts compile against (D235), with the
+/// SHA-256 of its marker header ([`blaze_build_script::toolchain::LINUX_HOST_SYSROOT_MARKER`]),
+/// which each `Script` part's key holds (rule 21; native_unit.rs keys the run itself the same).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinuxScriptSysroot<'f> {
+    pub(crate) sysroot: LinuxHostSysroot<'f>,
+    pub(crate) marker: [u8; 32],
+}
+
+/// [`LinuxScriptSysroot`] of what [`resolve_linux_host_sysroot`] found: its marker header read
+/// (the resolver's own reader, [`LinuxHostFs::read_text`]) and hashed; none found, or a marker
+/// gone since, is [`LinuxSysrootError::NotFound`], never `/usr` assumed (rule 3).
+pub(crate) fn linux_script_sysroot<'f>(found: Result<Option<LinuxHostSysroot<'f>>, LinuxSysrootError<'f>>, frame: &'f Frame) -> Result<LinuxScriptSysroot<'f>, LinuxSysrootError<'f>> {
+    let sysroot = found?.ok_or(LinuxSysrootError::NotFound)?;
+    let text = Host { wall_ns: 0 }.read_text(sysroot.dir, blaze_build_script::toolchain::LINUX_HOST_SYSROOT_MARKER, frame)?.ok_or(LinuxSysrootError::NotFound)?;
+    Ok(LinuxScriptSysroot { sysroot, marker: blaze_sha256::digest(text.as_bytes()) })
 }
 
 impl fmt::Display for LinuxSysrootError<'_> {
@@ -951,6 +972,7 @@ impl fmt::Display for LinuxSysrootError<'_> {
             LinuxSysrootError::Readlink { path, errno } => write!(f, "{path}: readlink failed while resolving the Linux host sysroot (os error {errno})"),
             LinuxSysrootError::SymlinkLoop { path } => write!(f, "{path}: too many levels of symbolic links while resolving the Linux host sysroot"),
             LinuxSysrootError::ReadFile { path, why } => write!(f, "{path}: could not read Linux host sysroot metadata: {why}"),
+            LinuxSysrootError::NotFound => f.write_str("no Linux host sysroot holds include/features.h (looked in /usr, NIX_CFLAGS_COMPILE and the C compiler on PATH): install the C library headers (e.g. libc6-dev)"),
         }
     }
 }

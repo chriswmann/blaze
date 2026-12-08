@@ -281,6 +281,11 @@ pub struct FetchEnv<'f> {
     /// scripts' keys its identity (scripts.rs); a refusal fails only a script placed native,
     /// with its words.
     pub sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
+    /// The Linux host sysroot, on a host whose clang pin names `linux-host` (D235): resolved
+    /// once, by the command's lazy SDK (engine_check.rs `LazySdk`), when its scope holds a build
+    /// script or proc macro. `None`: not resolved this command (another host, or nothing needs
+    /// it); a native script is then refused naming that (scripts.rs).
+    pub linux_sysroot: Option<Result<crate::sdk::LinuxScriptSysroot<'f>, crate::sdk::LinuxSysrootError<'f>>>,
     /// The folder of the running blaze, read once at the edge (rule 75; main's ruling for N7):
     /// the fact shim (`blaze-fact-shim`) is looked for beside it (scripts.rs). A native script
     /// is refused naming why when it is not known.

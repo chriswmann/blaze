@@ -15,7 +15,7 @@ use blaze_build_script::{
     key::{self, CMode, HostToolKey, KeyInputs, RunLimits, RunnerKey},
     native::{self, Runner},
     probe::Table,
-    toolchain::{self, CInputs, Mode, Shelf, Sysroot},
+    toolchain::{self, CInputs, Shelf, Sysroot},
 };
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
 use blaze_ids::ContentId;
@@ -35,7 +35,6 @@ use crate::{
         NOT_A_FILE, Read, Tree, TreeRead, answer_now,
         dep_mount::{self, DepProducer, native::LayError},
     },
-    script_unit::module_of_native,
 };
 
 /// The deployment target every native script compiles for: its one home is blaze-build-script
@@ -43,64 +42,17 @@ use crate::{
 /// scripts for the same).
 pub use blaze_build_script::toolchain::MACOS_MIN;
 
-/// Where `script` (a build-script unit) runs for `mode`: the closure's verdict
-/// ([`native::closure`]: a crate of the toolchain class, and one that does not compile for
-/// wasm) placed by the mode ([`toolchain::placement`], D69 (3)).
+/// Where `script` (a build-script unit) runs: native in every mode (D235,
+/// [`toolchain::placement`]), naming the closure's toolchain-class crate ([`native::closure`])
+/// as the cause when it holds one.
 ///
-/// This is THE one place a script is given the native runner; nothing else chooses it.
-/// D112: the scripts whose closure cannot be wasm (`native::NO_WASM_CLASS`: libclang's chain),
-/// those named in `toolchain::NATIVE_EVERY_MODE`, and tikv-jemalloc-sys for build/run run in
-/// the Seatbelt native runner until the deterministic
-/// sandbox runs; records local. A script placed native runs with the command's
-/// [`NativeSetting`] (made once by [`crate::native_setting::command_native_setting`]) or is
-/// refused by name ([`NativeUnitError::NoNativeSetting`]); it is never tried as wasm (rule 3).
-pub fn placed(graph: &UnitGraph<'_>, script: UnitId, mode: Mode, alloc: Alloc<'_>) -> Runner {
-    toolchain::placement(native::closure(graph, script, alloc), mode, graph.units[script.index()].name.as_str())
-}
-
-/// Like [`placed`], but honors the D175 zero-Wasm fast path: whenever `store` holds a native
-/// host binary record (`script.bin`, `target <host>`) for `script` and does not hold a legacy
-/// `module.wasm` record, places `script` on [`Runner::Native`] so it runs confined under
-/// `bstd::procs::hermetic` (macOS Seatbelt / Linux Landlock + seccomp) with zero Wasm.
-pub fn placed_in_store(
-    store: &Path,
-    graph: &UnitGraph<'_>,
-    script: UnitId,
-    mode: Mode,
-    host: &str,
-    alloc: Alloc<'_>,
-) -> Runner {
-    let base = placed(graph, script, mode, alloc);
-    if matches!(base, Runner::Native { .. }) {
-        return base;
-    }
-    let Some(unit) = graph.units.get(script.index()) else { return base };
-    let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-    let has_native = crate::script_unit::module_of_native(
-        store,
-        unit.name.as_str(),
-        unit.version.as_str(),
-        &features,
-        host,
-    )
-    .ok()
-    .flatten()
-    .is_some();
-    if has_native {
-        let has_wasm = crate::script_unit::module_of(
-            store,
-            unit.name.as_str(),
-            unit.version.as_str(),
-            &features,
-        )
-        .ok()
-        .flatten()
-        .is_some();
-        if !has_wasm {
-            return Runner::Native { because: script };
-        }
-    }
-    base
+/// This is THE one place a script is given its runner; nothing else chooses it. It reads only
+/// the graph, never the module store, so the key and the run agree before either exists. A
+/// script runs with the command's [`NativeSetting`] (made once by
+/// [`crate::native_setting::command_native_setting`]) or is refused by name
+/// ([`NativeUnitError::NoNativeSetting`]); it is never tried as wasm (rule 3).
+pub fn placed(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Runner {
+    toolchain::placement(native::closure(graph, script, alloc), script)
 }
 
 /// What a command gives its native scripts. Every path absolute and canonical (Seatbelt matches
@@ -168,6 +120,9 @@ pub enum NativeUnitError {
     Facts { package: String, why: String },
     /// The run failed after the fact shim refused questions, each named (D112, N7).
     FactRefused { package: String, refused: std::vec::Vec<String>, run: NativeScriptError },
+    /// The run succeeded, but the fact shim refused questions it asked, each named (D235): its
+    /// outputs rest on an answer nobody gave, so they are not kept (rule 3).
+    AskedRefused { package: String, asked: crate::native_facts::Asked },
     /// A `links` dependency's metadata could not be resolved or laid for the run (brief N8).
     DepLinks { package: String, why: LayError },
 }
@@ -202,6 +157,16 @@ impl core::fmt::Display for NativeUnitError {
                 "the native build script of {package} asked what no pinned fact answers (the fact shim refused with exit 127, D112): {}; then: {run}",
                 refused.join("; ")
             ),
+            NativeUnitError::AskedRefused { package, asked } => {
+                f.write_str("the native build script of ")?;
+                f.write_str(package)?;
+                f.write_str(" went on after the fact shim refused (exit 127, D235): ")?;
+                for (at, question) in asked.refused.iter().enumerate() {
+                    f.write_str(if at == 0 { "" } else { "; " })?;
+                    f.write_str(question)?;
+                }
+                f.write_str("; its outputs are not kept (rule 3)")
+            }
         }
     }
 }
@@ -465,10 +430,13 @@ pub fn native_outputs<'a>(
     };
     let compiler = hex32(native.shelf.rsplit('/').next().unwrap_or("")).ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?;
     let parts = NativeKeyParts { compiler, target: setting.host, sysroot: sysroot_key.as_str(), host_tools: &tool_keys };
+    // The answers the run's fact shim gives `rustc` and `cargo` (D235, fact_shim::KEYED): the
+    // side's probe table, held in the key as a wasm run's are (rule 21).
+    let table = Table { rows: &setting.table };
     let inputs = KeyInputs {
         module: module_digest,
         env: &env,
-        answers: Table::EMPTY.id(),
+        answers: table.id(),
         c_mode: CMode::Built,
         limits: RunLimits::STANDARD,
         runner: runner_key(Runner::Native { because }, &parts),
@@ -549,7 +517,7 @@ pub fn native_outputs<'a>(
             fallback_shim.as_str()
         }
     };
-    let facts = native_facts::prepare(shim, native.work, run_key.as_str(), pins, alloc).map_err(facts_error)?;
+    let facts = native_facts::prepare(shim, native.work, run_key.as_str(), pins, setting.host, &table, alloc).map_err(facts_error)?;
     work_guard.push_dir(blaze_own::format_in!(alloc, "facts/{}", run_key.as_str()));
     work_guard.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", run_key.as_str()));
     // The home's file area: each file the script leaves goes there by digest, renamed, never
@@ -607,6 +575,11 @@ pub fn native_outputs<'a>(
         Err(run) if !asked.refused.is_empty() => return Err(NativeUnitError::FactRefused { package: pkg(), refused: asked.refused, run }),
         Err(run) => return Err(NativeUnitError::Run(run)),
     };
+    // A refused question fails the run even when the script went on (rule 3): a try-compile
+    // refused reads as "not supported" to autocfg, so its outputs would be a guess.
+    if !asked.refused.is_empty() {
+        return Err(NativeUnitError::AskedRefused { package: pkg(), asked });
+    }
 
     // Prefer a kernel-confined certified read set for workspace members: proves that the script
     // produces byte-identical outputs when Seatbelt/Landlock grants ONLY the recorded paths,
@@ -625,6 +598,8 @@ pub fn native_outputs<'a>(
                 laid_folders: &laid_folders,
                 shim: Some(shim),
                 pins,
+                host: setting.host,
+                table,
                 ran: &ran,
                 asked: &asked,
             },
@@ -782,6 +757,9 @@ pub struct CertifyInput<'a, 's> {
     pub laid_folders: &'s [&'s str],
     pub shim: Option<&'s str>,
     pub pins: Option<&'s crate::spawn_route::FactPins>,
+    /// The run's keyed answers (`rustc`, `cargo`, D235): its host and probe table.
+    pub host: &'s str,
+    pub table: Table<'s>,
     pub ran: &'s NativeScriptRun<'a>,
     pub asked: &'s native_facts::Asked,
 }
@@ -811,7 +789,7 @@ pub fn certify_member_reads<'a>(
     cert_guard.push_dir(cert_out_rel);
     let cert_facts = match input.shim {
         Some(shim) => {
-            let f = native_facts::prepare(shim, input.work, cert_key.as_str(), input.pins, alloc).ok()?;
+            let f = native_facts::prepare(shim, input.work, cert_key.as_str(), input.pins, input.host, &input.table, alloc).ok()?;
             cert_guard.push_dir(blaze_own::format_in!(alloc, "facts/{}", cert_key.as_str()));
             cert_guard.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", cert_key.as_str()));
             Some(f)
@@ -1009,7 +987,6 @@ mod tests {
         key::{self, CMode, KeyInputs, RunLimits},
         native::Runner,
         probe::Table,
-        toolchain::Mode,
     };
     use blaze_manifest::lock::LockId;
     use blaze_own::{AVec, Vec};
@@ -1045,14 +1022,13 @@ mod tests {
         }
     }
 
-    /// The real path's choice (D65, D69 (3)): zstd-sys's script, whose closure holds `cc`, runs
-    /// native for `build` and as wasm for `check` (its C requests deferred); a script whose
-    /// closure holds only `autocfg` is wasm in both. The two run keys for `build` differ, so a
-    /// record of one runner never answers the other. A placement that ignored the closure
-    /// (everything wasm, or everything native) fails the first or second assertion.
-    /// Prints "placed: zstd-sys build Native { because: UnitId(1) }, pure build Wasm".
+    /// The real path's choice (D235): zstd-sys's script, whose closure holds `cc`, runs native
+    /// naming `cc`; a script whose closure holds only `autocfg` runs native naming itself. A
+    /// native run's key differs from a wasm run's of the same module, so a record of one runner
+    /// never answers the other. Prints "placed: zstd-sys Native { because: UnitId(1) }, pure
+    /// Native { because: UnitId(2) }".
     #[test]
-    fn script_unit_places_a_native_class_script_native_for_build_and_keys_it_apart() {
+    fn script_unit_places_every_script_native_and_keys_runners_apart() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut units = AVec::new_in(alloc);
         units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
@@ -1063,13 +1039,11 @@ mod tests {
         units.push(unit("pure", UnitKind::Lib, &[], Some(2))); // 5
         let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
 
-        let native = placed(&graph, UnitId(0), Mode::Build, alloc);
-        let wasm = placed(&graph, UnitId(2), Mode::Build, alloc);
-        assert_eq!(native, Runner::Native { because: UnitId(1) });
-        assert_eq!(wasm, Runner::Wasm);
-        assert_eq!(placed(&graph, UnitId(0), Mode::Run, alloc), native);
-        assert_eq!(placed(&graph, UnitId(0), Mode::Check, alloc), Runner::Wasm);
-        assert_eq!(placed(&graph, UnitId(2), Mode::Check, alloc), Runner::Wasm);
+        let native = placed(&graph, UnitId(0), alloc);
+        let pure = placed(&graph, UnitId(2), alloc);
+        bstd::test::assert_eq!(native == Runner::Native { because: UnitId(1) }, true, "cc in the closure is named");
+        bstd::test::assert_eq!(pure == Runner::Native { because: UnitId(2) }, true, "a pure-Rust script names itself");
+        let wasm = Runner::Wasm;
 
         let cfg = [CfgAtom::flag("unix", alloc)];
         let given = Given {
@@ -1094,17 +1068,15 @@ mod tests {
             };
             key::base(&inputs, &mut Vec::new_in(blaze_own::testing::heap().alloc()))
         };
-        assert_ne!(key_of(native), key_of(wasm));
-        println!("placed: zstd-sys build {native:?}, pure build {wasm:?}");
+        bstd::test::assert_ne!(key_of(native), key_of(wasm), "a native and a wasm run of one module are keyed apart");
+        println!("placed: zstd-sys {native:?}, pure {pure:?}");
     }
 
-    /// turso 2026-11-21: turso_sdk_kit's script holds bindgen -> clang-sys -> libloading, which
-    /// do not compile for wasm32-wasip1 (bs-1's log: `cannot find Library in libloading`): native
-    /// in `check` too, though no name list holds it. TWIN: pg_query, whose closure also holds cc.
-    /// CONTROL (rule 23): a script with cc alone (the libloading chain removed) checks as wasm,
-    /// its C requests deferred.
+    /// turso 2026-11-21: turso_sdk_kit's script holds bindgen -> clang-sys -> libloading: its
+    /// cause is bindgen, the least toolchain-class unit. TWIN: pg_query, whose closure also
+    /// holds cc. CONTROL: a script with cc alone names cc.
     #[test]
-    fn a_script_whose_closure_cannot_be_wasm_is_native_in_check() {
+    fn a_native_script_names_its_least_toolchain_crate() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut units = AVec::new_in(alloc);
         units.push(unit("turso_sdk_kit", UnitKind::BuildScript, &[1], None)); // 0
@@ -1115,12 +1087,9 @@ mod tests {
         units.push(unit("cc", UnitKind::Lib, &[], None)); // 5
         units.push(unit("spawns_only", UnitKind::BuildScript, &[5], None)); // 6
         let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
-        for mode in [Mode::Check, Mode::Build, Mode::Run] {
-            assert_eq!(placed(&graph, UnitId(0), mode, alloc), Runner::Native { because: UnitId(1) }, "{mode:?}");
-            assert_eq!(placed(&graph, UnitId(4), mode, alloc), Runner::Native { because: UnitId(1) }, "{mode:?}");
-        }
-        assert_eq!(placed(&graph, UnitId(6), Mode::Check, alloc), Runner::Wasm, "CONTROL: cc alone checks as wasm");
-        assert_eq!(placed(&graph, UnitId(6), Mode::Build, alloc), Runner::Native { because: UnitId(5) });
+        bstd::test::assert_eq!(placed(&graph, UnitId(0), alloc) == Runner::Native { because: UnitId(1) }, true, "turso_sdk_kit names bindgen");
+        bstd::test::assert_eq!(placed(&graph, UnitId(4), alloc) == Runner::Native { because: UnitId(1) }, true, "pg_query names bindgen");
+        bstd::test::assert_eq!(placed(&graph, UnitId(6), alloc) == Runner::Native { because: UnitId(5) }, true, "CONTROL: cc alone names cc");
     }
 
     /// The SDK's version is read with or without spaces around the colon, and refused when

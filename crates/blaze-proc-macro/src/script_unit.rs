@@ -177,7 +177,7 @@ pub fn module_of_native(store: &Path, name: &str, version: &str, features: &[&st
 /// `deps <sha256>` line of a script with build-dependencies (`script_deps_digest`, rule 21: a
 /// record made over other build-dependencies is not this ask's). Prefers an exact `files
 /// <sha256>` match when present; falls back to an untagged native bootstrap record (`blaze
-/// build-script module native 1`, which `placed_in_store` selects via `module_of_native`) when no
+/// build-script module native 1`, [`module_of_native`]'s record) when no
 /// `files`-tagged native record exists.
 pub fn module_of_native_files(
     store: &Path,
@@ -909,8 +909,8 @@ pub fn prepare_viewing_on<'a>(
     Ok(Prepared { loaded, script, env })
 }
 
-/// `script`'s outputs, run as wasm, or native when [`placed`] says so for the setting's mode
-/// (D65, D69). The choice is made here, before
+/// `script`'s outputs, run where [`placed`] says (native in every mode, D235). The choice is
+/// made here, before
 /// anything runs, and is in the run's key; a failure either way is returned, never tried the
 /// other way (rule 3).
 #[allow(clippy::too_many_arguments)]
@@ -928,7 +928,7 @@ pub fn outputs<'a>(
     if unit.kind != UnitKind::BuildScript {
         return Err(UnitScriptError::NotAScript { unit: script });
     }
-    match crate::native_unit::placed_in_store(setting.store, graph, script, setting.mode, setting.host, alloc) {
+    match placed(graph, script, alloc) {
         Runner::Wasm => {
             let prepared = prepare(runtime, setting, graph, script, tree, root, deps, alloc)?;
             runtime.run(&prepared.loaded, prepared.script, &prepared.env, alloc).map_err(UnitScriptError::Script)
@@ -981,7 +981,7 @@ pub fn outputs_viewing_on<'a>(
     if unit.kind != UnitKind::BuildScript {
         return Err(UnitScriptError::NotAScript { unit: script });
     }
-    match crate::native_unit::placed_in_store(setting.store, graph, script, setting.mode, setting.host, alloc) {
+    match placed(graph, script, alloc) {
         Runner::Wasm => {
             let file_area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
             let viewed = dep_mount::view_with_area(&tree, Some(&file_area), producers, deps, alloc)

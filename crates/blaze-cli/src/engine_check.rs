@@ -757,6 +757,15 @@ impl<'f> LazySdk<'f> {
         })
     }
 
+    /// The command's native build scripts' Linux host sysroot (D235, `FetchEnv::linux_sysroot`):
+    /// `None` on a host whose clang pin names another sysroot.
+    fn script_sysroot(&self) -> Option<Result<crate::sdk::LinuxScriptSysroot<'f>, crate::sdk::LinuxSysrootError<'f>>> {
+        match blaze_build_script::toolchain::pinned_sysroot(crate::graph::TRIPLE) {
+            Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => Some(crate::sdk::linux_script_sysroot(self.resolve_linux_sysroot(), self.frame)),
+            _ => None,
+        }
+    }
+
     fn sdk_digest(&self, cx: &Cx, blaze_home: Option<&Dir<ReadWrite>>, wall_ns: u64) -> Result<[u8; 32], CliError> {
         match self.resolve_on_demand(cx, blaze_home, wall_ns) {
             Ok(sdk) => {
@@ -1926,7 +1935,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         crate_sources.insert(name, source);
     }
     let mut script_sources: SMap<'_, Name, blaze_ids::ContentId> = SMap::new_in(alloc);
-    for (name, source) in crate::scripts::parts(world.script_keys(), crate::scripts::sdk_identity(env)) {
+    for (name, source) in crate::scripts::parts(world.script_keys(), crate::scripts::sysroot_identity(env)) {
         script_sources.insert(name, source);
     }
     let mut module_sources: SMap<'_, Name, blaze_ids::ContentId> = SMap::new_in(alloc);
@@ -3262,6 +3271,7 @@ impl<'f> Place<'f> {
             toolchain,
             fs,
             sdk: self.sdk,
+            linux_sysroot: None,
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
             // PHASE-MEM-DEBT(Units): the fetches' and every stage's `handles.env.heap` (fetch.rs
@@ -4825,6 +4835,7 @@ fn checking<'f, 's: 'f>(
             }) && let Some(lazy) = lazy_sdk
             {
                 env.sdk = lazy.resolve_in_home(cx, Some(opened.home.dir()), phases);
+                env.linux_sysroot = lazy.script_sysroot();
             }
             let ready_dep_probes = crate::engine_scripts::plan_dep_probe_tags_at(
                 cx,
@@ -5100,6 +5111,7 @@ fn checking<'f, 's: 'f>(
                 }) && let Some(lazy) = lazy_sdk
                 {
                     env.sdk = lazy.resolve_in_home(cx, home_dir, phases);
+                    env.linux_sysroot = lazy.script_sysroot();
                 }
                 let planned_dep_probes = match (stage.names.as_ref(), discovered.get_mut(Name::unit_graph())) {
                     (Some(world), Some(graph_pub)) => crate::engine_scripts::plan_dep_probe_tags(

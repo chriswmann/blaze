@@ -30,13 +30,27 @@ The arm64 piece is deleted once the x86_64 one works (a whole port, rule 24).
 Decision (2026-12-07, D235 in `docs/v2/plan/decisions.json`): build scripts run native under the
 Linux hermetic runner in every mode, not as wasm; spawned programs (pkg-config, the pinned clang)
 run for real inside the sandbox over granted roots, and a run's key holds every file it read.
-Proc macros stay wasm. This reverses D215 and D92 for build scripts on this fork. Built: a
-native script missing from the module store is self-compiled for the host
-(`wasm64_compile::compile_native_build_script`: the closure compiled for `x86_64-unknown-linux-gnu`,
-Sota records, an ELF from blaze-export with each crate's link table, published as `script.bin`);
-the ignored test `build_script_compiled_for_the_host_runs_natively` runs one. Not built yet: the
-placement (every script still runs in `Mode::Check`, so pure-Rust and cc-using scripts run as
-wasm), the x86_64 `linux-host` sysroot and per-file read tracing.
+Proc macros stay wasm. This reverses D215 and D92 for build scripts on this fork. Built:
+
+- Placement: `toolchain::placement` places every build script native in every mode; it reads
+  the graph alone (`native_unit::placed`). A proc macro's dependencies' scripts still run inside
+  its wasm64 compile.
+- A native script missing from the module store is self-compiled for the host
+  (`wasm64_compile::compile_native_build_script`: Sota records, an ELF from blaze-export,
+  published as `script.bin`).
+- The x86_64 sysroot is `linux-host` (`pins/clang.json`): scripts take the Linux host sysroot
+  resolved by the command (`FetchEnv::linux_sysroot`), and each `Script` key holds the digest of
+  its `include/features.h` (`scripts::SysrootId`). The pinned clang must be unpacked on the shelf
+  (`~/.blaze/v2/toolchain/clang/<archive sha256>`, the members of `SHELF_MEMBERS_LINUX`); no
+  command fetches it yet.
+- The fact shim answers `rustc` (version, try-compiles) and `cargo -V` from the run's probe
+  table, which the native key holds (`fact_shim::KEYED`); any refused question fails the run.
+
+Proven 2026-12-08: a pure-Rust script's `OUT_DIR` and `rustc-cfg`, and a project with serde,
+serde_json, anyhow, thiserror, libc and clap, build and run with native scripts; a no-op rebuild
+stands on its certificate. Not built yet: pkg-config and other spawned programs run for real
+with per-file read tracing (openssl-sys still fails: pkg-config is answered from the pinned
+facts, which have no openssl), and `rustc --print`.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).
@@ -175,9 +189,10 @@ keyed by a hash of exactly what it read, computed once on one scheduler and kept
   - A dev build compiles each function on its first call with the Fast tier, into the running
     process (`blaze-inproc`, `blaze-launch`, `blaze-launch-rt`). Hot functions tier up to Sota.
   - Release and export builds go through `blaze-export`, which writes ELF and Mach-O itself.
-- **Proc macros and pure-Rust build scripts:** compiled to wasm64 (`crates/blaze-cli/src/wasm64_compile.rs`,
-  `blaze-export/src/wasm64.rs`) and run sandboxed under Wasmtime. Native build scripts are not
-  supported yet (the "Core gap" in `AGENTS.md`).
+- **Proc macros:** compiled to wasm64 (`crates/blaze-cli/src/wasm64_compile.rs`,
+  `blaze-export/src/wasm64.rs`) and run sandboxed under Wasmtime. **Build scripts** run native
+  on this fork (D235, above); the wasm build-script path stays only until native runs answer
+  every question it does.
 - **Engine and store:**
   - `blaze-engine` is a sans-IO core in which each task ends `Done`, `Need` (park until the facts it
     read exist) or `Failed`.

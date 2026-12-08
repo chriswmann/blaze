@@ -446,6 +446,11 @@ pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'
     }
 }
 
+/// `target`'s sysroot in the pinned table ([`blaze_pins::CLANG_JSON`]): [`sysroot`] of the pin.
+pub fn pinned_sysroot(target: &str) -> Result<Sysroot, PinError<'_>> {
+    sysroot(blaze_pins::CLANG_JSON, target)
+}
+
 /// The major of the pinned clang (`version` in the table `text`, [`blaze_pins::CLANG_JSON`]): the name of its
 /// resource dir under the shelf's `lib/clang/`. Refused by name when absent or not numeric.
 pub fn clang_major<'t>(text: &'t str) -> Result<&'t str, PinError<'t>> {
@@ -668,61 +673,14 @@ pub enum Mode {
     Run,
 }
 
-/// The scripts of the toolchain class whose output is a program they start (sha3-asm 0.1.9's
-/// build.rs runs `perl` and `patch`): native in every mode, by name, since their closure does
-/// not say so. Sorted; from tempo's census (D69). libproc, librocksdb-sys and reth-mdbx-sys
-/// were here for bindgen: their closures hold [`crate::native::NO_WASM_CLASS`], which places
-/// them native in every mode. libusb1-sys is not here (N7): as wasm its build.rs asks no
-/// `sw_vers`, pkg-config is answered from the pins, and its cc compile defers, so check gives
-/// its outputs (census 2, 19:29); build and run place it native for that compile, where the
-/// fact shim answers `sw_vers`.
-pub const NATIVE_EVERY_MODE: [&str; 1] = ["sha3-asm"];
-
-/// Execution policy for build-script placement:
-/// - `Hybrid`: D69 default (pure scripts on Wasm for `check`, native for `build`/`run` and
-///   `NO_WASM_CLASS`/`NATIVE_EVERY_MODE`).
-/// - `NativeOnly`: D175 zero-Wasm long-term path — every build script runs natively under
-///   `bstd::procs::hermetic` (macOS Seatbelt / Linux Landlock + seccomp), eliminating
-///   `wasm32-wasip1` and `-Zbuild-std` completely.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ComptimePolicy {
-    Hybrid,
-    NativeOnly,
-}
-
-/// Where a script runs in `mode` under `policy`.
-///
-/// Under [`ComptimePolicy::NativeOnly`], every script is placed natively (`Runner::Native`),
-/// completely bypassing `wasm32-wasip1` so workspaces like `tempo` never stall on Wasm module
-/// bootstraps.
-pub fn placement_with_policy(
-    closure: crate::native::Closure,
-    mode: Mode,
-    package: &str,
-    script: blaze_unit_graph::UnitId,
-    policy: ComptimePolicy,
-) -> Runner {
-    match policy {
-        ComptimePolicy::NativeOnly => match closure.runner {
-            Runner::Native { .. } => closure.runner,
-            Runner::Wasm => Runner::Native { because: script },
-        },
-        ComptimePolicy::Hybrid => placement(closure, mode, package),
-    }
-}
-
-/// Where a script runs in `mode` (D69 (3)), and so its key: a script whose closure
-/// [`crate::native::closure`] calls native runs native for `build` and `run`; for `check` it
-/// runs as wasm with its C requests deferred, unless its closure holds a crate that does not
-/// compile for wasm ([`crate::native::NO_WASM_CLASS`]) or it is in [`NATIVE_EVERY_MODE`]. A
-/// wasm script is wasm in every mode. Decided before the run; a failure is never tried again
-/// the other way (rule 3).
-pub fn placement(closure: crate::native::Closure, mode: Mode, package: &str) -> Runner {
-    match (closure.runner, mode) {
-        (Runner::Wasm, _) => Runner::Wasm,
-        (native, Mode::Build | Mode::Run) => native,
-        (native, Mode::Check) if closure.no_wasm.is_some() => native,
-        (native, Mode::Check) if NATIVE_EVERY_MODE.binary_search(&package).is_ok() => native,
-        (Runner::Native { .. }, Mode::Check) => Runner::Wasm,
+/// Where build script `script` runs, and so its key (D235): native, under the Linux hermetic
+/// runner, in every mode; the command's mode decides nothing. `because` is the closure's unit
+/// of the toolchain class when it holds one (the crate that makes the script spawn or link C),
+/// else the script itself. Decided before the run; a native failure is never tried again as
+/// wasm (rule 3).
+pub fn placement(closure: crate::native::Closure, script: blaze_unit_graph::UnitId) -> Runner {
+    match closure.runner {
+        native @ Runner::Native { .. } => native,
+        Runner::Wasm => Runner::Native { because: script },
     }
 }

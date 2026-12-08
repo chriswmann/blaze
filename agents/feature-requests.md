@@ -451,3 +451,25 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   (std's `unwind` names `libgcc_s.so.1`). Nothing checks that an exported ELF's undefined
   symbols are each defined by a library it names: a check at export would have named the
   symbol instead of the loader.
+- **Placement native in every mode (2026-12-08)**: `toolchain::placement` now places every
+  script native (`ComptimePolicy`, `NATIVE_EVERY_MODE` and `placed_in_store` deleted); x86_64's
+  sysroot row is `linux-host`; the fact shim answers `rustc` and `cargo -V` from the run's probe
+  table. openssl-sys's script now runs native and fails at pkg-config, which the shim answers
+  from the pinned facts (no openssl row): D235's real pkg-config over traced reads is next.
+- **Found while placing**: (a) the scripts' native setting read only the macOS SDK
+  (`FetchEnv::sdk`), so on Linux every native script was refused "SDKROOT is not set"; the C
+  tasks' runner already resolved the Linux host sysroot. One home for "the C library headers
+  of this host" would have held both. (b) A `Script` part's key held the macOS SDK's identity
+  and nothing on Linux, so a change of `/usr/include` moved no key (rule 21); it now holds the
+  marker header's digest (`scripts::SysrootId`). (c) A native run whose script went on after the
+  shim refused a question was kept (only a failed run named the refusals): a try-compile refused
+  reads as "unsupported" to autocfg, a silent guess (rule 3); a refused question now fails the
+  run. A type for "an answer the run relied on" would make a refusal impossible to drop.
+  (d) Nothing fetches the pinned clang onto the shelf: it was unpacked by hand from the pinned
+  archive (digests checked against `shelf_programs`); a command needs to fetch and place it.
+  (e) The wasm build-script path (`compile_build_script`, `Runner::Wasm`'s arms) is unreached
+  for scripts but kept until native runs answer every question it does (`rustc --print`, git);
+  delete it then (rule 24).
+- **Mistake (rule 72)**: three Rust edits this session were made with `sed`/a Python replace
+  (literal token swaps in test files, then fact_shim.rs's refusals rewritten to blaze-text). A
+  hook refusing shell writes to `*.rs` would catch it.

@@ -32,9 +32,10 @@ execution at the hardware's floor.
   and `.agents/skills/`. Load the matching skill before work in its domain, and `authoring-prompts`
   before editing a rule, skill or brief.
 - **Core gap (build scripts & proc macros):** `MacroModule` (`macros.rs`/`script_modules.rs`)
-  compiles proc-macro crates and pure-Rust `build.rs` itself on a cache miss (`blaze-lir → wasm64`,
-  `wasm64_compile.rs`); a Tier-2 (native) build script still fails `CrateScope` and blocks every
-  crate that depends on it.
+  compiles proc-macro crates to wasm64 and every `build.rs` for the host itself on a cache miss
+  (`blaze-lir`, `wasm64_compile.rs`); build scripts run native in every mode (D235), but a script
+  that needs a machine library through pkg-config (openssl-sys) still fails: pkg-config is answered
+  from pinned facts until it runs for real over traced reads.
 - **Endgame (blaze compiles all user code):** no `toolrun.sh`, no `rustc`. (1) Tier 0: `#[comptime]`
   reflection for blaze/bstd code, which then needs no proc macros. (2) Tier 1, built: proc macros
   and pure-Rust `build.rs` as `wasm64` (`memory64`) modules from `blaze-lir` +

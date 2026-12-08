@@ -185,7 +185,7 @@ fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     let tools = sdk("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", r#"{"Version":"27.2"}"#, b118);
     let older = sdk("/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk", r#"{"Version":"26.5"}"#, "<key>ProductBuildVersion</key><string>25F70</string>");
     let beta = sdk("/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", r#"{"Version":"27.2"}"#, "<key>ProductBuildVersion</key><string>26B5044k</string>");
-    let key = |ran_as: RanAs, sdk: Option<&Sdk<'_>>| parts([(ContentId([1; 32]), ContentId([2; 32]), ran_as)].into_iter(), sdk.map(|sdk| sdk.identity()))[0].1;
+    let key = |ran_as: RanAs, sdk: Option<&Sdk<'_>>| parts([(ContentId([1; 32]), ContentId([2; 32]), ran_as)].into_iter(), sdk.map(|sdk| crate::scripts::SysrootId::Macos(sdk.identity())))[0].1;
 
     assert_eq!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, Some(&tools)), "one SDK version in two folders keyed two native runs");
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, Some(&older)), "two SDK versions keyed one native run");
@@ -193,6 +193,12 @@ fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, None), "a native run with no SDK keyed as one with an SDK");
     assert_eq!(key(RanAs::Wasm, Some(&xcode)), key(RanAs::Wasm, Some(&older)), "a wasm run's key moved with the SDK");
     assert_eq!(key(RanAs::Wasm, Some(&xcode)), key(RanAs::Wasm, None), "a wasm run's key moved with the SDK's presence");
+    // D235: a Linux host sysroot is keyed by its marker header's digest, apart from none and
+    // from a macOS SDK.
+    let linux = |marker: u8| parts([(ContentId([1; 32]), ContentId([2; 32]), RanAs::Native)].into_iter(), Some(crate::scripts::SysrootId::LinuxHost([marker; 32])))[0].1;
+    bstd::test::assert_eq!(linux(3) != linux(4), true, "two features.h digests keyed one native run");
+    bstd::test::assert_eq!(linux(3) != key(RanAs::Native, None), true, "a native run with no sysroot keyed as one with the Linux host's");
+    bstd::test::assert_eq!(linux(3) != key(RanAs::Native, Some(&xcode)), true, "a Linux sysroot keyed as a macOS SDK");
     println!("sdk keyed by version");
 }
 

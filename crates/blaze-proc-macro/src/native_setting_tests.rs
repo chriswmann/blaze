@@ -157,7 +157,7 @@ fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s
     }
 }
 
-/// zstd-sys's script (its closure holds `cc`) is placed native for `build`; with the
+/// zstd-sys's script (its closure holds `cc`) is placed native (D235); with the
 /// producer's setting the real path (`script_unit::outputs`) reaches the host binary's lookup
 /// and, the store holding none, refuses with `NoModule`; with no setting, `NoNativeSetting`. A
 /// setting that never reached the native path (left `None` by the command) fails the first
