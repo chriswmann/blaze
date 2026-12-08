@@ -897,8 +897,8 @@ mod tests {
             let crates = [CrateNative { package: "libz-sys@1.1.22", outputs: Some((ContentId([1; 32]), outputs)), links: &links }];
             let got = native_key(&NativeInputs { platform: Platform::MacosArm64, producer: &producer, crates: &crates, installs: &installs }, alloc);
             match want {
-                Want::Refused => assert_eq!(got, Err(NativeError::SearchOutsideOutDir { package: "libz-sys@1.1.22", path }), "{path}"),
-                Want::NotFound => assert_eq!(got, Err(NativeError::StaticNotFound { package: "libz-sys@1.1.22", name: "z" }), "{path}"),
+                Want::Refused => assert!(got == Err(NativeError::SearchOutsideOutDir { package: "libz-sys@1.1.22", path }), "{path}"),
+                Want::NotFound => assert!(got == Err(NativeError::StaticNotFound { package: "libz-sys@1.1.22", name: "z" }), "{path}"),
                 Want::Found => assert!(got.is_ok(), "{path}: {got:?}"),
             }
         }
