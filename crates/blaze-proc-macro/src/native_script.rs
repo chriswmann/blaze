@@ -778,8 +778,13 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         vars.push((name.as_str(), value));
     }
     let toolchain = c_env(c, alloc);
+    // `-MD` comes out of `CFLAGS`/`CXXFLAGS` where its dependency file has no place or no use:
+    // a configure's test programs (D112, `runs_out_dir`), and a traced run (D235), whose
+    // tracer sees every header clang opens (and `cc -E` would write its `.d` into the
+    // read-only package folder).
+    let no_depfiles = runs_out_dir || Hermetic::traces();
     let mut cleaned_flags: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-    if runs_out_dir {
+    if no_depfiles {
         for (name, value) in toolchain.iter() {
             if matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") && value.as_str().contains(" -MD") {
                 let mut s = String::new_in(alloc);
@@ -792,7 +797,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     }
     let mut cleaned_idx = 0usize;
     for (name, value) in toolchain.iter() {
-        let val = if runs_out_dir && matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") && value.as_str().contains(" -MD") {
+        let val = if no_depfiles && matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") && value.as_str().contains(" -MD") {
             let s = cleaned_flags[cleaned_idx].as_str();
             cleaned_idx += 1;
             s
@@ -1025,7 +1030,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     // D235: on Linux every open, look-up and listing of the script and what it starts is traced
     // (seccomp user notification), so what it read on the host is a keyed read. macOS has no
     // tracer: its runs stay untraced, as before.
-    let ran = if hermetic.traces() { hermetic.run_traced(&cx, &spec, &files, alloc) } else { hermetic.run(&cx, &spec, &files, alloc) };
+    let ran = if Hermetic::traces() { hermetic.run_traced(&cx, &spec, &files, alloc) } else { hermetic.run(&cx, &spec, &files, alloc) };
     if let Some(lent) = lent {
         lent.end().map_err(|error| NativeScriptError::Jobs { program: program(), error })?;
     }

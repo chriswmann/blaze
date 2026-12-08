@@ -1765,7 +1765,7 @@ impl Hermetic {
 
     /// Whether this host's runs are traced by [`Hermetic::run_traced`] (Linux's, D235); a caller
     /// asks here rather than spelling the host itself.
-    pub const fn traces(&self) -> bool {
+    pub const fn traces() -> bool {
         cfg!(target_os = "linux")
     }
 

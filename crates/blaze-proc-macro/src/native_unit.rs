@@ -517,7 +517,7 @@ pub fn native_outputs<'a>(
             fallback_shim.as_str()
         }
     };
-    let facts = native_facts::prepare(shim, native.work, run_key.as_str(), pins, setting.host, &table, alloc).map_err(facts_error)?;
+    let facts = native_facts::prepare(shim, native.work, run_key.as_str(), pins, setting.host, &table, &tools, alloc).map_err(facts_error)?;
     work_guard.push_dir(blaze_own::format_in!(alloc, "facts/{}", run_key.as_str()));
     work_guard.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", run_key.as_str()));
     // The home's file area: each file the script leaves goes there by digest, renamed, never
@@ -791,7 +791,7 @@ pub fn certify_member_reads<'a>(
     cert_guard.push_dir(cert_out_rel);
     let cert_facts = match input.shim {
         Some(shim) => {
-            let f = native_facts::prepare(shim, input.work, cert_key.as_str(), input.pins, input.host, &input.table, alloc).ok()?;
+            let f = native_facts::prepare(shim, input.work, cert_key.as_str(), input.pins, input.host, &input.table, input.run.host_tools, alloc).ok()?;
             cert_guard.push_dir(blaze_own::format_in!(alloc, "facts/{}", cert_key.as_str()));
             cert_guard.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", cert_key.as_str()));
             Some(f)

@@ -143,9 +143,22 @@ pub struct ShimRun {
 /// A fresh facts folder for the run keyed `key_hex` under `work`, answering facts from `pins`
 /// (`None`: every fact question is refused by name) and `rustc`/`cargo` from the run's key's
 /// answers: `host` and `table` (D235, [`fact_shim::KEYED`]), the same the key's
-/// `probe::answers_id` holds.
+/// `probe::answers_id` holds. A program one of the run's granted `tools` is (its row's name, or
+/// its program's file name: pkg-config's row is `/usr/bin/pkgconf`) gets no link: the script
+/// starts the real tool, whose reads its traced run keys (D235), never the shim's answer.
 #[expect(clippy::too_many_arguments, reason = "the run's folder: each argument one input of it")]
-pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, host: &str, table: &blaze_build_script::probe::Table<'_>, alloc: Alloc<'_>) -> Result<ShimRun, NativeFactsError> {
+pub fn prepare(
+    shim: &str,
+    work: &str,
+    key_hex: &str,
+    pins: Option<&FactPins>,
+    host: &str,
+    table: &blaze_build_script::probe::Table<'_>,
+    tools: &[blaze_build_script::host_tools::HostTool<'_>],
+    alloc: Alloc<'_>,
+) -> Result<ShimRun, NativeFactsError> {
+    let granted = |program: &&str| tools.iter().any(|tool| tool.name == *program || tool.path.rsplit('/').next() == Some(*program));
+    let linked = || PROGRAMS.iter().chain(KEYED.iter()).filter(move |program| !granted(program));
     let parent = blaze_own::format_in!(alloc, "{work}/facts");
     std::fs::create_dir_all(parent.as_str()).map_err(files(parent.as_str()))?;
     // The child sees this folder on PATH. Keep it stable for a given run key, and hold the
@@ -173,7 +186,7 @@ pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, h
     }
     let log = blaze_own::format_in!(alloc, "{log_dir}/{LOG_FILE}");
     std::fs::File::create_new(log.as_str()).map_err(files(log.as_str()))?;
-    for program in PROGRAMS.iter().chain(KEYED.iter()) {
+    for program in linked() {
         let link = format!("{bin}/{program}");
         std::os::unix::fs::symlink(snapshot.as_str(), &link).map_err(files(&link))?;
     }
@@ -187,7 +200,7 @@ pub fn prepare(shim: &str, work: &str, key_hex: &str, pins: Option<&FactPins>, h
         let path = format!("{folder}/{file}");
         std::fs::write(&path, text.as_bytes()).map_err(files(&path))?;
     }
-    let links = PROGRAMS.iter().chain(KEYED.iter()).map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
+    let links = linked().map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
     Ok(ShimRun { shim: snapshot.as_str().to_owned(), bin, log_dir, links, folder, _lease: Arc::new(lease) })
 }
 

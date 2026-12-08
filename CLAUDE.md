@@ -48,9 +48,18 @@ Proc macros stay wasm. This reverses D215 and D92 for build scripts on this fork
 
 Proven 2026-12-08: a pure-Rust script's `OUT_DIR` and `rustc-cfg`, and a project with serde,
 serde_json, anyhow, thiserror, libc and clap, build and run with native scripts; a no-op rebuild
-stands on its certificate. Not built yet: pkg-config and other spawned programs run for real
-with per-file read tracing (openssl-sys still fails: pkg-config is answered from the pinned
-facts, which have no openssl), and `rustc --print`.
+stands on its certificate.
+
+Built 2026-12-08: the host's real pkg-config (`pins/clang.json` `host_tools`, `/usr/bin/pkgconf`)
+runs inside the sandbox, and every file a run opens, looks at or lists outside its keyed folders
+is traced (seccomp user notification, `blaze_proc_macro::host_reads`) and held in the record as a
+`host:`/`host-list:` read, answered again by each command (`/blaze/facts/host/<subject>`).
+openssl-sys's script passes and `blaze check` of a project using it exits 0; changing
+`openssl.pc` reruns the script, restoring it reruns it once more, and a no-op rerun runs none.
+`-MD` is stripped from `CFLAGS` on traced runs (a depfile would be written into the read-only
+package folder). Not built yet: `blaze build` of openssl-sys stops at linking, because
+`blaze-native/src/libraries.rs` knows only glibc's sonames and refuses `-lssl`; and
+`rustc --print`.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).
