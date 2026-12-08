@@ -143,6 +143,11 @@ pub enum NativeError<'a> {
     /// A library named by an SDK stub that the caller did not hand back resolved
     /// ([`NativeInputs::installs`] must hold every one [`asked`] lists).
     Unread { package: &'a str, library: Library<'a> },
+    /// A Linux library outside glibc's table (blaze-native `Source::Host`) whose soname no build
+    /// script's record in the closure holds: no run found its `lib<N>.so` in the host's library
+    /// folders (blaze-proc-macro `host_reads::sonames`, D235), or it is named only by a `#[link]`
+    /// of a crate with no script.
+    NoSoname { package: &'a str, library: Library<'a> },
     Resolve(ResolveError<'a>),
     Layout(LayoutError<'a>),
     Write(DylibError<'a>),
@@ -172,7 +177,7 @@ pub struct NativeSummary {
 /// The key of the program's native library (NATIVE.md 3.1), computed before any work.
 pub(crate) fn native_key<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<ContentId, NativeError<'a>> {
     let line = link_line(inputs, alloc)?;
-    let linked = bind(&line.libraries, inputs.installs, alloc)?;
+    let linked = bind(&line.libraries, inputs.installs, inputs.crates, alloc)?;
     let roots = sorted_names(inputs.crates, |links| links.foreign.as_slice(), alloc)?;
     let rust = export_names(inputs.crates, alloc)?;
     Ok(key_of(inputs, &line, &linked, &roots, &rust))
@@ -185,9 +190,11 @@ pub(crate) fn asked<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Resu
     link_line(inputs, alloc).map(|line| line.libraries)
 }
 
-/// Each library asked, resolved: as it came (Linux's sonames) or from `installs` (an SDK
-/// stub's), deduplicated by install name, in link order.
-fn bind<'a>(asked: &[Asked<'a>], installs: &[Linked<'a>], alloc: Alloc<'a>) -> Result<AVec<'a, Linked<'a>>, NativeError<'a>> {
+/// Each library asked, resolved: as it came (glibc's sonames), from `installs` (an SDK stub's),
+/// or from a build script's record in `crates` (a host library's soname, the asking crate's own
+/// record first, then the closure's in link order), deduplicated by install name, in link
+/// order.
+fn bind<'a>(asked: &[Asked<'a>], installs: &[Linked<'a>], crates: &[CrateNative<'a>], alloc: Alloc<'a>) -> Result<AVec<'a, Linked<'a>>, NativeError<'a>> {
     let mut linked: AVec<'a, Linked<'a>> = AVec::try_with_capacity_in(asked.len(), alloc).map_err(|_| NativeError::Alloc)?;
     for one in asked {
         let library = match one.source {
@@ -196,6 +203,15 @@ fn bind<'a>(asked: &[Asked<'a>], installs: &[Linked<'a>], alloc: Alloc<'a>) -> R
                 Some(&library) => library,
                 None => return Err(NativeError::Unread { package: one.package, library: at.library() }),
             },
+            Source::Host { library, platform } => {
+                let own = crates.iter().filter(|c| c.package == one.package);
+                let others = crates.iter().filter(|c| c.package != one.package);
+                let found = own.chain(others).filter_map(|c| c.outputs.as_ref()).find_map(|(_, outputs)| outputs.sonames().find(|(name, _)| *name == library.name));
+                match found {
+                    Some((_, soname)) => libraries::host_linked(library, platform, soname),
+                    None => return Err(NativeError::NoSoname { package: one.package, library }),
+                }
+            }
         };
         if !linked.iter().any(|l| l.install() == library.install()) {
             push(&mut linked, library)?;
@@ -223,7 +239,7 @@ fn native_layout_parts<'a>(
     let alloc = bump.alloc();
     let platform = inputs.platform;
     let line = link_line(inputs, alloc)?;
-    let linked = bind(&line.libraries, inputs.installs, alloc)?;
+    let linked = bind(&line.libraries, inputs.installs, inputs.crates, alloc)?;
     let root_names = sorted_names(inputs.crates, |links| links.foreign.as_slice(), alloc)?;
     let rust_names = export_names(inputs.crates, alloc)?;
     let key = key_of(inputs, &line, &linked, &root_names, &rust_names);

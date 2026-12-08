@@ -34,8 +34,9 @@ execution at the hardware's floor.
 - **Core gap (build scripts & proc macros):** `MacroModule` (`macros.rs`/`script_modules.rs`)
   compiles proc-macro crates to wasm64 and every `build.rs` for the host itself on a cache miss
   (`blaze-lir`, `wasm64_compile.rs`); build scripts run native in every mode (D235), and the host's
-  pkg-config runs for real over traced reads, each file read held in the record; linking a machine
-  library outside glibc (openssl-sys's `-lssl`) is still refused by the Linux soname table.
+  pkg-config runs for real over traced reads, each file read held in the record; a Linux machine
+  library outside glibc (openssl-sys's `-lssl`) links by the `DT_SONAME` of its `lib<name>.so` in
+  the pinned linker folders, each look a keyed read.
 - **Endgame (blaze compiles all user code):** no `toolrun.sh`, no `rustc`. (1) Tier 0: `#[comptime]`
   reflection for blaze/bstd code, which then needs no proc macros. (2) Tier 1, built: proc macros
   and pure-Rust `build.rs` as `wasm64` (`memory64`) modules from `blaze-lir` +

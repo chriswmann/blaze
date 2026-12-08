@@ -57,9 +57,15 @@ is traced (seccomp user notification, `blaze_proc_macro::host_reads`) and held i
 openssl-sys's script passes and `blaze check` of a project using it exits 0; changing
 `openssl.pc` reruns the script, restoring it reruns it once more, and a no-op rerun runs none.
 `-MD` is stripped from `CFLAGS` on traced runs (a depfile would be written into the read-only
-package folder). Not built yet: `blaze build` of openssl-sys stops at linking, because
-`blaze-native/src/libraries.rs` knows only glibc's sonames and refuses `-lssl`; and
-`rustc --print`.
+package folder).
+
+Built 2026-12-08: a Linux `-l<name>` outside glibc's table (`Source::Host`) links by the
+`DT_SONAME` of `lib<name>.so`, looked for after the run in the pinned linker folders
+(`pins/clang.json` `library_folders`); each look is a `host:` read and the found name is held in
+the record's `sonames` (`bzbsout8`). `blaze build --release` and `blaze run` of a project using
+openssl-sys link `libssl.so.3` and `libcrypto.so.3` and run; changing a library's soname reruns
+the script and relinks. Not built yet: the script's own `rustc-link-search` folders are not
+searched, and `rustc --print`.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).

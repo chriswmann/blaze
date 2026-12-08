@@ -473,9 +473,12 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Mistake (rule 72)**: three Rust edits this session were made with `sed`/a Python replace
   (literal token swaps in test files, then fact_shim.rs's refusals rewritten to blaze-text). A
   hook refusing shell writes to `*.rs` would catch it. A fourth (2026-12-08): a field's type in
-  native_script.rs qualified with `sed -i`, the hook still not there.
-- **Missing (D235, 2026-12-08)**: Linux machine libraries outside glibc. `blaze-native`'s
+  native_script.rs qualified with `sed -i`, the hook still not there. A fifth (2026-12-08): the
+  core-gap string in `scripts/src/bin/rules.rs` replaced by a Python one-liner.
+- **Done (2026-12-08; `Source::Host`, `blaze_native::soname`)** ~~Missing (D235, 2026-12-08)~~: Linux machine libraries outside glibc. `blaze-native`'s
   `libraries.rs` resolves `-l<name>` only through its fixed glibc soname table, so openssl-sys
   (`-lssl`, `-lcrypto`) checks but does not link. The Linux analogue of macOS's `.tbd` stubs:
   read `DT_SONAME` from `lib<name>.so` in the script's `rustc-link-search` folders and key that
   file's digest in the link.
+  Built over the pinned GNU ld folders (`pins/clang.json` `library_folders`); the script's own
+  `rustc-link-search` folders are not searched yet.

@@ -37,12 +37,7 @@ pub(crate) fn program_name(root: &str) -> Name {
 /// The image's platform for this build's own target ([`crate::graph::TRIPLE`]); `None` for a
 /// target blaze-native writes no image for.
 pub(crate) fn platform() -> Option<Platform> {
-    match crate::graph::TRIPLE {
-        "aarch64-apple-darwin" => Some(Platform::MacosArm64),
-        "aarch64-unknown-linux-gnu" => Some(Platform::LinuxArm64),
-        "x86_64-unknown-linux-gnu" => Some(Platform::LinuxX86_64),
-        _ => None,
-    }
+    Platform::of_triple(crate::graph::TRIPLE)
 }
 
 /// The payload of the record `input` names, read in place from `store` (the lent's bytes for the

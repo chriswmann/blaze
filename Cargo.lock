@@ -1901,6 +1901,7 @@ dependencies = [
  "blaze-lower",
  "blaze-manifest",
  "blaze-mem",
+ "blaze-native",
  "blaze-own",
  "blaze-pins",
  "blaze-record",

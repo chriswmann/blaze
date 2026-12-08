@@ -5,8 +5,12 @@
 //! record and the command's recheck (blaze-cli `sweep.rs`) call the same [`answer`], over bstd's
 //! [`host_file`] (links followed, as the run's opens followed them).
 
+use blaze_build_script::outputs::Outputs;
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_native::Platform;
+use blaze_native::libraries::{self, Library, LibraryKind, Source};
+use blaze_native::soname::{SonameError, soname};
+use blaze_own::{AString, AVec, Alloc, String, Vec};
 use bstd::procs::hermetic::{HostFile, TracedCall, TracedRead, host_file};
 
 use crate::script_sandbox::{NOT_A_FILE, NOT_A_FOLDER, Read, file_hasher, listing_answer, stat_answer};
@@ -72,6 +76,98 @@ pub fn host_reads<'t>(traced: &'t [TracedRead<'_>], keyed: &[&str], into: &mut i
     Ok(())
 }
 
+/// Why a host library a run names gives no soname: the shared object at the path the error
+/// holds could not be read, is not a file, or states no soname for the platform.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unlinked {
+    /// The system's reason the file could not be read.
+    Unread(&'static str),
+    /// Something other than a file is at the path.
+    NotAFile,
+    /// The file is not a shared object of the platform with a `DT_SONAME`.
+    Soname(SonameError),
+}
+
+impl Unlinked {
+    /// Why, in words.
+    pub fn what(self) -> &'static str {
+        match self {
+            Unlinked::Unread(why) => why,
+            Unlinked::NotAFile => "it is not a file (GNU ld links `-l<N>` against the file `lib<N>.so`)",
+            Unlinked::Soname(SonameError::Read(_)) => "it is not an ELF64 little-endian file of the target, or is cut short or malformed (a GNU ld script is not read)",
+            Unlinked::Soname(SonameError::NotShared { .. }) => "it is an ELF file but not a shared object (`e_type` is not `ET_DYN`)",
+            Unlinked::Soname(SonameError::Machine { .. }) => "it is a shared object for another machine than the target's",
+            Unlinked::Soname(SonameError::NoDynamic) => "it is a shared object with no dynamic section",
+            Unlinked::Soname(SonameError::None) => "it states no `DT_SONAME`, so what links it would name the path it was found at (a fact of this machine)",
+            Unlinked::Soname(SonameError::NotUtf8) => "its `DT_SONAME` is not UTF-8",
+        }
+    }
+}
+
+/// The library a `rustc-link-lib` value names as a shared library: `[dylib[:MODS]=]NAME`,
+/// without `+verbatim` or a rename; `None` for anything else (a static or framework library, a
+/// verbatim or renamed name: the link reads those itself, blaze-ladder natives.rs
+/// `parse_link_lib`).
+fn dylib_named(line: &str) -> Option<&str> {
+    let (head, name) = match line.split_once('=') {
+        Some((head, name)) => (Some(head), name),
+        None => (None, line),
+    };
+    if let Some(head) = head {
+        let (kind, mods) = head.split_once(':').unwrap_or((head, ""));
+        if kind != "dylib" || mods.split(',').any(|modifier| modifier == "+verbatim") {
+            return None;
+        }
+    }
+    (!name.is_empty() && !name.contains(':')).then_some(name)
+}
+
+/// Each host library `outputs` names (a shared `rustc-link-lib` outside glibc's table:
+/// blaze-native `Source::Host`), looked for as `lib<N>.so` in `folders`, in order, as GNU ld
+/// looks (D235). Each path looked at is a host read added to `into` ([`OPENED`], answered as
+/// [`answer`] answers it, so the next command's recheck agrees), and the first file found gives
+/// the library's soname, its `DT_SONAME`, held in `outputs.sonames` (sorted, distinct). A
+/// library in no folder gets none, and its absences are the reads: the link refuses it by name
+/// if it reaches it (a script may name a library it also builds into `OUT_DIR`, which the link
+/// takes first). The path found and why, when it gives no soname.
+pub fn sonames<'a>(outputs: &mut Outputs<'a>, platform: Platform, folders: &[&str], into: &mut impl Extend<Read>, alloc: Alloc<'a>) -> Result<(), (AString<'a>, Unlinked)> {
+    let mut wanted: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    for line in outputs.link_libs.iter() {
+        if let Some(name) = dylib_named(line)
+            && matches!(libraries::source(platform, Library { kind: LibraryKind::Dylib, name }), Ok(Source::Host { .. }))
+        {
+            wanted.push(String::from_str_in(name, alloc));
+        }
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    for name in wanted.iter() {
+        for folder in folders {
+            let [lib, stem, so] = libraries::host_file(name.as_str());
+            let path = [folder.trim_end_matches('/'), "/", lib, stem, so].concat();
+            // The whole file, in the run's allocator: its section headers are at its end.
+            let mut hasher = file_hasher();
+            let mut bytes: AVec<'a, u8> = Vec::new_in(alloc);
+            let mut feed = |chunk: &[u8]| {
+                hasher.update(chunk);
+                bytes.extend_from_slice(chunk);
+            };
+            let found = host_file(&path, &mut feed, None).map_err(|errno| (String::from_str_in(&path, alloc), Unlinked::Unread(errno.what())))?;
+            match found {
+                HostFile::Absent => into.extend([Read { subject: [OPENED, path.as_str()].concat(), digest: None }]),
+                HostFile::File => {
+                    into.extend([Read { subject: [OPENED, path.as_str()].concat(), digest: Some(hasher.finish()) }]);
+                    let stated = soname(platform, &bytes).map_err(|why| (String::from_str_in(&path, alloc), Unlinked::Soname(why)))?;
+                    outputs.sonames.push((String::from_str_in(name.as_str(), alloc), String::from_str_in(stated, alloc)));
+                    break;
+                }
+                HostFile::Folder | HostFile::Other => return Err((String::from_str_in(&path, alloc), Unlinked::NotAFile)),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `path` is `root` or under it, by whole names (`/usr/lib` is not under `/usr/li`).
 fn under(path: &str, root: &str) -> bool {
     let root = root.trim_end_matches('/');
@@ -119,8 +215,6 @@ fn answer_path(listed: bool, path: &str, alloc: Alloc<'_>) -> Result<Option<Cont
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::AString;
-
     use super::*;
     use crate::script_sandbox::file_answer;
 
@@ -153,5 +247,30 @@ mod tests {
         assert!(reads[2].digest == Some(file_answer(include_bytes!("host_reads.rs"))));
         assert!(answer(&opened, alloc) == Ok(Some(file_answer(include_bytes!("host_reads.rs")))));
         assert!(answer(&format!("{OPENED}{src}"), alloc) == Ok(Some(stat_answer(true, 0))));
+    }
+
+    /// Only a shared library outside glibc's table is looked for (not a static one, glibc's
+    /// `c`, a verbatim name or a rename), once, in each folder in order; each look is a read
+    /// answered as [`answer`] answers it, and a library found nowhere gets no soname.
+    #[test]
+    fn only_host_libraries_are_looked_for_and_each_look_is_a_read() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin");
+        let mut outputs = Outputs::new_in("/out", alloc);
+        for line in ["ssl", "static=foo", "c", "dylib:+verbatim=libx.so", "dylib=ssl", "y:z"] {
+            outputs.link_libs.push(AString::from_str_in(line, alloc));
+        }
+        let mut reads = Vec::new_in(alloc);
+        let folders = [src, bin];
+        assert!(sonames(&mut outputs, Platform::LinuxX86_64, &folders, &mut reads, alloc).is_ok());
+        // One look a folder, in order, each at `<folder>/libssl.so`.
+        assert!(reads.len() == folders.len());
+        for (read, folder) in reads.iter().zip(folders) {
+            assert!(read.subject.strip_prefix(OPENED).and_then(|path| path.strip_prefix(folder)) == Some("/libssl.so"), "{}", read.subject);
+        }
+        assert!(reads.iter().all(|read| read.digest.is_none() && answer(&read.subject, alloc) == Ok(None)));
+        assert!(outputs.sonames.is_empty());
     }
 }

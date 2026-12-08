@@ -451,6 +451,24 @@ pub fn pinned_sysroot(target: &str) -> Result<Sysroot, PinError<'_>> {
     sysroot(blaze_pins::CLANG_JSON, target)
 }
 
+/// `target`'s host library folders in the table `text`, in search order: the absolute paths of
+/// its `library_folders` row (D235). Refused by name when the row is missing, empty, or names
+/// a folder that is not absolute.
+pub fn library_folders<'t>(text: &'t str, target: &'t str) -> Result<impl Iterator<Item = &'t str> + Clone + use<'t>, PinError<'t>> {
+    let malformed = PinError::Malformed { target, field: "library_folders" };
+    let (rows, _) = object(text, "library_folders", 0).ok_or(malformed)?;
+    let row = scalar(rows, target).ok_or(malformed)?;
+    if row.split_whitespace().next().is_none() || row.split_whitespace().any(|folder| !folder.starts_with('/')) {
+        return Err(malformed);
+    }
+    Ok(row.split_whitespace())
+}
+
+/// `target`'s host library folders in the pinned table ([`blaze_pins::CLANG_JSON`]).
+pub fn pinned_library_folders(target: &str) -> Result<impl Iterator<Item = &str> + Clone + use<'_>, PinError<'_>> {
+    library_folders(blaze_pins::CLANG_JSON, target)
+}
+
 /// The major of the pinned clang (`version` in the table `text`, [`blaze_pins::CLANG_JSON`]): the name of its
 /// resource dir under the shelf's `lib/clang/`. Refused by name when absent or not numeric.
 pub fn clang_major<'t>(text: &'t str) -> Result<&'t str, PinError<'t>> {

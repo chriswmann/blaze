@@ -32,6 +32,7 @@ use blaze_build_script::{
 };
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
+use blaze_native::Platform;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_roots::{Digest, Mount, RelPath, Root, RootId, RootKind, Roots, Seen};
 use bstd::{
@@ -160,6 +161,12 @@ pub enum NativeScriptError {
     /// the system's reason `why`. The script and the path are held by their last 150 bytes
     /// ([`crate::host_reads::named`]).
     HostRead { program: blaze_own::fixed::FixedString<160>, path: blaze_own::fixed::FixedString<160>, why: &'static str },
+    /// The host shared object `path` found for a `rustc-link-lib` the run printed gives no
+    /// soname (D235, [`crate::host_reads::sonames`]): `why` ([`crate::host_reads::Unlinked`]).
+    HostLibrary { program: blaze_own::fixed::FixedString<160>, path: blaze_own::fixed::FixedString<160>, why: &'static str },
+    /// The run's target has no pinned host library folders (`pins/clang.json`
+    /// `library_folders`), so the libraries it names cannot be looked for.
+    NoLibraryFolders { program: blaze_own::fixed::FixedString<160>, target: blaze_own::fixed::FixedString<160> },
 }
 
 impl core::fmt::Display for NativeScriptError {
@@ -204,6 +211,18 @@ impl core::fmt::Display for NativeScriptError {
             NativeScriptError::Jobs { program, error } => write!(f, "{program}: {error}"),
             NativeScriptError::HostRead { program, path, why } => {
                 for part in [program.as_str(), ": ", path.as_str(), ": a host file the traced run read cannot be read again to key its record (D235): ", why] {
+                    f.write_str(part)?;
+                }
+                Ok(())
+            }
+            NativeScriptError::HostLibrary { program, path, why } => {
+                for part in [program.as_str(), ": ", path.as_str(), ": the host library a `rustc-link-lib` names gives no soname to link it by (D235): ", why] {
+                    f.write_str(part)?;
+                }
+                Ok(())
+            }
+            NativeScriptError::NoLibraryFolders { program, target } => {
+                for part in [program.as_str(), ": `pins/clang.json` pins no `library_folders` for ", target.as_str(), ": the host libraries its `rustc-link-lib` lines name cannot be looked for (D235)"] {
                     f.write_str(part)?;
                 }
                 Ok(())
@@ -1125,6 +1144,24 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         remove(c.out_dir, name)?;
     }
     store_out_dir(c.out_dir, script.files, &kept, &mut outputs, file_limits, alloc)?;
+    // D235: each host library a `rustc-link-lib` names is looked for in the target's pinned
+    // library folders now, each file looked at a host read of the record, and its soname held
+    // in the outputs (the link takes it from there: blaze-ladder natives.rs `bind`). Traced
+    // runs only (Linux): macOS names its libraries by the SDK's stubs.
+    let target = script.env.get("TARGET").unwrap_or("");
+    if Hermetic::traces()
+        && let Some(platform @ (Platform::LinuxX86_64 | Platform::LinuxArm64)) = Platform::of_triple(target)
+    {
+        let named = crate::host_reads::named;
+        let pinned = blaze_build_script::toolchain::pinned_library_folders(target)
+            .map_err(|_| NativeScriptError::NoLibraryFolders { program: named(script.program), target: named(target) })?;
+        let mut folders: AVec<'_, &str> = Vec::new_in(alloc);
+        folders.extend(pinned);
+        crate::host_reads::sonames(&mut outputs, platform, &folders, &mut host_reads, alloc)
+            .map_err(|(path, why)| NativeScriptError::HostLibrary { program: named(script.program), path: named(path.as_str()), why: why.what() })?;
+        host_reads.sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
+        host_reads.dedup_by(|a, b| a.subject == b.subject);
+    }
     headers.sort();
     headers.dedup();
     for (under, digest) in headers.iter_mut() {

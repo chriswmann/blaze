@@ -24,7 +24,7 @@ crates/blaze-build-script/src/facts.rs	PKG_CONFIG_VERSION	none
 crates/blaze-build-script/src/git.rs	MOST_FORMAT	none
 crates/blaze-build-script/src/git.rs	VERSION	none
 crates/blaze-build-script/src/metadata_ask.rs	FORMAT_VERSION	none
-crates/blaze-build-script/src/outputs.rs	LAYOUT	none
+crates/blaze-build-script/src/outputs.rs	LAYOUT	test a_bzbsout7_record_is_refused_and_sonames_round_trip
 crates/blaze-bzip2/src/decode.rs	BLOCK_MAGIC	not persisted: bzip2's block marker, fixed by the format it decodes
 crates/blaze-bzip2/src/decode.rs	END_MAGIC	not persisted: bzip2's end-of-stream marker, fixed by the format it decodes
 crates/blaze-cad-field/src/tape.rs	MAGIC	none
