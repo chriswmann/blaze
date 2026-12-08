@@ -5426,7 +5426,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         assert!(spawn.userland.is_none(), "dep script spawn_setting must not enable ambient userland");
         if matches!(
             crate::graph::TRIPLE,
-            "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin"
+            "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu" | "aarch64-apple-darwin"
         ) {
             let pins = spawn
                 .pins
