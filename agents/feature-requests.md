@@ -528,22 +528,18 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     - Bodies reached 21,517 of 268,041 tasks before the kernel killed it (exit 137, at 14.3 GB
       RSS), against 2,311 tasks in 636 s before. That progress comes from one run each.
   - **What the request root holds now:**
-    - It peaks at 4.8 GB live in 7.7 GB carved, late in Heads.
-    - When the Heads stage closes, live falls to 1.6 GB. The frees come from inside
-      engine_check.rs `drive` as the stage's state is dropped.
-    - About 2 GB of those frees are small blocks, under 1 MiB. They stay on their class lists
-      with their pages committed through all of Bodies.
+    - It enters Bodies with 4.8 GB live in 7.7 GB carved; the gap is free blocks, the large
+      ones' pages given back.
+    - The live 4.8 GB is the engine's own state. Its per-cell state is spread over five
+      structures: a `CellTable` row, two slots and an order word, plus entries in the `stale`
+      B-tree, the `moved` set and `owed_cells`. That is about 300 B for each of 4–8M cells
+      moved on a cold check.
+    - (The run's last large frees, live 4.8 → 1.6 GB, were the teardown after the run was
+      stopped as Bodies started, not the Heads stage ending.)
   - **Next:**
-    1. Find which stage-scoped tables `drive` drops at the end of Heads (a backtrace on each
-       large give lost its inlined frames below `drive`).
-    2. Move those tables into a root of their own that is reset when the stage ends. A reset
-       gives every page back.
-    3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
+    1. Fold the per-cell state into the cell table's value. This is the larger saving.
+    2. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
        pages as `Api` live.
-    4. The engine's per-cell state is spread over five structures: a `CellTable` row, two
-       slots and an order word, plus entries in the `stale` B-tree, the `moved` set and
-       `owed_cells`. That is about 300 B for each of 4–8M cells moved on a cold check. Folding
-       it into the cell table's value is the larger saving.
   - **Disk (rule 16):** the backtrace run filled the session's disk. `blaze gc` reported 13.6 →
     2.7 GiB, but the store's segment files still took 24 GB (apparent size) afterwards; gc
     did not shrink them.
