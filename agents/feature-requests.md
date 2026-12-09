@@ -508,6 +508,48 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   - **Tool built for it (rule 88):** the scratchpad gdb trace attributes the request's arena by
     caller. A blaze flag that prints each failed task's words as it fails would have saved four
     rebuilds; today they print only at the command's end, which a stopped run never reaches.
+- **Traced and fixed 2026-12-09, second pass (the request root `Api`, same run):**
+  - The request's arena is a blaze-mem `Root`, not a bump arena. A freed block goes on its
+    class's free list and kept its pages until the root dropped. Every vector doubled to hundreds
+    of megabytes left its old buffers committed: blaze-engine `CellTable` (overlay.rs
+    `set_cell`, rows 104 B each, doubled to 896 MiB), the reverse index (readers.rs) and the
+    merge's lists (engine.rs `file`).
+  - **Fixed at the allocator, for every such vector:** a freed block of a class of 1 MiB or more
+    now gives its pages past the first back (`Root::give_large`, `Region::purge`) and takes them
+    again when next taken (`Region::reuse`), as blocks.rs `give_cold` already did. It is counted
+    in `RootUsed::given_back`. Test: root_tests.rs
+    `a_large_given_block_gives_its_pages_back_and_is_taken_again`, with a 512 KiB block as the
+    control.
+  - **Measured (4 cores, 15 GB):**
+    - By the start of Bodies the request root gave back 5.7 GB in all, and the query root
+      0.5 GB.
+    - The footprint as Bodies starts is 13.3 and 13.4 GB in two runs, against 14.0 GB before
+      (one run).
+    - Bodies reached 21,517 of 268,041 tasks before the kernel killed it (exit 137, at 14.3 GB
+      RSS), against 2,311 tasks in 636 s before. That progress comes from one run each.
+  - **What the request root holds now:**
+    - It peaks at 4.8 GB live in 7.7 GB carved, late in Heads.
+    - When the Heads stage closes, live falls to 1.6 GB. The frees come from inside
+      engine_check.rs `drive` as the stage's state is dropped.
+    - About 2 GB of those frees are small blocks, under 1 MiB. They stay on their class lists
+      with their pages committed through all of Bodies.
+  - **Next:**
+    1. Find which stage-scoped tables `drive` drops at the end of Heads (a backtrace on each
+       large give lost its inlined frames below `drive`).
+    2. Move those tables into a root of their own that is reset when the stage ends. A reset
+       gives every page back.
+    3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
+       pages as `Api` live.
+    4. The engine's per-cell state is spread over five structures: a `CellTable` row, two
+       slots and an order word, plus entries in the `stale` B-tree, the `moved` set and
+       `owed_cells`. That is about 300 B for each of 4–8M cells moved on a cold check. Folding
+       it into the cell table's value is the larger saving.
+  - **Disk (rule 16):** the backtrace run filled the session's disk. `blaze gc` reported 13.6 →
+    2.7 GiB, but the store's segment files still took 24 GB (apparent size) afterwards; gc
+    did not shrink them.
+  - **Mistake a check would have caught:** a doc-comment count in root_tests.rs was edited with
+    `sed` (rule 72). A pre-commit hook that refuses shell edits of `.rs` files cannot tell them
+    apart, so this stays a rule.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with

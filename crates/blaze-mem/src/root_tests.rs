@@ -3,7 +3,7 @@
 //! eight threads on one shared handle, a leak caught at the root's drop, a full reservation
 //! refused by name, and the same offsets for the same calls on two roots.
 //!
-//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 9 passed (8 in a release build,
+//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 10 passed (9 in a release build,
 //! which has no leak check).
 
 use core::{
@@ -125,6 +125,41 @@ fn a_given_block_is_reused_and_the_last_is_uncarved() {
     // SAFETY: live, made with `layout`; now the last.
     unsafe { alloc.deallocate(again, layout) };
     assert_eq!(root.used().carved, 0);
+}
+
+/// A large block given back while blocks are carved after it gives its pages past the first to
+/// the kernel, and is the next of its class taken, whole and writable; a block under
+/// `PURGE_FROM` given back the same way gives nothing (the control: the size is the cause).
+#[test]
+fn a_large_given_block_gives_its_pages_back_and_is_taken_again() {
+    let root = root();
+    let alloc = root.alloc();
+    let after = Layout::from_size_align(64, 16).expect("a layout");
+    for (size, gives) in [(4usize << 20, true), (512 << 10, false)] {
+        let layout = Layout::from_size_align(size, 16).expect("a layout");
+        let block = alloc.allocate(layout).expect("a block").cast::<u8>();
+        fill(block, size, 7);
+        let fence = alloc.allocate(after).expect("a block").cast::<u8>();
+        let before = root.used().given_back;
+        // SAFETY: live, made with `layout`; not the last carved (`fence` is after it).
+        unsafe { alloc.deallocate(block, layout) };
+        let given = root.used().given_back - before;
+        let class = class_size(class_of(size).expect("a class"));
+        if gives {
+            assert!(given >= class - 2 * page_size(), "{size} bytes given back gave {given}");
+        } else {
+            assert_eq!(given, 0, "{size} bytes given back gave pages");
+        }
+        let again = alloc.allocate(layout).expect("a block").cast::<u8>();
+        assert_eq!(again, block, "the free block of its class is taken again");
+        fill(again, size, 9);
+        assert!(holds(again, size, 9));
+        // SAFETY: both live, made with their layouts.
+        unsafe {
+            alloc.deallocate(fence, after);
+            alloc.deallocate(again, layout);
+        }
+    }
 }
 
 /// A vector grown to 1 MiB alone in the root grows in place (one take in all, nothing copied

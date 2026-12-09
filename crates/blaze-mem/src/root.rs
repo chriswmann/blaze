@@ -33,8 +33,11 @@
 //!
 //! # Memory: what a give does and the waste
 //!
-//! A given block keeps its pages and is reused only by its class; nothing is returned to the
-//! kernel until the root drops (a root lives as long as a program or a test: rule 70). So:
+//! A given block is reused only by its class. A block under [`PURGE_FROM`] keeps its pages until
+//! the root drops (a root lives as long as a program or a test: rule 70); one of a larger class
+//! gives its pages past the first back to the kernel when given, and takes them again when next
+//! taken, so a vector doubled to hundreds of megabytes leaves no committed copies behind
+//! (traced 2026-12-09: `blaze check .`'s engine cell table left 1.8 GB so). So:
 //!
 //! - rounding: a block wastes at most 15 bytes at 128 bytes and below, and under a fifth of
 //!   itself above (the step to the next class is a quarter of the doubling below it);
@@ -260,6 +263,9 @@ pub struct RootUsed {
     pub committed: usize,
     /// Bytes reserved.
     pub reserved: usize,
+    /// Bytes of freed large blocks given back to the kernel since the root was made or reset
+    /// (each give counted; a later take of the block does not lower it).
+    pub given_back: usize,
 }
 
 /// Cache-line padded wrapper (128 bytes for ARM64/x86-64 spatial prefetcher pairs, rule 86)
@@ -271,6 +277,10 @@ struct Padded<T>(T);
 /// on 128-core Graviton 5 / EPYC hosts, eliminating global spinlock, `carved` CAS, and counter
 /// contention with zero TLS destructor races or dangling pointers on `Root::drop`.
 const SHARDS: usize = 128;
+
+/// The smallest class whose free blocks give their pages back ([`Root::give_large`]): 1 MiB,
+/// so a give of one costs one `madvise` against at least 256 pages.
+const PURGE_FROM: usize = 1 << 20;
 
 /// Small size classes (`16B..=512B`, classes `0..16`) cached in each shard's local magazine.
 const LOCAL_CLASSES: usize = 16;
@@ -444,6 +454,9 @@ pub struct Root {
     refusal: Padded<RefusalSlots>,
     lists: [List; CLASSES],
     shards: [Shard; SHARDS],
+    /// Bytes of free blocks of a class of at least [`PURGE_FROM`] given back to the kernel
+    /// ([`Root::give_large`]), counted when given, never taken off when reused.
+    given_back: AtomicUsize,
 }
 
 const _: () = assert!(core::mem::offset_of!(Root, header) == 0);
@@ -498,6 +511,7 @@ impl Root {
             }),
             lists: [const { List::EMPTY }; CLASSES],
             shards: [const { Shard::EMPTY }; SHARDS],
+            given_back: AtomicUsize::new(0),
         })
     }
 
@@ -554,6 +568,7 @@ impl Root {
             carved: self.carved.0.load(Ordering::Acquire),
             committed: self.region.committed(),
             reserved: self.region.reserved(),
+            given_back: self.given_back.load(Ordering::Relaxed),
         }
     }
 
@@ -597,6 +612,7 @@ impl Root {
         *self.refusal.0.kind.get_mut() = Refused::NONE;
         *self.refusal.0.wanted.get_mut() = 0;
         *self.refusal.0.errno.get_mut() = 0;
+        *self.given_back.get_mut() = 0;
         for list in self.lists.iter_mut() {
             *list.held.get_mut() = false;
             *list.top.get_mut() = 0;
@@ -813,6 +829,20 @@ impl Root {
         // nothing else reaches it; the list's lock is held, so no `pop` reads it meanwhile.
         unsafe { link.write(next) };
         list.top.store(at + 1, Ordering::Relaxed);
+    }
+
+    /// Gives back a free block of a class of at least [`PURGE_FROM`]: its pages past the first
+    /// (which holds the list's link) go back to the kernel, then it goes on its class's list.
+    /// A doubled vector's old buffers are such blocks, and nothing of their class may come
+    /// again before the root ends: kept, they would hold the vector's whole history.
+    fn give_large(&self, class: usize, at: usize) {
+        // SAFETY: the block is this root's, of `class`, and its owner gave it up, so nothing
+        // reads it before writing it; it is not on a list yet, and is touched again only by a
+        // take, which pops it and `reuse`s it first (`allocate`). `purge` rounds inward, so the
+        // first page (the link `push` writes) and every neighbor's page stay.
+        let given = unsafe { self.region.purge(at + GRAIN, class_size(class) - GRAIN) };
+        self.given_back.fetch_add(given, Ordering::Relaxed);
+        self.push(class, at);
     }
 
     /// Splices an intrusive chain `[head_top ..= tail_at]` onto the shared `class` list in O(1).
@@ -1038,7 +1068,17 @@ unsafe impl Allocator for Root {
             self.alloc_small(shard_idx, shard, class, shared).map_err(|why| self.refuse(why))?
         } else {
             match self.pop(class) {
-                Some(at) => at,
+                Some(at) => {
+                    // A large free block's pages may have gone back (`give_large`): made the
+                    // process's again before the taker writes them.
+                    if class_size(class) >= PURGE_FROM
+                        && let Err(error) = self.region.reuse(at, class_size(class))
+                    {
+                        self.push(class, at);
+                        return Err(self.refuse(Refused::of_mem(&error, class_size(class))));
+                    }
+                    at
+                }
                 None => self.carve(class).map_err(|why| self.refuse(why))?,
             }
         };
@@ -1067,6 +1107,8 @@ unsafe impl Allocator for Root {
         }
         if class < LOCAL_CLASSES {
             self.push_local(shard, class, at);
+        } else if class_size(class) >= PURGE_FROM {
+            self.give_large(class, at);
         } else {
             self.push(class, at);
         }
