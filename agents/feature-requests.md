@@ -431,6 +431,13 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   `PC32` 17,583, `64` 1,825, `REX_GOTPCRELX` 50; no TLS. Still refused by code: `TLSGD`,
   `TLSLD`, `DTPOFF32`, `GOTPC32_TLSDESC` (C `__thread` under `-fPIC` compiles to the first two;
   jemalloc and rocksdb will need them).
+- **Proven 2026-12-09:** `blaze build --release` of the five-crate project links (8.6 MB, 26 s).
+  A probe that calls zstd (compress/decompress round trip), SQLite (`sqlite3_libversion_number`
+  3054001) and ring (SHA-256 of "abc" starts `ba 78 16 bf`) runs and exits 0. **Next gaps**, all
+  on the Rust side, each an unbuilt stub (exit 125): `std_detect`'s `__cpuid_count` (x86-64
+  `asm!`, refused by `walk/asm.rs`), `llvm.x86.xgetbv` (not in `intrinsics/target.rs`), both
+  reached by blake3's CPU feature detection; and psm's `extern "sysv64"` functions ("ABI
+  SysV64 is neither Rust nor C", front2).
 - **Stricter check (2026-12-09):** a relocation's addend means the target's offset for arm64's
   kinds and the field's for x86-64's rel32 kinds; one `i64` holds both, and a layout arm that
   passes `r.addend` to `target` for an x86-64 kind silently aims at the wrong stub or cell. A
