@@ -701,10 +701,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let by_ref = ann.by_ref.is_some() || (!ann.mutable && at.by_ref);
                     let mut moved = false;
                     let v = if by_ref {
-                        match self.ground_node(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
+                        if self.is_unsized(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
                             // The wide pointer itself.
-                            PNode::Slice(_) | PNode::Str => V::Place(at.at.0, at.at.1),
-                            _ => V::Scalar(self.address(at.at)),
+                            V::Place(at.at.0, at.at.1)
+                        } else {
+                            V::Scalar(self.address(at.at))
                         }
                     } else {
                         if self.needs_drop(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
@@ -845,9 +846,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if at.no_read {
             return Ok(At { at: at.at, g: inner, by_ref: at.by_ref, copy: false, no_read: true });
         }
-        let to = match self.ground_node(inner).map_err(|error| Self::pat_ty_err(p, error))? {
-            PNode::Slice(_) | PNode::Str => at.at,
-            _ => (self.b.load(Ty::PTR, Flags::NONE, at.at.0, at.at.1, MemAttrs::aligned(3)), 0),
+        let to = if self.is_unsized(inner).map_err(|error| Self::pat_ty_err(p, error))? {
+            at.at
+        } else {
+            (self.b.load(Ty::PTR, Flags::NONE, at.at.0, at.at.1, MemAttrs::aligned(3)), 0)
         };
         Ok(At { at: to, g: inner, by_ref: at.by_ref, copy: false, no_read: false })
     }
@@ -931,13 +933,28 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(Some(self.b.icmp(if rest { IntCond::Uge } else { IntCond::Eq }, len, k)))
     }
 
+    /// The part of type `g` at `off` bytes into the sized place `at` (of pattern `p`).
+    fn offset_part(p: PatId, at: At, off: i64, g: PTy) -> Result<At, BuildError> {
+        let off = i32::try_from(i64::from(at.at.1) + off).map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
+        Ok(At { at: (at.at.0, off), g, by_ref: at.by_ref, copy: at.copy, no_read: at.no_read })
+    }
+
+    /// Field `g` at `off` of the struct or tuple at `at` (walk layout row `l`, pattern `p`);
+    /// `tail` when it is the last field. Over a struct with an unsized tail, `at` is the memory
+    /// of the wide pointer that reached it, not the struct (unsized_tail.rs): the field is
+    /// reached through that pointer's address, and the tail is a wide pointer of its own.
+    fn part_at(&mut self, p: PatId, at: At, l: u32, off: u32, g: PTy, tail: bool) -> Result<At, BuildError> {
+        if at.no_read || !self.has_unsized_tail(l) {
+            return Self::offset_part(p, at, i64::from(off), g);
+        }
+        let off = i32::try_from(off).map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
+        let to = self.unsized_part(at.g, at.at, off, tail).map_err(|error| Self::pat_ty_err(p, error))?;
+        Ok(At { at: to, g, by_ref: at.by_ref, copy: false, no_read: false })
+    }
+
     /// The subpatterns of `p` (a tuple, a struct or variant, a slice or array pattern) at
     /// `at` (references followed), each with its part's place, into `out`.
     fn parts(&mut self, p: PatId, at: At, out: &mut Vec<(PatId, At), A>) -> Result<(), BuildError> {
-        let part = |at: At, off: i64, g: PTy| -> Result<At, BuildError> {
-            let off = i32::try_from(i64::from(at.at.1) + off).map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
-            Ok(At { at: (at.at.0, off), g, by_ref: at.by_ref, copy: at.copy, no_read: at.no_read })
-        };
         match self.pat(p)? {
             Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
                 let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
@@ -972,7 +989,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let row = first as usize + k;
                     let off = self.layout_fields[row].1;
                     let g = self.layout_field_tys[row];
-                    out.push((sub, part(at, i64::from(off), g)?));
+                    let part = self.part_at(p, at, l, off, g, k + 1 == n)?;
+                    out.push((sub, part));
                 }
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
@@ -993,7 +1011,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         .ok_or(malformed("a struct pattern naming a field its variant lacks"))?;
                     let off = self.layout_fields[row as usize].1;
                     let g = self.layout_field_tys[row as usize];
-                    out.push((fp.pat, part(at, i64::from(off), g)?));
+                    let part = self.part_at(p, at, l, off, g, row + 1 == first + len)?;
+                    out.push((fp.pat, part));
                 }
             }
             Pat::Slice { elems, rest } => {
@@ -1016,7 +1035,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                 Some(r) if j > i64::from(r) => (n - (count - j), elem),
                                 _ => (j, elem),
                             };
-                            out.push((sub, part(at, k * stride, g)?));
+                            out.push((sub, Self::offset_part(p, at, k * stride, g)?));
                         }
                     }
                     None => {
@@ -1057,7 +1076,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                     let ptr = self.b.ptr_add(Flags::NONE, data, off);
                                     out.push((sub, At { at: (ptr, 0), g: elem, by_ref: at.by_ref, copy: false, no_read: false }));
                                 }
-                                _ => out.push((sub, part(base, j * stride, elem)?)),
+                                _ => out.push((sub, Self::offset_part(p, base, j * stride, elem)?)),
                             }
                         }
                     }

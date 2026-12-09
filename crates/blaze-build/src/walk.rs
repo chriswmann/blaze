@@ -7023,9 +7023,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     // match behaves differently depending on whether or not the scrutinee
                     // expression is a place expression"; an unsized value is never copied, so
                     // its place (`V::Unsized`, the wide pointer's memory) is what is tested.
-                    _ if self.is_place_expr(scrutinee)?
-                        && matches!(self.node_at(scrutinee, self.adjusted_ty(scrutinee)?)?, PNode::Slice(_) | PNode::Str) =>
-                    {
+                    _ if self.is_place_expr(scrutinee)? && self.expr_is_unsized(scrutinee)? => {
                         self.work.push(Task::Place(scrutinee));
                     }
                     // A place behind a pointer whose type needs drop (`matches!(*self, Ok(_))`,

@@ -433,7 +433,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Err(malformed("a moved part under a `Box` other than through its contents"));
         }
         let t_node = self.ground_node(t).map_err(from_ty)?;
-        if matches!(t_node, PNode::Slice(_) | PNode::Str) {
+        // A `Box<dyn ..>` is the one unsized contents moved out of (below); a slice, `str` or a
+        // struct ending in one (or in a `dyn`) is not.
+        if !matches!(t_node, PNode::Dynamic(_)) && self.is_unsized(t).map_err(from_ty)? {
             return Err(malformed("a moved part of an unsized `Box`'s contents (E0161)"));
         }
         // The controls of tests/box_moves.rs: the path state ignored, the box dropped whole by

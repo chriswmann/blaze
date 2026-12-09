@@ -2729,6 +2729,34 @@ fn a_rust_call_fn_takes_its_tuples_fields_as_parameters() {
     assert_eq!(run_native(&[(ItemKey(3), &fb), (ItemKey(4), &gb), (MAIN, &main)]) as u32, 75321, "{text}");
 }
 
+/// Emits `built`, a function of no parameters returning one integer that names nothing
+/// outside itself (`refs` empty), by the Sota x86-64 selector, maps it and calls it: a native
+/// run on this fork's one platform.
+#[cfg(target_arch = "x86_64")]
+fn run_x64_alone(built: &Built<Global>) -> u64 {
+    use blaze_tier::Tier;
+    struct NoNames;
+    impl blaze_emit::Names for NoNames {
+        fn name(&self, _of: blaze_emit::Outside) -> Option<blaze_emit::Named<'_>> {
+            None
+        }
+        fn routines(&self) -> blaze_emit::RoutinePlaces {
+            blaze_emit::RoutinePlaces::NONE
+        }
+    }
+    assert!(built.refs.is_empty(), "a function run alone names no other");
+    let machine = blaze_emit::Machine { arch: blaze_tier::Arch::X86_64, os: blaze_tier::Os::Linux, features: 0 };
+    let alloc = blaze_own::testing::heap().alloc();
+    let emitted = blaze_emit::Sota::standalone().emit(built.func.verified(), &NoNames, machine, alloc).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
+    assert!(emitted.relocs.is_empty(), "a function run alone has no words to place");
+    let code = emitted.code;
+    let exec = blaze_inproc::exec::Executable::written(code.len(), 0, |out, _| out.copy_from_slice(&code)).expect("the code maps");
+    // SAFETY: the code is an emitted System V function of no parameters returning one integer
+    // in `rax`, mapped executable while `exec` lives, naming nothing outside itself.
+    let f: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
+    f()
+}
+
 /// Emits each built fn (`Via::Address`), maps it, and calls the last: a native run on this
 /// machine. `fns` lists callees before their callers; a call names its callee by item (a
 /// trait method's instance stands for its one impl here, as placement resolves it).
@@ -4469,6 +4497,7 @@ mod capture_env;
 mod forms;
 mod projections;
 mod places;
+mod unsized_patterns;
 mod casts;
 mod matches;
 mod match_shapes;

@@ -114,10 +114,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                 what: "a `ref` binding over a `let`'s or parameter's own value (it borrows the initializer's place, which the binder is not given)",
                             });
                         }
-                        match self.ground_node(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
+                        if self.is_unsized(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
                             // The wide pointer itself.
-                            PNode::Slice(_) | PNode::Str => V::Place(at.at.0, at.at.1),
-                            _ => V::Scalar(self.address(at.at)),
+                            V::Place(at.at.0, at.at.1)
+                        } else {
+                            V::Scalar(self.address(at.at))
                         }
                     } else {
                         if drops && !owned {

@@ -406,6 +406,21 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   member's cell: reads O(1) per task, not O(members); (2) the native script SIGSEGVs, each a
   miscompile or a refused function in the self-compiled `script.bin` (x86-64), found and fixed;
   (3) then measure Bodies, and split the selector functions only if its trace names them.
+- **Found and fixed 2026-12-09 (request 2's SIGSEGVs):** the walk held a place of an unsized
+  struct (`CStr { inner: [c_char] }`) as a thin address in patterns, but as the wide pointer's
+  memory in expressions. `let CStr { inner } = self` (core's derived `PartialEq`) read the tail's
+  "wide pointer" from the string's own bytes, so `CStr == CStr` was wrong, and std's `Command`
+  Debug (`*self.program != self.args[0]`), which `cc` formats in `wait_on_child`, segfaulted.
+  The cause is a class: seven sites tested `Slice | Str` for "unsized" (rule 54). Now one
+  predicate, `is_unsized` (the `ls` layout's tail), and one field helper, `unsized_part`
+  (unsized_tail.rs), serve expressions and patterns; test `tests/unsized_patterns.rs` (evaluator
+  and native x86-64; its control without the fix stops at a misaligned read).
+- **Stricter check that would have caught it:** the place of an unsized value has two forms
+  (thin address, wide-pointer memory) both typed `(Value, i32)`. A newtype per form (`Thin`,
+  `WideMem`) taken by `At`, `V::Place` and `V::Unsized` makes the mix a type error (rule 73).
+- **Missing:** blaze-build's native run harness (`run_native`) is aarch64-only, so about 60 of
+  its tests build but never run on x86_64. `run_x64_alone` (tests.rs) runs a function that calls
+  nothing; a placing x86-64 harness would let the rest run.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with
