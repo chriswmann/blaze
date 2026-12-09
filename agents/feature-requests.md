@@ -536,10 +536,31 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       moved on a cold check.
     - (The run's last large frees, live 4.8 → 1.6 GB, were the teardown after the run was
       stopped as Bodies started, not the Heads stage ending.)
+  - **Fixed in part (`ae19a095`):**
+    - `Engine::moved` repeated the cell table's keys, and is gone.
+    - `stale` keeps only non-zero counts. Whether a cell was visited is now
+      `Overlay::counted`.
+    - Measured with both changes, against the runs above:
+
+      | Point          | Before        | After   |
+      |----------------|---------------|---------|
+      | Heads starts   | 13.0–13.2 GB  | 9.2 GB  |
+      | Heads ends     | 14.1–14.8 GB  | 12.2 GB |
+      | Bodies starts  | 13.3–14.0 GB  | 11.3 GB |
+      | Bodies reached | 21,517 tasks  | 48,325  |
+
+      In both runs the kernel killed blaze (exit 137) at about 14 GB, so neither printed the
+      `memory by tag` line.
+    - In Bodies the global heap grows from 1.2 to 3.1 GB, and frames hold 2.2 GB.
   - **Next:**
-    1. Fold the per-cell state into the cell table's value. This is the larger saving.
-    2. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
+    1. Trace Bodies' heap growth (1.9 GB in 48k of 268k tasks). Bodies is now the stage that
+       fills the machine.
+    2. `owed_cells` still takes every moved cell at finish before settling it. A cell is owed
+       only when its count is not 0, so the zero-count cells need not be inserted at all.
+    3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
        pages as `Api` live.
+    4. The status thread should print the tag line when a run is killed, or at each status
+       tick, because an out-of-memory kill gives no end.
   - **Disk (rule 16):** the backtrace run filled the session's disk. `blaze gc` reported 13.6 →
     2.7 GiB, but the store's segment files still took 24 GB (apparent size) afterwards; gc
     did not shrink them.
