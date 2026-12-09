@@ -385,6 +385,27 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-11-30 — checking one huge function holds 13.6 GB and never finishes (P0, rule 16)
 - **Observed**: on x86_64 (4 cores, 15 GB), `blaze check crates/blaze-code` (its closure takes in blaze-emit) and `blaze check .` are killed by the OOM killer, with `BLAZE_CORES=1` as with all cores. `--status-every 15`: Heads done in 60 s; Bodies 0 of 267,543 tasks done after 240 s, its 4 running tasks the bodies of `emit_sota_x64` (about 5,800 lines, one function) and `emit_sota_a64_with_abi_profile`, each over 220 s; footprint 14.2 GB, `Api` live 9.4 GB. Upstream's 64-core runners hid it; GitHub's 16 GB runners cannot run the check, so CI (`.github/workflows/blaze.yaml`) leaves it out.
 - **Request**: trace which phase of a body's check holds memory per statement (the profile's `Api` tag) and bound it by the function's size; and split the selector functions (rule 62's second fix to one mechanism: a 5,800-line function is the mechanism).
+- **Traced 2026-12-09 (tree `070ecf19` plus the profile row below; 4 cores, 15 GB):** on this
+  tree the check never reaches Bodies, so the selector functions are not what fills memory now.
+  `blaze check crates/blaze-hex` and `blaze check crates/blaze-emit` both plan the whole
+  workspace (6,038 outlines, 1,437 Names, 180,352 heads) and pass 12 GB as Heads ends. `Api` is
+  the request's arena (engine_phase_mem.rs `REQUEST_TAG`), not a body's memory. The profile now
+  says per stage what the request's arena grew (`memory (<Stage>): ... the request's arena grew`):
+  Scripts 3.3 GB, Outlines 1.4 GB, Names 0.1 GB, then Heads. A gdb breakpoint on
+  `Region::grow` of that region (190 commits, 9.2 GiB) put 2.88 GiB at engine_heads.rs `refuse`
+  (the `(None, _)` arm of `run_items`: "its file is in no member crate's items record, and N
+  member(s)' records could not be read") and about 4.5 GiB in blaze-engine's merge of those rows
+  (cell_table.rs, overlay.rs, readers.rs, engine.rs). The chain: 17 native build scripts fail
+  (ring, zstd-sys, blake3, psm, corosensei, libsqlite3-sys, hyperion-flecs-c and eight
+  tree-sitter crates killed by SIGSEGV with empty stderr; blaze-cli's and blaze-emit's exit 125;
+  flecs-c refuses its unpopulated submodule), so 38 members' `CrateScope` tasks fail, so 178,939
+  head tasks take the refusal, and each reads every member's `file_not_held_cell` (~200 cells):
+  tasks × members reads, kept in the request's arena and indexed again by the merge.
+- **Requests from the trace:** (1) a head task of a file whose member's names failed is refused
+  on that member's names cell alone (the cause is known: it is that member's file), never on every
+  member's cell: reads O(1) per task, not O(members); (2) the native script SIGSEGVs, each a
+  miscompile or a refused function in the self-compiled `script.bin` (x86-64), found and fixed;
+  (3) then measure Bodies, and split the selector functions only if its trace names them.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with

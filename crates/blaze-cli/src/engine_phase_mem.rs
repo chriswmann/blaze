@@ -173,7 +173,13 @@ impl RequestMem {
             None => Root::new(RootOpts { reserve: PHASE_RESERVE, tag: PHASE_TAG, live_at_drop: LiveAtDrop::Refused }).map_err(|error| PhaseMemError::Phase { stage, error })?,
         };
         self.made.fetch_add(1, Ordering::AcqRel);
-        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now() })
+        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now(), request_at_start: self.committed() })
+    }
+
+    /// The bytes the request's arena has committed now: what its handle's values hold, since it
+    /// gives nothing back before the request ends.
+    pub(crate) fn committed(&self) -> u64 {
+        u64::try_from(self.root.used().committed).unwrap_or(u64::MAX)
     }
 
     /// Its phases' arenas made and dropped so far, and what their drops gave back.
@@ -209,6 +215,8 @@ pub(crate) struct PhaseMem<'r> {
     root: Option<Root>,
     /// The process heap as the phase began ([`heap_now`]).
     heap_at_start: u64,
+    /// The request's arena's committed bytes as the phase began ([`RequestMem::committed`]).
+    request_at_start: u64,
 }
 
 impl PhaseMem<'_> {
@@ -242,6 +250,7 @@ impl PhaseMem<'_> {
             returned: committed,
             live_at_end: u64::try_from(used.live_blocks).unwrap_or(u64::MAX),
             kept_on_heap: signed(heap).saturating_sub(signed(self.heap_at_start)),
+            request_grew: self.request.committed().saturating_sub(self.request_at_start),
         };
         drop(self);
         // Trigger trim when either the phase arena or the warm chunk cache crossed its threshold:
@@ -295,6 +304,8 @@ pub(crate) struct PhaseRow {
     /// The process heap's growth across the phase, which no arena owns (negative: the phase
     /// freed more of the heap than it took).
     pub(crate) kept_on_heap: i64,
+    /// What the request's arena committed during the phase: kept to the command's end.
+    pub(crate) request_grew: u64,
 }
 
 /// A stage's phases' memory, summed ([`PhaseLedger::add`]): the arena's most is the most of any
@@ -306,6 +317,7 @@ pub(crate) struct StageMem {
     pub(crate) returned: u64,
     pub(crate) live_at_end: u64,
     pub(crate) kept_on_heap: i64,
+    pub(crate) request_grew: u64,
 }
 
 /// Every stage's [`StageMem`] of one request, and its phases' arenas made and dropped.
@@ -329,6 +341,7 @@ impl PhaseLedger {
         at.returned = at.returned.saturating_add(row.returned);
         at.live_at_end = at.live_at_end.saturating_add(row.live_at_end);
         at.kept_on_heap = at.kept_on_heap.saturating_add(row.kept_on_heap);
+        at.request_grew = at.request_grew.saturating_add(row.request_grew);
         *at
     }
 }
@@ -338,13 +351,15 @@ impl PhaseLedger {
 pub(crate) fn row(stage: Stage, at: &StageMem, into: &mut impl fmt::Write) -> fmt::Result {
     write!(
         into,
-        "memory ({stage:?}): arena most {} GB, returned {} GB · kept past the phase on the heap {} GB (floor 0) · in bytes: arena most {}, returned {}, kept past the phase on the heap {}, phases {}, blocks left live {}",
+        "memory ({stage:?}): arena most {} GB, returned {} GB · kept past the phase on the heap {} GB (floor 0) · the request's arena grew {} GB · in bytes: arena most {}, returned {}, kept past the phase on the heap {}, the request's arena grew {}, phases {}, blocks left live {}",
         Gb(at.arena_most),
         Gb(at.returned),
         SignedGb(at.kept_on_heap),
+        Gb(at.request_grew),
         at.arena_most,
         at.returned,
         at.kept_on_heap,
+        at.request_grew,
         at.phases,
         at.live_at_end
     )
