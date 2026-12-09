@@ -148,7 +148,7 @@ Format for new entries:
 - **Area**: `crates/blaze-proc-macro/src/native_script.rs` (`run_script`), `crates/blaze-proc-macro/src/native_facts.rs` (the fact shim), `crates/blaze-proc-macro/src/spawn_route.rs` (`Route::Rustc`)
 - **Kind**: `tooling` (rule 1)
 - **Friction / Bug**: `native_script.rs` ran `rustc +<pin> --print sysroot` (and, if that failed, the active `rustc`'s) and granted the real rustc to every native (Seatbelt) build script as `$RUSTC`, read-and-exec, outside the run's key. That is deleted; `$RUSTC` is now the keyed environment's `rustc`, which no `PATH` folder holds, so a native script that probes it (`autocfg`, `version_check`, `rustversion`, `serde_core`/`thiserror`/`libc`-style probes) sees the start fail. Wasm scripts get these probes answered from the probe table (`spawn_route.rs` `Route::Rustc`); native scripts have no such answer.
-- **Request**: The native fact shim answers `rustc` (`-vV`, `--print cfg`, probe compiles) from the same probe table the wasm route uses, linked under the shim's folder like `sw_vers`, so a native script's `$RUSTC` is blaze and its answers are in the key.
+- **Request (built 2026-12-08)**: The native fact shim answers `rustc` (`-vV`, `--print cfg`, probe compiles) from the same probe table the wasm route uses, linked under the shim's folder like `sw_vers`, so a native script's `$RUSTC` is blaze and its answers are in the key.
 
 ### 2026-11-27 — bstd's `Budget` cannot take an allocator without changing `Net::limit` and `Dir::quota`
 
@@ -468,7 +468,8 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   (d) Nothing fetches the pinned clang onto the shelf: it was unpacked by hand from the pinned
   archive (digests checked against `shelf_programs`); a command needs to fetch and place it.
   (e) The wasm build-script path (`compile_build_script`, `Runner::Wasm`'s arms) is unreached
-  for scripts but kept until native runs answer every question it does (`rustc --print`, git);
+  for scripts but kept until native runs answer every question it does (git; `rustc --print cfg`
+  is answered since 2026-12-08);
   delete it then (rule 24).
 - **Mistake (rule 72)**: three Rust edits this session were made with `sed`/a Python replace
   (literal token swaps in test files, then fact_shim.rs's refusals rewritten to blaze-text). A
@@ -502,3 +503,9 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   fresh `HOME` with only the toolchain shelf linked in; three in a row then passed. Whether
   `SweptUnder` recurs in an unshared store is open. A stricter check: a variable no program
   reads (`BLAZE_HOME` for blaze) refused where it is set.
+  Recurred 2026-12-08 in the machine's home with one person's commands, one at a time: a
+  `blaze run` of a one-crate demo after a release rebuild of blaze stopped with
+  `SweptUnder` (why: a pointer record) for a record "another process's cleanup slice replaced";
+  the next run passed. The only other process is the previous command's helper (serve), so the
+  helper's cleanup slice and a command's commit race. A DST of the slice against a commit is
+  the proof wanted (rule 43).

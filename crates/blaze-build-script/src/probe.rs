@@ -96,6 +96,109 @@ pub fn version<'a>(verbose: bool, host: &str, alloc: Alloc<'a>) -> AString<'a> {
     out
 }
 
+/// Why [`print_cfg`] has no answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrintCfgError {
+    /// The pinned answers are not JSON the reader takes, at byte `at`.
+    Json { at: usize },
+    /// The pinned answers hold no `targets.<triple>` for the target asked.
+    NoTarget,
+    /// The target's row lacks `cfg`, `nightly_cfg` or `panic`, or one is not of its form.
+    Row,
+}
+
+impl PrintCfgError {
+    /// Why, in words.
+    pub fn what(self) -> &'static str {
+        match self {
+            PrintCfgError::Json { .. } => "pins/answers/rustc.json is not JSON the reader takes",
+            PrintCfgError::NoTarget => "pins/answers/rustc.json has no row for this target (harness/answers.py `TARGETS`)",
+            PrintCfgError::Row => "the target's row in pins/answers/rustc.json lacks `cfg`, `nightly_cfg` or `panic`, or one is not a list of texts or a text",
+        }
+    }
+}
+
+/// The release the pinned nightly acts as for a child: a nightly, or a stable release when the
+/// child's environment holds `RUSTC_BOOTSTRAP=-1` ([`STABLE_BOOTSTRAP`]); any other value of
+/// the variable leaves a nightly a nightly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    Nightly,
+    Stable,
+}
+
+/// The variable whose value [`STABLE_BOOTSTRAP`] makes the pinned nightly act as a stable release.
+pub const BOOTSTRAP_VAR: &str = "RUSTC_BOOTSTRAP";
+/// The value of [`BOOTSTRAP_VAR`] that makes a nightly rustc act as a stable one.
+pub const STABLE_BOOTSTRAP: &str = "-1";
+
+/// What the pinned rustc prints for `rustc --print cfg --target <target>` with no other flag,
+/// from its recorded answers (`json`: [`blaze_pins::ANSWERS_JSON`]), one cfg a line,
+/// sorted: the target's `cfg`, its `nightly_cfg` on a [`Release::Nightly`] (a nightly made
+/// stable prints no nightly-only cfg), `panic="<its default>"`, and the cfgs harness/answers.py
+/// leaves for blaze to add (`GIVEN`): the dev profile's `debug_assertions` with no flag, and on a
+/// nightly `overflow_checks` and `ub_checks`. Checked against the pinned rustc on five targets
+/// on 2026-12-08 (the test quotes x86_64-unknown-linux-gnu's).
+pub fn print_cfg<'a>(json: &str, target: &str, release: Release, alloc: Alloc<'a>) -> Result<AString<'a>, PrintCfgError> {
+    use blaze_json::{Event, Limits, Reader};
+    let stable = release == Release::Stable;
+    let json_error = |e: blaze_json::Error| PrintCfgError::Json { at: e.at };
+    let mut reader = Reader::new_in(json.as_bytes(), Limits::SHIPPED, alloc).map_err(json_error)?;
+    let mut lines: blaze_own::AVec<'a, AString<'a>> = blaze_own::Vec::new_in(alloc);
+    let mut panic: Option<AString<'a>> = None;
+    let (mut found, mut lists) = (false, 0u8);
+    // The key open at each depth (1: the top map's, 2: `targets`', 3: the row's).
+    let mut keys: [Option<blaze_json::Str<'_>>; 4] = [None; 4];
+    fn open(keys: &[Option<blaze_json::Str<'_>>; 4], depth: usize, name: &str) -> bool {
+        keys.get(depth).copied().flatten().and_then(|key| key.as_plain()) == Some(name)
+    }
+    while let Some(item) = reader.next().map_err(json_error)? {
+        let depth = reader.depth();
+        if let Event::Key(key) = item.event
+            && let Some(slot) = keys.get_mut(depth)
+        {
+            *slot = Some(key);
+            for deeper in keys.iter_mut().skip(depth + 1) {
+                *deeper = None;
+            }
+        }
+        let at = |d: usize, name: &str| open(&keys, d, name);
+        match item.event {
+            Event::Key(_) if depth == 2 && at(1, "targets") && at(2, target) => found = true,
+            Event::StartList if depth == 4 && at(1, "targets") && at(2, target) && (at(3, "cfg") || at(3, "nightly_cfg")) => lists += 1,
+            Event::Text(text) if depth == 4 && at(1, "targets") && at(2, target) && (at(3, "cfg") || (at(3, "nightly_cfg") && !stable)) => {
+                let mut line = String::new_in(alloc);
+                text.decode_into(&mut line);
+                lines.push(line);
+            }
+            Event::Text(text) if depth == 3 && at(1, "targets") && at(2, target) && at(3, "panic") => {
+                let mut line = String::from_str_in("panic=\"", alloc);
+                text.decode_into(&mut line);
+                line.push('"');
+                panic = Some(line);
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        return Err(PrintCfgError::NoTarget);
+    }
+    let Some(panic) = panic else { return Err(PrintCfgError::Row) };
+    if lists != 2 {
+        return Err(PrintCfgError::Row);
+    }
+    lines.push(panic);
+    let given: &[&str] = if stable { &["debug_assertions"] } else { &["debug_assertions", "overflow_checks", "ub_checks"] };
+    lines.extend(given.iter().map(|cfg| String::from_str_in(cfg, alloc)));
+    lines.sort_unstable();
+    let mut out = String::new_in(alloc);
+    for line in lines.iter() {
+        out.push_str(line.as_str());
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// One answer of the table: did the pinned nightly accept the snippet.
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
@@ -165,8 +268,10 @@ impl Table<'_> {
 
 /// The identity of everything a spawn can be answered with.
 pub fn answers_id(table: &Table<'_>) -> ContentId {
-    let mut hasher = Hasher::new("blaze v2 build-script answers 3");
+    let mut hasher = Hasher::new("blaze v2 build-script answers 4");
     hasher.part(RUSTC_V.as_bytes()).part(COMMIT_HASH.as_bytes()).part(RUSTC_LLVM.as_bytes()).part(CARGO_V.as_bytes());
+    // What [`print_cfg`] answers from.
+    hasher.part(blaze_pins::ANSWERS_JSON.as_bytes());
     hasher.part(crate::probe_ask::DECIDER.as_bytes());
     for row in table.rows {
         hasher.id(&row.key).update(&[u8::from(row.accepted)]);

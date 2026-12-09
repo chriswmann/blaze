@@ -120,6 +120,9 @@ pub enum Why {
     PrintFlag,
     /// A second `--print`: rustc prints each, and one answer is read.
     PrintTwice,
+    /// A flag of [`ERROR_FLAGS`] given twice, or with a value the pinned rustc does not take
+    /// (it exits 1 there; the line is refused rather than answered).
+    PrintFlagRejected,
     /// `--print KIND=PATH`: the answer written to a file.
     PrintToFile,
     /// The output goes to the child's standard output (`-o -`, `--emit kind=-`) and the script
@@ -150,6 +153,7 @@ impl core::fmt::Display for Why {
             Why::FutureEdition => f.write_str("the unstable `future` edition, which blaze's probe checker does not model"),
             Why::PrintFlag => f.write_str("a flag that can change what `--print` prints, which blaze does not model"),
             Why::PrintTwice => f.write_str("a second `--print`, which blaze does not answer"),
+            Why::PrintFlagRejected => f.write_str("`--color`, `--error-format` or `--diagnostic-width` given twice or with a value the pinned rustc rejects"),
             Why::PrintToFile => f.write_str("a `--print` written to a file, which blaze does not answer"),
             Why::OutputRead => f.write_str("an output sent to the child's standard output, which the script reads; a check does not make the emitted bytes"),
             Why::Links => f.write_str("a compile that links, whose success is the linker's; a check does not link"),
@@ -245,18 +249,42 @@ pub fn read_line<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Line<'a, 
     }
 }
 
-/// A `--print` line may hold only `--print` (once), `--target` and how errors are printed.
+/// How errors are printed, as the pinned rustc takes it on a `--print` line: each flag once,
+/// with one of its values (`None`: a `usize`, as rustc parses `--diagnostic-width`). rustc exits
+/// 1 on any other value or a repeat, so such a line is refused, never answered (checked against
+/// the pinned rustc on 2026-12-09).
+const ERROR_FLAGS: &[(&str, Option<&[&str]>)] = &[
+    ("--color", Some(&["auto", "always", "never"])),
+    ("--error-format", Some(&["human", "human-unicode", "json", "pretty-json", "short"])),
+    ("--diagnostic-width", None),
+];
+
+/// A `--print` line may hold only `--print` (once), `--target` and how errors are printed
+/// ([`ERROR_FLAGS`]).
 fn print_words(args: &[&str]) -> Result<(), Refused> {
-    const TAKES: &[&str] = &["--print", "--target", "--color", "--error-format", "--diagnostic-width"];
+    const TAKES: &[&str] = &["--print", "--target"];
     let mut prints = 0;
+    let mut seen = [false; ERROR_FLAGS.len()];
     let mut at = 0;
     while at < args.len() {
         let arg = args[at];
-        let (name, joined) = match arg.split_once('=') {
-            Some((name, _)) => (name, true),
-            None => (arg, false),
+        let (name, value, step) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value), 1),
+            None => (arg, args.get(at + 1).copied(), 2),
         };
-        if !TAKES.contains(&name) {
+        if let Some(flag) = ERROR_FLAGS.iter().position(|(flag, _)| *flag == name) {
+            let (Some(taken), Some(&(_, values))) = (seen.get_mut(flag), ERROR_FLAGS.get(flag)) else {
+                return Err(Refused { at, why: Why::PrintFlag });
+            };
+            let good = value.is_some_and(|value| match values {
+                Some(values) => values.contains(&value),
+                None => value.parse::<usize>().is_ok(),
+            });
+            if *taken || !good {
+                return Err(Refused { at, why: Why::PrintFlagRejected });
+            }
+            *taken = true;
+        } else if !TAKES.contains(&name) {
             return Err(Refused { at, why: Why::PrintFlag });
         }
         if name == "--print" {
@@ -265,7 +293,7 @@ fn print_words(args: &[&str]) -> Result<(), Refused> {
                 return Err(Refused { at, why: Why::PrintTwice });
             }
         }
-        at += if joined { 1 } else { 2 };
+        at += step;
     }
     Ok(())
 }

@@ -227,6 +227,21 @@ fn probe_check_a_flag_not_understood_is_refused_by_name() {
     assert_eq!(refused(&["--print", "cfg", "--cfg", "x"], &QUIET), Some(Refused { at: 2, why: Why::PrintFlag }));
     assert_eq!(refused(&["--print", "cfg", "--print", "sysroot"], &QUIET), Some(Refused { at: 2, why: Why::PrintTwice }));
     assert_eq!(refused(&["--print", "cfg=/out/cfg.txt"], &QUIET), Some(Refused { at: 1, why: Why::PrintToFile }));
+    // How errors are printed: values and repeats the pinned rustc exits 1 on are refused
+    // (checked against it on 2026-12-09); CONTROL: the values it takes are read.
+    let rejected = Some(Refused { at: 2, why: Why::PrintFlagRejected });
+    for line in [
+        &["--print", "cfg", "--color", "bogus"][..],
+        &["--print", "cfg", "--error-format=human-annotate-rs"],
+        &["--print", "cfg", "--diagnostic-width", "-1"],
+    ] {
+        assert!(refused(line, &QUIET) == rejected, "{line:?}");
+    }
+    let no_value = Some(Refused { at: 2, why: Why::Line(crate::probe_ask::Why::NoValue) });
+    assert!(refused(&["--print", "cfg", "--diagnostic-width"], &QUIET) == no_value, "probe_ask's reader refuses it first");
+    assert!(refused(&["--print", "cfg", "--color=always", "--color=never"], &QUIET) == Some(Refused { at: 3, why: Why::PrintFlagRejected }));
+    let read = ["--print", "cfg", "--color", "never", "--error-format=pretty-json", "--diagnostic-width", "+5"];
+    assert!(refused(&read, &QUIET).is_none(), "CONTROL: values rustc takes");
     assert_eq!(refused(&["-"], &QUIET), Some(Refused { at: 0, why: Why::Links }), "a bin with no --emit links");
     assert_eq!(refused(&["--crate-type=lib", "-"], &QUIET), None, "an rlib's link is an archive");
     // rustix 0.38's `-o -`: its stdout is `Stdio::null()`, so read; piped, it is refused.
