@@ -1495,7 +1495,8 @@ pub(crate) fn compile_build_script(
 /// and publishes its executable in `<store>/build-script/modules/<key>`, the record
 /// `script_unit::module_of_native_files` finds with `files` and `deps`; returns its `bin-sha256`.
 /// The identity's `files` line is computed here and must equal the asked `files` (the lookup's
-/// own), and its `deps` line is the asked `deps`, the digest the lookup and the run key hold.
+/// own), its `deps` line is the asked `deps`, the digest the lookup and the run key hold, and its
+/// code builder's lines are this command's (`script_modules::made_by`).
 #[expect(clippy::too_many_arguments, reason = "the native build-script entry: cx, store, inputs, unit id, and the lookup's identity parts")]
 pub(crate) fn compile_native_build_script(
     cx: &bstd::cx::Cx,
@@ -1508,6 +1509,7 @@ pub(crate) fn compile_native_build_script(
     files: Option<&str>,
     deps: Option<&str>,
 ) -> Result<Hex64, SelfCompileError> {
+    let made = crate::script_modules::made_by(&inputs.producers);
     let words = inputs.heap.alloc();
     let refused = |what: &str| -> SelfCompileError {
         NativeEmitError { words: text_in(words, |o| head(o, "compiling a build script for the host", None).str(package).str(" ").str(version).str(": ").str(what)) }.into()
@@ -1552,7 +1554,11 @@ pub(crate) fn compile_native_build_script(
         if let Some(hex) = deps {
             o.str("deps ").str(hex).str("\n");
         }
-        o.str("target ").str(crate::graph::TRIPLE).str("\ntoolchain ").str(blaze_toolchain::PINNED.hex().as_str()).str("\nbuilder blaze-native\n")
+        o.str("target ").str(crate::graph::TRIPLE).str("\n");
+        for line in made.lines() {
+            o.str(line).str("\n");
+        }
+        o.str("builder blaze-native\n")
     });
     let key = Hex64::from_bytes(blaze_sha256::digest(identity.as_bytes()));
     let bin_sha256 = Hex64::from_bytes(blaze_sha256::digest(&built.image));
@@ -1656,9 +1662,10 @@ fn lookup_cached_build_script_module<'a>(
     feats: &[&str],
     files_digest: Option<&str>,
     deps_digest: Option<&str>,
+    made: &script_unit::MadeBy,
     alloc: Alloc<'a>,
 ) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
-    let found = script_unit::module_of_files_and_deps(store, name, version, feats, files_digest, deps_digest).map_err(|why| SelfCompileError::ModuleRecord {
+    let found = script_unit::module_of_files_and_deps(store, name, version, feats, files_digest, deps_digest, made).map_err(|why| SelfCompileError::ModuleRecord {
         package: name.to_owned(),
         why: std::format!("looking up cached build-script module {name} {version} in {}: {why}", store.display()),
     })?;
@@ -1769,6 +1776,7 @@ fn ensure_build_script_unit(
     // Fast path: already compiled and cached on disk. No record is a miss; a store that cannot
     // be looked in, or a record without its digest, is an error naming it, never compiled again
     // in its place ([`lookup_cached_build_script_module`]).
+    let made = crate::script_modules::made_by(producers);
     if let Some(digest) = lookup_cached_build_script_module(
         store,
         unit.name.as_str(),
@@ -1776,6 +1784,7 @@ fn ensure_build_script_unit(
         &feats,
         files_digest.as_deref(),
         deps_digest.as_deref(),
+        &made,
         heap.alloc(),
     )? {
         return Ok(digest.as_str().to_owned());
@@ -1802,7 +1811,6 @@ fn ensure_build_script_unit(
         revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
     }
 
-    let id = blaze_toolchain::PINNED;
     let mut identity = std::format!(
         "{}\nname {}\nversion {}\nfeatures {}\n",
         script_unit::WASM_MODULE_HEADER,
@@ -1816,7 +1824,10 @@ fn ensure_build_script_unit(
     if let Some(hex) = &deps_digest {
         let _ = writeln!(identity, "deps {hex}");
     }
-    let _ = writeln!(identity, "toolchain {id}\nwasm-target {WASM64_TARGET}");
+    for line in made.lines() {
+        let _ = writeln!(identity, "{line}");
+    }
+    let _ = writeln!(identity, "wasm-target {WASM64_TARGET}");
     for &(name, value) in WASM64_TARGET_EXTRA_CFGS {
         match value {
             Some(val) => {
@@ -2363,6 +2374,7 @@ fn run_dep_build_script(
 ) -> Result<std::vec::Vec<u8>, SelfCompileError> {
     // Ensure the build script's own wasm64 module exists first (`graph` here is already `wasm_graph`).
     let _ = ensure_build_script_unit(cx, store, graph, Some(graph), lock, checkout, members, producers, heap, dep_probes, bs_id, None, depth + 1)?;
+    let made = crate::script_modules::made_by(producers);
     let frame = Frame::with_reserve(128 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve dep build-script frame")))?;
     let erased = Erased::new(&frame);
@@ -2471,6 +2483,7 @@ fn run_dep_build_script(
         spawn_setting: Arc::new(spawn_setting),
         files_digest: files_digest.as_deref(),
         deps_digest: deps_digest.as_deref(),
+        made: &made,
     };
     let mut side_cfg: AVec<'_, CfgAtom<'_>> = OwnVec::with_capacity_in(tc_cfg.len(), alloc);
     for (k, v) in tc_cfg {
@@ -5857,6 +5870,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             spawn_setting: Arc::new(dep_script_spawn_setting(Some(spawn))),
             files_digest: None,
             deps_digest: None,
+            made: &crate::script_modules::made_by(&Producers::for_tests(b"wasm64-compile-test")),
         };
         assert!(
             setting.c_probes.is_some(),
@@ -7195,6 +7209,7 @@ dependencies = [
         let scratch = ScratchDir::new("cache-lookup");
         let frame = Frame::with_reserve(256 << 10, Tag::Other).expect("frame");
         let heap = blaze_own::testing::heap();
+        let made = crate::script_modules::made_by(&Producers::for_tests(b"cache-lookup"));
 
         // 1. Clean empty store -> explicit Ok(None) cache miss.
         let empty_store = scratch.mkdir("empty-store");
@@ -7205,6 +7220,7 @@ dependencies = [
             &["alloc"],
             None,
             Some("deadbeef"),
+            &made,
             heap.alloc(),
         )
         .expect("empty store must return Ok(None)");
@@ -7220,6 +7236,7 @@ dependencies = [
             &["alloc"],
             None,
             Some("deadbeef"),
+            &made,
             heap.alloc(),
         )
         .expect_err("unreadable/corrupt build-script module store must propagate Err");
@@ -7229,10 +7246,10 @@ dependencies = [
         );
 
         // 3. Cached record dir present with valid identity but missing `wasm-sha256` -> Err (NOT cache miss!).
-        let id = blaze_toolchain::PINNED;
+        let [code_builder, toolchain] = made.lines();
         let identity = bstd::mem::format_in!(
             &frame,
-            "{}\nname ring\nversion 0.17.14\nfeatures alloc\ndeps deadbeef\ntoolchain {id}\nwasm-target {WASM64_TARGET}\n{}\nbuilder blaze-wasm64\n",
+            "{}\nname ring\nversion 0.17.14\nfeatures alloc\ndeps deadbeef\n{code_builder}\n{toolchain}\nwasm-target {WASM64_TARGET}\n{}\nbuilder blaze-wasm64\n",
             script_unit::WASM_MODULE_HEADER,
             script_unit::shim_line(),
         );
@@ -7245,6 +7262,7 @@ dependencies = [
             &["alloc"],
             None,
             Some("deadbeef"),
+            &made,
             heap.alloc(),
         )
         .expect_err("missing wasm-sha256 in existing cached module dir must propagate Err");
@@ -7262,6 +7280,7 @@ dependencies = [
             &["alloc"],
             None,
             Some("deadbeef"),
+            &made,
             heap.alloc(),
         )
         .expect("valid cached module must succeed")

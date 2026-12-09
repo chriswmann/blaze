@@ -3984,6 +3984,8 @@ impl HeadsStage {
         // Built lazily only if a task's file is in no member crate's items record, avoiding
         // probing `view.cell` for every standing member crate on normal incremental edits.
         let mut no_member_cells: Option<Vec<CellId, &Frame>> = None;
+        // The words of an unread member's refusal, made once for every task they refuse.
+        let mut unread_why: Option<&'static str> = None;
         // Every member's items record was read: then a file none lists is no unit's (a `cfg` on
         // its `mod` cut it in every unit, engine_body_plan.rs), not a refusal.
         let mut every_member_read = true;
@@ -4308,25 +4310,26 @@ impl HeadsStage {
                     let out = no_units_out(task.planned.name);
                     buffer.done.push(Done { name: task.planned.name, key: task.key, out, defines: SVec::new_in(alloc), reads, findings: 0, failed: false });
                 }
+                // Some member's records could not be read this command, so whether a unit holds
+                // its file is not known: a stage that could not start the work. The refusal is
+                // owed with no reads (blaze-engine invariant 13, `Stands::OwedNextRequest`): the
+                // next request enters it again whatever moved. Not a row on every member's files
+                // cell: that read list is the members' count long for each such task, and a crate
+                // every member depends on failing refuses tens of thousands of them (45k tasks
+                // times 900 cells held 2.9 GB of the request's arena in `blaze check .`, and
+                // the run was stopped for memory).
                 (None, _) => {
-                    let no_member = no_member_cells.get_or_insert_with(|| {
-                        let mut cells = Vec::new_in(frame);
-                        cells.push(graph_cell);
-                        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at))) {
-                            let scope_name = blaze_drive::key::crate_scope_name(&list.key(member));
-                            let prefix = list.key(member).prefix();
-                            cells.push(crate::engine_body_plan::file_not_held_cell(view, scope_name, prefix));
-                        }
-                        cells
+                    let why = *unread_why.get_or_insert_with(|| {
+                        crate::engine_head_notes::leak(
+                            g,
+                            format_args!(
+                                "its file is in no member crate's items record, and {unread_count} member(s)' records could not be read, the first because {} (engine_heads.rs `run_items`)",
+                                unread.unwrap_or("of no cause kept (engine_heads.rs `run_items` keeps the first)")
+                            ),
+                        )
                     });
-                    let why = crate::engine_head_notes::leak(
-                        g,
-                        format_args!(
-                            "its file is in no member crate's items record, and {unread_count} member(s)' records could not be read, the first because {} (engine_heads.rs `run_items`)",
-                            unread.unwrap_or("of no cause kept (engine_heads.rs `run_items` keeps the first)")
-                        ),
-                    );
-                    refuse(task, why, no_member, buffer);
+                    refuse(task, why, &[], buffer);
+                    buffer.owed.push(task.planned.name);
                 }
                 // Its member's names cell, each scope crate's that had records, and the one the
                 // scope was cut at, read ABSENT: its task that comes, or its fix, moves the row.

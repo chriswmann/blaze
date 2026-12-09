@@ -1524,7 +1524,7 @@ impl<'f> ScriptsStage<'f> {
         let made = work::unwinding(|| {
             crate::scripts::job(
                 cx, handles.root, store, &mut self.scripts, &mut names.names, handles.env, handles.probes,
-                self.planned_script_probes.as_slice(), tool,
+                self.planned_script_probes.as_slice(), tool, &handles.producers,
                 handles.workers.get(), handles.lock, handles.members, &drive, frame, jobs,
             )
         });
@@ -2019,6 +2019,7 @@ impl<'f> ScriptsStage<'f> {
                 files: module.files,
                 deps,
                 expected_probes,
+                made: crate::script_modules::made_by(&handles.producers),
             };
             // Either runner self-compiles on a miss (wasm64, or the host's executable, D235).
             let compile = queue.ensure_compile_inputs(cx, store, graph_key, handles)?;

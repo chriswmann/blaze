@@ -124,6 +124,13 @@ pub(crate) struct ScriptModule {
     pub deps: Option<&'static str>,
 }
 
+/// This command's code builder as a module's identity lines (blaze-proc-macro
+/// `script_unit::MadeBy`): the `CodeBuilder` producer of `producers` over the pinned toolchain.
+/// The one home: the lookups match, and the builders write, what this returns.
+pub(crate) fn made_by(producers: &blaze_ids::producer::Producers) -> blaze_proc_macro::script_unit::MadeBy {
+    blaze_proc_macro::script_unit::MadeBy::new(producers.get::<blaze_ids::producer::CodeBuilder>().id(), blaze_toolchain::PINNED.hex().as_str())
+}
+
 /// What one lookup is for: the run's placement and the script unit's exact graph id, package,
 /// version, features, optional path-package `files` digest, and optional build-dependency `deps`
 /// digest.
@@ -139,6 +146,8 @@ pub(crate) struct Wanted<'w> {
     /// `wasm64-blaze-wasip1` closure executes dependency build scripts), verified again before
     /// publishing on a cache miss (Rule 21).
     pub expected_probes: Option<crate::wasm64_compile::Hex64>,
+    /// This command's code builder: a module blaze compiled is found only when it names it.
+    pub made: blaze_proc_macro::script_unit::MadeBy,
 }
 
 /// One build-script module lookup & on-miss self-compile: looks up
@@ -161,11 +170,11 @@ pub(crate) fn run<'b>(
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under the home, and HOME is not set"));
     };
     let store = std::path::Path::new(home).join(".blaze/v2");
-    let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
+    let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes, made } = wanted;
     let host = crate::graph::TRIPLE;
     let (found, digest_file) = match ran_as {
-        RanAs::Wasm => (blaze_proc_macro::script_unit::module_of_files_and_deps(&store, package, version, features, files, deps), "wasm-sha256"),
-        RanAs::Native => (blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files, deps), "bin-sha256"),
+        RanAs::Wasm => (blaze_proc_macro::script_unit::module_of_files_and_deps(&store, package, version, features, files, deps, &made), "wasm-sha256"),
+        RanAs::Native => (blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files, deps, &made), "bin-sha256"),
     };
     let unread = |error: &blaze_proc_macro::script_unit::ModuleLookupError| {
         let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");

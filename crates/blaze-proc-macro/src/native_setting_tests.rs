@@ -140,7 +140,7 @@ fn unit(name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<
 }
 
 /// A `build` command's setting over `store` with `native` (no spawns, no try-compile answers).
-fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s> {
+fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>, made: &'s crate::script_unit::MadeBy) -> Setting<'s> {
     Setting {
         store,
         target: HOST,
@@ -154,6 +154,7 @@ fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s
         spawn_setting: Arc::new(SpawnSetting::off()),
         files_digest: None,
         deps_digest: None,
+        made,
     }
 }
 
@@ -176,7 +177,8 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
 
     let store = folder("reaches-store");
     let runtime = ScriptRuntime::new(&store).unwrap_or_else(|e| panic!("{e}"));
-    let setting_with = |native| setting(&store, native);
+    let made = crate::script_unit::MadeBy::new(&blaze_ids::ContentId([1; 32]), "ab");
+    let setting_with = |native| setting(&store, native, &made);
     let run = |setting: &Setting<'_>| {
         let tree = Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None };
         outputs(&runtime, setting, &graph, UnitId(0), tree, ScriptRoot::package(), &[], alloc)

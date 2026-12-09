@@ -110,9 +110,10 @@ Known gaps, as found in the tree:
   exception) and cuts the toolchain shelf, refusing a `PINNED` the cut does not reproduce (re-cut
   it after `library/` or bstd's crates change, then commit it). The merge gate
   (`.github/workflows/blaze.yaml`) runs the hello-world smoke and the x86-64 port's cargo tests;
-  not `blaze test .`, which the selector's gaps keep red, nor `blaze check .`, which the OOM killer
-  stops on a 16 GB machine (checking `emit_sota_x64`'s and `emit_sota_a64_with_abi_profile`'s
-  bodies holds 13.6 GB; `agents/feature-requests.md`). GitHub Actions must be enabled on the
+  not `blaze test .`, which the selector's gaps keep red, nor `blaze check .`, which fills a 16 GB
+  machine. As of 2026-12-09 it reaches Bodies with about 14 GB held, most of it the request's
+  arena grown in Outlines, Names and Heads (`agents/feature-requests.md`, "Traced and fixed
+  2026-12-09"). GitHub Actions must be enabled on the
   repository (Settings, Actions) for any of it to run. `release.yaml` builds
   `x86_64-unknown-linux-gnu` only and publishes to this repository's GitHub Releases (upstream's
   R2 bucket is not written); `site/install.sh` installs from there. `llvm.yaml` runs by hand

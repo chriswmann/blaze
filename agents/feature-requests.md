@@ -466,6 +466,48 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Observed too:** `blaze check .` of this workspace with a fresh build-script compile passed
   12 GB RSS while self-compiling scripts (a watchdog stopped it before any script ran); the
   `blaze make` lines named fns `list` and `define` of 1–2.5 MB entry each. Not traced yet.
+- **Traced and fixed 2026-12-09 (the request's arena in `blaze check .`, 4 cores, 15 GB):**
+  - A gdb breakpoint on `Region::grow` (its `self` and `len` in `rsi`/`rdx`, 17,732 commits, the
+    request's region 7.0 GiB) put 2.9 GiB at engine_heads.rs `refuse` in the unread-member arm
+    and 1.8 GiB at blaze-engine overlay.rs `set_cell` in the merge of those rows.
+  - **Cause 1, a key that missed an input (rule 21):** the script SIGSEGVs and blaze-emit's
+    and blaze-cli's exit 125 were stale native `script.bin`s. A module's identity named its
+    package, files, deps, target and toolchain, never the code builder that made it, and the
+    lookup never compared the `toolchain` line either. A script compiled while the selector put
+    an unbuilt stub in place of `__cpuid_count` ran again after `asm!` was built. With the
+    module store moved aside, every cc-crate script passed. Fixed: blaze-proc-macro
+    `script_unit::MadeBy` (the `CodeBuilder` producer id and the pinned toolchain), written by
+    both builders (blaze-native, blaze-wasm64) and required by `module_where` of any record a
+    blaze builder made (`script_modules::made_by`, one home). Test:
+    `a_module_another_code_builder_made_is_not_found`. **Same class, not yet fixed:**
+    proc-macro modules (blaze-proc-macro `module.rs` `identity`) are invalidated by bumping a
+    hand-kept "form N" header after each code-generator fix; the `CodeBuilder` line belongs in
+    that identity too, and then the form bumps stop.
+  - **Cause 2, reads O(members) per refused task:** an unread member's refusal read every
+    member's `file_not_held_cell` (about 900 cells) for each of about 45,000 head tasks. That
+    refusal is now owed with no reads (`Stands::OwedNextRequest`, blaze-engine invariant 13: a
+    stage that could not start the work), so the next request enters it again whatever moved.
+    The cost is that no certificate stands while a member's names fail. With both fixes, Heads
+    ends for the first time (180,449 tasks in 90 s; the request's arena grew 1.9 GB in it) and
+    the check reaches Bodies. No unit test plants an unreadable member for Heads; one is owed.
+  - **What still fills memory:** the request's arena grew 1.4 GB in Outlines (6,040 tasks that
+    put 128 MB of records), 3.3 GB in Names and 1.9 GB in Heads. `Api` is 8.4 GB live and the
+    footprint 14.2 GB as Bodies starts, and Bodies then crawls (2,311 of 268,036 in 636 s) under
+    memory pressure. Next: trace Outlines' and Names' growth the same way (per-site bytes),
+    since each is many times what its stage puts.
+  - **Scripts that still fail (2026-12-09):**
+    - blaze-emit's and blaze-cli's stub a vector `shr` of `u32` lanes by a vector count, which
+      has no SSE2 instruction; it wants a per-lane loop through the red zone.
+    - `cranelift-codegen`'s and `wasmtime`'s build scripts stop at front2 links.rs: `#[export_name
+      = ".."]` is refused (`pulley_macros`, `wasmtime_internal_versioned_export_macros`). These
+      are never stored, so every check compiles them again (about 100 s, and the 12 GB peak in
+      Scripts). blaze-proc-macro depends on wasmtime, so blaze-cli and its test crates stay
+      unread until this is built.
+    - zstd-safe: a `links` package that is a workspace member is not built.
+    - flecs-c and hyperion-flecs-c: the vendored submodule is not populated in this checkout.
+  - **Tool built for it (rule 88):** the scratchpad gdb trace attributes the request's arena by
+    caller. A blaze flag that prints each failed task's words as it fails would have saved four
+    rebuilds; today they print only at the command's end, which a stopped run never reaches.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with

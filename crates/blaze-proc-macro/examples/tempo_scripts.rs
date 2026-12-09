@@ -323,6 +323,8 @@ fn main() {
         spawn_setting: Arc::clone(&setup.spawn),
         files_digest: None,
         deps_digest: None,
+        // The bootstrap's modules name no code builder; this example looks up only those.
+        made: &blaze_proc_macro::script_unit::MadeBy::new(&blaze_ids::ContentId([0; 32]), "none"),
     };
     let units = &graph.units;
     let mut trees: BTreeMap<LockId, (Tree, ScriptRoot)> = BTreeMap::new();

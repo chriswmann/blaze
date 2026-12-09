@@ -66,7 +66,39 @@ pub struct Setting<'s> {
     /// (checksum, git commit, or path files digest) so edits to build-dependencies invalidate
     /// cached modules (rule 21). `None` when the build script has no build-dependencies.
     pub deps_digest: Option<&'s str>,
+    /// What this command's code builder is ([`MadeBy`]): a module blaze compiled is this
+    /// script's only when its identity names it.
+    pub made: &'s MadeBy,
 }
+
+/// What made a module record blaze's own builders compile (rule 21): the code builder's
+/// producer id (D105, blaze-ids `CodeBuilder`) and the pinned toolchain, as two identity lines.
+/// A module another code builder made is not this ask's: one compiled while the builder put an
+/// unbuilt stub in place of a function (an x86-64 `asm!`) would otherwise run again after the
+/// builder builds that function. The one home of the lines: a builder writes [`MadeBy::lines`]
+/// into the identity it publishes, and [`module_where`] matches them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeBy {
+    code_builder: String,
+    toolchain: String,
+}
+
+impl MadeBy {
+    /// The lines of the code builder `code_builder` (its producer id) over the pinned
+    /// toolchain `toolchain_hex` (blaze-toolchain `PINNED`'s hex).
+    pub fn new(code_builder: &blaze_ids::ContentId, toolchain_hex: &str) -> MadeBy {
+        MadeBy { code_builder: format!("code-builder {code_builder:x}"), toolchain: format!("toolchain {toolchain_hex}") }
+    }
+
+    /// The identity lines, each without its newline.
+    pub fn lines(&self) -> [&str; 2] {
+        [self.code_builder.as_str(), self.toolchain.as_str()]
+    }
+}
+
+/// The `builder` lines of the records blaze's own code builder makes. A record with neither (a
+/// bootstrap's prebuilt binary or module) was made by no [`MadeBy`] and is matched without one.
+const MADE_BY_BLAZE: [&str; 2] = ["builder blaze-native", "builder blaze-wasm64"];
 
 /// A script ready to run: its loaded module, its sandboxed inputs, its environment.
 pub struct Prepared<'a> {
@@ -138,23 +170,13 @@ impl core::fmt::Display for UnitScriptError {
 
 impl core::error::Error for UnitScriptError {}
 
-/// The module record (`<store>/build-script/modules/<key>`) of `name version` compiled with
-/// exactly `features`: the one whose identity names all three (and no `files` line, for a
-/// lock-pinned package). A native script's record (its identity has a `target` line, D69) is
-/// never it: that one holds `script.bin`, not a module. `Ok(None)`: the store holds no such
-/// record (no `modules` folder at all included).
-pub fn module_of(store: &Path, name: &str, version: &str, features: &[&str]) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, None, None, None)
-}
-
-/// [`module_of`] for a package with optional `files <sha256>` identity line (workspace members
-/// and external path packages pass `Some(hex)`; lock-pinned packages pass `None`).
-pub fn module_of_files(store: &Path, name: &str, version: &str, features: &[&str], files: Option<&str>) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, None, files, None)
-}
-
-/// [`module_of_files`] with optional `deps <sha256>` identity line covering the build script's
-/// transitive build-dependencies (rule 21).
+/// The wasm module record (`<store>/build-script/modules/<key>`) of `name version` compiled
+/// with exactly `features`: the one whose identity names all three, the `files <sha256>` line
+/// of a workspace member or path package (`None` for a lock-pinned one: no `files` line), the
+/// `deps <sha256>` line covering the build script's transitive build-dependencies (rule 21),
+/// and, for one blaze compiled, `made`'s lines. A native script's record (its identity has a
+/// `target` line, D69) is never it: that one holds `script.bin`, not a module. `Ok(None)`: the
+/// store holds no such record (no `modules` folder at all included).
 pub fn module_of_files_and_deps(
     store: &Path,
     name: &str,
@@ -162,15 +184,16 @@ pub fn module_of_files_and_deps(
     features: &[&str],
     files: Option<&str>,
     deps: Option<&str>,
+    made: &MadeBy,
 ) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, None, files, deps)
+    module_where(store, name, version, features, None, files, deps, made)
 }
 
 /// The native binary record (`<store>/build-script/modules/<key>`, holding `script.bin`) of
 /// `name version` built for `host` with exactly `features` (D69: the interim builder's
 /// `native` mode, whose identity adds `target <host>`).
-pub fn module_of_native(store: &Path, name: &str, version: &str, features: &[&str], host: &str) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, Some(host), None, None)
+pub fn module_of_native(store: &Path, name: &str, version: &str, features: &[&str], host: &str, made: &MadeBy) -> Result<Option<PathBuf>, ModuleLookupError> {
+    module_where(store, name, version, features, Some(host), None, None, made)
 }
 
 /// [`module_of_native`] with optional `files <sha256>` identity line for path packages and the
@@ -187,12 +210,13 @@ pub fn module_of_native_files(
     host: &str,
     files: Option<&str>,
     deps: Option<&str>,
+    made: &MadeBy,
 ) -> Result<Option<PathBuf>, ModuleLookupError> {
-    if let Some(found) = module_where(store, name, version, features, Some(host), files, deps)? {
+    if let Some(found) = module_where(store, name, version, features, Some(host), files, deps, made)? {
         return Ok(Some(found));
     }
     if files.is_some() {
-        return module_where(store, name, version, features, Some(host), None, deps);
+        return module_where(store, name, version, features, Some(host), None, deps, made);
     }
     Ok(None)
 }
@@ -725,8 +749,11 @@ pub fn shim_line() -> String {
 /// The record whose header matches [`NATIVE_MODULE_HEADER`] (for `host: Some`) or
 /// [`WASM_MODULE_HEADER`] (for `host: None`), and whose identity names `name`, `version`,
 /// `features` and, for `host`, `target <host>`; for `None`, one with no `target` line and this
-/// host's [`shim_line`] (a wasm module). Two such records are a typed refusal, never the first in
-/// the listing's order.
+/// host's [`shim_line`] (a wasm module). A record blaze's own code builder made (a `builder`
+/// line of [`MADE_BY_BLAZE`]) must also name `made`'s lines: another builder's is not this
+/// ask's, so it never matches and never collides as `Ambiguous` with this builder's. Two such
+/// records are a typed refusal, never the first in the listing's order.
+#[expect(clippy::too_many_arguments, reason = "the identity's parts, each a line it must name")]
 fn module_where(
     store: &Path,
     name: &str,
@@ -735,6 +762,7 @@ fn module_where(
     host: Option<&str>,
     files: Option<&str>,
     deps: Option<&str>,
+    made: &MadeBy,
 ) -> Result<Option<PathBuf>, ModuleLookupError> {
     let mut sorted = features.to_vec();
     sorted.sort_unstable();
@@ -767,7 +795,8 @@ fn module_where(
             Some(want) => identity.lines().any(|l| l == want),
             None => !identity.lines().any(|l| l.starts_with("deps ")),
         };
-        header_fits && runner_fits && files_fits && deps_fits && lines.iter().all(|want| identity.lines().any(|l| l == want))
+        let made_fits = !identity.lines().any(|l| MADE_BY_BLAZE.contains(&l)) || made.lines().iter().all(|want| identity.lines().any(|l| l == *want));
+        header_fits && runner_fits && files_fits && deps_fits && made_fits && lines.iter().all(|want| identity.lines().any(|l| l == want))
     });
     let Some((first, _)) = fits.next() else { return Ok(None) };
     match fits.next() {
@@ -867,6 +896,7 @@ pub fn prepare_viewing_on<'a>(
         &features,
         setting.files_digest,
         setting.deps_digest,
+        setting.made,
     )
     .map_err(UnitScriptError::Lookup)?
     .ok_or_else(|| UnitScriptError::NoModule {
@@ -1241,7 +1271,49 @@ mod tests {
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
     use blaze_unit_graph::UnitId;
 
-    use super::{dep_metadata, order_after};
+    use super::{MadeBy, dep_metadata, order_after};
+
+    /// A code builder's lines: the producer id `byte` repeated, over the pinned toolchain `ab`.
+    fn made_by(byte: u8) -> MadeBy {
+        MadeBy::new(&blaze_ids::ContentId([byte; 32]), "ab")
+    }
+
+    /// `made`'s lines, each ended, for an identity a test writes.
+    fn made_lines(made: &MadeBy) -> String {
+        made.lines().iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    /// The cause: a module blaze compiled is found only by the code builder that made it. A
+    /// native script built by builder 1 (one that stubbed a function builder 2 builds) is not
+    /// builder 2's, and builder 2's own record beside it is found alone, never `Ambiguous`. A
+    /// bootstrap's prebuilt binary names no builder and is found by either. The control: with
+    /// the same builder the record is found.
+    #[test]
+    fn a_module_another_code_builder_made_is_not_found() {
+        let store = std::env::temp_dir().join(format!("blaze-script-unit-made-by-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        let host = "x86_64-unknown-linux-gnu";
+        let (one, two) = (made_by(1), made_by(2));
+        let write = |dir: &str, made: Option<&MadeBy>, builder: &str| {
+            let at = store.join("build-script/modules").join(dir);
+            std::fs::create_dir_all(&at).expect("create a module dir");
+            let lines = made.map(made_lines).unwrap_or_default();
+            let identity = format!("{}\nname blake3\nversion 1.8.7\nfeatures std\ntarget {host}\n{lines}builder {builder}\n", super::NATIVE_MODULE_HEADER);
+            std::fs::write(at.join("identity"), identity).expect("write a module identity");
+            at
+        };
+        let by_one = write("by-one", Some(&one), "blaze-native");
+        let found = |made: &MadeBy| super::module_of_native(&store, "blake3", "1.8.7", &["std"], host, made).expect("look the module up");
+        bstd::test::assert_eq!(found(&one), Some(by_one.clone()), "the control: the builder that made it finds it");
+        bstd::test::assert_eq!(found(&two), None, "another code builder's module was found");
+        let by_two = write("by-two", Some(&two), "blaze-native");
+        bstd::test::assert_eq!(found(&two), Some(by_two), "this builder's record is found beside another's");
+        bstd::test::assert_eq!(found(&one), Some(by_one), "and the other's by its own builder");
+        let _ = std::fs::remove_dir_all(&store);
+        let bootstrap = write("bootstrap", None, "bootstrap");
+        bstd::test::assert_eq!(found(&two), Some(bootstrap), "a bootstrap's record names no code builder");
+        let _ = std::fs::remove_dir_all(&store);
+    }
 
     /// Two packages: `sys` has `links = "aws-lc"` and prints its include folder both ways;
     /// `user` depends on it directly. `user`'s script runs after `sys`'s and is given
@@ -1310,7 +1382,8 @@ mod tests {
             )
             .expect("write stale identity");
         }
-        let miss = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup stale");
+        let made = made_by(1);
+        let miss = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None, &made).expect("lookup stale");
         assert_eq!(miss, None, "stale/wasm32 modules must not match WASM_MODULE_HEADER ({})", super::WASM_MODULE_HEADER);
 
         // Current wasm64 v8 module placed alongside stale/wasm32 modules matches uniquely (never Ambiguous).
@@ -1318,10 +1391,10 @@ mod tests {
         std::fs::create_dir_all(&fresh_dir).expect("create fresh dir");
         std::fs::write(
             fresh_dir.join("identity"),
-            format!("{}\nname demo\nversion 0.1.0\nfeatures \n{shim}\nbuilder blaze-wasm64\n", super::WASM_MODULE_HEADER),
+            format!("{}\nname demo\nversion 0.1.0\nfeatures \n{}{shim}\nbuilder blaze-wasm64\n", super::WASM_MODULE_HEADER, made_lines(&made)),
         )
         .expect("write fresh identity");
-        let hit = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup v7");
+        let hit = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None, &made).expect("lookup v7");
         assert_eq!(hit, Some(fresh_dir));
 
         let _ = std::fs::remove_dir_all(&store);
@@ -1341,7 +1414,7 @@ mod tests {
         .expect("write non-v3 native identity");
 
         // Non-v3 native record is ignored.
-        let miss = super::module_of_native(&store, "libproc", "0.14.11", &[], host).expect("lookup non-v3 native");
+        let miss = super::module_of_native(&store, "libproc", "0.14.11", &[], host, &made_by(1)).expect("lookup non-v3 native");
         assert_eq!(miss, None, "non-v3 native module must not match NATIVE_MODULE_HEADER ({})", super::NATIVE_MODULE_HEADER);
 
         // Existing v3 native record coexisting beside non-v3 matches uniquely (no re-bootstrap, never Ambiguous).
@@ -1352,7 +1425,7 @@ mod tests {
             format!("{}\nname libproc\nversion 0.14.11\nfeatures \ntarget {host}\nbuilder bootstrap\n", super::NATIVE_MODULE_HEADER),
         )
         .expect("write native v3 identity");
-        let hit = super::module_of_native(&store, "libproc", "0.14.11", &[], host).expect("lookup native v3");
+        let hit = super::module_of_native(&store, "libproc", "0.14.11", &[], host, &made_by(1)).expect("lookup native v3");
         assert_eq!(hit, Some(v3_dir));
 
         let _ = std::fs::remove_dir_all(&store);
@@ -1372,15 +1445,16 @@ mod tests {
             std::fs::create_dir_all(dir).expect("create a module dir");
             std::fs::write(dir.join("identity"), identity).expect("write a module identity");
         }
-        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None).expect("lookup native 1");
+        let made = made_by(1);
+        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None, &made).expect("lookup native 1");
         bstd::test::assert_eq!(hit, Some(native1_dir.clone()), "the bootstrap record answers an ask with no deps");
         // Rule 21: a record is found only for the `deps` line it was made over (the lookup
         // ignored `deps` before): neither record answers an ask over other build-dependencies.
-        let other_deps = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, Some("cd")).expect("lookup with other deps");
+        let other_deps = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, Some("cd"), &made).expect("lookup with other deps");
         bstd::test::assert_eq!(other_deps, None, "a record without the asked deps line was found");
-        let with_deps = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, Some("ab")).expect("lookup with deps");
+        let with_deps = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, Some("ab"), &made).expect("lookup with deps");
         bstd::test::assert_eq!(with_deps, Some(deps_dir), "the record with the asked deps line answers");
-        let still = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None).expect("lookup without deps");
+        let still = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None, &made).expect("lookup without deps");
         bstd::test::assert_eq!(still, Some(native1_dir), "a record with a deps line does not answer an ask with none");
 
         let _ = std::fs::remove_dir_all(&store);
