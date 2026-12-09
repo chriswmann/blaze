@@ -56,7 +56,9 @@
 //! A cell is owed until every reader's row saw what it holds (engine.rs invariant 5). The
 //! overlay keeps, for each cell the engine visited (`Engine::readers_of`: each owed cell of the
 //! last answer when the request opens, and each cell after it moves), the number of its readers
-//! whose row did not see what it holds ([`Overlay::saw`] `== Some(false)`). The invariant, from
+//! whose row did not see what it holds ([`Overlay::saw`] `== Some(false)`), a count of 0 kept
+//! as no entry (which cells were visited is the request's moved cells and the owed cells
+//! visited, `Overlay::counted`). The invariant, from
 //! a visit to the request's end: **a counted cell's count is the number of its readers, under
 //! shadowing rule 3, whose row read it and saw another digest than it holds now.** It holds
 //! because:
@@ -640,8 +642,12 @@ pub struct Overlay<'a, L> {
     /// A worker's view question the last answer refused (a `LastError`): the next merge stops
     /// with [`EngineError::ViewRefused`]. A view answers infallibly, so the refusal is kept here.
     refused: AtomicBool,
-    /// Each visited cell's stale readers (the module's "Stale counts").
+    /// Each visited cell's stale readers when not 0 (the module's "Stale counts"); a visited
+    /// cell absent here has none ([`Overlay::counted`] says which cells were visited).
     stale: SMap<'a, CellId, u32>,
+    /// The last answer's owed cells visited so far (`Engine::new_in`): with the cells this
+    /// request moved ([`Work::cells`], each visited at its move), the visited cells.
+    owed_visited: SSet<'a, CellId>,
     /// Only these readers can have reversed a membership change in this request.
     replaced_again: SSet<'a, Name>,
     /// The `saw` questions `take_row` asked and the reads they compared, for the engine's report.
@@ -676,7 +682,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         };
         Ok(Overlay {
             last, work, plant, refused: AtomicBool::new(false), stale: BTreeMap::new_in(alloc),
-            replaced_again: BTreeSet::new_in(alloc), saw_calls: 0, compared: 0,
+            owed_visited: BTreeSet::new_in(alloc), replaced_again: BTreeSet::new_in(alloc), saw_calls: 0, compared: 0,
         })
     }
 
@@ -798,7 +804,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             for (id, seen) in row.reads.iter() {
                 reads.push(*id);
                 // Its stale reads of counted cells leave the counts (the module's "Stale counts").
-                if self.stale.contains_key(id) && *seen != self.digest(id) {
+                if self.counted(id) && *seen != self.digest(id) {
                     self.unstale(*id)?;
                 }
             }
@@ -829,7 +835,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         // Its stale reads of counted cells leave the counts, asked while the row is still the
         // last answer's (the module's "Stale counts").
         for id in reads.iter() {
-            if !self.stale.contains_key(id) {
+            if !self.counted(id) {
                 continue;
             }
             let (saw, compared) = self.saw(name, *id, self.digest(id))?;
@@ -847,23 +853,37 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// counts (the module's "Stale counts").
     pub fn put_row(&mut self, name: Name, row: Row<'a>) {
         for (id, seen) in row.reads.iter() {
-            if self.stale.contains_key(id) && *seen != self.digest(id)
-                && let Some(count) = self.stale.get_mut(id)
-            {
-                *count += 1;
+            if self.counted(id) && *seen != self.digest(id) {
+                *self.stale.entry(*id).or_insert(0) += 1;
             }
         }
         self.work.rows.insert(name, Some(row));
     }
 
-    /// `id`'s stale readers from this visit on: `Engine::readers_of` asked each.
+    /// Whether `id` was visited, so its stale readers are counted: a cell this request moved
+    /// (each visited at its move, `Engine::move_cell`) or an owed cell of the last answer
+    /// visited when the request opened.
+    fn counted(&self, id: &CellId) -> bool {
+        self.work.cells.contains_key(id) || self.owed_visited.contains(id)
+    }
+
+    /// `id`'s stale readers from this visit on: `Engine::readers_of` asked each. A count of 0 is
+    /// kept as no entry: on a cold request nearly every moved cell has none (its readers run
+    /// after it), and an entry each held about 80 bytes for each of millions of cells.
     pub fn count_stale(&mut self, id: CellId, stale: u32) {
-        self.stale.insert(id, stale);
+        if !self.work.cells.contains_key(&id) {
+            self.owed_visited.insert(id);
+        }
+        if stale == 0 {
+            self.stale.remove(&id);
+        } else {
+            self.stale.insert(id, stale);
+        }
     }
 
     /// `id`'s stale readers, `None` when it was never visited.
     pub fn stale_of(&self, id: &CellId) -> Option<u32> {
-        self.stale.get(id).copied()
+        self.counted(id).then(|| self.stale.get(id).copied().unwrap_or(0))
     }
 
     /// A stale reader of the counted cell `id` left it. `Plant::StaleKeptOnTake`: it stays.
@@ -873,6 +893,9 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         }
         let count = self.stale.get_mut(&id).ok_or(EngineError::StaleCount { cell: id })?;
         *count = count.checked_sub(1).ok_or(EngineError::StaleCount { cell: id })?;
+        if *count == 0 {
+            self.stale.remove(&id);
+        }
         Ok(())
     }
 
@@ -1223,6 +1246,20 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// `id` moved at `at` while a reader of it may not have seen it.
     pub fn owe_cell(&mut self, id: CellId, at: Gen) {
         self.work.owed_cells.insert(id, at);
+    }
+
+    /// Owes every cell this request moved, at `at` (engine.rs `finish`). [`Work::cells`] holds
+    /// exactly the cells [`Overlay::set_cell`] moved, so it is the request's moved set: no second
+    /// set of the same keys is kept (traced 2026-12-09: about 6M cells on a cold `blaze check .`).
+    pub fn owe_moved_cells(&mut self, at: Gen) {
+        for id in self.work.cells.keys() {
+            self.work.owed_cells.insert(*id, at);
+        }
+    }
+
+    /// Whether this request moved any cell ([`Overlay::set_cell`]).
+    pub fn moved_any_cell(&self) -> bool {
+        !self.work.cells.is_empty()
     }
 
     /// Every reader of `id` saw it.

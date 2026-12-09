@@ -1377,8 +1377,6 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     tasks: SVec<'a, Task>,
     /// Why each of the open phase's tasks was entered, in `tasks`' order.
     opened: SVec<'a, Cause>,
-    /// Cells moved this request.
-    moved: SSet<'a, CellId>,
     entered: SVec<'a, Name>,
     /// Where the last filed batch starts in `entered`: [`Engine::merged`].
     merged_from: usize,
@@ -1432,7 +1430,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             changed_inputs: BTreeMap::new_in(alloc),
             tasks: Vec::new_in(alloc),
             opened: Vec::new_in(alloc),
-            moved: BTreeSet::new_in(alloc),
             entered: Vec::new_in(alloc),
             merged_from: 0,
             causes: Vec::new_in(alloc),
@@ -2590,8 +2587,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// A cell's digest changed (or it went): recorded, owed, and its readers made candidates.
     fn move_cell(&mut self, id: CellId, digest: Option<ContentId>, phase: Option<Phase>) -> Result<(), EngineError> {
+        // The overlay's cell table is the request's moved set (`Overlay::owe_moved_cells`).
         self.view.set_cell(id, digest);
-        self.moved.insert(id);
         self.readers_of(id, phase)
     }
 
@@ -2792,9 +2789,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if let Some((&phase, names)) = self.pending.first_key_value() && let Some(&name) = names.first() {
             return Err(EngineError::StillPending { phase, name });
         }
-        for id in self.moved.iter() {
-            self.view.owe_cell(*id, self.serial);
-        }
+        self.view.owe_moved_cells(self.serial);
         // A cell is settled when every reader's row saw its digest: its stale count is 0. The
         // count is exact (overlay.rs "Stale counts"): every owed cell was visited, by `new_in`
         // (the last answer's owed cells) or by `move_cell` (this request's), a visit follows each
@@ -2836,7 +2831,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // Any owed task held, with a row under today's key or not, refuses the certificate: its
         // row is not today's answer for its plan until a request reaches it.
         let holds_owed = !owed_tasks.is_empty() && self.plant != Plant::OwedRowCertified;
-        self.report.certified = self.report.entered == 0 && self.moved.is_empty() && !holds_owed;
+        self.report.certified = self.report.entered == 0 && !self.view.moved_any_cell() && !holds_owed;
         // The reverse index's writes, one sorted column, to the working set the form folds.
         let mut cost = self.index.cost();
         cost.phase_allocations_max = self.report.index.phase_allocations_max;
