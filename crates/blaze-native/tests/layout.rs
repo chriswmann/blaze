@@ -451,3 +451,100 @@ fn term_functions_refused() {
     assert_eq!(err, LayoutError::TermFunctions { from: ORIGIN });
     println!("term_functions_refused: {err:?}");
 }
+
+/// The x86-64 object `x86_64_rel32_fields_reach_stubs_cells_and_places` lays: `call ext@PLT`
+/// at 1, `call rust_cb@PLT` at 6, `mov ext@GOTPCREL(%rip)` at 13, `lea .data+8(%rip)` at 20,
+/// and `call .text+24` at 25 (each a rel32 with the file's `-4`; `addend` adds to the first
+/// call's).
+fn x86_64_plan(first_call_addend: i64) -> Plan<'static> {
+    let mut code = [0x90u8; 32];
+    code[0] = 0xE8;
+    code[5] = 0xE8;
+    code[10..13].copy_from_slice(&[0x48, 0x8B, 0x05]);
+    code[17..20].copy_from_slice(&[0x48, 0x8D, 0x05]);
+    code[24] = 0xE8;
+    let mut bytes: AVec<'static, u8> = Vec::new_in(a());
+    bytes.extend_from_slice(&code);
+    let code: &'static [u8] = bytes.leak_static();
+    let rel = |offset, kind, to, addend| Reloc { section: 0, offset, kind, to, addend };
+    plan(
+        Object {
+            sections: Vec::from_array_in(
+                [section(b"", b".text", SectionKind::Code, 4, code, 0..5), section(b"", b".data", SectionKind::Data, 3, zeros(16), 5..5)],
+                a(),
+            ),
+            symbols: Vec::from_array_in([sym(b"ext", Def::Undefined, Bind::Global), sym(b"rust_cb", Def::Undefined, Bind::Global)], a()),
+            relocs: Vec::from_array_in(
+                [
+                    rel(1, RelocKind::Call32, RelocTo::Symbol(0), first_call_addend),
+                    rel(6, RelocKind::Call32, RelocTo::Symbol(1), -4),
+                    rel(13, RelocKind::GotPcRel32, RelocTo::Symbol(0), -4),
+                    rel(20, RelocKind::Rel32, RelocTo::Section(1), 8 - 4),
+                    rel(25, RelocKind::Call32, RelocTo::Section(0), 24 - 4),
+                ],
+                a(),
+            ),
+            unwind: Vec::new_in(a()),
+            groups: Vec::new_in(a()),
+        },
+        [(&b"ext"[..], Resolution::Import { index: 0, weak: false }), (&b"rust_cb"[..], Resolution::Rust { word: 0 })],
+        [&b"rust_cb"[..]],
+        [&b"ext"[..]],
+    )
+}
+
+/// An x86-64 image (System V AMD64 psABI "Relocation Types"): a `call ext@PLT` and a `call` to
+/// a Rust word each land on an 8-byte stub, `jmp *cell(%rip)` (`FF 25`, its rel32 counted from
+/// the instruction's end) and two `int3`, whose cell is the import's GOT entry (bound by an
+/// import fixup) or the word; `mov ext@GOTPCREL(%rip)` reaches the same GOT entry, `lea` the
+/// data, and the `call` to a section symbol the code at 24. Each rel32 holds `L + A - P`,
+/// `G + GOT + A - P` or `S + A - P` with the file's `A = -4`, so the field's end plus its
+/// value is the target.
+/// Prints "x86_64_rel32_fields_reach_stubs_cells_and_places: stub 0x.... cell 0x....".
+#[test]
+fn x86_64_rel32_fields_reach_stubs_cells_and_places() {
+    let p = x86_64_plan(-4);
+    let image = match lay(&p, &inputs(), Layout::LINUX_X86_64, a()) {
+        Ok(image) => image,
+        Err(e) => panic!("lay refused: {e:?}"),
+    };
+    let (text, text_len) = at(&image, Region::Text);
+    let (got, got_len) = at(&image, Region::Got);
+    let (words, _) = at(&image, Region::Words);
+    let (data, data_len) = at(&image, Region::Data);
+    let rel32_to = |place: u64| (place + 4).wrapping_add(i64::from(word(&image, place) as i32) as u64);
+    let byte = |addr: u64| image.bytes[(addr - image.file_start) as usize];
+    let stub_cell = |stub: u64| {
+        assert_eq!((byte(stub), byte(stub + 1), byte(stub + 6), byte(stub + 7)), (0xFF, 0x25, 0xCC, 0xCC), "jmp *cell(%rip); int3; int3");
+        rel32_to(stub + 2)
+    };
+    let ext_stub = rel32_to(text + 1);
+    let word_stub = rel32_to(text + 6);
+    assert!(ext_stub >= text + 32 && word_stub >= text + 32 && ext_stub.max(word_stub) + 8 <= text + text_len, "the stubs follow the code");
+    assert_eq!(got_len, 8, "one GOT entry, for `ext`");
+    assert_eq!(stub_cell(ext_stub), got);
+    assert_eq!(stub_cell(word_stub), words);
+    assert_eq!(rel32_to(text + 13), got, "GOTPCREL reaches the entry the stub jumps through");
+    assert!(image.fixups.iter().any(|f| *f == Fixup { at: got, to: FixTo::Import { index: 0, addend: 0 } }), "{:?}", image.fixups);
+    assert_eq!(rel32_to(text + 20), data + data_len - 16 + 8, "the .data section is the Data region's last 16 bytes");
+    assert_eq!(rel32_to(text + 25), text + 24);
+    println!("x86_64_rel32_fields_reach_stubs_cells_and_places: stub {ext_stub:#x} cell {got:#x}");
+}
+
+/// The control for `x86_64_rel32_fields_reach_stubs_cells_and_places`: the field's addend is
+/// what moves a rel32 off the instruction's end, never the stub's target. A `call ext@PLT` whose
+/// addend is `-4 + 8` lands 8 bytes past the stub, not on a stub for `ext + 8` (an import plus
+/// an addend has no stub: arm64's reading of the addend would refuse it, `Reach::Import`).
+#[test]
+fn x86_64_call_addend_is_the_fields() {
+    let image = match lay(&x86_64_plan(-4 + 8), &inputs(), Layout::LINUX_X86_64, a()) {
+        Ok(image) => image,
+        Err(e) => panic!("lay refused: {e:?}"),
+    };
+    let (text, _) = at(&image, Region::Text);
+    let rel32_to = |place: u64| (place + 4).wrapping_add(i64::from(word(&image, place) as i32) as u64);
+    let byte = |addr: u64| image.bytes[(addr - image.file_start) as usize];
+    let stub = rel32_to(text + 1) - 8;
+    assert_eq!((byte(stub), byte(stub + 1)), (0xFF, 0x25), "the call lands 8 past a stub");
+    assert_eq!(rel32_to(stub + 2), rel32_to(text + 13), "the stub is `ext`'s own: it jumps through the cell GOTPCREL reaches");
+}

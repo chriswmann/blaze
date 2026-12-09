@@ -178,6 +178,11 @@ pub enum RefKind {
     TlsIeLo12,
     TlsLeHi12,
     TlsLeLo12,
+    /// x86-64 (blaze-native `RelocKind`'s of the same names; their addend is the field's).
+    Call32,
+    GotPcRel32,
+    TlsIeGotPcRel32,
+    TlsLe32,
 }
 
 /// One reference: at `at` (from the atom's first byte), write `kind` of `to` plus `addend`, less
@@ -406,6 +411,10 @@ fn kind_of(kind: object::RelocKind) -> RefKind {
         RelocKind::TlsIeLo12 => RefKind::TlsIeLo12,
         RelocKind::TlsLeHi12 => RefKind::TlsLeHi12,
         RelocKind::TlsLeLo12 => RefKind::TlsLeLo12,
+        RelocKind::Call32 => RefKind::Call32,
+        RelocKind::GotPcRel32 => RefKind::GotPcRel32,
+        RelocKind::TlsIeGotPcRel32 => RefKind::TlsIeGotPcRel32,
+        RelocKind::TlsLe32 => RefKind::TlsLe32,
     }
 }
 

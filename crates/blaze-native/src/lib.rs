@@ -8,7 +8,7 @@
 //! | [`ar`] | `ar` archives, BSD (`#1/len` names) and GNU (`//` long-name table) forms; symbol indexes skipped, thin archives refused |
 //! | [`object`] | the one object model both formats are read into, and [`object::read`], which dispatches by the platform and the magic |
 //! | [`macho`] | Mach-O `MH_OBJECT` for `CPU_TYPE_ARM64`: sections, `nlist_64` symbols, `ARM64_RELOC_*` (ADDEND and SUBTRACTOR pairs folded), `__LD,__compact_unwind` rows |
-//! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
+//! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64` or `EM_X86_64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
 //!
 //! Sans-IO: bytes in, tables out, every name and section's bytes borrowed from the input in place.
 //! Every offset is bounds-checked before a read; a form the readers do not handle is refused by
@@ -41,7 +41,7 @@ pub mod tbd;
 pub mod unwind;
 
 /// The platform a native object is built for: it fixes the one object format accepted
-/// (Mach-O on macOS, ELF on Linux) and the architecture (arm64 on both).
+/// (Mach-O on macOS, ELF on Linux) and the architecture.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
     MacosArm64,

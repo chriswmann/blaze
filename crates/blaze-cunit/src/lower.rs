@@ -292,6 +292,9 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
             | RefKind::TlsIeLo12
             | RefKind::TlsLeHi12
             | RefKind::TlsLeLo12 => return Err(not(r.at, "a thread-local access")),
+            RefKind::Call32 | RefKind::GotPcRel32 | RefKind::TlsIeGotPcRel32 | RefKind::TlsLe32 => {
+                return Err(not(r.at, "an x86-64 reference (this lowering writes arm64 records only)"));
+            }
         }
     }
     record.seal().map_err(|why| LowerError::Record { atom: shown, why })

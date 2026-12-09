@@ -99,7 +99,13 @@ pub enum RelocTo {
 }
 
 /// The relocation's computation, named by what it writes (AArch64 ELF ABI's and Mach-O
-/// `ARM64_RELOC_*`'s forms merged where they write the same field the same way).
+/// `ARM64_RELOC_*`'s forms merged where they write the same field the same way; the x86-64
+/// psABI's `R_X86_64_*` where they write the same field, else their own kinds, last).
+///
+/// The addend: for most kinds it moves the target (`to + addend`, so a GOT cell or stub is the
+/// target's at that offset). For the x86-64 kinds of which [`RelocKind::addend_is_the_fields`]
+/// is true it is the field's own (the psABI's `L + A - P`, `G + GOT + A - P`: the `-4` from the
+/// field to the end of the instruction), added after the target, its stub or its cell is found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RelocKind {
     Abs64,
@@ -126,6 +132,25 @@ pub enum RelocKind {
     TlsIeLo12,
     TlsLeHi12,
     TlsLeLo12,
+    /// x86-64 `R_X86_64_PLT32`: a `call`/`jmp` rel32, `L + A - P`, where `L` is the target, or
+    /// its stub for an import or a Rust word.
+    Call32,
+    /// x86-64 `R_X86_64_GOTPCREL`, `GOTPCRELX`, `REX_GOTPCRELX`: a rel32 to the target's GOT
+    /// cell, `G + GOT + A - P` (no relaxation: the load stays a load).
+    GotPcRel32,
+    /// x86-64 `R_X86_64_GOTTPOFF`: a rel32 to the target's initial-exec cell (its offset from
+    /// the thread pointer), `G + GOT + A - P`.
+    TlsIeGotPcRel32,
+    /// x86-64 `R_X86_64_TPOFF32`: local-exec, an executable's form; a shared image refuses it.
+    TlsLe32,
+}
+
+impl RelocKind {
+    /// Whether the addend is the field's (added after the target, stub or cell is found), not
+    /// the target's: the x86-64 rel32 kinds through a stub or a cell.
+    pub const fn addend_is_the_fields(self) -> bool {
+        matches!(self, RelocKind::Call32 | RelocKind::GotPcRel32 | RelocKind::TlsIeGotPcRel32)
+    }
 }
 
 /// One relocation: at `offset` in section `section`, write `kind` of `to` plus `addend`.
@@ -189,13 +214,16 @@ pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result
             }
             crate::macho::read(bytes, alloc)
         }
-        // The ELF reader takes AArch64 objects only: an x86-64 object is refused naming its
-        // `e_machine` (elf.rs), until the x86-64 relocations are read (x86-64.md, step 4).
+        // The platform's architecture is the one `e_machine` the ELF reader accepts (elf.rs).
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             if bytes.get(0..4) != Some(&crate::elf::MAGIC_BYTES[..]) {
                 return Err(ReadError::WrongFormat { want: platform });
             }
-            crate::elf::read(bytes, alloc)
+            let machine = match platform {
+                Platform::LinuxX86_64 => crate::elf::Machine::X86_64,
+                Platform::LinuxArm64 | Platform::MacosArm64 => crate::elf::Machine::Aarch64,
+            };
+            crate::elf::read(bytes, machine, alloc)
         }
     }
 }

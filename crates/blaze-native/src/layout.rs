@@ -14,7 +14,9 @@
 //! Arm Architecture Reference Manual (A64 "B", "BL": imm26, +-128 MiB; "B.cond", "CBZ": imm19,
 //! +-1 MiB; "TBZ": imm14, +-32 KiB; "ADRP": imm21 pages, +-4 GiB). A `Branch26` out of range
 //! goes through a veneer (`adrp x16; add x16; br x16`, one per target, as lld's thunks), any
-//! other out-of-range field is refused `OutOfRange`. What only the loader can know (the image's
+//! other out-of-range field is refused `OutOfRange`. On x86-64 a stub is 8 bytes, `jmp
+//! *cell(%rip)` and two `int3`; every pc-relative field is a rel32 (+-2 GiB), so there are no
+//! veneers, and a field out of range is refused the same way. What only the loader can know (the image's
 //! base, an import's address, a Rust word) is a [`Fixup`]; ELF thread-local GOT entries are
 //! [`TlsReloc`]s.
 //!
@@ -23,6 +25,7 @@
 //! at the index.
 
 use blaze_code::a64::{BR_X16, adrp_to, lo12};
+use blaze_code::x64::JMP_RIP;
 use blaze_own::{AVec, Alloc, Vec};
 
 use crate::Platform;
@@ -36,7 +39,8 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// descriptor, the unwind index's form). The program's native library record (NATIVE.md 3.1,
 /// W7) folds it into its key; bump it with any change to an image's bytes. 2: the linker's own
 /// names (synthetic.rs) are laid in the image (a pointer to `___dso_handle` was an import).
-pub const LAYOUT_VERSION: u32 = 2;
+/// 3: x86-64 images (8-byte `jmp *cell(%rip)` stubs, rel32 fields).
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// An image's page and header room, and the platform it is for (named, not inferred from the
 /// two sizes, which x86-64 Linux and arm64 Linux share).
@@ -328,7 +332,31 @@ const DROPPED: u32 = u32::MAX;
 #[derive(Clone, Copy)]
 struct Fde { function: Target, out: u32, range: u32 }
 
-const STUB_LEN: u64 = 12;
+/// An arm64 veneer: `adrp x16; add x16; br x16`.
+const VENEER_LEN: u64 = 12;
+/// `int3`: the two bytes after an x86-64 stub's `jmp`, never reached.
+const INT3: u8 = 0xCC;
+
+/// A stub's length: arm64 `adrp x16; ldr x16; br x16`, x86-64 `jmp *cell(%rip)` and two `int3`.
+fn stub_len(platform: Platform) -> u64 {
+    match platform {
+        Platform::MacosArm64 | Platform::LinuxArm64 => 12,
+        Platform::LinuxX86_64 => 8,
+    }
+}
+
+/// The target's addend of `r`: none when the addend is the field's
+/// ([`RelocKind::addend_is_the_fields`]), so the stub or cell found is the symbol's own.
+fn target_addend(r: &Reloc) -> i64 {
+    if r.kind.addend_is_the_fields() { 0 } else { r.addend }
+}
+
+/// An x86-64 rel32 field at `place` holding `to + addend - place`, or why it cannot.
+fn rel32(place: u64, to: u64, addend: i64) -> Result<u32, Reach> {
+    let v = to.wrapping_add(addend as u64).wrapping_sub(place) as i64;
+    i32::try_from(v).map(|v| v as u32).map_err(|_| Reach::Distance { place, to })
+}
+
 const UNWIND_ARM64_MODE_MASK: u32 = 0x0F00_0000;
 const UNWIND_ARM64_MODE_DWARF: u32 = 0x0300_0000;
 const DWARF_OFFSET_MASK: u32 = 0x00FF_FFFF;
@@ -364,7 +392,11 @@ fn page_field(kind: RelocKind, insn: u32, place: u64, to: u64) -> Result<u32, Re
         | RelocKind::GotRel32
         | RelocKind::TlsDescCall
         | RelocKind::TlsLeHi12
-        | RelocKind::TlsLeLo12 => return Err(Reach::NoCell),
+        | RelocKind::TlsLeLo12
+        | RelocKind::Call32
+        | RelocKind::GotPcRel32
+        | RelocKind::TlsIeGotPcRel32
+        | RelocKind::TlsLe32 => return Err(Reach::NoCell),
     };
     lo12(insn, to, scale_log2).ok_or(Reach::Misaligned { to, scale_log2 })
 }
@@ -798,8 +830,8 @@ impl<'p, 'a> Lay<'p, 'a> {
         let mut cells: AVec<'a, Cell> = Vec::new_in(self.alloc);
         self.each_reloc(|me, o, s, _, r| {
             match r.kind {
-                RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14 => {
-                    let (t, _) = me.target(o, r.to, r.addend)?;
+                RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14 | RelocKind::Call32 => {
+                    let (t, _) = me.target(o, r.to, target_addend(r))?;
                     match t {
                         Target::Rust { .. } => push(&mut stubs, t)?,
                         Target::Import { addend: 0, .. } => {
@@ -811,8 +843,8 @@ impl<'p, 'a> Lay<'p, 'a> {
                         Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => {}
                     }
                 }
-                RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32 | RelocKind::TlvPage21 | RelocKind::TlvPageOff12 => {
-                    let (t, _) = me.target(o, r.to, r.addend)?;
+                RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32 | RelocKind::TlvPage21 | RelocKind::TlvPageOff12 | RelocKind::GotPcRel32 => {
+                    let (t, _) = me.target(o, r.to, target_addend(r))?;
                     if !matches!(t, Target::Rust { .. }) {
                         push(&mut cells, Cell::Plain(t))?;
                     }
@@ -821,11 +853,11 @@ impl<'p, 'a> Lay<'p, 'a> {
                     let (t, _) = me.target(o, r.to, r.addend)?;
                     push(&mut cells, Cell::TlsDesc(t))?;
                 }
-                RelocKind::TlsIePage21 | RelocKind::TlsIeLo12 => {
-                    let (t, _) = me.target(o, r.to, r.addend)?;
+                RelocKind::TlsIePage21 | RelocKind::TlsIeLo12 | RelocKind::TlsIeGotPcRel32 => {
+                    let (t, _) = me.target(o, r.to, target_addend(r))?;
                     push(&mut cells, Cell::TlsIe(t))?;
                 }
-                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 => return Err(LayoutError::TlsLocalExec { from: me.origin(o) }),
+                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TlsLe32 => return Err(LayoutError::TlsLocalExec { from: me.origin(o) }),
                 _ => {}
             }
             Ok(())
@@ -1006,7 +1038,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     fn stub(&self, t: Target) -> Option<u64> {
-        self.stubs.binary_search(&t).ok().map(|i| self.stubs_at + STUB_LEN * i as u64)
+        self.stubs.binary_search(&t).ok().map(|i| self.stubs_at + stub_len(self.platform) * i as u64)
     }
 
     fn cell(&self, c: Cell) -> Option<u64> {
@@ -1014,9 +1046,10 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Where a branch to `t` lands before any veneer: a stub for a word or an import, else
-    /// the place (code only: a branch into data is refused).
+    /// the place (code only: a branch into data is refused). A field's own addend (x86-64's
+    /// `Call32`) is not in it.
     fn branch_dest(&self, o: u32, s: u32, r: &Reloc) -> Result<u64, LayoutError<'a>> {
-        let (t, name) = self.target(o, r.to, r.addend)?;
+        let (t, name) = self.target(o, r.to, target_addend(r))?;
         match t {
             Target::Rust { .. } | Target::Import { .. } => self.stub(t).ok_or_else(|| self.far(o, s, r, Reach::NoCell)),
             Target::Place { object, section, .. } if self.sec(object, section).map(|x| x.class) == Some(Class::Lay(Region::Text)) => {
@@ -1035,7 +1068,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     fn place_text(&mut self, at: u64) -> Result<u64, LayoutError<'a>> {
         let code_end = self.place(Region::Text, at);
         self.stubs_at = align(code_end, 2);
-        self.veneers_at = self.stubs_at + STUB_LEN * self.stubs.len() as u64;
+        self.veneers_at = self.stubs_at + stub_len(self.platform) * self.stubs.len() as u64;
         let mut far: AVec<'a, u64> = Vec::new_in(self.alloc);
         self.each_reloc(|me, o, s, _, r| {
             if r.kind == RelocKind::Branch26 {
@@ -1049,7 +1082,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         })?;
         far.sort_unstable();
         far.dedup();
-        let end = self.veneers_at + STUB_LEN * far.len() as u64;
+        let end = self.veneers_at + VENEER_LEN * far.len() as u64;
         self.veneers = far;
         let start = self.regions[ri(Region::Text)].0;
         let log2 = self.regions[ri(Region::Text)].2;
@@ -1180,6 +1213,16 @@ impl<'p, 'a> Lay<'p, 'a> {
     fn get32(&self, at: u64) -> u32 {
         let i = (at - self.file_start) as usize;
         u32::from_le_bytes([self.bytes[i], self.bytes[i + 1], self.bytes[i + 2], self.bytes[i + 3]])
+    }
+
+    /// Writes one x86-64 stub at `at`: `jmp *cell(%rip)` (`FF 25` and a rel32 from the
+    /// instruction's end), then two `int3`.
+    fn write_jmp_cell(&mut self, at: u64, cell: u64) -> Option<()> {
+        let disp = rel32(at + 6, cell, 0).ok()?;
+        let i = (at - self.file_start) as usize;
+        let d = disp.to_le_bytes();
+        self.bytes[i..i + 8].copy_from_slice(&[JMP_RIP[0], JMP_RIP[1], d[0], d[1], d[2], d[3], INT3, INT3]);
+        Some(())
     }
 
     /// Writes one 12-byte `adrp x16; <second> x16; br x16` at `at` reaching `to`.
@@ -1318,12 +1361,17 @@ impl<'p, 'a> Lay<'p, 'a> {
                     Some(p) => p,
                     None if r.kind == RelocKind::Branch26 => {
                         let k = self.veneers.binary_search(&dest).map_err(|_| far(self, Reach::NoCell))?;
-                        let veneer = self.veneers_at + STUB_LEN * k as u64;
+                        let veneer = self.veneers_at + VENEER_LEN * k as u64;
                         branch(i, place, veneer, bits, shift).ok_or_else(|| far(self, Reach::Distance { place, to: veneer }))?
                     }
                     None => return Err(far(self, Reach::Distance { place, to: dest })),
                 };
                 self.put32(place, patched);
+            }
+            RelocKind::Call32 => {
+                let dest = self.branch_dest(o, s, r)?;
+                let v = rel32(place, dest, r.addend).map_err(|reach| far(self, reach))?;
+                self.put32(place, v);
             }
             RelocKind::Page21 | RelocKind::PageOff12 { .. } => {
                 let (t, name) = self.target(o, r.to, r.addend)?;
@@ -1337,15 +1385,16 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let patched = page_field(r.kind, i, place, to).map_err(|reach| far(self, reach))?;
                 self.put32(place, patched);
             }
-            RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32 | RelocKind::TlvPage21 | RelocKind::TlvPageOff12 => {
-                let (t, _) = self.target(o, r.to, r.addend)?;
+            RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32 | RelocKind::TlvPage21 | RelocKind::TlvPageOff12 | RelocKind::GotPcRel32 => {
+                let (t, _) = self.target(o, r.to, target_addend(r))?;
                 let cell = match t {
                     Target::Rust { word } => self.words_at + 8 * u64::from(word),
                     _ => self.cell(Cell::Plain(t)).ok_or_else(|| far(self, Reach::NoCell))?,
                 };
                 let i = insn(self);
                 let patched = match r.kind {
-                    RelocKind::GotRel32 => i32::try_from(cell.wrapping_sub(place) as i64).map(|v| v as u32).map_err(|_| Reach::Distance { place, to: cell }),
+                    RelocKind::GotRel32 => rel32(place, cell, 0),
+                    RelocKind::GotPcRel32 => rel32(place, cell, r.addend),
                     _ => page_field(r.kind, i, place, cell),
                 };
                 let patched = patched.map_err(|reach| far(self, reach))?;
@@ -1367,7 +1416,13 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let patched = page_field(r.kind, i, place, cell).map_err(|reach| far(self, reach))?;
                 self.put32(place, patched);
             }
-            RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 => return Err(LayoutError::TlsLocalExec { from }),
+            RelocKind::TlsIeGotPcRel32 => {
+                let (t, _) = self.target(o, r.to, 0)?;
+                let cell = self.cell(Cell::TlsIe(t)).ok_or_else(|| far(self, Reach::NoCell))?;
+                let v = rel32(place, cell, r.addend).map_err(|reach| far(self, reach))?;
+                self.put32(place, v);
+            }
+            RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TlsLe32 => return Err(LayoutError::TlsLocalExec { from }),
         }
         Ok(())
     }
@@ -1547,25 +1602,29 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     let n = me.eh.len();
     let (bytes, eh) = (&mut me.bytes, &me.eh);
     bytes[i..i + n].copy_from_slice(eh);
-    // Stubs: a word's stub loads its word; an import's loads its GOT cell.
+    // Stubs: a word's stub jumps through its word; an import's through its GOT cell.
     let mut k = 0;
     while k < me.stubs.len() {
         let t = me.stubs[k];
-        let stub_at = me.stubs_at + STUB_LEN * k as u64;
+        let stub_at = me.stubs_at + stub_len(platform) * k as u64;
         k += 1;
         let cell = match t {
             Target::Rust { word } => me.words_at + 8 * u64::from(word),
             // `collect` made a cell for every import a stub loads.
             _ => me.cell(Cell::Plain(t)).ok_or(LayoutError::Unplaced { name: b"", from: me.origin(0) })?,
         };
-        if me.write_x16(stub_at, X16_LDR, cell, 3).is_none() {
-            return Err(me.far_own(RelocKind::Page21, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
+        let (written, kind) = match platform {
+            Platform::MacosArm64 | Platform::LinuxArm64 => (me.write_x16(stub_at, X16_LDR, cell, 3), RelocKind::Page21),
+            Platform::LinuxX86_64 => (me.write_jmp_cell(stub_at, cell), RelocKind::GotPcRel32),
+        };
+        if written.is_none() {
+            return Err(me.far_own(kind, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
         }
     }
     let mut k = 0;
     while k < me.veneers.len() {
         let dest = me.veneers[k];
-        let veneer_at = me.veneers_at + STUB_LEN * k as u64;
+        let veneer_at = me.veneers_at + VENEER_LEN * k as u64;
         k += 1;
         if me.write_x16(veneer_at, X16_ADD, dest, 0).is_none() {
             return Err(me.far_own(RelocKind::Page21, b"(a veneer)", Reach::Distance { place: veneer_at, to: dest }));

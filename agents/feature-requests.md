@@ -426,6 +426,19 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   at the native image: `blaze-native/src/elf.rs` reads `EM_AARCH64` objects only ("elf machine
   (EM_AARCH64 only)", blake3's `libblake3_sse2_sse41_avx2_assembly.a`). Request: x86-64
   relocatable objects (`EM_X86_64`, the psABI's `R_X86_64_*` codes) in the reader and the image.
+  Built the same day (`elf.rs` `Machine`, the x86-64 `RelocKind`s, 8-byte `jmp *cell(%rip)`
+  stubs). Census of the five crates' real archives, outside debug sections: `PLT32` 36,752,
+  `PC32` 17,583, `64` 1,825, `REX_GOTPCRELX` 50; no TLS. Still refused by code: `TLSGD`,
+  `TLSLD`, `DTPOFF32`, `GOTPC32_TLSDESC` (C `__thread` under `-fPIC` compiles to the first two;
+  jemalloc and rocksdb will need them).
+- **Stricter check (2026-12-09):** a relocation's addend means the target's offset for arm64's
+  kinds and the field's for x86-64's rel32 kinds; one `i64` holds both, and a layout arm that
+  passes `r.addend` to `target` for an x86-64 kind silently aims at the wrong stub or cell. A
+  typed addend (`TargetAddend` / `FieldAddend`, chosen by the reader) would make the mix-up a
+  type error; today `RelocKind::addend_is_the_fields` and `layout.rs` `target_addend` hold it.
+- **Mistake caught (2026-12-09):** an agent appended a Rust test with a shell heredoc (rule 72
+  forbids it) and reverted it to re-add it with the edit tool. A hook refusing `cat >> *.rs`
+  and `>> *.rs` redirections would catch it at the command.
 - **Observed too:** `blaze check .` of this workspace with a fresh build-script compile passed
   12 GB RSS while self-compiling scripts (a watchdog stopped it before any script ran); the
   `blaze make` lines named fns `list` and `define` of 1–2.5 MB entry each. Not traced yet.

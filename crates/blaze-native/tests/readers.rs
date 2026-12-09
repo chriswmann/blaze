@@ -8,7 +8,7 @@ use blaze_native::Platform;
 use blaze_native::ar::{self, ArError};
 use blaze_native::object::{self, Bind, Def, Point, ReadError, Reloc, RelocKind, RelocTo, SectionKind, UnwindRow};
 use blaze_own::Alloc;
-use obj::{Ar, ElfSection, ElfSymbol, MachSection, MachSymbol, elf, elf_group, elf_rela, elf_symtab, macho, reloc_word};
+use obj::{Ar, EM_AARCH64, EM_X86_64, ElfSection, ElfSymbol, MachSection, MachSymbol, elf, elf_for, elf_group, elf_rela, elf_symtab, macho, reloc_word};
 
 fn words(insns: &[u32]) -> obj::Bytes {
     let mut v = obj::bytes();
@@ -217,6 +217,73 @@ fn elf_reads_rela_and_group() {
     assert_eq!(object.groups[0].signature, &b"f"[..]);
     assert_eq!(&object.groups[0].sections[..], &[4u32][..]);
     assert!(object.unwind.is_empty());
+}
+
+/// One x86-64 object: `.text` with a relocation of each code kind a `-fPIC` object holds, and
+/// `.data` with the pointer kinds, as the System V AMD64 psABI numbers them.
+fn x86_64_object(text_relocs: &[(u64, u32, u32, i64)]) -> obj::Bytes {
+    let symbols = [
+        ElfSymbol { name: b"", info: 0x03, other: 0, shndx: 1, value: 0, size: 0 },
+        ElfSymbol { name: b"ext", info: 0x10, other: 0, shndx: 0, value: 0, size: 0 },
+        ElfSymbol { name: b"tls", info: 0x16, other: 0, shndx: 0, value: 0, size: 0 },
+    ];
+    let (symtab, strtab) = elf_symtab(&symbols);
+    let rela_text = elf_rela(text_relocs);
+    let rela_data = elf_rela(&[(0, 2, 1, 8), (8, 1, 24, 0)]);
+    let sections = [
+        ElfSection { name: b".text", kind: 1, flags: 0x6, align: 16, bytes: &[0u8; 32], link: 0, info: 0, entsize: 0 },
+        ElfSection { name: b".rela.text", kind: 4, flags: 0x40, align: 8, bytes: &rela_text, link: 5, info: 1, entsize: 24 },
+        ElfSection { name: b".data", kind: 1, flags: 0x3, align: 8, bytes: &[0u8; 16], link: 0, info: 0, entsize: 0 },
+        ElfSection { name: b".rela.data", kind: 4, flags: 0x40, align: 8, bytes: &rela_data, link: 5, info: 3, entsize: 24 },
+        ElfSection { name: b".symtab", kind: 2, flags: 0, align: 8, bytes: &symtab, link: 6, info: 2, entsize: 24 },
+        ElfSection { name: b".strtab", kind: 3, flags: 0, align: 1, bytes: &strtab, link: 0, info: 0, entsize: 0 },
+    ];
+    elf_for(EM_X86_64, &sections)
+}
+
+/// The psABI's "Relocation Types": `R_X86_64_PLT32` (4) `L + A - P`, `PC32` (2) `S + A - P`,
+/// `GOTPCREL` (9), `GOTPCRELX` (41) and `REX_GOTPCRELX` (42) `G + GOT + A - P`, `GOTTPOFF`
+/// (22), `TPOFF32` (23), `64` (1) `S + A`, `PC64` (24). The addend stays the file's: the
+/// layout decides whose it is (`RelocKind::addend_is_the_fields`).
+#[test]
+fn elf_reads_x86_64_relocations() {
+    let alloc = Alloc::global();
+    let text = [(0, 2, 4, -4), (4, 1, 2, 12), (8, 2, 42, -4), (12, 2, 9, -4), (16, 2, 41, -4), (20, 3, 22, -4), (24, 3, 23, 0)];
+    let file = x86_64_object(&text);
+    let object = object::read(Platform::LinuxX86_64, &file, alloc).expect("the x86-64 object reads");
+    let r = |section, offset, kind, to, addend| Reloc { section, offset, kind, to, addend };
+    let want = [
+        r(1, 0, RelocKind::Call32, RelocTo::Symbol(2), -4),
+        r(1, 4, RelocKind::Rel32, RelocTo::Section(1), 12),
+        r(1, 8, RelocKind::GotPcRel32, RelocTo::Symbol(2), -4),
+        r(1, 12, RelocKind::GotPcRel32, RelocTo::Symbol(2), -4),
+        r(1, 16, RelocKind::GotPcRel32, RelocTo::Symbol(2), -4),
+        r(1, 20, RelocKind::TlsIeGotPcRel32, RelocTo::Symbol(3), -4),
+        r(1, 24, RelocKind::TlsLe32, RelocTo::Symbol(3), 0),
+        r(3, 0, RelocKind::Abs64, RelocTo::Symbol(2), 8),
+        r(3, 8, RelocKind::Rel64, RelocTo::Section(1), 0),
+    ];
+    assert_eq!(&object.relocs[..], &want[..]);
+    assert!(RelocKind::Call32.addend_is_the_fields() && !RelocKind::Rel32.addend_is_the_fields());
+}
+
+/// Each link reads its own architecture's objects: an x86-64 object in an arm64 link, and an
+/// arm64 one in an x86-64 link, are refused naming the `e_machine` found (the control: the same
+/// bytes read for their own platform, above and in `elf_reads_rela_and_group`). A code the
+/// reader does not know (`R_X86_64_TLSGD`, 19: general-dynamic TLS) is refused with its value.
+#[test]
+fn elf_refuses_the_other_machine_and_unknown_x86_64_codes() {
+    let alloc = Alloc::global();
+    let x86 = x86_64_object(&[(0, 2, 4, -4)]);
+    let refused = object::read(Platform::LinuxArm64, &x86, alloc).err().expect("an x86-64 object in an arm64 link");
+    assert!(matches!(refused, ReadError::Unsupported { value, at: 18, .. } if value == u32::from(EM_X86_64)), "{refused:?}");
+    let arm = elf(&[ElfSection { name: b".text", kind: 1, flags: 0x6, align: 4, bytes: &[0u8; 4], link: 0, info: 0, entsize: 0 }]);
+    assert!(object::read(Platform::LinuxArm64, &arm, alloc).is_ok());
+    let refused = object::read(Platform::LinuxX86_64, &arm, alloc).err().expect("an arm64 object in an x86-64 link");
+    assert!(matches!(refused, ReadError::Unsupported { value, at: 18, .. } if value == u32::from(EM_AARCH64)), "{refused:?}");
+    let gd = x86_64_object(&[(0, 3, 19, -4)]);
+    let refused = object::read(Platform::LinuxX86_64, &gd, alloc).err().expect("TLSGD is refused");
+    assert!(matches!(refused, ReadError::Unsupported { what: "elf reloc", value: 19, .. }), "{refused:?}");
 }
 
 /// `<mach-o/arm64/reloc.h>` defines `r_type` 0 to 11 (`ARM64_RELOC_UNSIGNED` ..
