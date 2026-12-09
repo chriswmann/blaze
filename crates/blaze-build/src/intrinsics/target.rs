@@ -87,6 +87,11 @@ pub enum Target {
     /// which core's `hint::spin_loop` calls on x86-64). `fn()`, no immediate and no result;
     /// built by [`build_pause`].
     X86Pause,
+    /// `llvm.x86.xgetbv`: reads an extended control register, `xgetbv` (stdarch
+    /// `x86/xsave.rs` `_xgetbv`, which std_detect asks for the OS's saved AVX state).
+    /// `fn(u32 xcr) -> i64`, the result `edx:eax`; no immediate (the register number is a
+    /// value).
+    X86Xgetbv,
     /// `llvm.wasm.memory.grow.i64`: WebAssembly `memory64` `memory.grow` `(mem: u32, pages: usize) -> usize`.
     Wasm64MemoryGrow,
     /// `llvm.wasm.memory.size.i64`: WebAssembly `memory64` `memory.size` `(mem: u32) -> usize`.
@@ -164,6 +169,9 @@ pub fn named(link_name: &str) -> Result<Target, UnknownTarget> {
     if link_name == "llvm.x86.sse2.pause" {
         return Ok(Target::X86Pause);
     }
+    if link_name == "llvm.x86.xgetbv" {
+        return Ok(Target::X86Xgetbv);
+    }
     if link_name == "llvm.wasm.memory.size.i64" {
         return Ok(Target::Wasm64MemorySize);
     }
@@ -179,6 +187,7 @@ impl Target {
             Target::Aarch64Dsb => "llvm.aarch64.dsb",
             Target::Aarch64Hint => "llvm.aarch64.hint",
             Target::X86Pause => "llvm.x86.sse2.pause",
+            Target::X86Xgetbv => "llvm.x86.xgetbv",
             Target::Wasm64MemoryGrow => "llvm.wasm.memory.grow.i64",
             Target::Wasm64MemorySize => "llvm.wasm.memory.size.i64",
             Target::Float(call) => call.link_name(),
@@ -218,6 +227,9 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         Target::X86Pause => {
             return Err(BuildError::Target { target: t, expr: None, why: "`pause` takes no immediate: built by build_pause (a build bug)" });
         }
+        Target::X86Xgetbv => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`xgetbv` takes a value, not an immediate: built by build_xgetbv (a build bug)" });
+        }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
     // `ty` answers `Ty::NONE` for a value past the function's, so the index below is in range
@@ -240,4 +252,15 @@ pub fn build_pause<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     let id = b.intrinsic(Target::X86Pause.link_name(), sig);
     b.target_intrinsic(id, &[]);
+}
+
+/// Builds a call of [`Target::X86Xgetbv`] of `xcr` (an `i32`): declares it once per function
+/// as `fn(i32) -> i64` in `Conv::C`, then emits `target_intrinsic`; returns its result.
+pub fn build_xgetbv<A: Allocator + Clone>(b: &mut Builder<A, Full>, xcr: Value) -> Result<Value, BuildError> {
+    if b.ty(xcr) != Ty::I32 {
+        return Err(BuildError::Target { target: Target::X86Xgetbv, expr: None, why: "an `xgetbv` register number that is not an `i32`" });
+    }
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+    let id = b.intrinsic(Target::X86Xgetbv.link_name(), sig);
+    Ok(b.target_intrinsic(id, &[xcr]))
 }

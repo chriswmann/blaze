@@ -33,6 +33,7 @@
 //!    check), never a second selector or the Reference tier.
 
 pub mod abi;
+mod asm_x64;
 pub mod bolt;
 mod enc_x64;
 mod isel;

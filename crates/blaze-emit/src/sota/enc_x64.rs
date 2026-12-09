@@ -772,6 +772,50 @@ pub(crate) fn pause<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0xf3, 0x90]);
 }
 
+/// `syscall` (`0F 05`).
+pub(crate) fn syscall<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0x0f, 0x05]);
+}
+
+/// `cpuid` (`0F A2`): leaf `eax`, sub-leaf `ecx`, into `eax`, `ebx`, `ecx`, `edx`.
+pub(crate) fn cpuid<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0x0f, 0xa2]);
+}
+
+/// `xchg dst, src` of two registers (`REX.W? 87 /r`), 32 or 64 bits.
+pub(crate) fn xchg_rr<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, src: XReg) {
+    emit_rex(buf, w64, src, 0, dst);
+    buf.push(0x87);
+    buf.push(modrm(3, src, dst));
+}
+
+/// `mov dst, imm` exactly as written (an `asm!` template's): `mov r32, imm32` (`B8+r`) at 32
+/// bits; at 64, `mov r64, imm32` sign-extended (`REX.W C7 /0`) when the value fits, else
+/// `movabs` (`REX.W B8+r imm64`). Never `xor`, which would change the flags
+/// ([`mov_imm64`] may).
+pub(crate) fn mov_ri_exact<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, val: u64) {
+    if !w64 {
+        emit_rex(buf, false, 0, 0, dst);
+        buf.push(0xb8 | (dst & 7));
+        buf.extend_from_slice(&(val as u32).to_le_bytes());
+    } else if let Ok(s32) = i32::try_from(val.cast_signed()) {
+        buf.push(rex(true, 0, 0, dst));
+        buf.push(0xc7);
+        buf.push(modrm(3, 0, dst));
+        buf.extend_from_slice(&s32.to_le_bytes());
+    } else {
+        buf.push(rex(true, 0, 0, dst));
+        buf.push(0xb8 | (dst & 7));
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+}
+
+/// `xgetbv` (`0F 01 D0`): reads extended control register `ecx` into `edx:eax`, zeroing the
+/// upper halves of `rdx` and `rax` (Intel SDM vol. 2C, "XGETBV").
+pub(crate) fn xgetbv<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0x0f, 0x01, 0xd0]);
+}
+
 /// `rep movsb` (`F3 A4`): copies `rcx` bytes from `[rsi]` to `[rdi]`, upward (the direction flag
 /// is clear across calls, System V AMD64 3.2.1), leaving `rsi`, `rdi` past them and `rcx` 0.
 pub(crate) fn rep_movsb<A: Allocator>(buf: &mut Vec<u8, A>) {

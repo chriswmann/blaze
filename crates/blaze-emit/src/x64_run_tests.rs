@@ -14,8 +14,8 @@ fn heap() -> A {
 use blaze_inproc::exec::Executable;
 use blaze_lir::{
     Builder, Flags, Full, IntCond, Op, Ty,
-    builder::{MemAttrs, Param, Variadic},
-    func::{BlockKind, Conv, Func},
+    builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Variadic},
+    func::{AsmOperandKind, AsmRec, BlockKind, Conv, Func},
 };
 use blaze_tier::{Arch, Machine, Names, Os, Tier};
 
@@ -1119,4 +1119,139 @@ fn pause_is_a_hint_and_nothing_else() {
     assert!(emitted.code.windows(2).any(|w| w == [0xf3, 0x90]), "no pause in {:02x?}", emitted.code.as_slice());
     let exec = placed(&func);
     bstd::test::assert_eq!(call1(&exec, 41), 42);
+}
+
+/// `f(xcr, k, j) = xgetbv(xcr as u32) + k + j`: std_detect's `_xgetbv`, with two values live
+/// across it (`k` and `j` arrive in `rsi` and `rdx`; `xgetbv` writes `rdx`).
+fn xgetbv_plus() -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 3], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let xcr = b.param(Ty::I64);
+    let k = b.param(Ty::I64);
+    let j = b.param(Ty::I64);
+    let xcr = b.convert(Op::Trunc, Flags::NONE, Ty::I32, xcr);
+    let read_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+    let id = b.intrinsic("llvm.x86.xgetbv", read_sig);
+    let read = b.target_intrinsic(id, &[xcr]);
+    let y = b.binary(Op::Add, Flags::NONE, read, k);
+    let y = b.binary(Op::Add, Flags::NONE, y, j);
+    b.ret(&[y]);
+    b.finish_checked().expect("builds")
+}
+
+/// `llvm.x86.xgetbv` reads XCR0 as the processor's own `xgetbv` does (`edx:eax` joined) and
+/// leaves the values live across it whole. Expected: the host's XCR0 plus the two addends.
+#[test]
+fn xgetbv_reads_xcr0_and_keeps_live_values() {
+    let func = xgetbv_plus();
+    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
+    let emitted = Sota::standalone().emit(verified, &NoNames, X86_64_LINUX, heap()).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
+    assert!(emitted.code.windows(3).any(|w| w == [0x0f, 0x01, 0xd0]), "no xgetbv in {:02x?}", emitted.code.as_slice());
+    let (eax, edx): (u32, u32);
+    // SAFETY: `xgetbv` of XCR0 is defined wherever the OS set CR4.OSXSAVE, as every x86-64
+    // Linux this test runs on does (std_detect asks it the same way).
+    unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") eax, out("edx") edx, options(nomem, nostack)) };
+    let xcr0 = (u64::from(edx) << 32) | u64::from(eax);
+    let exec = placed(&func);
+    bstd::test::assert_eq!(call3(&exec, 0, 1000, 7), xcr0 + 1007);
+}
+
+/// `f(leaf, sub, k)`: std_detect's `__cpuid_count` on x86-64, as the library writes it
+/// (`"mov {0:r}, rbx", "cpuid", "xchg {0:r}, rbx"`, `out(reg) ebx`, `inout("eax") leaf => eax`,
+/// `inout("ecx") sub => ecx`, `out("edx") edx`, `options(nostack, preserves_flags)`), returning
+/// `(ebx << 32 | eax) + k` when `high` is false and `(edx << 32 | ecx) + k` when it is. `k`
+/// arrives in `rdx`, which the block writes, and is used after it.
+fn cpuid_count(high: bool) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 3], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let leaf = b.param(Ty::I64);
+    let sub = b.param(Ty::I64);
+    let k = b.param(Ty::I64);
+    let leaf = b.convert(Op::Trunc, Flags::NONE, Ty::I32, leaf);
+    let sub = b.convert(Op::Trunc, Flags::NONE, Ty::I32, sub);
+    let pieces = [
+        AsmPiece::Text("mov "),
+        AsmPiece::Operand { index: 0, modifier: Some('r') },
+        AsmPiece::Text(", rbx\ncpuid\nxchg "),
+        AsmPiece::Operand { index: 0, modifier: Some('r') },
+        AsmPiece::Text(", rbx"),
+    ];
+    let ops = [
+        AsmOperand { kind: AsmOperandKind::Out, reg: "reg", reg_kind: RegKind::Class, aux: 0 },
+        AsmOperand { kind: AsmOperandKind::InOut, reg: "eax", reg_kind: RegKind::Reg, aux: 0 },
+        AsmOperand { kind: AsmOperandKind::InOut, reg: "ecx", reg_kind: RegKind::Reg, aux: 0 },
+        AsmOperand { kind: AsmOperandKind::Out, reg: "edx", reg_kind: RegKind::Reg, aux: 0 },
+    ];
+    let id = b.asm_block(&pieces, &ops, AsmRec::NOSTACK | AsmRec::PRESERVES_FLAGS, "");
+    let ty = b.compound(&[Ty::I32; 4]);
+    let out = b.asm(id, ty, &[leaf, sub]);
+    let ebx = b.project(out, 0);
+    let eax = b.project(out, 1);
+    let ecx = b.project(out, 2);
+    let edx = b.project(out, 3);
+    let (hi, lo) = if high { (edx, ecx) } else { (ebx, eax) };
+    let hi = b.convert(Op::Zext, Flags::NONE, Ty::I64, hi);
+    let lo = b.convert(Op::Zext, Flags::NONE, Ty::I64, lo);
+    let shift = b.iconst(Ty::I64, 32);
+    let hi = b.binary(Op::Shl, Flags::NONE, hi, shift);
+    let word = b.binary(Op::Or, Flags::NONE, hi, lo);
+    let y = b.binary(Op::Add, Flags::NONE, word, k);
+    b.ret(&[y]);
+    b.finish_checked().expect("builds")
+}
+
+/// std_detect's `cpuid` template assembles and runs: each of its four outputs equals the
+/// processor's own answer (`core::arch::x86_64::__cpuid_count`), for leaves 0, 1 and 7, and
+/// `rbx` (callee-saved, written by `cpuid`) and `k` (in `rdx`) survive it.
+#[test]
+fn cpuid_template_answers_as_the_processor() {
+    let low = placed(&cpuid_count(false));
+    let high = placed(&cpuid_count(true));
+    for (leaf, sub) in [(0u32, 0u32), (1, 0), (7, 0)] {
+        let want = core::arch::x86_64::__cpuid_count(leaf, sub);
+        let k = 0x1234u64;
+        let lo_want = ((u64::from(want.ebx) << 32) | u64::from(want.eax)).wrapping_add(k);
+        let hi_want = ((u64::from(want.edx) << 32) | u64::from(want.ecx)).wrapping_add(k);
+        bstd::test::assert_eq!(call3(&low, u64::from(leaf), u64::from(sub), k), lo_want, show_with(|o| _ = o.str("ebx:eax of leaf ").int(leaf)));
+        bstd::test::assert_eq!(call3(&high, u64::from(leaf), u64::from(sub), k), hi_want, show_with(|o| _ = o.str("edx:ecx of leaf ").int(leaf)));
+    }
+}
+
+/// `f(nr, k, _) = syscall(nr) + k`: blaze-sys's `raw_asm!` with no argument (`"syscall"`,
+/// `inlateout("rax") nr => r`, `lateout("rcx") _`, `lateout("r11") _`), `k` live across it.
+fn syscall0_plus() -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 3], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let nr = b.param(Ty::I64);
+    let k = b.param(Ty::I64);
+    let _unused = b.param(Ty::I64);
+    let ops = [
+        AsmOperand { kind: AsmOperandKind::InLateOut, reg: "rax", reg_kind: RegKind::Reg, aux: 0 },
+        AsmOperand { kind: AsmOperandKind::LateOut, reg: "rcx", reg_kind: RegKind::Reg, aux: 0 },
+        AsmOperand { kind: AsmOperandKind::LateOut, reg: "r11", reg_kind: RegKind::Reg, aux: 0 },
+    ];
+    let id = b.asm_block(&[AsmPiece::Text("syscall")], &ops, AsmRec::NOSTACK | AsmRec::PRESERVES_FLAGS, "");
+    let ty = b.compound(&[Ty::I64; 3]);
+    let out = b.asm(id, ty, &[nr]);
+    let r = b.project(out, 0);
+    let y = b.binary(Op::Add, Flags::NONE, r, k);
+    b.ret(&[y]);
+    b.finish_checked().expect("builds")
+}
+
+/// blaze-sys's `syscall` template runs: `getpid` (39) answers the process's id, and a value
+/// live across the block (in `rsi`) is whole after it. Expected: the pid plus 1000.
+#[test]
+fn syscall_template_answers_getpid() {
+    let exec = placed(&syscall0_plus());
+    bstd::test::assert_eq!(call3(&exec, 39, 1000, 0), u64::from(std::process::id()) + 1000);
 }

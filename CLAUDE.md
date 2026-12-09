@@ -132,9 +132,11 @@ Known gaps, as found in the tree:
   as its README says; `blaze run` runs it, and `blaze test` passes its 44 tests. The export
   LTO path stops the build at the first function the x86-64 selector refuses (no stub there),
   so a project's reached code must all be in the selector.
-- **x86-64 `asm!` is refused.** It is refused by the builder
-  (`crates/blaze-build/src/walk/asm.rs`), although typeck accepts x86 register classes
-  (`crates/blaze-typeck/src/asm.rs`).
+- **x86-64 `asm!` is partly built (2026-12-09).** Sota's x86-64 selector takes operands in
+  caller-saved general registers, and the Intel-syntax forms of blaze-sys's `syscall` and
+  std_detect's `cpuid` (`crates/blaze-emit/src/sota/asm_x64.rs`). It refuses by name:
+  `naked_asm!`, memory operands, labels, AT&T syntax and vector classes
+  (`docs/v2/plan/design/x86-64.md`).
 - **Many codegen tests run only on Apple silicon.** About 50 test files in `blaze-emit` and
   `blaze-build` are gated on `all(target_arch = "aarch64", target_os = "macos")`. A green test run
   on x86_64 does not cover them; say so when reporting.

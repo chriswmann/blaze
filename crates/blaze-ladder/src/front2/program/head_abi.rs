@@ -60,11 +60,54 @@ pub(super) fn head_abi<'n, S: crate::front2::source::NamesSource<'n>>(names: S, 
     };
     let (_, foreign) = placed_fn(names, store, key, head.lib).map_err(|_| Front2Refusal::Unplaced { function: function() })?;
     let foreign = foreign.or_else(|| crate::front2::panic_entry::local_abi(store, key));
+    // Asked only of a fn written "sysv64": every other ABI reads no cfg.
+    let sysv64 = || SysV64::of_crate(names, head.lib);
     let read = match foreign {
-        None => of_head(head.header.abi),
-        Some(block) => of_block(block),
+        None => of_head(head.header.abi, sysv64),
+        Some(block) => of_block(block, sysv64),
     };
     read.ok_or_else(|| Front2Refusal::Abi { function: function(), abi: head.header.abi })
+}
+
+/// What `extern "sysv64"` means for the crate's target. rustc's ABI map
+/// (rustc_target/src/spec/abi_map.rs `canonize_abi`): `SysV64` on x86-64 is `CanonAbi::C` when
+/// the target is not Windows (whose C convention is Win64) and `X86(SysV64)` there; on every
+/// other architecture it is unsupported and rejected. So it is the build's [`Abi::C`] exactly
+/// when the target's C convention IS System V on x86-64, and refused by name otherwise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SysV64 {
+    /// x86-64, not Windows: "sysv64" is the target's C convention.
+    IsC,
+    /// Any other target, or a crate whose cfg the names source did not answer: refused.
+    Refused,
+}
+
+impl SysV64 {
+    /// Read from crate `lib`'s cfg atoms (`target_arch`, `target_os`), the facts the crate's
+    /// key already holds.
+    fn of_crate<'n, S: crate::front2::source::NamesSource<'n>>(names: S, lib: LibKey) -> SysV64 {
+        let Some(atoms) = names.crate_of(lib).and_then(|krate| names.cfg_atoms(krate)) else {
+            return SysV64::Refused;
+        };
+        Self::of_atoms(atoms)
+    }
+
+    /// The rule over a crate's sorted atoms.
+    pub(super) fn of_atoms(atoms: &[(&str, Option<&str>)]) -> SysV64 {
+        let has = |name: &str, value: &str| atoms.iter().any(|&(n, v)| n == name && v == Some(value));
+        match has("target_arch", "x86_64") && !has("target_os", "windows") {
+            true => SysV64::IsC,
+            false => SysV64::Refused,
+        }
+    }
+
+    /// The build ABI of "sysv64" (`unwind`: its "-unwind" twin, of the unwinding category).
+    fn build(self, unwind: bool) -> Option<BuildAbi> {
+        match self {
+            SysV64::IsC => Some(BuildAbi { abi: Abi::C, nounwind: !unwind }),
+            SysV64::Refused => None,
+        }
+    }
 }
 
 /// [`placed`] of fn `key` (library key `lib`), the one rule every row and ABI reads it by: a
@@ -93,7 +136,8 @@ pub(super) fn placed_ctor<'n, S: crate::front2::source::NamesSource<'n>>(names: 
 /// The ABI a fn's own head is written with (front2 heads.rs `abi_of`, read by types.rs
 /// `fn_ptr_abi`). Exhaustive: a new ABI in the checker's [`tc::Abi`] stops this match from
 /// compiling instead of being guessed. `None`: no builder ABI (refused by the caller).
-pub(super) fn of_head(abi: tc::Abi) -> Option<BuildAbi> {
+/// `sysv64` answers what "sysv64" means for the fn's target ([`SysV64`]), asked only for it.
+pub(super) fn of_head(abi: tc::Abi, sysv64: impl FnOnce() -> SysV64) -> Option<BuildAbi> {
     match abi {
         tc::Abi::Rust
         | tc::Abi::RustCold
@@ -104,6 +148,8 @@ pub(super) fn of_head(abi: tc::Abi) -> Option<BuildAbi> {
         tc::Abi::CUnwind => Some(BuildAbi { abi: Abi::C, nounwind: false }),
         tc::Abi::System => Some(BuildAbi { abi: Abi::C, nounwind: true }),
         tc::Abi::SystemUnwind => Some(BuildAbi { abi: Abi::C, nounwind: false }),
+        tc::Abi::SysV64 => sysv64().build(false),
+        tc::Abi::SysV64Unwind => sysv64().build(true),
         // No builder ABI: a declaration of an `extern "llvm-intrinsic"` block is routed by
         // tabled.rs `row` before its ABI is asked (a target intrinsic: front2/llvm_intrinsic.rs);
         // a fn DEFINED with this ABI, or one left out whose ABI the builder asks, is refused.
@@ -131,8 +177,6 @@ pub(super) fn of_head(abi: tc::Abi) -> Option<BuildAbi> {
         | tc::Abi::RustInvalid
         | tc::Abi::Stdcall
         | tc::Abi::StdcallUnwind
-        | tc::Abi::SysV64
-        | tc::Abi::SysV64Unwind
         | tc::Abi::Thiscall
         | tc::Abi::ThiscallUnwind
         | tc::Abi::Vectorcall
@@ -146,8 +190,10 @@ pub(super) fn of_head(abi: tc::Abi) -> Option<BuildAbi> {
 /// The ABI of an `extern` block, as program.rs `placed` gives it (unquoted; a bare `extern` is
 /// "C"): the ABI of every fn the block declares. `None` for any other string: the caller
 /// refuses the fn by name ([`Front2Refusal::Abi`]).
-pub(super) fn of_block(written: &str) -> Option<BuildAbi> {
+pub(super) fn of_block(written: &str, sysv64: impl FnOnce() -> SysV64) -> Option<BuildAbi> {
     match written {
+        "sysv64" => sysv64().build(false),
+        "sysv64-unwind" => sysv64().build(true),
         "C" => Some(BuildAbi { abi: Abi::C, nounwind: true }),
         "C-unwind" => Some(BuildAbi { abi: Abi::C, nounwind: false }),
         "system" => Some(BuildAbi { abi: Abi::C, nounwind: true }),
@@ -160,7 +206,7 @@ pub(super) fn of_block(written: &str) -> Option<BuildAbi> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildAbi, of_block, of_head};
+    use super::{BuildAbi, SysV64, of_block, of_head};
     use crate::front2::types::fn_ptr_abi;
     use blaze_build::Abi;
     use blaze_surface::Range;
@@ -186,7 +232,8 @@ mod tests {
     #[test]
     fn c_and_c_unwind_differ_for_a_definition_and_a_declaration() {
         let r = Range::new(0, 0);
-        let defined = |written: &str| of_head(fn_ptr_abi(written, r).ok().expect("an ABI the head accepts"));
+        let defined = |written: &str| of_head(fn_ptr_abi(written, r).ok().expect("an ABI the head accepts"), || SysV64::Refused);
+        let of_block = |written: &str| of_block(written, || SysV64::Refused);
         // A definition: `extern "C" fn f() {}` aborts at its edge; `extern "C-unwind"` unwinds.
         assert_eq!(defined("\"C\""), Some(BuildAbi { abi: Abi::C, nounwind: true }));
         assert_eq!(defined("\"C-unwind\""), Some(BuildAbi { abi: Abi::C, nounwind: false }));
@@ -206,5 +253,31 @@ mod tests {
         // An ABI the build has no reading of is refused by its caller, never guessed.
         assert_eq!(of_block("stdcall"), None);
         std::println!("head_abi: \"C\" aborts, \"C-unwind\" unwinds, for a definition and a declaration");
+    }
+
+    /// "sysv64" is the C convention on x86-64 outside Windows and refused everywhere else, as
+    /// rustc's ABI map (`canonize_abi`) has it; its "-unwind" twin unwinds. A reading that
+    /// ignored the target fails the arm64 and Windows lines; one that refused it on x86-64
+    /// Linux (the gap psm's `extern "sysv64"` hit) fails the first four.
+    ///
+    /// Expected: `test front2::program::head_abi::tests::sysv64_is_c_on_x86_64_outside_windows_only ... ok`
+    #[test]
+    fn sysv64_is_c_on_x86_64_outside_windows_only() {
+        let r = Range::new(0, 0);
+        let linux = SysV64::of_atoms(&[("target_arch", Some("x86_64")), ("target_os", Some("linux")), ("unix", None)]);
+        let windows = SysV64::of_atoms(&[("target_arch", Some("x86_64")), ("target_os", Some("windows"))]);
+        let arm64 = SysV64::of_atoms(&[("target_arch", Some("aarch64")), ("target_os", Some("linux"))]);
+        assert_eq!(linux, SysV64::IsC);
+        let defined = |written: &str, t: SysV64| of_head(fn_ptr_abi(written, r).ok().expect("an ABI the head accepts"), || t);
+        assert_eq!(defined("\"sysv64\"", linux), Some(BuildAbi { abi: Abi::C, nounwind: true }));
+        assert_eq!(defined("\"sysv64-unwind\"", linux), Some(BuildAbi { abi: Abi::C, nounwind: false }));
+        assert_eq!(of_block("sysv64", || linux), Some(BuildAbi { abi: Abi::C, nounwind: true }));
+        assert_eq!(of_block("sysv64-unwind", || linux), Some(BuildAbi { abi: Abi::C, nounwind: false }));
+        assert_eq!(defined("\"sysv64\"", windows), None);
+        assert_eq!(defined("\"sysv64\"", arm64), None);
+        assert_eq!(of_block("sysv64", || arm64), None);
+        // An ABI that is not "sysv64" never asks the target.
+        assert_eq!(of_block("C", || panic!("asked the target of \"C\"")), Some(BuildAbi { abi: Abi::C, nounwind: true }));
+        std::println!("head_abi: \"sysv64\" is C on x86-64 outside Windows, refused elsewhere");
     }
 }

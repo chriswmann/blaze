@@ -107,6 +107,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 self.push_val(out, None);
                 Ok(())
             }
+            // `fn(u32 xcr) -> i64`: the register number is a value, the result a scalar.
+            Target::X86Xgetbv => {
+                let &[xcr_arg] = list else {
+                    return Err(BuildError::Target { target: t, expr: Some(e), why: "llvm.x86.xgetbv expects (u32)" });
+                };
+                let base = self.vals.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+                let xcr_v = self.vals[base];
+                self.truncate_vals(base);
+                let out = if self.live {
+                    let xcr_ty = self.adjusted_ty(xcr_arg)?;
+                    let xcr_repr = self.repr_at(xcr_arg, xcr_ty)?;
+                    let xcr_s = xcr_repr.scalar().ok_or(BuildError::Target { target: t, expr: Some(e), why: "register number is not scalar" })?;
+                    let xcr = self.scalar(xcr_v, xcr_s)?;
+                    V::Scalar(intrinsics::target::build_xgetbv(&mut self.b, xcr)?)
+                } else {
+                    V::None
+                };
+                self.push_val(out, None);
+                Ok(())
+            }
             Target::Wasm64MemorySize => {
                 let &[mem_arg] = list else {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "llvm.wasm.memory.size.i64 expects (u32)" });

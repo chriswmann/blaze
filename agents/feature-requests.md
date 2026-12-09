@@ -438,6 +438,21 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   `asm!`, refused by `walk/asm.rs`), `llvm.x86.xgetbv` (not in `intrinsics/target.rs`), both
   reached by blake3's CPU feature detection; and psm's `extern "sysv64"` functions ("ABI
   SysV64 is neither Rust nor C", front2).
+- **Built 2026-12-09, all three gaps closed:**
+  - **`sysv64`:** front2 `head_abi.rs` reads `"sysv64"` as the C convention on x86-64 outside
+    Windows, from the crate's cfg atoms, as rustc's ABI map does. It is refused elsewhere.
+  - **`xgetbv`:** `llvm.x86.xgetbv` is a target intrinsic.
+  - **x86-64 `asm!`:** built in Sota's selector, with the Intel-syntax reader
+    `sota/asm_x64.rs`. Compounds hold up to eight members.
+
+  The five-crate project then builds in 120 s with **0 stubs** (8.6 MB, 10,287 functions) and
+  exits 0. blake3("abc") is `6437b3ac…9d85` (correct), psm reports `Descending`, and zstd,
+  SQLite and ring answer as before. The control: with the block not counted as a call, `k`
+  (in `rdx`) is clobbered by the `cpuid` test. Next x86-64 `asm!` gaps, all refused by name:
+  - `naked_asm!` (blaze-sys `vfork.rs`, `signal.rs`; launch-rt's stubs)
+  - memory operands (`mov {}, qword ptr fs:[0]`)
+  - labels and AT&T syntax (`xchg %rbx, {0}` in compiler-builtins)
+  - explicit r12..r15
 - **Stricter check (2026-12-09):** a relocation's addend means the target's offset for arm64's
   kinds and the field's for x86-64's rel32 kinds; one `i64` holds both, and a layout arm that
   passes `r.addend` to `target` for an x86-64 kind silently aims at the wrong stub or cell. A
@@ -445,7 +460,9 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   type error; today `RelocKind::addend_is_the_fields` and `layout.rs` `target_addend` hold it.
 - **Mistake caught (2026-12-09):** an agent appended a Rust test with a shell heredoc (rule 72
   forbids it) and reverted it to re-add it with the edit tool. A hook refusing `cat >> *.rs`
-  and `>> *.rs` redirections would catch it at the command.
+  and `>> *.rs` redirections would catch it at the command. **It recurred the same day**
+  (`x64_run_tests.rs`, again reverted): the note alone did not prevent it, so the hook is the
+  fix (rule 73: a check before a prompt rule).
 - **Observed too:** `blaze check .` of this workspace with a fresh build-script compile passed
   12 GB RSS while self-compiling scripts (a watchdog stopped it before any script ran); the
   `blaze make` lines named fns `list` and `define` of 1–2.5 MB entry each. Not traced yet.
