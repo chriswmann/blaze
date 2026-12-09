@@ -421,6 +421,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Missing:** blaze-build's native run harness (`run_native`) is aarch64-only, so about 60 of
   its tests build but never run on x86_64. `run_x64_alone` (tests.rs) runs a function that calls
   nothing; a placing x86-64 harness would let the rest run.
+- **Next gap after the fix (2026-12-09):** `blaze build --release` of a project using psm,
+  blake3, zstd-sys, ring and libsqlite3-sys (bundled) runs all five native scripts, then stops
+  at the native image: `blaze-native/src/elf.rs` reads `EM_AARCH64` objects only ("elf machine
+  (EM_AARCH64 only)", blake3's `libblake3_sse2_sse41_avx2_assembly.a`). Request: x86-64
+  relocatable objects (`EM_X86_64`, the psABI's `R_X86_64_*` codes) in the reader and the image.
+- **Observed too:** `blaze check .` of this workspace with a fresh build-script compile passed
+  12 GB RSS while self-compiling scripts (a watchdog stopped it before any script ran); the
+  `blaze make` lines named fns `list` and `define` of 1–2.5 MB entry each. Not traced yet.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with
