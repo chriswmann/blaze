@@ -552,9 +552,31 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       In both runs the kernel killed blaze (exit 137) at about 14 GB, so neither printed the
       `memory by tag` line.
     - In Bodies the global heap grows from 1.2 to 3.1 GB, and frames hold 2.2 GB.
+  - **Bodies traced (2026-12-10): the body rows' read lists.**
+    - A gdb trace of the request root's commits from Heads on put 2.7 GB of 8.8 GB at
+      engine_bodies.rs `row_of`. Each body's row keeps its reads as
+      `SVec<(CellId, ContentId)>`, 81 B a read, in the request root until the request ends
+      (blaze-engine `apply` moves `Done::reads` into the row).
+    - A census of every 2,000th body over the first 34,000 put the mean at 841–1,594 reads per
+      body, falling as the run went on. They spread over 40–270 distinct subjects, and 60–90%
+      of them are `ImplBucket` cells, most of the rest `CrateScope`.
+    - At about 900 reads × 81 B for each of 268,047 bodies, the rows alone come to about
+      20 GB. No 16 GB machine can hold them, so this, not the heap, is what stops Bodies.
+    - Ways out, for the owner:
+      1. **Lossless, the end design:** rows hold reads as interned `u32` cell indices (the
+         reverse index already interns cells, readers.rs `intern_cell`), with a `u32` digest
+         index or generation. That is 8 B a read, about 2 GB in all. Row, `Done`, `saw`,
+         `read_of`, `take_row`, the generations and the page encoding all change.
+         Effort `[████████░░]`.
+      2. **Share each crate's environment:** split a body's `ImplBucket`/`CrateScope` reads
+         into one list per crate, which the crate's bodies point to. That is lossless only
+         when the bodies of a crate read the same buckets, and the census shows they do not.
+         Coarsened to the crate, more bodies would rerun after an edit (incremental first).
+         Effort `[█████░░░░░]`.
+      3. **Spill merged body rows to the store** and keep only their keys until finish.
+         Effort `[██████░░░░]`.
   - **Next:**
-    1. Trace Bodies' heap growth (1.9 GB in 48k of 268k tasks). Bodies is now the stage that
-       fills the machine.
+    1. Choose among the three above; (1) is the one with no tradeoff.
     2. `owed_cells` still takes every moved cell at finish before settling it. A cell is owed
        only when its count is not 0, so the zero-count cells need not be inserted at all.
     3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
