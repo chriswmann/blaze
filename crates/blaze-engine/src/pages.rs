@@ -88,7 +88,7 @@ use blaze_drive::key::{Key, Kind, Name, content_key};
 use blaze_id::ContentId;
 use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
 
-use crate::engine::{Answer, Cause, CellId, Entered, Gen, Phase, Planned, Readers, Row, SMap, SVec, Stage};
+use crate::engine::{Answer, Cause, CellId, Entered, Gen, HeldRead, Phase, Planned, Readers, Row, SMap, SVec, Stage};
 
 mod bep6;
 mod view;
@@ -639,15 +639,14 @@ fn put_u32(out: &mut SVec<'_, u8>, value: usize) {
     out.extend_from_slice(&u32::try_from(value).expect("a page's counts fit u32 (a page holds about PAGE_BYTES)").to_le_bytes());
 }
 
-fn row_is_indexed(row: &Row<'_>) -> bool {
+fn row_is_indexed<R>(row: &Row<'_, R>) -> bool {
     row.by_cell.iter().enumerate().any(|(i, &at)| i != usize::try_from(at).unwrap_or(usize::MAX))
 }
 
-fn put_row(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>) {
-    put_row_indexed(out, name, row, row_is_indexed(row));
-}
-
-fn put_row_indexed(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, indexed: bool) {
+/// `name`'s row, its reads resolved in `pool` (`&()` for a listed row, the work's pool for a
+/// made one: engine.rs `HeldRead`).
+fn put_row<R: HeldRead>(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_, R>, pool: &R::Pool<'_>) {
+    let indexed = row_is_indexed(row);
     put_name(out, name);
     put_id(out, &row.key.0);
     put_phase(out, row.phase);
@@ -664,9 +663,9 @@ fn put_row_indexed(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, indexed: b
         out.extend_from_slice(&cell.0);
         put_id(out, digest);
     }
-    for (id, digest) in row.reads.iter() {
-        put_cell_id(out, id);
-        put_id(out, digest);
+    for (id, digest) in row.reads_in(pool) {
+        put_cell_id(out, &id);
+        put_id(out, &digest);
     }
     if indexed {
         for at in &row.by_cell { out.extend_from_slice(&at.to_le_bytes()); }

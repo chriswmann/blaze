@@ -18,7 +18,7 @@ pub(super) struct Claim {
     pub(super) source: ContentId,
 }
 
-pub(super) fn claim(row: &Row<'_>, file: Name, owed: bool) -> Option<Claim> {
+pub(super) fn claim<R>(row: &Row<'_, R>, file: Name, owed: bool) -> Option<Claim> {
     (!owed && row.file == file).then_some(Claim { key: row.key, phase: row.phase, source: row.source })
 }
 
@@ -600,7 +600,7 @@ fn bytes_of_cap<'a>(alloc: SharedAlloc<'a>, cap: usize, write: impl FnOnce(&mut 
     bytes
 }
 
-fn row_byte_len(row: &Row<'_>) -> usize {
+fn row_byte_len<R>(row: &Row<'_, R>) -> usize {
     let indexed = row.by_cell.iter().enumerate().any(|(i, &at)| i != usize::try_from(at).unwrap_or(usize::MAX));
     ROW_FIXED + DEFINE * row.defines.len() + READ * row.reads.len() + if indexed { 4 * row.by_cell.len() } else { 0 }
 }
@@ -928,13 +928,13 @@ where
             while let Some(&(&name, val)) = updates.peek() && named(name) < k {
                 updates.next();
                 if let Some(row) = val {
-                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row));
+                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
                 }
             }
             if let Some(&(&name, val)) = updates.peek() && named(name) == k {
                 updates.next();
                 if let Some(row) = val {
-                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row));
+                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
                 }
             } else {
                 write_dict_at(&mut bufs, content_page_of(k.of, new_bits), ROWS, page, old_bytes);
@@ -942,7 +942,7 @@ where
         }
         for (&name, val) in updates {
             if let Some(row) = val {
-                write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row));
+                write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
             }
         }
     }
@@ -1534,7 +1534,7 @@ where
             }
         }
         let k = named(name);
-        delta.set(ROWS, k, next.map(|row| bytes_of_cap(alloc, row_byte_len(row), |b| put_row(b, name, row))));
+        delta.set(ROWS, k, next.map(|row| bytes_of_cap(alloc, row_byte_len(row), |b| put_row(b, name, row, &work.pool))));
         let record = next.and_then(|_| kept.records.get(&name));
         delta.set(RECORDS, k, record.map(|key| bytes_of_cap(alloc, NAME + ID, |b| { put_name(b, name); put_id(b, &key.0); })));
         if next.is_none() {

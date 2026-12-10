@@ -13,7 +13,8 @@ use blaze_drive::key::{ABSENT, Key, Name};
 use blaze_id::ContentId;
 use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
 
-use crate::engine::{Answer, CellId, Gen, Planned, Row, SMap};
+use crate::engine::{Answer, CellId, Gen, MadeRow, Planned, Row, SMap};
+use crate::read_pool::{ReadId, ReadPool};
 use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
 use crate::overlay::{RowFacts, Work};
 use crate::pages::{Header, PagesError, StoredDefines, StoredReads, StoredRow, VerifiedPage};
@@ -87,6 +88,8 @@ impl Ask {
 #[derive(Clone, Copy)]
 enum Entry<'r, 'a> {
     Owned(&'r Row<'a>),
+    /// A row of the kept request's [`Work`], its reads in that work's pool.
+    Made(&'r MadeRow<'a>, &'r ReadPool<'a>),
     Stored(StoredRow<'r>),
 }
 
@@ -94,6 +97,7 @@ impl<'r, 'a> Entry<'r, 'a> {
     fn reads(&self) -> MemSeen<'r> {
         match *self {
             Self::Owned(row) => MemSeen::Owned(row.reads.iter()),
+            Self::Made(row, pool) => MemSeen::Made(row.reads.iter(), pool),
             Self::Stored(row) => MemSeen::Stored(row.reads()),
         }
     }
@@ -101,6 +105,7 @@ impl<'r, 'a> Entry<'r, 'a> {
     fn defines(&self) -> Defines<'r> {
         match *self {
             Self::Owned(row) => Defines::Owned(row.defines.iter()),
+            Self::Made(row, _) => Defines::Owned(row.defines.iter()),
             Self::Stored(row) => Defines::Stored(row.defines()),
         }
     }
@@ -133,8 +138,10 @@ impl<'a> Answer<'a> {
     }
 
     fn entry(&self, name: Name) -> Result<Option<Entry<'_, 'a>>, LastError> {
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&name)) {
-            return Ok(slot.as_ref().map(Entry::Owned));
+        if let Some(work) = self.work.as_ref()
+            && let Some(slot) = work.rows.get(&name)
+        {
+            return Ok(slot.as_ref().map(|row| Entry::Made(row, &work.pool)));
         }
         if let Some(row) = self.rows.get(&name) {
             return Ok(Some(Entry::Owned(row)));
@@ -143,11 +150,13 @@ impl<'a> Answer<'a> {
     }
 
     fn row_header(&self, name: Name) -> Result<Option<(RowFacts, u32, u32)>, LastError> {
-        let owned = |row: &Row<'_>| (
-            RowFacts::of(row),
-            u32::try_from(row.reads.len()).unwrap_or(u32::MAX),
-            u32::try_from(row.defines.len()).unwrap_or(u32::MAX),
-        );
+        fn owned<R>(row: &Row<'_, R>) -> (RowFacts, u32, u32) {
+            (
+                RowFacts::of(row),
+                u32::try_from(row.reads.len()).unwrap_or(u32::MAX),
+                u32::try_from(row.defines.len()).unwrap_or(u32::MAX),
+            )
+        }
         if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&name)) {
             return Ok(slot.as_ref().map(owned));
         }
@@ -273,6 +282,8 @@ impl Iterator for MemDefines<'_> {
 /// A row's reads with the digest it saw of each, in read order.
 pub enum MemSeen<'r> {
     Owned(core::slice::Iter<'r, (CellId, ContentId)>),
+    /// A kept request's row: its read ids and the pool they name.
+    Made(core::slice::Iter<'r, ReadId>, &'r ReadPool<'r>),
     Stored(StoredReads<'r>),
 }
 
@@ -280,10 +291,14 @@ impl Iterator for MemSeen<'_> {
     type Item = (CellId, ContentId);
 
     fn next(&mut self) -> Option<(CellId, ContentId)> {
-        match self { Self::Owned(items) => items.next().copied(), Self::Stored(items) => items.next() }
+        match self {
+            Self::Owned(items) => items.next().copied(),
+            Self::Made(ids, pool) => ids.next().map(|id| pool.get(*id)),
+            Self::Stored(items) => items.next(),
+        }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        match self { Self::Owned(items) => items.size_hint(), Self::Stored(items) => items.size_hint() }
+        match self { Self::Owned(items) => items.size_hint(), Self::Made(ids, _) => ids.size_hint(), Self::Stored(items) => items.size_hint() }
     }
 }
 
@@ -407,6 +422,7 @@ impl<'a> LastAnswer for Answer<'a> {
     fn read_of(&self, task: Name, cell: CellId) -> Result<ReadOf, LastError> {
         let (seen, compared) = match self.entry(task)? {
             Some(Entry::Owned(row)) => row.read_of(&cell),
+            Some(Entry::Made(row, pool)) => row.read_of_in(&cell, pool),
             Some(Entry::Stored(row)) => row.read_of(&cell),
             None => (None, 0),
         };

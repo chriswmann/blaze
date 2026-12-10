@@ -712,9 +712,9 @@ impl<'m> RowsNext<'_, '_, 'm> {
     /// Reserve this delta's new dictionary entries before writing any row. Task names sort by
     /// (kind, subject), and cell names by (definer name, selector). Previously assigned numbers
     /// survive. Sorting dictionary keys leaves each task's observation order intact.
-    fn assign_ids<'r, 'w: 'r>(
+    fn assign_ids<'r, 'w: 'r, R: 'r>(
         &mut self,
-        rows: impl Iterator<Item = (&'r Name, &'r Row<'w>)> + Clone,
+        rows: impl Iterator<Item = (&'r Name, &'r Row<'w, R>)> + Clone,
         owed: &blaze_engine::SMap<'_, Name, Planned>,
         other_cells: impl Iterator<Item = CellId>,
     ) -> Result<(), LastError> {
@@ -914,7 +914,7 @@ mod dictionary_tests {
 
 /// A row of the engine's as the rows form's [`NextRow`]: its flags from the row and whether it
 /// is owed, its plan the owed one's when owed (engine.rs keeps both so).
-fn next_row(row: &Row<'_>, owed: Option<&Planned>, record: Key) -> NextRow {
+fn next_row<R>(row: &Row<'_, R>, owed: Option<&Planned>, record: Key) -> NextRow {
     let mut flags = 0u8;
     if row.failed {
         flags |= Flags::FAILED;
@@ -1011,7 +1011,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
                         _ => return Err(LastError::RowPayload { task: *name }),
                     };
                     let put = next_row(row, self.work.owed_tasks.get(name), record);
-                    next.put_from(*name, &put, row.reads.iter().map(|(id, _)| *id), &row.defines, Serial(generations.row(row).0))?;
+                    next.put_from(*name, &put, row.reads_in(&self.work.pool).map(|(id, _)| id), &row.defines, Serial(generations.row(row).0))?;
                     written.put += 1;
                 }
                 None => {

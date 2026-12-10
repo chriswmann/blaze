@@ -45,6 +45,7 @@ pub mod last;
 mod last_mem;
 pub mod overlay;
 pub mod pages;
+pub mod read_pool;
 pub mod readers;
 pub mod ready;
 pub mod runs;

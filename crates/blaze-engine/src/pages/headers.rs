@@ -32,8 +32,16 @@ fn shard_full(index: usize) -> bool {
     index < 8 || (16..24).contains(&index)
 }
 
+/// A row a header is set from: an answer's (its reads listed) or this request's (its reads in
+/// the work's pool).
+#[derive(Clone, Copy)]
+enum SetRow<'k> {
+    Listed(&'k Row<'k>),
+    Made(&'k crate::engine::MadeRow<'k>, &'k crate::read_pool::ReadPool<'k>),
+}
+
 enum HeaderChange<'k> {
-    Set { name: Name, row: &'k Row<'k>, record: Option<Key> },
+    Set { name: Name, row: SetRow<'k>, record: Option<Key> },
     Remove(Name),
     RecordOnly { name: Name, record: Option<Key> },
 }
@@ -118,12 +126,21 @@ impl HeaderShardJob<'_, '_, '_> {
                     if matched.is_some() { bi += 1; }
                     let start = payload.len();
                     debug_assert_eq!(full(name), has_payload);
-                    if has_payload { put_row(&mut payload, name, row); }
+                    let (facts, reads, defines) = match row {
+                        SetRow::Listed(row) => {
+                            if has_payload { put_row(&mut payload, name, row, &()); }
+                            (RowFacts::of(row), row.reads.len(), row.defines.len())
+                        }
+                        SetRow::Made(row, pool) => {
+                            if has_payload { put_row(&mut payload, name, row, pool); }
+                            (RowFacts::of(row), row.reads.len(), row.defines.len())
+                        }
+                    };
                     let count = |n| u32::try_from(n).map_err(|_| PagesError::Count { page, count: u32::MAX });
                     let header = Header {
-                        facts: RowFacts::of(row),
-                        reads: count(row.reads.len())?,
-                        defines: count(row.defines.len())?,
+                        facts,
+                        reads: count(reads)?,
+                        defines: count(defines)?,
                         record,
                     };
                     put_header(&mut table, name, header, start, payload.len() - start, page)?;
@@ -392,12 +409,12 @@ impl HeaderPages {
             for name in shard_names {
                 match work {
                     Some(work) => match work.rows.get(&name) {
-                        Some(Some(row)) => changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() }),
+                        Some(Some(row)) => changes.push(HeaderChange::Set { name, row: SetRow::Made(row, &work.pool), record: kept.records.get(&name).copied() }),
                         Some(None) => changes.push(HeaderChange::Remove(name)),
                         None => changes.push(HeaderChange::RecordOnly { name, record: kept.records.get(&name).copied() }),
                     },
                     None => if let Some(row) = kept.answer.rows.get(&name) {
-                        changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() });
+                        changes.push(HeaderChange::Set { name, row: SetRow::Listed(row), record: kept.records.get(&name).copied() });
                     },
                 }
             }

@@ -347,7 +347,7 @@ impl Fold<'static> for GenLast {
                         findings: row.findings,
                         inline: row.inline,
                         failed: row.failed,
-                        reads: row.reads.iter().map(|(id, _)| *id).collect(),
+                        reads: row.reads_in(&work.pool).map(|(id, _)| id).collect(),
                         defines: row.defines.iter().map(|(cell, digest)| (CellId { of: *name, cell: *cell }, *digest)).collect(),
                     };
                     self.rows.insert(*name, kept);

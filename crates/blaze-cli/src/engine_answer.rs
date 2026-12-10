@@ -3240,13 +3240,14 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     alloc: SharedAlloc<'_>,
     frame: &Frame,
 ) -> Result<(), CliError> {
-    let row_of = |name: &Name| -> Option<&blaze_engine::Row<'_>> {
+    // A listed copy in `alloc`: the toolchain base holds a few rows, each whole.
+    let row_of = |name: &Name| -> Option<blaze_engine::Row<'_>> {
         if let Some(work) = kept.answer.work()
             && let Some(slot) = work.rows.get(name)
         {
-            return slot.as_ref();
+            return slot.as_ref().map(|row| row.listed(&work.pool, alloc));
         }
-        kept.answer.rows.get(name)
+        kept.answer.rows.get(name).map(|row| copy_row(row, alloc))
     };
     let mut fresh_names: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(frame);
     if let Some(work) = kept.answer.work() {
@@ -3346,7 +3347,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     }
     for &name in fresh_names.iter() {
         if let Some(row) = row_of(&name) {
-            tc_kept.answer.rows.insert(name, copy_row(row, alloc));
+            tc_kept.answer.rows.insert(name, row);
         }
         if let Some(&record) = kept.records.get(&name) {
             tc_kept.records.insert(name, record);

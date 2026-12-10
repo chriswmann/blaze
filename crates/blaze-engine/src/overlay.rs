@@ -91,7 +91,8 @@ use blaze_id::ContentId;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
-use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
+use crate::engine::{Answer, Cause, CellId, EngineError, Gen, MadeRow, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
+use crate::read_pool::ReadPool;
 use crate::last::{Found, LastAnswer, LastError, LastRow, Touched};
 use crate::readers::ReaderEdits;
 
@@ -114,7 +115,7 @@ pub struct RowFacts {
 }
 
 impl RowFacts {
-    pub(crate) fn of(row: &Row<'_>) -> RowFacts {
+    pub(crate) fn of<R>(row: &Row<'_, R>) -> RowFacts {
         RowFacts {
             key: row.key,
             phase: row.phase,
@@ -363,7 +364,11 @@ impl<'a> Answer<'a> {
             return;
         };
         prior.serial = next.serial;
-        prior.rows.append(&mut next.rows);
+        // `next`'s rows hold ids of `next.pool`: each read moves into `prior.pool`.
+        for (name, row) in core::mem::replace(&mut next.rows, BTreeMap::new_in(next.alloc)) {
+            let row = row.map(|row| row.moved_to(&next.pool, &mut prior.pool));
+            prior.rows.insert(name, row);
+        }
         prior.by_file.append(&mut next.by_file);
         prior.findings.append(&mut next.findings);
         prior.owed_tasks = next.owed_tasks;
@@ -434,8 +439,10 @@ pub struct Work<'a> {
     serial: Gen,
     /// The bug the simulation plants (overlay.rs and [`Work::generations`] read it).
     plant: Plant,
-    /// The rows this request put (`Some`) or took out (`None`), by name.
-    pub rows: SMap<'a, Name, Option<Row<'a>>>,
+    /// The rows this request put (`Some`) or took out (`None`), by name, their reads in `pool`.
+    pub rows: SMap<'a, Name, Option<MadeRow<'a>>>,
+    /// Each distinct read of the rows in `rows`, once (read_pool.rs).
+    pub pool: ReadPool<'a>,
     /// The cells this request moved: their digest and this request's serial, or `None`: absent.
     pub cells: CellTable<'a, Option<(ContentId, Gen)>>,
     /// The net additions and removals since the base, sorted by cell then reader.
@@ -463,9 +470,9 @@ pub struct Generations<'w, 'a> {
 impl<'a> Generations<'_, 'a> {
     /// The serial `row`, put this request, stands from: this request's when every read it holds
     /// saw the digest the request ends with, else the one before (it is stale already).
-    pub fn row(&self, row: &Row<'_>) -> Gen {
+    pub fn row(&self, row: &MadeRow<'_>) -> Gen {
         let serial = self.work.serial;
-        match row.reads.iter().any(|(id, seen)| self.work.ends_other(id, seen)) {
+        match row.reads_in(&self.work.pool).any(|(id, seen)| self.work.ends_other(&id, &seen)) {
             true => Gen(serial.0.saturating_sub(1)),
             false => serial,
         }
@@ -504,9 +511,9 @@ impl<'a> Work<'a> {
     pub fn generations(&self) -> Generations<'_, 'a> {
         let mut stale: SSet<'a, CellId> = BTreeSet::new_in(self.alloc);
         for row in self.rows.values().flatten() {
-            for (id, seen) in row.reads.iter() {
-                if self.ends_other(id, seen) {
-                    stale.insert(*id);
+            for (id, seen) in row.reads_in(&self.pool) {
+                if self.ends_other(&id, &seen) {
+                    stale.insert(id);
                 }
             }
         }
@@ -547,7 +554,7 @@ impl<'a> Work<'a> {
         for (name, row) in self.rows.into_iter() {
             match row {
                 Some(row) => {
-                    answer.rows.insert(name, row);
+                    answer.rows.insert(name, row.listed(&self.pool, alloc));
                 }
                 None => {
                     answer.rows.remove(&name);
@@ -673,6 +680,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             serial,
             plant,
             rows: BTreeMap::new_in(alloc),
+            pool: ReadPool::new_in(alloc),
             cells: CellTable::new_in(alloc),
             readers: ReaderEdits::new_in(alloc),
             by_file: BTreeMap::new_in(alloc),
@@ -738,8 +746,13 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     }
 
     /// `name`'s row when this request put it: a row of this request's serial.
-    pub fn row_now(&self, name: Name) -> Option<&Row<'a>> {
+    pub fn row_now(&self, name: Name) -> Option<&MadeRow<'a>> {
         self.work.rows.get(&name).and_then(|slot| slot.as_ref())
+    }
+
+    /// The pool the reads of [`Overlay::row_now`]'s rows are in.
+    pub fn pool(&self) -> &ReadPool<'a> {
+        &self.work.pool
     }
 
     /// Whether `name` is a made record no plan lists: re-validated only while still needed
@@ -777,7 +790,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         out.clear();
         if let Some(slot) = self.work.rows.get(&name) {
             if let Some(row) = slot {
-                for (id, _) in row.reads.iter() {
+                for (id, _) in row.reads_in(&self.work.pool) {
                     out.push(id.of);
                 }
             }
@@ -801,11 +814,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             self.replaced_again.insert(name);
             let Some(row) = slot.take() else { return Ok(None) };
             let mut reads = Vec::with_capacity_in(row.reads.len(), alloc);
-            for (id, seen) in row.reads.iter() {
-                reads.push(*id);
+            for read in row.reads.iter() {
+                let (id, seen) = self.work.pool.get(*read);
+                reads.push(id);
                 // Its stale reads of counted cells leave the counts (the module's "Stale counts").
-                if self.counted(id) && *seen != self.digest(id) {
-                    self.unstale(*id)?;
+                if self.counted(&id) && seen != self.digest(&id) {
+                    self.unstale(id)?;
                 }
             }
             let mut defines = Vec::with_capacity_in(row.defines.len(), alloc);
@@ -851,12 +865,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     /// Puts `name`'s row as this request made it; its stale reads of counted cells join the
     /// counts (the module's "Stale counts").
+    /// Its reads are interned in the request's pool ([`Work::pool`]) and its read list dropped.
     pub fn put_row(&mut self, name: Name, row: Row<'a>) {
         for (id, seen) in row.reads.iter() {
             if self.counted(id) && *seen != self.digest(id) {
                 *self.stale.entry(*id).or_insert(0) += 1;
             }
         }
+        let row = row.intern(&mut self.work.pool);
         self.work.rows.insert(name, Some(row));
     }
 
@@ -916,14 +932,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(slot) = self.work.rows.get(&name) {
             let Some(row) = slot else { return Ok((None, 0)) };
             let mut compared = 0u32;
-            let mut moved = |(id, seen): &(CellId, ContentId)| {
+            let mut moved = |(id, seen): (CellId, ContentId)| {
                 compared += 1;
-                let now = self.digest(id);
-                (now != *seen).then_some(Cause::ReadMoved { read: *id, was: *seen, now })
+                let now = self.digest(&id);
+                (now != seen).then_some(Cause::ReadMoved { read: id, was: seen, now })
             };
             let found = match reverse {
-                true => row.reads.iter().rev().find_map(&mut moved),
-                false => row.reads.iter().find_map(&mut moved),
+                true => row.reads_in(&self.work.pool).rev().find_map(&mut moved),
+                false => row.reads_in(&self.work.pool).find_map(&mut moved),
             };
             return Ok((found, compared));
         }
@@ -1002,8 +1018,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(slot) = self.work.rows.get(&reader) {
             let Some(row) = slot else { return Ok((None, 0)) };
             let (seen, compared) = match linear {
-                true => walked(row.reads.iter().map(|(read, seen)| (*read, *seen)), |read| *read == id),
-                false => row.read_of(&id),
+                true => walked(row.reads_in(&self.work.pool), |read| *read == id),
+                false => row.read_of_in(&id, &self.work.pool),
             };
             return Ok((Some(seen == Some(now)), compared));
         }

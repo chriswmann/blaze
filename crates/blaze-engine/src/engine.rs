@@ -162,6 +162,7 @@ use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, Csr, SharedAlloc, Vec};
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
 use crate::overlay::{Fold, Overlay, ReadAudit, RowFacts};
+use crate::read_pool::{ReadId, ReadPool};
 use crate::readers::{IndexCost, Paired, ReaderEdits, ReaderIndex};
 
 /// A vector over a `Sync` allocator: what a buffer holds and a view reads.
@@ -449,9 +450,14 @@ impl<'a> Buffer<'a> {
     }
 }
 
-/// One task's row in the answer.
+/// One read of a row: the cell and the digest the row saw of it.
+pub type Read = (CellId, ContentId);
+
+/// One task's row in the answer. `R` is how a read is held: the pair itself ([`Read`], every
+/// answer's form), or its id in the request's pool ([`ReadId`], a row this request made, held in
+/// [`crate::Work`]: [`MadeRow`]).
 #[derive(PartialEq, Eq, Debug)]
-pub struct Row<'a> {
+pub struct Row<'a, R = Read> {
     pub key: Key,
     pub phase: Phase,
     pub file: Name,
@@ -461,7 +467,7 @@ pub struct Row<'a> {
     pub serial: Gen,
     pub defines: SVec<'a, (Cell, ContentId)>,
     /// In read order, as the result gave them (invariant 9).
-    pub reads: SVec<'a, (CellId, ContentId)>,
+    pub reads: SVec<'a, R>,
     /// The positions in `reads` sorted by cell ([`by_cell`]): a read of one cell is found by a
     /// binary search ([`Row::read_of`]), never a walk (plan row B1).
     pub by_cell: SVec<'a, u32>,
@@ -473,16 +479,110 @@ pub struct Row<'a> {
     pub failed: bool,
 }
 
-impl Row<'_> {
-    fn planned(&self, name: Name) -> Planned {
-        Planned { name, phase: self.phase, source: self.source, file: self.file }
-    }
+/// A row this request made, its reads interned in the request's [`ReadPool`] (read_pool.rs).
+pub type MadeRow<'a> = Row<'a, ReadId>;
 
+impl Row<'_> {
     /// What this row saw of `id`, `None` when it did not read it, and the reads compared: a
     /// binary search over [`Row::by_cell`], at most `floor(log2 reads) + 1`.
     pub fn read_of(&self, id: &CellId) -> (Option<ContentId>, u32) {
         let (at, compared) = crate::last::search(self.by_cell.len(), |i| self.reads[self.by_cell[i] as usize].0.cmp(id));
         (at.map(|i| self.reads[self.by_cell[i] as usize].1), compared)
+    }
+}
+
+impl<'a> Row<'a> {
+    /// This row with its reads interned in `pool`: how [`crate::Work`] holds it.
+    pub fn intern(self, pool: &mut ReadPool<'a>) -> MadeRow<'a> {
+        let mut reads: SVec<'a, ReadId> = Vec::with_capacity_in(self.reads.len(), *self.reads.allocator());
+        for read in self.reads.iter() {
+            reads.push(pool.intern(*read));
+        }
+        Row {
+            key: self.key,
+            phase: self.phase,
+            file: self.file,
+            source: self.source,
+            out: self.out,
+            serial: self.serial,
+            defines: self.defines,
+            reads,
+            by_cell: self.by_cell,
+            findings: self.findings,
+            inline: self.inline,
+            failed: self.failed,
+        }
+    }
+}
+
+/// How a row holds a read: the pair itself ([`Read`], resolved with `()`) or its id in a pool
+/// ([`ReadId`], resolved with the [`ReadPool`] of the [`crate::Work`] holding the row). Code that
+/// reads either form of row (the page writers) takes `R: HeldRead` and the row's pool.
+pub trait HeldRead: Copy {
+    type Pool<'p>: ?Sized;
+    fn read(self, pool: &Self::Pool<'_>) -> Read;
+}
+
+impl HeldRead for Read {
+    type Pool<'p> = ();
+    fn read(self, _: &()) -> Read {
+        self
+    }
+}
+
+impl HeldRead for ReadId {
+    type Pool<'p> = ReadPool<'p>;
+    fn read(self, pool: &ReadPool<'_>) -> Read {
+        pool.get(self)
+    }
+}
+
+impl<R: HeldRead> Row<'_, R> {
+    /// The read at `at` in read order, resolved in `pool`.
+    pub fn read_in(&self, at: usize, pool: &R::Pool<'_>) -> Read {
+        self.reads[at].read(pool)
+    }
+
+    /// The reads in read order, each resolved in `pool`.
+    pub fn reads_in<'p>(&'p self, pool: &'p R::Pool<'_>) -> impl DoubleEndedIterator<Item = Read> + ExactSizeIterator + 'p {
+        self.reads.iter().map(move |held| held.read(pool))
+    }
+
+    /// What this row saw of `id`, as [`Row::read_of`], its reads resolved in `pool`.
+    pub fn read_of_in(&self, id: &CellId, pool: &R::Pool<'_>) -> (Option<ContentId>, u32) {
+        let (at, compared) = crate::last::search(self.by_cell.len(), |i| self.read_in(self.by_cell[i] as usize, pool).0.cmp(id));
+        (at.map(|i| self.read_in(self.by_cell[i] as usize, pool).1), compared)
+    }
+}
+
+impl<'a> MadeRow<'a> {
+    /// This row with each read id of `from` replaced by the same pair's id in `to`: a row moved
+    /// from one request's [`crate::Work`] into another's.
+    pub fn moved_to(mut self, from: &ReadPool<'_>, to: &mut ReadPool<'_>) -> MadeRow<'a> {
+        for id in self.reads.iter_mut() {
+            *id = to.intern(from.get(*id));
+        }
+        self
+    }
+
+    /// This row with its reads resolved in `pool`, copied into `alloc`: the form an answer keeps.
+    pub fn listed<'b>(&self, pool: &ReadPool<'_>, alloc: SharedAlloc<'b>) -> Row<'b> {
+        let mut reads: SVec<'b, Read> = Vec::with_capacity_in(self.reads.len(), alloc);
+        reads.extend(self.reads_in(pool));
+        Row {
+            key: self.key,
+            phase: self.phase,
+            file: self.file,
+            source: self.source,
+            out: self.out,
+            serial: self.serial,
+            defines: SVec::from_slice_in(&self.defines, alloc),
+            reads,
+            by_cell: SVec::from_slice_in(&self.by_cell, alloc),
+            findings: self.findings,
+            inline: self.inline,
+            failed: self.failed,
+        }
     }
 }
 
@@ -891,11 +991,11 @@ fn read_twice(reads: &[(CellId, ContentId)], alloc: SharedAlloc<'_>) -> Option<C
 
 /// Whether `row` holds exactly the result `done` (rule 21: two records under one name are equal
 /// bytes or a refusal).
-fn same(row: &Row<'_>, done: &Done<'_>) -> bool {
+fn same(row: &MadeRow<'_>, pool: &ReadPool<'_>, done: &Done<'_>) -> bool {
     row.key == done.key
         && row.out == done.out
         && row.defines[..] == done.defines[..]
-        && row.reads[..] == done.reads[..]
+        && row.reads_in(pool).eq(done.reads.iter().copied())
         && row.findings == done.findings
         && row.failed == done.failed
 }
@@ -2373,7 +2473,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     // A row of this request's serial is one this request put.
                     if let Some(row) = self.view.row_now(name)
                         && row.serial == self.serial
-                        && !same(row, &one.done)
+                        && !same(row, self.view.pool(), &one.done)
                     {
                         return Err(EngineError::TwoValues { name });
                     }
