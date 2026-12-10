@@ -586,8 +586,17 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     RSS cannot tell the two apart this early, the counters can. What fills `Api` before the
     first body is now the blocker; the earlier 9.2 GB Heads start was a run whose scripts were
     in the store.
+  - **Traced 2026-12-10 (gdb on `Region::grow` from 8.8 GB into Bodies, a release build with
+    `CARGO_PROFILE_RELEASE_STRIP=none`: the profile strips symbols):** of 6.8 GB the `Api`
+    region grew, `row_of` (engine_bodies.rs) 2.2 GB, the cell table's doublings (overlay.rs
+    `set_cell`) 1.75 GB, Heads' `run_items` 0.95 GB, the reader index 0.6 GB. The Bodies stage
+    is ONE phase of 268k tasks (engine_check.rs `one_phase` runs it whole, then merges), so
+    every body's `Done` waits in a `Buffer` with its reads as 85-byte pairs until that one
+    merge: pooled rows cannot lower that peak. The fix: a `Buffer` interns its results' reads
+    in its own pool as they are pushed, and the merge re-interns them into the request's pool
+    on entry, working on ids from there to the row.
   - **Next:**
-    1. Trace the `Api` arena's 6.2 GB at Heads' end (gdb on `Region::grow`, as for Bodies).
+    1. Intern `Done` reads per `Buffer` (above); then the cell table's doublings.
     2. `owed_cells` still takes every moved cell at finish before settling it. A cell is owed
        only when its count is not 0, so the zero-count cells need not be inserted at all.
     3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
