@@ -91,6 +91,10 @@ pub(crate) struct AtEnd {
     pub(crate) heap_most: u64,
     /// Which of them rose during one of the stage's phases.
     pub(crate) raised: [bool; 3],
+    /// The read ids the request's rows held then, and the distinct pairs they name (blaze-engine
+    /// `Engine::read_counts`).
+    pub(crate) reads_held: u64,
+    pub(crate) reads_distinct: u64,
 }
 
 /// Each stage's [`AtEnd`], sampled at each phase's merge (engine_store.rs `Ledger::merged`).
@@ -106,11 +110,17 @@ impl Memory {
     }
 
     /// A phase of `stage` merged and put: the counters now.
-    pub(crate) fn merged(&mut self, stage: Stage) {
+    /// `reads`: the engine's [`AtEnd::reads_held`] and distinct pairs, `None` where the merge has
+    /// no engine (the ready drive's puts after the finish), which leaves the last ones.
+    pub(crate) fn merged(&mut self, stage: Stage, reads: Option<(u64, u64)>) {
         let s = blaze_mem::tag::snapshot();
         let most = [s.committed_high_water, s.get(blaze_mem::Tag::Frames).high_water, blaze_mem::tag::heap_outside_high_water()];
         let line = &mut self.stages[stage.index()];
         line.seen = true;
+        if let Some((held, distinct)) = reads {
+            line.reads_held = held;
+            line.reads_distinct = distinct;
+        }
         line.regions = s.resident_committed();
         line.heap = s.heap_outside.saturating_add(s.heap());
         for ((raised, now), before) in line.raised.iter_mut().zip(most).zip(self.last) {
@@ -284,7 +294,7 @@ pub(crate) fn at_end_row(stage: Stage, at: &AtEnd, into: &mut impl core::fmt::Wr
     if !any {
         write!(into, " none")?;
     }
-    write!(into, ")")
+    write!(into, ") · rows' reads held {} over {} distinct", at.reads_held, at.reads_distinct)
 }
 
 pub(crate) fn profile(ledger: &Ledger, names: Option<&NamesStage<'_>>, into: &mut impl core::fmt::Write) {

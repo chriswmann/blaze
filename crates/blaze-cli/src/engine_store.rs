@@ -424,7 +424,7 @@ impl Ledger {
 
     /// A phase of `stage` merged and put: the store's copies since the last merge are this
     /// stage's, and its line's `held` is the gauge now.
-    pub(crate) fn merged(&mut self, stage: Stage, store: crate::store::StoreKept) {
+    pub(crate) fn merged(&mut self, stage: Stage, store: crate::store::StoreKept, reads: Option<(u64, u64)>) {
         let line = &mut self.lines[stage.index()];
         // The extra records' own copies are theirs, not the tasks' records'.
         let (extra, extra_bytes) = core::mem::take(&mut self.extra_copies[stage.index()]);
@@ -435,7 +435,7 @@ impl Ledger {
         line.held = results_held + store.held_bytes;
         line.kept_arenas = store.kept_arenas;
         self.seen = store;
-        self.memory.merged(stage);
+        self.memory.merged(stage, reads);
     }
 
     #[cfg(test)]

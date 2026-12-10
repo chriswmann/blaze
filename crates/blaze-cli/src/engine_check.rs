@@ -9031,7 +9031,7 @@ fn ready_put<'m>(
         let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
         store.commit_puts()?;
     }
-    rq.ledger.merged(stage, crate::store::Store::kept(&*store));
+    rq.ledger.merged(stage, crate::store::Store::kept(&*store), None);
     rq.board.merged(stage, rq.ledger.memory.stages[stage.index()]);
     Ok(put_now)
 }
@@ -9237,7 +9237,7 @@ fn put_phase<'m>(
         };
         rq.ledger.released(phase.stage, freed);
     }
-    rq.ledger.merged(phase.stage, crate::store::Store::kept(&*store));
+    rq.ledger.merged(phase.stage, crate::store::Store::kept(&*store), Some(engine.read_counts()));
     rq.board.merged(phase.stage, rq.ledger.memory.stages[phase.stage.index()]);
     rq.ledger.read(phase.stage, read.counts());
     // What later phases read each entry by (a failed one its driver marked failed).

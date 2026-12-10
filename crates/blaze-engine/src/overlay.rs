@@ -659,6 +659,8 @@ pub struct Overlay<'a, L> {
     replaced_again: SSet<'a, Name>,
     /// The `saw` questions `take_row` asked and the reads they compared, for the engine's report.
     saw_calls: u64,
+    /// The read ids this request's rows hold now ([`Overlay::read_counts`]).
+    reads_held: u64,
     compared: u64,
 }
 
@@ -690,7 +692,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         };
         Ok(Overlay {
             last, work, plant, refused: AtomicBool::new(false), stale: BTreeMap::new_in(alloc),
-            owed_visited: BTreeSet::new_in(alloc), replaced_again: BTreeSet::new_in(alloc), saw_calls: 0, compared: 0,
+            owed_visited: BTreeSet::new_in(alloc), replaced_again: BTreeSet::new_in(alloc), saw_calls: 0, reads_held: 0, compared: 0,
         })
     }
 
@@ -813,6 +815,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(slot) = self.work.rows.get_mut(&name) {
             self.replaced_again.insert(name);
             let Some(row) = slot.take() else { return Ok(None) };
+            self.reads_held -= row.reads.len() as u64;
             let mut reads = Vec::with_capacity_in(row.reads.len(), alloc);
             for read in row.reads.iter() {
                 let (id, seen) = self.work.pool.get(*read);
@@ -873,7 +876,10 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             }
         }
         let row = row.intern(&mut self.work.pool);
-        self.work.rows.insert(name, Some(row));
+        self.reads_held += row.reads.len() as u64;
+        if let Some(Some(replaced)) = self.work.rows.insert(name, Some(row)) {
+            self.reads_held -= replaced.reads.len() as u64;
+        }
     }
 
     /// Whether `id` was visited, so its stale readers are counted: a cell this request moved
@@ -913,6 +919,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             self.stale.remove(&id);
         }
         Ok(())
+    }
+
+    /// The read ids this request's rows hold and the distinct pairs they name (read_pool.rs):
+    /// the rows' reads cost 8 bytes an id and the pool about 89 bytes a pair.
+    pub fn read_counts(&self) -> (u64, u64) {
+        (self.reads_held, self.work.pool.len() as u64)
     }
 
     /// The `saw` questions `take_row` asked and the reads they compared, since the last take.

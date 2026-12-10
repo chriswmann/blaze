@@ -2331,6 +2331,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         View::from_overlay(&self.view)
     }
 
+    /// The read ids this request's rows hold and the distinct pairs among them
+    /// ([`Overlay::read_counts`]).
+    pub fn read_counts(&self) -> (u64, u64) {
+        self.view.read_counts()
+    }
+
     /// Files the complete named phase. Other entered phases can still be running on immutable
     /// inputs. The serial path merges its current batch without copying its tasks.
     pub fn merge_phase(&mut self, phase: Phase, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
