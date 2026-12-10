@@ -575,8 +575,19 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
          Effort `[█████░░░░░]`.
       3. **Spill merged body rows to the store** and keep only their keys until finish.
          Effort `[██████░░░░]`.
+  - **Built 2026-12-10 (`d29d92eb`, counters `3d7f919f`): option 1.** A row this request
+    made holds `ReadId`s into the request's `ReadPool` (read_pool.rs), 8 B a read with its
+    `by_cell` slot; each distinct pair is held once. Measured on 4 cores, 15 GB, scripts cold
+    (every killed run rebuilds them): at Heads' end the rows held 10,421,406 read ids over
+    1,350,316 distinct pairs, about 0.2 GB where the listed form took 0.89 GB. Bodies then
+    started at 13.0 GB (`Api` live 6.2 GB, `Chunks` 1.7, `Frames` 1.1; regions 8.7 GB and heap
+    2.1 GB at Heads' end) and the 13 GB watchdog stopped it at 0 bodies. The parent commit
+    under the same conditions started Heads at 12.1 GB and reached 4,206 bodies at 13.4 GB:
+    RSS cannot tell the two apart this early, the counters can. What fills `Api` before the
+    first body is now the blocker; the earlier 9.2 GB Heads start was a run whose scripts were
+    in the store.
   - **Next:**
-    1. Choose among the three above; (1) is the one with no tradeoff.
+    1. Trace the `Api` arena's 6.2 GB at Heads' end (gdb on `Region::grow`, as for Bodies).
     2. `owed_cells` still takes every moved cell at finish before settling it. A cell is owed
        only when its count is not 0, so the zero-count cells need not be inserted at all.
     3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
