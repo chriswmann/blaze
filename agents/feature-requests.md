@@ -595,8 +595,23 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     merge: pooled rows cannot lower that peak. The fix: a `Buffer` interns its results' reads
     in its own pool as they are pushed, and the merge re-interns them into the request's pool
     on entry, working on ids from there to the row.
+  - **Built 2026-12-10 (`98a46466`): buffered results interned.** `Done`/`Made` are generic
+    over the read form; `Buffer::push_interned` interns into the buffer's pool, the merge
+    re-interns into the request's on entry, and the Bodies run pushes that way. The engine
+    sims push half their results interned. Measured (4 cores, 15 GB, scripts in the store,
+    stop at 14 GB): Bodies began at 13.4 GB, grew 0.8 GB over 23,164 bodies (about 35 KB a
+    body; the global heap 1.4 → 2.9 GB of it), then stalled at 14.2 GB and was killed. Before:
+    48,325 bodies from a Bodies start of 11.3 GB; the Bodies start varies by about 2 GB
+    between runs, so the pre-Bodies footprint (regions, `Api` 5–6 GB, `Chunks` 1.7, `Query`
+    1.7) is the blocker now, then the global heap's growth per body.
+  - **Pre-existing test failures (found 2026-12-10, failing before `d29d92eb` too):**
+    `engine_check_keeps_a_refused_body_until_what_it_read_moves` (Scripts and Heads entered
+    as owed on a no-op rerun) and
+    `ready_body_edit_with_impl_lookup_skips_unused_dep_crate_scope_opens` (5 scope crates
+    opened). Neither is in `harness/known-failures.toml`.
   - **Next:**
-    1. Intern `Done` reads per `Buffer` (above); then the cell table's doublings.
+    1. The pre-Bodies footprint: the cell table's doublings (1.75 GB at `set_cell`), Heads'
+       `run_items`, the `Query` and `Chunks` tags; then the global heap's growth per body.
     2. `owed_cells` still takes every moved cell at finish before settling it. A cell is owed
        only when its count is not 0, so the zero-count cells need not be inserted at all.
     3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
