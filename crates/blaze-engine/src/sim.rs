@@ -16,7 +16,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::engine::{
     Answer, Buffer, Cause, CellDigests, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Gen, Made, Phase, Plant, Planned, Pool, SMap, SVec, Scope, Stage,
-    Task, View, drive, drive_growing,
+    Stands, Task, View, drive, drive_growing,
 };
 use crate::last::LastAnswer;
 use crate::overlay::Fold;
@@ -409,7 +409,13 @@ pub(crate) fn work<V: CellDigests + Copy>(world: &World, plant: Plant, view: V, 
     for (_, digest) in defines.iter() {
         out_parts.push(idd(digest));
     }
-    buffer.done.push(Done { name, key: task.key, out: d("sim engine out", &out_parts), defines, reads, findings, failed });
+    let done = Done { name, key: task.key, out: d("sim engine out", &out_parts), defines, reads, findings, failed };
+    // Half the results wait interned in the buffer's pool (a body's way), half listed: the
+    // merge holds both to one answer.
+    match name.subject.0[0] & 1 {
+        0 => buffer.done.push(done),
+        _ => buffer.push_interned(done, Stands::ByReads),
+    }
 }
 
 /// One request on the engine, over the last answer in any form `L` (last_sim.rs runs the same

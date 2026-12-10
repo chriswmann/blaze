@@ -116,7 +116,7 @@ impl TaskKind<'static> for Model<'_> {
         if self.never_planned && name.kind == Kind::BodyCheck {
             let _refused = src.cell(&never_planned_cell());
         }
-        let Some(done) = buffer.done.pop() else { return Ran::Failed(Refusal::Unknown { name }) };
+        let Some(done) = buffer.take_result(name) else { return Ran::Failed(Refusal::Unknown { name }) };
         // The cells of the records this run made inline: their digests are the run's own.
         let mut made_cells: StdVec<(CellId, ContentId)> = StdVec::new();
         for made in buffer.made.iter() {

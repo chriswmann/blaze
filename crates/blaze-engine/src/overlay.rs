@@ -757,6 +757,11 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         &self.work.pool
     }
 
+    /// The request's pool, to intern a result's reads in as it enters the merge.
+    pub fn pool_mut(&mut self) -> &mut ReadPool<'a> {
+        &mut self.work.pool
+    }
+
     /// Whether `name` is a made record no plan lists: re-validated only while still needed
     /// (engine.rs invariant 10).
     pub fn made_only(&self, name: Name) -> Result<bool, EngineError> {
@@ -868,14 +873,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     /// Puts `name`'s row as this request made it; its stale reads of counted cells join the
     /// counts (the module's "Stale counts").
-    /// Its reads are interned in the request's pool ([`Work::pool`]) and its read list dropped.
-    pub fn put_row(&mut self, name: Name, row: Row<'a>) {
-        for (id, seen) in row.reads.iter() {
-            if self.counted(id) && *seen != self.digest(id) {
-                *self.stale.entry(*id).or_insert(0) += 1;
+    /// Its reads are ids of the request's pool ([`Overlay::pool_mut`]).
+    pub fn put_row(&mut self, name: Name, row: MadeRow<'a>) {
+        for read in row.reads.iter() {
+            let (id, seen) = self.work.pool.get(*read);
+            if self.counted(&id) && seen != self.digest(&id) {
+                *self.stale.entry(id).or_insert(0) += 1;
             }
         }
-        let row = row.intern(&mut self.work.pool);
         self.reads_held += row.reads.len() as u64;
         if let Some(Some(replaced)) = self.work.rows.insert(name, Some(row)) {
             self.reads_held -= replaced.reads.len() as u64;

@@ -371,9 +371,11 @@ pub struct Task {
     pub key: Key,
 }
 
-/// One task's result, as a worker writes it into its buffer.
+/// One task's result, as a worker writes it into its buffer. `R` is how a read is held, as in
+/// [`Row`]: the pair ([`Read`]), or its id in a pool ([`ReadId`]: a result a [`Buffer`]
+/// interned, and every result inside the merge, in the request's pool).
 #[derive(PartialEq, Eq, Debug)]
-pub struct Done<'a> {
+pub struct Done<'a, R = Read> {
     pub name: Name,
     pub key: Key,
     pub out: ContentId,
@@ -382,25 +384,61 @@ pub struct Done<'a> {
     /// The cells it read and the digest each held ([`ABSENT`]: none), in the order it first read
     /// each, each cell once (invariant 9; sorted is one valid order). A made record it used is
     /// one read of that record's cell, never the record's own reads (invariant 12).
-    pub reads: SVec<'a, (CellId, ContentId)>,
+    pub reads: SVec<'a, R>,
     pub findings: u32,
     /// The task failed on its reads: its row is the failure (invariant 7), its `defines` empty.
     pub failed: bool,
 }
 
+impl<R: HeldRead> Done<'_, R> {
+    /// The reads in read order, each resolved in `pool`.
+    pub fn reads_in<'p>(&'p self, pool: &'p R::Pool<'_>) -> impl ExactSizeIterator<Item = Read> + 'p {
+        self.reads.iter().map(move |held| held.read(pool))
+    }
+}
+
+impl<'a> Done<'a> {
+    /// This result with its reads interned in `pool`, its read list dropped.
+    pub fn intern(self, pool: &mut ReadPool<'a>) -> Done<'a, ReadId> {
+        let mut reads: SVec<'a, ReadId> = Vec::with_capacity_in(self.reads.len(), *self.reads.allocator());
+        for read in self.reads.iter() {
+            reads.push(pool.intern(*read));
+        }
+        Done { name: self.name, key: self.key, out: self.out, defines: self.defines, reads, findings: self.findings, failed: self.failed }
+    }
+}
+
+impl<'a> Done<'a, ReadId> {
+    /// This result with each read id of `from` replaced by the same pair's id in `to`.
+    pub fn moved_to(mut self, from: &ReadPool<'_>, to: &mut ReadPool<'_>) -> Done<'a, ReadId> {
+        for id in self.reads.iter_mut() {
+            *id = to.intern(from.get(*id));
+        }
+        self
+    }
+
+    /// This result with its reads resolved in `pool`: the form a driver reads back.
+    pub fn listed(self, pool: &ReadPool<'_>) -> Done<'a> {
+        let mut reads: SVec<'a, Read> = Vec::with_capacity_in(self.reads.len(), *self.reads.allocator());
+        reads.extend(self.reads.iter().map(|id| pool.get(*id)));
+        Done { name: self.name, key: self.key, out: self.out, defines: self.defines, reads, findings: self.findings, failed: self.failed }
+    }
+}
+
 /// A record a task made inline that the plan did not name (end-state.md D157).
 #[derive(PartialEq, Eq, Debug)]
-pub struct Made<'a> {
+pub struct Made<'a, R = Read> {
     pub planned: Planned,
-    pub done: Done<'a>,
+    pub done: Done<'a, R>,
     /// The task that made it, whose result must read it (invariant 12). Not part of the
     /// record: two makers of one record make equal `planned` and `done`.
     pub by: Name,
 }
 
-impl Made<'_> {
-    /// The record's bytes, without its maker: what two makers must agree on (rule 21).
-    fn same_record(&self, other: &Made<'_>) -> bool {
+impl<R: PartialEq> Made<'_, R> {
+    /// The record's bytes, without its maker: what two makers must agree on (rule 21). Ids of
+    /// one pool are equal exactly when their pairs are.
+    fn same_record(&self, other: &Made<'_, R>) -> bool {
         self.planned == other.planned && self.done == other.done
     }
 }
@@ -431,11 +469,62 @@ pub struct Buffer<'a> {
     /// [`EngineError::Unplanned`]), in any order, a name any number of times: the merge sorts
     /// and dedups the phase's whole list.
     pub owed: SVec<'a, Name>,
+    /// Results pushed with [`Buffer::push_interned`]: their reads are ids in `pool`. A phase of
+    /// many results each reading many cells (Bodies: 268k bodies, about 900 reads each) waits
+    /// for its one merge in this form, 4 bytes a read and each distinct pair once.
+    pub interned: SVec<'a, Done<'a, ReadId>>,
+    pub pool: ReadPool<'a>,
 }
 
 impl<'a> Buffer<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Buffer<'a> {
-        Buffer { done: Vec::new_in(alloc), made: Vec::new_in(alloc), owed: Vec::new_in(alloc) }
+        Buffer { done: Vec::new_in(alloc), made: Vec::new_in(alloc), owed: Vec::new_in(alloc), interned: Vec::new_in(alloc), pool: ReadPool::new_in(alloc) }
+    }
+
+    /// [`Buffer::push`], the result's reads interned in [`Buffer::pool`] and its read list
+    /// dropped: it waits on [`Buffer::interned`], not [`Buffer::done`].
+    pub fn push_interned(&mut self, done: Done<'a>, stands: Stands) {
+        match stands {
+            Stands::OwedNextRequest => self.owed.push(done.name),
+            Stands::ByKey | Stands::ByReads => {}
+        }
+        let done = done.intern(&mut self.pool);
+        self.interned.push(done);
+    }
+
+    /// Moves every result of `other` into this buffer, its interned ones re-interned in this
+    /// buffer's pool; `other` is left empty, its pool new.
+    pub fn append(&mut self, other: &mut Buffer<'a>) {
+        self.done.append(&mut other.done);
+        self.made.append(&mut other.made);
+        self.owed.append(&mut other.owed);
+        let alloc = *other.owed.allocator();
+        let from = core::mem::replace(&mut other.pool, ReadPool::new_in(alloc));
+        self.interned.reserve(other.interned.len());
+        for done in other.interned.drain(..) {
+            self.interned.push(done.moved_to(&from, &mut self.pool));
+        }
+    }
+
+    /// The names of every result it holds, listed then interned.
+    pub fn names(&self) -> impl Iterator<Item = Name> + '_ {
+        self.done.iter().map(|done| done.name).chain(self.interned.iter().map(|done| done.name))
+    }
+
+    /// How many results it holds, listed and interned.
+    pub fn results(&self) -> usize {
+        self.done.len() + self.interned.len()
+    }
+
+    /// The result named `name` taken out, in either form, its reads listed: `None` for none. A
+    /// linear search: for a buffer one task's (or a few tasks') run filled.
+    pub fn take_result(&mut self, name: Name) -> Option<Done<'a>> {
+        if let Some(at) = self.interned.iter().position(|done| done.name == name) {
+            let done = self.interned.remove_swap(at);
+            return Some(done.listed(&self.pool));
+        }
+        let at = self.done.iter().position(|done| done.name == name)?;
+        Some(self.done.remove_swap(at))
     }
 
     /// `done` with how it stands, as its stage says: [`Stands::OwedNextRequest`] lists its name on
@@ -488,30 +577,6 @@ impl Row<'_> {
     pub fn read_of(&self, id: &CellId) -> (Option<ContentId>, u32) {
         let (at, compared) = crate::last::search(self.by_cell.len(), |i| self.reads[self.by_cell[i] as usize].0.cmp(id));
         (at.map(|i| self.reads[self.by_cell[i] as usize].1), compared)
-    }
-}
-
-impl<'a> Row<'a> {
-    /// This row with its reads interned in `pool`: how [`crate::Work`] holds it.
-    pub fn intern(self, pool: &mut ReadPool<'a>) -> MadeRow<'a> {
-        let mut reads: SVec<'a, ReadId> = Vec::with_capacity_in(self.reads.len(), *self.reads.allocator());
-        for read in self.reads.iter() {
-            reads.push(pool.intern(*read));
-        }
-        Row {
-            key: self.key,
-            phase: self.phase,
-            file: self.file,
-            source: self.source,
-            out: self.out,
-            serial: self.serial,
-            defines: self.defines,
-            reads,
-            by_cell: self.by_cell,
-            findings: self.findings,
-            inline: self.inline,
-            failed: self.failed,
-        }
     }
 }
 
@@ -594,21 +659,26 @@ pub const READS_CAP: usize = blaze_answer::MAX_READS_PER_ROW;
 /// [`READS_CAP`] is refused, and so is one holding a cell twice (invariant 9; the sort finds it
 /// for free, in every build).
 pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc<'a>) -> Result<SVec<'a, u32>, EngineError> {
-    if reads.len() > READS_CAP {
-        return Err(EngineError::ReadsTooMany { name, count: reads.len() });
+    by_cell_of(name, reads.len(), |at| reads[at].0, alloc)
+}
+
+/// [`by_cell`] over `len` reads whose cell at each position `cell` gives.
+pub fn by_cell_of<'a>(name: Name, len: usize, cell: impl Fn(usize) -> CellId, alloc: SharedAlloc<'a>) -> Result<SVec<'a, u32>, EngineError> {
+    if len > READS_CAP {
+        return Err(EngineError::ReadsTooMany { name, count: len });
     }
-    let mut order: SVec<'a, u32> = Vec::with_capacity_in(reads.len(), alloc);
-    for (at, _) in (0u32..).zip(reads.iter()) {
-        order.push(at);
+    let mut order: SVec<'a, u32> = Vec::with_capacity_in(len, alloc);
+    for at in 0..len {
+        order.push(at as u32);
     }
     // A row already in canonical order (strictly ascending: the body writer sorts its distinct
     // ids once, lane BD4) is its own index: no second sort, and strict order proves no cell twice.
-    if reads.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+    if (1..len).all(|at| cell(at - 1) < cell(at)) {
         return Ok(order);
     }
-    order.sort_unstable_by_key(|at| reads[*at as usize].0);
-    if let Some(pair) = order.windows(2).find(|pair| reads[pair[0] as usize].0 == reads[pair[1] as usize].0) {
-        return Err(EngineError::ReadTwice { name, read: reads[pair[0] as usize].0 });
+    order.sort_unstable_by_key(|at| cell(*at as usize));
+    if let Some(pair) = order.windows(2).find(|pair| cell(pair[0] as usize) == cell(pair[1] as usize)) {
+        return Err(EngineError::ReadTwice { name, read: cell(pair[0] as usize) });
     }
     Ok(order)
 }
@@ -980,22 +1050,21 @@ impl<'a> Answer<'a> {
 }
 
 /// The first cell `reads` holds twice, if any (invariant 9: each cell once, at its first read).
-fn read_twice(reads: &[(CellId, ContentId)], alloc: SharedAlloc<'_>) -> Option<CellId> {
-    let mut ids: SVec<'_, CellId> = Vec::with_capacity_in(reads.len(), alloc);
-    for (id, _) in reads.iter() {
-        ids.push(*id);
-    }
+fn read_twice(reads: impl Iterator<Item = CellId>, len: usize, alloc: SharedAlloc<'_>) -> Option<CellId> {
+    let mut ids: SVec<'_, CellId> = Vec::with_capacity_in(len, alloc);
+    ids.extend(reads);
     ids.sort_unstable();
     ids.windows(2).find(|pair| pair[0] == pair[1]).map(|pair| pair[0])
 }
 
 /// Whether `row` holds exactly the result `done` (rule 21: two records under one name are equal
 /// bytes or a refusal).
-fn same(row: &MadeRow<'_>, pool: &ReadPool<'_>, done: &Done<'_>) -> bool {
+/// Both hold ids of the request's pool, equal exactly when their pairs are.
+fn same(row: &MadeRow<'_>, done: &Done<'_, ReadId>) -> bool {
     row.key == done.key
         && row.out == done.out
         && row.defines[..] == done.defines[..]
-        && row.reads_in(pool).eq(done.reads.iter().copied())
+        && row.reads[..] == done.reads[..]
         && row.findings == done.findings
         && row.failed == done.failed
 }
@@ -2242,6 +2311,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.report.entered += 1;
             self.report.results += 1;
             self.entered.push(file);
+            let outline = outline.intern(self.view.pool_mut());
             let identical = self.apply(own, outline, own.phase, false, &mut changes)?;
             self.count(own, cause, identical);
             for (id, digest) in changes.iter() {
@@ -2361,7 +2431,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// unrelated phase. A result for an unentered task or another phase is refused.
     pub fn merge_tasks(&mut self, phase: Phase, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
         let mut names = Vec::new_in(self.alloc);
-        names.extend(buffers.iter().flat_map(|buffer| buffer.done.iter().map(|done| done.name)));
+        names.extend(buffers.iter().flat_map(|buffer| buffer.names()));
         names.sort_unstable();
         let Some(first) = names.first().copied() else { return Err(EngineError::OutOfTurn) };
         if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
@@ -2399,12 +2469,25 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::ViewRefused { phase });
         }
         let index_before = self.index.cost().allocations;
-        let mut done: SVec<'a,Done<'a>> = Vec::new_in(self.alloc);
-        let mut made: SVec<'a,Made<'a>> = Vec::new_in(self.alloc);
+        // Every result's reads interned in the request's pool on entry: the merge and its rows
+        // hold ids from here on (read_pool.rs), equal exactly when their pairs are.
+        let mut done: SVec<'a, Done<'a, ReadId>> = Vec::new_in(self.alloc);
+        let mut made: SVec<'a, Made<'a, ReadId>> = Vec::new_in(self.alloc);
         let mut owed: SVec<'a, Name> = Vec::new_in(self.alloc);
         for buffer in buffers.iter_mut() {
-            done.append(&mut buffer.done);
-            made.append(&mut buffer.made);
+            let pool = self.view.pool_mut();
+            done.reserve(buffer.done.len() + buffer.interned.len());
+            for one in buffer.done.drain(..) {
+                done.push(one.intern(pool));
+            }
+            let from = core::mem::replace(&mut buffer.pool, ReadPool::new_in(self.alloc));
+            for one in buffer.interned.drain(..) {
+                done.push(one.moved_to(&from, pool));
+            }
+            drop(from);
+            for one in buffer.made.drain(..) {
+                made.push(Made { planned: one.planned, done: one.done.intern(pool), by: one.by });
+            }
             owed.append(&mut buffer.owed);
         }
         done.sort_unstable_by_key(|d| d.name);
@@ -2444,9 +2527,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         }
         // Every hit is a read (invariant 12): each maker's result reads a cell of what it made.
-        Self::audit_makers(&done, &made)?;
+        Self::audit_makers(&done, &made, self.view.pool())?;
         // The made records, keyed from their own text, sorted by name, equal duplicates once.
-        let mut kept: SVec<'a, Made<'a>> = Vec::new_in(self.alloc);
+        let mut kept: SVec<'a, Made<'a, ReadId>> = Vec::new_in(self.alloc);
         if self.plant != Plant::MadeDropped {
             let mut last: Option<Name> = None;
             for one in made.into_iter() {
@@ -2479,7 +2562,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     // A row of this request's serial is one this request put.
                     if let Some(row) = self.view.row_now(name)
                         && row.serial == self.serial
-                        && !same(row, self.view.pool(), &one.done)
+                        && !same(row, &one.done)
                     {
                         return Err(EngineError::TwoValues { name });
                     }
@@ -2489,7 +2572,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // Each result's read list: each cell once (invariant 9).
         for result in done.iter().chain(kept.iter().map(|one| &one.done)) {
             if cfg!(debug_assertions)
-                && let Some(read) = read_twice(&result.reads, self.alloc)
+                && let Some(read) = read_twice(result.reads_in(self.view.pool()).map(|(id, _)| id), result.reads.len(), self.alloc)
             {
                 return Err(EngineError::ReadTwice { name: result.name, read });
             }
@@ -2577,7 +2660,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// read, of the record's result, and so is a make): a maker whose result reads no cell of
     /// the record is refused. `done` is sorted by name; a maker that is itself a made record is
     /// looked up in `made`.
-    fn audit_makers(done: &[Done<'a>], made: &[Made<'a>]) -> Result<(), EngineError> {
+    fn audit_makers(done: &[Done<'a, ReadId>], made: &[Made<'a, ReadId>], pool: &ReadPool<'_>) -> Result<(), EngineError> {
         for one in made.iter() {
             let record = one.planned.name;
             let reads = match done.binary_search_by_key(&one.by, |result| result.name) {
@@ -2587,7 +2670,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     None => return Err(EngineError::Unplanned { name: one.by }),
                 },
             };
-            if !reads.iter().any(|(id, _)| id.of == record) {
+            if !reads.iter().any(|id| pool.get(*id).0.of == record) {
                 return Err(EngineError::HitWithoutReads { reader: one.by, made: record });
             }
         }
@@ -2738,18 +2821,20 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// Update the reverse index from the two sets of selectors. The forward observations
     /// retain both their order and their digests. Only the detached old list is scratch.
-    fn replace_reads(&mut self, reader: Name, old: &mut [CellId], reads: &[(CellId, ContentId)], order: &[u32]) -> Result<(), EngineError> {
+    /// `reads` are ids of the request's pool ([`Overlay::pool`]).
+    fn replace_reads(&mut self, reader: Name, old: &mut [CellId], reads: &[ReadId], order: &[u32]) -> Result<(), EngineError> {
         if old.is_empty() || reads.is_empty() || self.plant == Plant::RewriteAllMemberships {
             self.index.reserve(old.len() + reads.len());
             for &id in old.iter() {
                 self.unread(id, reader)?;
             }
-            for &(id, _) in reads {
+            for read in reads {
+                let id = self.view.pool().get(*read).0;
                 self.index.write(id, reader, true);
             }
             return Ok(());
         }
-        if old.iter().copied().eq(reads.iter().map(|&(id, _)| id)) {
+        if old.iter().copied().eq(reads.iter().map(|read| self.view.pool().get(*read).0)) {
             return Ok(());
         }
         if !old.is_sorted() {
@@ -2757,7 +2842,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         let (mut i, mut j) = (0, 0);
         while i < old.len() && j < order.len() {
-            let now = reads[order[j] as usize].0;
+            let now = self.view.pool().get(reads[order[j] as usize]).0;
             match old[i].cmp(&now) {
                 core::cmp::Ordering::Less => {
                     self.unread(old[i], reader)?;
@@ -2778,7 +2863,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.unread(id, reader)?;
         }
         for &at in &order[j..] {
-            self.index.write(reads[at as usize].0, reader, true);
+            let id = self.view.pool().get(reads[at as usize]).0;
+            self.index.write(id, reader, true);
         }
         Ok(())
     }
@@ -2786,7 +2872,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// Applies one result; true when it came out the same bytes as the task's last row (`out`
     /// equal), a wasted entry. Its defined cells that moved are pushed on `moved`, for the merge
     /// to move once the phase's rows are all in.
-    fn apply(&mut self, planned: Planned, done: Done<'a>, phase: Phase, inline: bool, moved: &mut SVec<'a, (CellId, Option<ContentId>)>) -> Result<bool, EngineError> {
+    fn apply(&mut self, planned: Planned, done: Done<'a, ReadId>, phase: Phase, inline: bool, moved: &mut SVec<'a, (CellId, Option<ContentId>)>) -> Result<bool, EngineError> {
         let name = planned.name;
         let identical = self.view.row(name)?.is_some_and(|old| old.out == done.out);
         if done.failed {
@@ -2799,7 +2885,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.view.unowe(name);
         let alloc = self.alloc;
         // Refused before anything is written: a list past the cap, or one holding a cell twice.
-        let by_cell = by_cell(name, &done.reads, alloc)?;
+        let pool = self.view.pool();
+        let by_cell = by_cell_of(name, done.reads.len(), |at| pool.get(done.reads[at]).0, alloc)?;
         let mut old = self.view.take_row(name)?;
         let old_reads = old.as_mut().map(|row| row.reads.as_mut_slice()).unwrap_or(&mut []);
         self.replace_reads(name, old_reads, &done.reads, &by_cell)?;

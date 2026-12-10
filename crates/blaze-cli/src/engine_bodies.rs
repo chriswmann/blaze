@@ -5451,9 +5451,7 @@ impl<'f> BodiesStage<'f> {
         // A run's typed records' keys by check, sorted: what each body's run facts name.
         let mut typed_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
         for (run_at, (mut out, mut ran, run_out)) in buffers.into_iter().enumerate() {
-            buffer.done.append(&mut out.done);
-            buffer.made.append(&mut out.made);
-            buffer.owed.append(&mut out.owed);
+            buffer.append(&mut out);
             if run_at >= joined_runs {
                 for one in ran.iter() {
                     times.push(one.name, one.ns);
@@ -8374,6 +8372,14 @@ fn join_slices<'a, 'b, 'f>(
     let mut reads: SVec<'a, (CellId, ContentId)> = SVec::new_in(alloc);
     let (mut ns, mut bytes, mut stretch) = (0u64, 0u64, InStretch::No);
     let mut stopped = None;
+    // Each slice's row listed again (its run interned it, `run_stretch`): the join reads and
+    // rewrites its reads.
+    for (out, _, _) in slices.iter_mut() {
+        while let Some(done) = out.interned.pop() {
+            let done = done.listed(&out.pool);
+            out.done.push(done);
+        }
+    }
     for (at, (out, ran, run_out)) in slices.iter_mut().enumerate() {
         if ran.len() != 1 || out.done.len() != 1 {
             return Err(EngineCheckError::Sliced { body: name, what: "a slice's run did not file exactly one row" });
@@ -9689,7 +9695,9 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         let ns = clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let bytes = frame.used().saturating_sub(at_start) as u64;
         ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.file, stretch });
-        out.push(result.done, result.stands);
+        // Interned in the run's pool (blaze-engine `Buffer::push_interned`): the stage's every
+        // body waits for one merge, 4 bytes a read rather than the pair's 81.
+        out.push_interned(result.done, result.stands);
         local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
         running.end(shared.board.now(clock));
         if driver.after_body(stopped, clock) {

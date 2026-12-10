@@ -400,10 +400,9 @@ impl<'a> TaskKind<'a, Cx> for BodyKind<'_, '_, '_, 'a> {
         if !run.out.made.is_empty() {
             return self.sink.fail(name, KindError::Host { task: name, what: "a body made a record inline; the ready path carries none yet" });
         }
-        let Some(at) = run.out.done.iter().position(|done| done.name == name) else {
+        let Some(done) = run.out.take_result(name) else {
             return self.sink.fail(name, KindError::Host { task: name, what: "its body run filed no row of it" });
         };
-        let done = run.out.done.swap_remove(at);
         let standing = match run.out.owed.contains(&name) {
             true => Standing::Owed,
             false => Standing::As(Stands::ByReads),
