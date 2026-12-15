@@ -678,6 +678,12 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   - **Disk:** five cold runs grew the store to 19 GB and filled the disk mid-save (`cf5`).
     `blaze gc` reported 14.88 → 2.99 GiB freed, but only about 4 GB came back on disk: it
     does not shrink segment files.
+  - **`blaze clean` refuses after a killed run (2026-12-15):** a run killed mid-write leaves an
+    empty `.blaze/v2/.profile.txt.<hex>.<pid>.bstd-new`, and `blaze clean` then refuses the
+    whole folder as "not blaze's alone". The temporary name is blaze's own (bstd's atomic
+    write); clean should know it, or the writer should be swept at the next start.
+  - **No way to force a cold check:** a cold measurement needs `blaze clean --store` (the
+    answer's pointer lives in the store), which also throws away every record.
   - **Mistake (rule 72):** an import line in `sim.rs` was edited with `sed -i`. A hook that
     refuses `sed -i`, `perl -i` and redirections onto `*.rs` would have caught it.
   - **Next:**
