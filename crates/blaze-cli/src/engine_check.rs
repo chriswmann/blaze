@@ -5679,6 +5679,10 @@ fn checking<'f, 's: 'f>(
         let accounts = blaze_own::Box::new_in(blaze_own::Box::into_inner(times).finish(&mut phase_times, workers), heap.alloc());
         // Every phase's arena made and dropped by now (each ended in its iteration).
         phase_mem.counts = request_mem.counts();
+        // The request's arena at each step of the tail, live and committed (the profile's "tail
+        // request arena" line), from the phases' end on: where the peak past Bodies grows.
+        let request_at = || (request_mem.live(), request_mem.committed());
+        let request_phases = request_at();
         // Every expansion of this command is done: its proc-macro answers to their store, once, so
         // the next command reads them by key (proc_runner.rs `keep`, lane M14).
         // The macro modules this command loaded: compiled now, or taken from their compiled records
@@ -5703,6 +5707,7 @@ fn checking<'f, 's: 'f>(
         // The heap at each step of the tail (the profile's "tail heap" line): where it grows past
         // the Bodies phase is named by the step, never guessed (rule 17).
         let heap_engine = crate::engine_phase_mem::heap_now();
+        let request_engine = request_at();
 
         // 3. Print: the whole answer's lines (engine_lines.rs), each entered task's block made from
         // its result now, each standing row's copied from the last request's record.
@@ -5722,6 +5727,7 @@ fn checking<'f, 's: 'f>(
         let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, heap, alloc, frame)?;
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
+        let request_lines_made = request_at();
         // The closing line's count: every file the request has an outline of (on the ready setup,
         // those read back and those it did not need: `slots`), as the phase path's walk outlines each.
         let files_checked = slots.unwrap_or_else(|| u32::try_from(outlined.len()).unwrap_or(u32::MAX));
@@ -5734,6 +5740,7 @@ fn checking<'f, 's: 'f>(
         let Made { unprinted, unused_dep_keys, .. } = made;
         phases.mark_cx(cx, "answer printed", frame);
         let heap_printed = crate::engine_phase_mem::heap_now();
+        let request_printed = request_at();
         // The answer stored, its pointer written last, all in the store's one commit after it.
         let report = finished.report;
         // The leaf rows of the checkout reads a row of the answer still reads: the scripts', and
@@ -5856,6 +5863,7 @@ fn checking<'f, 's: 'f>(
         let audited = NotAudited;
         drop(kept_answer);
         let heap_stored = crate::engine_phase_mem::heap_now();
+        let request_stored = request_at();
         // The store's one commit, after the answer, as `check`'s (main.rs).
         crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
         // Nothing read in place outlives the store's borrow of its `Lent` (engine_records.rs).
@@ -5875,7 +5883,7 @@ fn checking<'f, 's: 'f>(
             || !followed_all_kept
             || file_counts.probed > 0
             || serving.served.get().is_some();
-        Ok(blaze_own::Box::new_in((finished.causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
+        Ok(blaze_own::Box::new_in((finished.causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored, (request_phases, request_engine, request_lines_made, request_printed, request_stored)), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
     })?;
     // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
@@ -5883,7 +5891,7 @@ fn checking<'f, 's: 'f>(
     let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
     phases.mark_cx(cx, "store committed", frame);
     own_frame(|| -> Result<BoxedChecked, CliError> {
-        let (causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
+        let (causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored, (request_phases, request_engine, request_lines_made, request_printed, request_stored)), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
         #[cfg(test)]
         let (undefined_reads, head_rows, lint_rows) = audited;
         #[cfg(not(test))]
@@ -5962,6 +5970,11 @@ fn checking<'f, 's: 'f>(
                 }
             }
             let _ = writeln!(text, "tail heap (bytes): engine finished {heap_engine}, lines made {heap_lines_made}, answer printed {heap_printed}, answer stored {heap_stored}");
+            let _ = writeln!(
+                text,
+                "tail request arena (bytes, live and committed): phases ended {:?}, engine finished {:?}, lines made {:?}, answer printed {:?}, answer stored {:?}",
+                request_phases, request_engine, request_lines_made, request_printed, request_stored
+            );
         }
         // Written in place, never synced, as `check`'s profile (print.rs `profile`).
         // Skip the redundant `.blaze/.gitignore` stat when this checkout already has its own

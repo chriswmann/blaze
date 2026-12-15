@@ -612,8 +612,12 @@ struct BodyFinding<'f> {
 }
 
 /// Still private to the body. Its findings borrow its scratch until the run appends them.
-struct BodyResult<'a, 'b, 's> {
-    done: Done<'a>,
+struct BodyResult<'b, 's> {
+    /// Listed in the phase's arena (`at_phase`): the run's buffer interns it into the request's
+    /// (blaze-engine `Buffer::push_interned`), so the listed reads, some 20 bytes a read and
+    /// dropped at once, are given back with the phase, not left as free blocks in the request's
+    /// arena (1.1 GB of them on blaze's cold check).
+    done: Done<'b>,
     note: Option<(Said<blaze_own::Box<TaskError, SharedAlloc<'b>>>, Option<crate::engine_seeds::FirstFailure>)>,
     found: Vec<BodyFinding<'s>, &'s Frame>,
     /// The fns declared in the entry's bodies that its check reached (front2 tables/task.rs
@@ -9575,17 +9579,18 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             }
             if let Some(said) = said {
                 let (done, stands) = if matches!(said, Said::Panicked) {
-                    Outcome::owed(&one.task, alloc)
+                    Outcome::owed(&one.task, at_phase)
                 } else if scope_required {
-                    let done = shared.refused_scope(one, group, data_reads.iter().copied(), alloc);
+                    let done = shared.refused_scope(one, group, data_reads.iter().copied(), at_phase);
                     mem.count_scope(&done);
                     (done, Stands::ByReads)
                 } else {
                     reads.extend_from_slice(&eval.ids);
                     mem.before = reads.len() as u64;
                     let (wide, _) = widen_as(shared, &reads, group, &mut owners, opened.records, w, &mut mem);
-                    let row = row_of(wide, one.held, &data_reads, shared, &mut mem, sc, alloc);
-                    Outcome::failed(&one.task, row, alloc)
+                    // In the phase's arena, as the made row below ([`BodyResult::done`]).
+                    let row = row_of(wide, one.held, &data_reads, shared, &mut mem, sc, at_phase);
+                    Outcome::failed(&one.task, row, at_phase)
                 };
                 let (mut done, stands) = (done, data_stands(stands, data_unnamed));
                 saw_data(&mut done.reads, &data_seen);
@@ -9623,11 +9628,13 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             let (wide, unfrozen) = widen_as(shared, &reads, group, &mut owners, opened.records, w, &mut mem);
             // The row, made now from what it keeps: its reads copied out of the scratch at their
             // length, its one define (rule 11; lane BD3).
-            let mut defines: SVec<'a, (Cell, ContentId)> = SVec::with_capacity_in(usize::from(defines_verdict), alloc);
+            // Listed in the phase's arena and interned into the request's by the run's buffer
+            // ([`BodyResult::done`]).
+            let mut defines: SVec<'b, (Cell, ContentId)> = SVec::with_capacity_in(usize::from(defines_verdict), at_phase);
             if defines_verdict {
                 defines.push((blaze_ladder::front2::tables::task::VERDICT_CELL, out_id));
             }
-            let mut done = Outcome::made(&one.task, out_id, defines, row_of(wide, one.held, &data_reads, shared, &mut mem, sc, alloc), findings, failed);
+            let mut done = Outcome::made(&one.task, out_id, defines, row_of(wide, one.held, &data_reads, shared, &mut mem, sc, at_phase), findings, failed);
             saw_data(&mut done.reads, &data_seen);
             // A head it read has no frozen head: the body fails by that read (rule 3), naming the
             // head and quoting why (engine_head_notes.rs), its reads kept so the head's repair
@@ -9740,16 +9747,16 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                                 }
                                 read.id
                             });
-                            let done = shared.refused_scope(one, group, data, alloc);
+                            let done = shared.refused_scope(one, group, data, at_phase);
                             mem.count_scope(&done);
                             done
                         } else {
-                            Outcome::owed(&one.task, alloc).0
+                            Outcome::owed(&one.task, at_phase).0
                         };
                         (said, done, stands)
                     }
                     None => {
-                        let (done, stands) = Outcome::owed(&one.task, alloc);
+                        let (done, stands) = Outcome::owed(&one.task, at_phase);
                         (Said::Panicked, done, stands)
                     }
                 };
