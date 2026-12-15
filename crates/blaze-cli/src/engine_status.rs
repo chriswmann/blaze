@@ -654,6 +654,21 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     if let Some(committed) = s.heap_committed {
         write!(into, " (malloc holds {})", Gb(committed))?;
     }
+    // The regions past the frames, the three tags committing the most (blaze-mem tag.rs): what
+    // the footprint holds besides the frames and the heap, named (rule 16).
+    let mut regions = [(blaze_mem::Tag::Frames, 0u64); 3];
+    for tag in blaze_mem::Tag::ALL.into_iter().filter(|tag| *tag != blaze_mem::Tag::Frames) {
+        let live = s.get(tag).live;
+        if let Some(at) = regions.iter().position(|held| held.1 < live) {
+            let last = regions.len() - 1;
+            regions.copy_within(at..last, at + 1);
+            regions[at] = (tag, live);
+        }
+    }
+    write!(into, " · regions")?;
+    for (tag, live) in regions.iter().filter(|held| held.1 > 0) {
+        write!(into, " {tag} {} GB,", Gb(*live))?;
+    }
     // The frames holding the most, by where each was opened (blaze-mem frame_sites.rs): the
     // frames tag named down to its holders once it is large enough to matter.
     if s.get(blaze_mem::Tag::Frames).live >= FRAME_SITES_FROM {

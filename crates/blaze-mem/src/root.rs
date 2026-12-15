@@ -247,6 +247,36 @@ impl RootOpts {
     pub const TEST_ARENA: RootOpts = RootOpts { live_at_drop: LiveAtDrop::Freed, ..RootOpts::TEST };
 }
 
+/// A root's free blocks by class ([`Root::free_census`]): `(class size, blocks, bytes kept
+/// committed)`, one entry a class, in class order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeCensus {
+    pub classes: [(usize, usize, usize); CLASSES],
+}
+
+impl FreeCensus {
+    /// The bytes every free block keeps committed.
+    pub fn kept(&self) -> usize {
+        self.classes.iter().map(|&(_, _, kept)| kept).sum()
+    }
+
+    /// Writes the `n` classes keeping the most into `out` (most first); returns how many.
+    pub fn largest(&self, out: &mut [(usize, usize, usize)]) -> usize {
+        let mut len = 0usize;
+        for &entry in self.classes.iter().filter(|entry| entry.2 > 0) {
+            let at = out[..len].iter().position(|held| held.2 < entry.2).unwrap_or(len);
+            if at >= out.len() {
+                continue;
+            }
+            let end = len.min(out.len() - 1);
+            out.copy_within(at..end, at + 1);
+            out[at] = entry;
+            len = (len + 1).min(out.len());
+        }
+        len
+    }
+}
+
 /// What a root holds now ([`Root::used`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootUsed {
@@ -570,6 +600,43 @@ impl Root {
             reserved: self.region.reserved(),
             given_back: self.given_back.load(Ordering::Relaxed),
         }
+    }
+
+    /// Its free blocks, by class: what its committed bytes hold besides live blocks (rule 16:
+    /// which sizes the waste is). Each entry is `(class size, free blocks, bytes they keep
+    /// committed)`; a block of a class of at least [`PURGE_FROM`] keeps its first page alone
+    /// (`give_large`). Walks every shared list under its lock, each walk bounded by the blocks
+    /// the carved part can hold (rule 18), and reads each shard's magazine count. For a profile's
+    /// end, not a hot path.
+    pub fn free_census(&self) -> FreeCensus {
+        let carved = self.carved.0.load(Ordering::Acquire);
+        let mut census = FreeCensus { classes: [(0, 0, 0); CLASSES] };
+        for (class, list) in self.lists.iter().enumerate() {
+            let size = class_size(class);
+            let bound = carved / size;
+            let mut blocks = 0usize;
+            {
+                let _held = list.lock(class, self.region.tag());
+                let mut top = list.top.load(Ordering::Relaxed);
+                while let Some(at) = top.checked_sub(1)
+                    && blocks <= bound
+                {
+                    blocks += 1;
+                    // SAFETY: `at` is on this class's list (only `push`/`push_chain` put it
+                    // there, under this lock, which is held): a carved block whose first word is
+                    // its link.
+                    top = unsafe { self.region.at(at).cast::<usize>().read() };
+                }
+            }
+            if class < LOCAL_CLASSES {
+                for shard in &self.shards {
+                    blocks += usize::from(shard.counts[class].load(Ordering::Relaxed));
+                }
+            }
+            let kept = if size >= PURGE_FROM { blocks.saturating_mul(crate::page_size().max(GRAIN)) } else { blocks.saturating_mul(size) };
+            census.classes[class] = (size, blocks, kept);
+        }
+        census
     }
 
     /// The tag its pages count to.

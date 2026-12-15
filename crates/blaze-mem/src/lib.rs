@@ -116,7 +116,7 @@ pub use program::{ProgramArena, ProgramError, ProgramLifetime, Ref32};
 pub use region::Region;
 pub use region_vec::RegionVec;
 pub use revision::{Built, Revisions};
-pub use root::{LiveAtDrop, Root, RootOpts, RootUsed};
+pub use root::{FreeCensus, LiveAtDrop, Root, RootOpts, RootUsed};
 pub use tag::Tag;
 pub use text::{FromUtf8Error, String};
 #[cfg(unix)]

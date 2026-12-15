@@ -173,7 +173,7 @@ impl RequestMem {
             None => Root::new(RootOpts { reserve: PHASE_RESERVE, tag: PHASE_TAG, live_at_drop: LiveAtDrop::Refused }).map_err(|error| PhaseMemError::Phase { stage, error })?,
         };
         self.made.fetch_add(1, Ordering::AcqRel);
-        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now(), request_at_start: self.committed() })
+        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now(), request_at_start: self.committed(), request_live_at_start: self.live() })
     }
 
     /// The bytes the request's arena has committed now: what its handle's values hold, since it
@@ -181,6 +181,42 @@ impl RequestMem {
     pub(crate) fn committed(&self) -> u64 {
         u64::try_from(self.root.used().committed).unwrap_or(u64::MAX)
     }
+
+    /// The bytes its live blocks hold now, as their layouts say: what committed less this is,
+    /// is free blocks, rounding and padding (blaze-mem root.rs "the waste").
+    pub(crate) fn live(&self) -> u64 {
+        u64::try_from(self.root.used().live_bytes).unwrap_or(u64::MAX)
+    }
+
+    /// Its free blocks' committed bytes and the [`FREE_NAMED`] classes keeping the most, once it
+    /// has committed [`CENSUS_FROM`] (a census walks every free list): `None` below that.
+    fn free_largest(&self) -> Option<FreeLargest> {
+        if self.committed() < CENSUS_FROM {
+            return None;
+        }
+        let census = self.root.free_census();
+        let mut classes = [(0usize, 0usize, 0usize); FREE_NAMED];
+        let len = census.largest(&mut classes);
+        Some(FreeLargest { kept: census.kept(), classes, len })
+    }
+}
+
+/// The request's arena committed past which a phase's end takes its free blocks' census.
+const CENSUS_FROM: u64 = 256 << 20;
+
+/// The free classes a stage's line names.
+const FREE_NAMED: usize = 4;
+
+/// The request arena's free blocks at a phase's end ([`RequestMem::free_largest`]): what they
+/// keep committed, and the classes keeping the most, `(class size, blocks, bytes)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FreeLargest {
+    pub(crate) kept: usize,
+    pub(crate) classes: [(usize, usize, usize); FREE_NAMED],
+    pub(crate) len: usize,
+}
+
+impl RequestMem {
 
     /// Its phases' arenas made and dropped so far, and what their drops gave back.
     pub(crate) fn counts(&self) -> Counts {
@@ -217,6 +253,8 @@ pub(crate) struct PhaseMem<'r> {
     heap_at_start: u64,
     /// The request's arena's committed bytes as the phase began ([`RequestMem::committed`]).
     request_at_start: u64,
+    /// Its live bytes as the phase began ([`RequestMem::live`]).
+    request_live_at_start: u64,
 }
 
 impl PhaseMem<'_> {
@@ -251,6 +289,8 @@ impl PhaseMem<'_> {
             live_at_end: u64::try_from(used.live_blocks).unwrap_or(u64::MAX),
             kept_on_heap: signed(heap).saturating_sub(signed(self.heap_at_start)),
             request_grew: self.request.committed().saturating_sub(self.request_at_start),
+            request_live_grew: signed(self.request.live()).saturating_sub(signed(self.request_live_at_start)),
+            request_free: self.request.free_largest(),
         };
         drop(self);
         // Trigger trim when either the phase arena or the warm chunk cache crossed its threshold:
@@ -306,6 +346,10 @@ pub(crate) struct PhaseRow {
     pub(crate) kept_on_heap: i64,
     /// What the request's arena committed during the phase: kept to the command's end.
     pub(crate) request_grew: u64,
+    /// What its live blocks grew by during the phase (negative: it freed more than it took).
+    pub(crate) request_live_grew: i64,
+    /// Its free blocks at the phase's end ([`RequestMem::free_largest`]).
+    pub(crate) request_free: Option<FreeLargest>,
 }
 
 /// A stage's phases' memory, summed ([`PhaseLedger::add`]): the arena's most is the most of any
@@ -318,6 +362,9 @@ pub(crate) struct StageMem {
     pub(crate) live_at_end: u64,
     pub(crate) kept_on_heap: i64,
     pub(crate) request_grew: u64,
+    pub(crate) request_live_grew: i64,
+    /// The request arena's free blocks at its last phase's end that took a census.
+    pub(crate) request_free: Option<FreeLargest>,
 }
 
 /// Every stage's [`StageMem`] of one request, and its phases' arenas made and dropped.
@@ -342,6 +389,10 @@ impl PhaseLedger {
         at.live_at_end = at.live_at_end.saturating_add(row.live_at_end);
         at.kept_on_heap = at.kept_on_heap.saturating_add(row.kept_on_heap);
         at.request_grew = at.request_grew.saturating_add(row.request_grew);
+        at.request_live_grew = at.request_live_grew.saturating_add(row.request_live_grew);
+        if row.request_free.is_some() {
+            at.request_free = row.request_free;
+        }
         *at
     }
 }
@@ -351,18 +402,27 @@ impl PhaseLedger {
 pub(crate) fn row(stage: Stage, at: &StageMem, into: &mut impl fmt::Write) -> fmt::Result {
     write!(
         into,
-        "memory ({stage:?}): arena most {} GB, returned {} GB · kept past the phase on the heap {} GB (floor 0) · the request's arena grew {} GB · in bytes: arena most {}, returned {}, kept past the phase on the heap {}, the request's arena grew {}, phases {}, blocks left live {}",
+        "memory ({stage:?}): arena most {} GB, returned {} GB · kept past the phase on the heap {} GB (floor 0) · the request's arena grew {} GB ({} GB of it live) · in bytes: arena most {}, returned {}, kept past the phase on the heap {}, the request's arena grew {}, its live blocks {}, phases {}, blocks left live {}",
         Gb(at.arena_most),
         Gb(at.returned),
         SignedGb(at.kept_on_heap),
         Gb(at.request_grew),
+        SignedGb(at.request_live_grew),
         at.arena_most,
         at.returned,
         at.kept_on_heap,
         at.request_grew,
+        at.request_live_grew,
         at.phases,
         at.live_at_end
-    )
+    )?;
+    if let Some(free) = at.request_free {
+        write!(into, " · the request's arena's free blocks at its last phase's end keep {} bytes, most in", free.kept)?;
+        for &(size, blocks, kept) in free.classes.iter().take(free.len) {
+            write!(into, " {size}-byte blocks {blocks} ({kept} bytes),")?;
+        }
+    }
+    Ok(())
 }
 
 /// Gigabytes (10^9) to a tenth.

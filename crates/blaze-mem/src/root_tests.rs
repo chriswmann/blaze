@@ -3,7 +3,7 @@
 //! eight threads on one shared handle, a leak caught at the root's drop, a full reservation
 //! refused by name, and the same offsets for the same calls on two roots.
 //!
-//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 10 passed (9 in a release build,
+//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 12 passed (11 in a release build,
 //! which has no leak check).
 
 use core::{
@@ -383,4 +383,43 @@ fn root_reset_decommits_and_reuses_reservation() {
         assert_eq!(at, first_offset);
         assert_eq!(buf[(2 << 20) - 1], 0xA5);
     }
+}
+
+/// The free census names each class's free blocks and what they keep committed: a small class's
+/// (in the thread's magazine) and a middle one's whole, a large one's first page alone (its
+/// rest given back), and none of a class with nothing free.
+#[test]
+fn the_free_census_counts_each_class_free_blocks_and_their_kept_bytes() {
+    let r = root();
+    let a = r.alloc();
+    let take = |size: usize| a.allocate(Layout::from_size_align(size, GRAIN).expect("layout")).expect("a block").cast::<u8>();
+    let (small, middle, large) = (64usize, 4096usize, 2usize << 20);
+    let mut blocks: std::vec::Vec<(core::ptr::NonNull<u8>, usize)> = std::vec::Vec::new();
+    for _ in 0..5 {
+        blocks.push((take(small), small));
+    }
+    for _ in 0..10 {
+        blocks.push((take(middle), middle));
+    }
+    for _ in 0..3 {
+        blocks.push((take(large), large));
+    }
+    // Carved after them all, so no give below ends the carved part (which would uncarve it).
+    let guard = take(small);
+    for (at, size) in blocks.drain(..) {
+        // SAFETY: each block was taken from `a` with this layout above and is given back once.
+        unsafe { a.deallocate(at, Layout::from_size_align(size, GRAIN).expect("layout")) };
+    }
+    let census = r.free_census();
+    let of = |size: usize| census.classes[class_of(size).expect("a class")];
+    assert_eq!(of(small), (small, 5, 5 * small), "the small class's free blocks, in the magazine");
+    assert_eq!(of(middle), (middle, 10, 10 * middle), "the middle class's, kept whole");
+    assert_eq!(of(large), (large, 3, 3 * page_size().max(GRAIN)), "the large class's, their first page alone");
+    assert_eq!(of(1024).1, 0, "a class with nothing free");
+    assert_eq!(census.kept(), 5 * small + 10 * middle + 3 * page_size().max(GRAIN));
+    let mut largest = [(0usize, 0usize, 0usize); 2];
+    assert_eq!(census.largest(&mut largest), 2);
+    assert_eq!(largest, [(middle, 10, 10 * middle), (large, 3, 3 * page_size().max(GRAIN))], "the two keeping the most, most first");
+    // SAFETY: taken from `a` with this layout above, given back once.
+    unsafe { a.deallocate(guard, Layout::from_size_align(small, GRAIN).expect("layout")) };
 }

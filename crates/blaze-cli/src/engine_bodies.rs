@@ -196,6 +196,12 @@ fn member_lens(items: &ItemsRecord<'_>, g: blaze_own::Alloc<'static>) -> Vec<(It
 /// A run's frame: its records' decoded parts and its bodies' lowerings (reserved, not touched).
 const BODIES_FRAME: usize = 1 << 30;
 
+/// One member's turn in the setup's frame ([`BodiesStage::groups`]): its opened records and its
+/// made listing row, read only within its turn and given back as it ends (reserved, not
+/// touched). In the request's frame they were held to the command's end: 1.30 GB over blaze's
+/// members on a cold check (2026-12-15).
+const MEMBER_TURN_FRAME: usize = 16 << 30;
+
 /// Committed cap kept in a worker's reusable stretch frame between stretches after reset/trim:
 /// avoids per-stretch `mmap`/`munmap` (`mmap_lock`) churn while returning peak pages above this
 /// cap to the kernel.
@@ -822,6 +828,21 @@ impl WorkerFrameCaps {
             freeze_scratch_keep: scaled_worker_cap(FREEZE_SCRATCH_KEEP, FREEZE_SCRATCH_KEEP_MIN, workers),
         }
     }
+}
+
+/// The request frame's bytes each Bodies setup took, summed over the request's phases: what it
+/// holds to the command's end (`prepare` allocates in the request's frame).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SetupTaken {
+    /// The request frame's bytes the owed files' list took ([`BodiesStage::prepare`] step 0).
+    owed: u64,
+    /// The bytes `groups` took (step 1: each member's scope, files and finds).
+    groups: u64,
+    /// The bytes the tasks' loop took (step 2: `ones`, each row's held cells, labels, notes).
+    tasks: u64,
+    /// Of `tasks`, the bytes of the cells each checked row holds (`One::held`), and their count.
+    held_bytes: u64,
+    held_cells: u64,
 }
 
 /// What the runs' frames held committed (rule 16): the scratch's most at a body's end, the
@@ -2619,6 +2640,8 @@ pub(crate) struct BodiesStage<'f> {
     scratch_most: u64,
     /// What every run's scratch and stretch frames held committed ([`FramesHeld`]).
     frames: FramesHeld,
+    /// What each setup took of the request's frame ([`SetupTaken`]).
+    setup_taken: SetupTaken,
     /// The bodies checked from the request's frozen heads, refused at a seed, and their rounds
     /// (engine_seeds.rs `SeedTally`), summed over every run.
     pub(crate) seeds: crate::engine_seeds::SeedTally,
@@ -4333,6 +4356,7 @@ impl<'f> BodiesStage<'f> {
             groups_found: false,
             scratch_most: 0,
             frames: FramesHeld::default(),
+            setup_taken: SetupTaken::default(),
             seeds: crate::engine_seeds::SeedTally::default(),
             heads_failed: crate::engine_head_notes::Failed::new(),
             outside: crate::engine_body_plan::Outside::new(),
@@ -4828,6 +4852,7 @@ impl<'f> BodiesStage<'f> {
         // `planned.file`, the outline its `BodyCheck` part is in: `plan` above), by outline
         // index, sorted, each once. Only these files' entries are outlined and keyed by chain
         // (`groups`): `Holders::decide` asks no claim of any other file.
+        let used_before = frame.used();
         let mut owed: Vec<u32, &'f Frame> = Vec::with_capacity_in(tasks.len(), frame);
         // A task whose file the request has no outline of is the setup's typed refusal (rule 3:
         // the ready setup reads back every owed file, engine_check.rs `checking`), never a body
@@ -4873,6 +4898,7 @@ impl<'f> BodiesStage<'f> {
         }
         // 1. Each member's check scope and files, and each owed body's item key, on this thread.
         let plants = planted_rows();
+        let used_owed = frame.used();
         // The open seam (D168 (2), rule 78): by need, or whole under the oracle's plant. The
         // setup's seam (engine_members_record.rs, rule 78): every member visited (the phase
         // path), or a member none of whose files moved taken from the members record (the ready
@@ -4895,12 +4921,15 @@ impl<'f> BodiesStage<'f> {
             Err(why) => (None, Some(why)),
         };
         // 2. Each task: a body to check, or its result now.
+        let used_groups = frame.used();
         let mut ones: Vec<One<'f>, &'f Frame> = Vec::with_capacity_in(tasks.len(), frame);
         // Who checks each body (engine_body_plan.rs `Holders::decide`), and what that is a
         // function of; reused a task.
         // In `Global` as `Holders::decide` takes them (engine_body_plan.rs, moved here unchanged).
         let mut passed: Vec<u32, Global> = Vec::new_in(Global);
         let mut met: Vec<CellId, Global> = Vec::new_in(Global);
+        // Each row's cells, sorted ([`Holders::cells_into`]); reused a task.
+        let mut cell_buf: Vec<CellId, Global> = Vec::new_in(Global);
         // Each file's bodies' labels, made once a file the first time a body of it is refused
         // with none ([`planned_label`]); at most one entry an outlined file.
         let mut labels: Labels<'f> = Vec::new_in(frame);
@@ -4947,13 +4976,13 @@ impl<'f> BodiesStage<'f> {
                         (_, None) => Decision::Refused { why: NO_CLAIM, took: None },
                     };
                     let label_of = |took: Option<u32>| took.and_then(|at| found.took.get(at as usize)).map_or("", |one| one.label);
-                    let plan_cells = || crate::engine_body_plan::Holders::cells(unit_cells.as_deref().expect("a found plan has its unit cells"), decided, &passed, &met, frame);
-                    let ordered = || -> &'f [CellId] {
-                        let mut ids = plan_cells();
-                        ids.sort_unstable();
-                        ids.dedup();
-                        ids.into_bump_slice()
-                    };
+                    // The row's cells, sorted, each once (both readers sort a checked row's held
+                    // cells with its others: `row_of`, `refused_scope`), in the loop's buffer: only
+                    // a checked row keeps them, copied into the request's frame.
+                    crate::engine_body_plan::Holders::cells_into(unit_cells.as_deref().expect("a found plan has its unit cells"), decided, &passed, &met, &mut cell_buf);
+                    cell_buf.sort_unstable();
+                    cell_buf.dedup();
+                    let ordered: &[CellId] = &cell_buf;
                     match decided {
                         Decision::Taken { took, .. } => {
                             // A row at a view: checked in its own unit's world (the find `took`
@@ -4965,18 +4994,18 @@ impl<'f> BodiesStage<'f> {
                                     if file as usize >= handles.outlined.len() {
                                         return Err(EngineCheckError::Unplaced { body: name, what: "its file is none of the planner's outlines" }.into());
                                     }
-                                    let held = plan_cells().into_bump_slice();
+                                    let held: &'f [CellId] = frame.alloc_slice_copy(ordered);
                                     ones.push(One { task: *task, items, group, file, label: one.label, place: one.place, held, part: None, costs: one.costs, asked: one.asked });
                                     continue;
                                 }
                                 // A taken body is one its records hold (`BodyIs::Held` is an
                                 // `Ok` item): named if ever not, never skipped (rule 3).
-                                Some((one, Err(why))) => (why, ordered(), one.label),
-                                None => ("its checking unit's find is gone (engine_body_plan.rs `decide`)", ordered(), ""),
+                                Some((one, Err(why))) => (why, ordered, one.label),
+                                None => ("its checking unit's find is gone (engine_body_plan.rs `decide`)", ordered, ""),
                             }
                         }
                         // Found by its unit's records, refused by them: their cells.
-                        Decision::Refused { why, took } => (why, ordered(), label_of(took)),
+                        Decision::Refused { why, took } => (why, ordered, label_of(took)),
                         // Its unit does not hold it: not that unit's body, never a refusal. Done
                         // with no finding on the cell that says so (the unit's items cell), so the
                         // unit coming to hold it enters the row again. The plan's note counts the
@@ -4986,7 +5015,7 @@ impl<'f> BodiesStage<'f> {
                                 Decision::Absent { took } => label_of(took),
                                 _ => "",
                             };
-                            let cells = ordered();
+                            let cells = ordered;
                             let mut reads: SVec<'a, (CellId, ContentId)> = SVec::with_capacity_in(cells.len(), alloc);
                             for id in cells.iter() {
                                 reads.push((*id, view.cell(id)));
@@ -5050,6 +5079,15 @@ impl<'f> BodiesStage<'f> {
         // 3. Your code first is the next piece (end-state.md D157); today: by member, file, name.
         ones.sort_unstable_by_key(|one| (one.group, one.file, one.task.planned.name));
         let ones: &'f [One<'f>] = ones.into_bump_slice();
+        let used_tasks = frame.used();
+        let held_cells: usize = ones.iter().map(|one| one.held.len()).sum();
+        let taken = &mut self.setup_taken;
+        let delta = |from: usize, to: usize| u64::try_from(to.saturating_sub(from)).unwrap_or(u64::MAX);
+        taken.owed = taken.owed.saturating_add(delta(used_before, used_owed));
+        taken.groups = taken.groups.saturating_add(delta(used_owed, used_groups));
+        taken.tasks = taken.tasks.saturating_add(delta(used_groups, used_tasks));
+        taken.held_cells = taken.held_cells.saturating_add(u64::try_from(held_cells).unwrap_or(u64::MAX));
+        taken.held_bytes = taken.held_bytes.saturating_add(u64::try_from(held_cells.saturating_mul(core::mem::size_of::<CellId>())).unwrap_or(u64::MAX));
         if let Some(found) = found.as_mut() {
             for one in ones {
                 if let Some(group) = usize::try_from(one.group).ok().and_then(|idx| found.groups.get_mut(idx)) {
@@ -6294,6 +6332,10 @@ impl<'f> BodiesStage<'f> {
             // A scope made by need is read through the setup's own memo (`setup_records`): the
             // row and the listing ask the member's own crate, opened already; a crate past it
             // is opened only if they ask it.
+            // The opened records and the made row are read in this turn alone: in its own frame,
+            // given back as the turn ends ([`MEMBER_TURN_FRAME`]), never the request's.
+            let turn = Frame::with_reserve(MEMBER_TURN_FRAME, bstd::mem::Tag::Plane).map_err(|_| CliError::Text { what: "a member's turn frame could not be reserved (engine_bodies.rs `MEMBER_TURN_FRAME`)" })?;
+            let turn = &turn;
             let opened = match (open_records, group.as_ref()) {
                 (true, Some(group)) => Some(open_stretch_records(
                     cx,
@@ -6307,10 +6349,10 @@ impl<'f> BodiesStage<'f> {
                     &setup_dep_files,
                     corrected,
                     procs,
-                    env_in(group.env, frame).ok().flatten(),
+                    env_in(group.env, turn).ok().flatten(),
                     snapshot,
                     expansion_keys,
-                    frame,
+                    turn,
                     g,
                 )),
                 _ => None,
@@ -6331,6 +6373,8 @@ impl<'f> BodiesStage<'f> {
             // `kept`: whether the store holds this row under its key now (read, or put), so the
             // answer's root names it for the next command (`member_row_keys`).
             let mut kept = false;
+            // A made row's bytes: this turn's ([`MEMBER_TURN_FRAME`]'s reasoning).
+            let made_bytes: Vec<u8, blaze_own::Alloc<'static>>;
             let row = match (stored, records) {
                 (Some(Ok(row)), Some(_) | None) if refused.is_none() => {
                     tally.rows.read = tally.rows.read.saturating_add(1);
@@ -6340,7 +6384,7 @@ impl<'f> BodiesStage<'f> {
                     // missed an input (engine_member_rows.rs THE KEY, rule 21).
                     #[cfg(test)]
                     if let Some(records) = records {
-                        let made = crate::engine_member_rows::make(records, expansions.as_ref(), frame, g);
+                        let made = crate::engine_member_rows::make(records, expansions.as_ref(), turn, g);
                         let (mut fresh, mut read): (Vec<u8, blaze_own::Alloc<'static>>, Vec<u8, blaze_own::Alloc<'static>>) = (Vec::new_in(g), Vec::new_in(g));
                         crate::engine_member_rows::encode(&made, &mut fresh);
                         crate::engine_member_rows::encode(&row, &mut read);
@@ -6355,10 +6399,13 @@ impl<'f> BodiesStage<'f> {
                         return Ok(Err(("stopped by signal", &[])));
                     }
                     let damaged = matches!(stored, Some(Err(_)));
-                    let made = crate::engine_member_rows::make(records, expansions.as_ref(), frame, g);
+                    let made = crate::engine_member_rows::make(records, expansions.as_ref(), turn, g);
                     let mut bytes: Vec<u8, blaze_own::Alloc<'static>> = Vec::new_in(g);
                     crate::engine_member_rows::encode(&made, &mut bytes);
-                    let bytes: &'static [u8] = bytes.leak_static();
+                    // Held for this turn alone, as the row opened over them is: the store keeps
+                    // the record, and nothing past the turn reads these bytes.
+                    made_bytes = bytes;
+                    let bytes: &[u8] = &made_bytes;
                     if damaged {
                         // Other bytes stand under its key: the store refuses a second form (rule
                         // 21), so the row is made each command and counted, never put over.
@@ -7423,6 +7470,18 @@ impl<'f> BodiesStage<'f> {
             frames.scratch_trims,
             frames.stretch_committed_most,
             frames.heads_committed_most
+        );
+        // What the setups took of the request's frame, held to the command's end (rule 16).
+        let taken = self.setup_taken;
+        let _ = writeln!(
+            into,
+            "bodies: the request's frame taken by the setup: owed files {} bytes, members' groups {} bytes, the tasks' rows {} bytes (of them the checked rows' held cells {} bytes, {} cells of {} bytes)",
+            taken.owed,
+            taken.groups,
+            taken.tasks,
+            taken.held_bytes,
+            taken.held_cells,
+            core::mem::size_of::<CellId>()
         );
         // What the plan left to no unit (engine_body_plan.rs): entries, and files, counted; and
         // the rows entered by view (D191): a row is called checked only when its own check ran

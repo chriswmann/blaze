@@ -337,11 +337,14 @@ impl<'f> Holders<'f> {
     /// What a row is a function of: its `passed` unit's not-held cells (`NameCell::Files` when the
     /// file itself is not held; `NameCell::Files` + `NameCell::CfgAtoms` when the file is held but
     /// the entry is cfg'd out, as its enclosing cfg chain is already folded into its task key) and
-    /// its refusal's `reads`, in the phase frame. A checked body canonicalizes these with its other IDs.
-    pub(crate) fn cells<'a>(unit_cells: &[UnitCells], decided: Decision, passed: &[u32], reads: &[CellId], frame: &'a Frame) -> Vec<CellId, &'a Frame> {
+    /// its refusal's `reads`, into `ids` (cleared first): the caller's buffer, reused a row, since
+    /// most rows copy them into their reads and keep none. A checked body canonicalizes these with
+    /// its other IDs.
+    pub(crate) fn cells_into(unit_cells: &[UnitCells], decided: Decision, passed: &[u32], reads: &[CellId], ids: &mut Vec<CellId, Global>) {
+        ids.clear();
         let file_only = matches!(decided, Decision::NotHeld);
         let extra = if file_only { passed.len() } else { passed.len().saturating_mul(2) };
-        let mut ids = Vec::with_capacity_in(extra + reads.len(), frame);
+        ids.reserve(extra + reads.len());
         for &unit in passed.iter() {
             if let Some(&pair) = usize::try_from(unit).ok().and_then(|i| unit_cells.get(i)) {
                 ids.push(pair.files);
@@ -351,7 +354,6 @@ impl<'f> Holders<'f> {
             }
         }
         ids.extend_from_slice(reads);
-        ids
     }
 }
 
