@@ -609,9 +609,22 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     as owed on a no-op rerun) and
     `ready_body_edit_with_impl_lookup_skips_unused_dep_crate_scope_opens` (5 scope crates
     opened). Neither is in `harness/known-failures.toml`.
+  - **Measured and fixed 2026-12-15 (`bdd523d9`): one read pool per request.** The stop
+    profile's `bodies memory` line (now folded into the board every 256 bodies, not at worker
+    exit) over 22,954 bodies: 1,105 reads a body (708 impl-bucket cells, 175 names cells), a
+    listed row of 81 KB. A counter over every body (not kept) found 16.6M reads over 1.8M
+    distinct pairs in 16,000 bodies, but each item's `Buffer` held its own pool, so a pair many
+    bodies read was held once an item: about 39 KB a body. `ReadPool` is now concurrent (16
+    shards, each a `Lock` over its current probe table; pairs and tables in `SharedSegs`), held
+    by `Work` in an `Arc`; the phase path's body buffers intern into it (`Buffer::sharing_in`)
+    and the merge adopts their ids. Measured (4 cores, 15 GB, scripts in the store): Bodies
+    ran all 268,134 bodies (before: stalled at about 23k), the footprint 13.8–14.1 GB
+    throughout and the global heap 3.1 → 3.9 GB; the process was then killed for memory after
+    Bodies' last body, before its profile was written (the join, merge or put).
   - **Next:**
-    1. The pre-Bodies footprint: the cell table's doublings (1.75 GB at `set_cell`), Heads'
-       `run_items`, the `Query` and `Chunks` tags; then the global heap's growth per body.
+    1. Find what is held after Bodies' last body (its join, the merge, `put_phase`) and why
+       the kill comes there; then the pre-Bodies footprint: the cell table's doublings (1.75 GB
+       at `set_cell`), Heads' `run_items`, the `Query` and `Chunks` tags.
     2. `owed_cells` still takes every moved cell at finish before settling it. A cell is owed
        only when its count is not 0, so the zero-count cells need not be inserted at all.
     3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
