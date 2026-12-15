@@ -1288,10 +1288,23 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// Owes every cell this request moved, at `at` (engine.rs `finish`). [`Work::cells`] holds
     /// exactly the cells [`Overlay::set_cell`] moved, so it is the request's moved set: no second
     /// set of the same keys is kept (traced 2026-12-09: about 6M cells on a cold `blaze check .`).
-    pub fn owe_moved_cells(&mut self, at: Gen) {
+    ///
+    /// A moved cell whose every reader saw it (stale count 0, [`Overlay::stale_of`]) is settled
+    /// as it is owed, so it is not inserted: on a cold request that is nearly every cell, and
+    /// inserting them all was where `blaze check .` of blaze was killed for memory
+    /// (2026-12-15). One the last answer already owed stays in the owed set for the settle
+    /// that follows, which settles it, as before. Returns the cells settled here, which the
+    /// owed set never held.
+    pub fn owe_moved_cells(&mut self, at: Gen) -> u32 {
+        let mut settled_here = 0u32;
         for id in self.work.cells.keys() {
-            self.work.owed_cells.insert(*id, at);
+            if self.stale.get(id).is_some_and(|&stale| stale != 0) {
+                self.work.owed_cells.insert(*id, at);
+            } else if !self.work.owed_cells.contains_key(id) {
+                settled_here = settled_here.saturating_add(1);
+            }
         }
+        settled_here
     }
 
     /// Whether this request moved any cell ([`Overlay::set_cell`]).

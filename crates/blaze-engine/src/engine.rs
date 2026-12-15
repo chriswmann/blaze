@@ -3098,7 +3098,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if let Some((&phase, names)) = self.pending.first_key_value() && let Some(&name) = names.first() {
             return Err(EngineError::StillPending { phase, name });
         }
-        self.view.owe_moved_cells(self.serial);
+        let settled_moved = self.view.owe_moved_cells(self.serial);
         // A cell is settled when every reader's row saw its digest: its stale count is 0. The
         // count is exact (overlay.rs "Stale counts"): every owed cell was visited, by `new_in`
         // (the last answer's owed cells) or by `move_cell` (this request's), a visit follows each
@@ -3116,8 +3116,8 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let (saw_calls, compared) = self.view.take_cost();
         self.report.settle.saw_calls += saw_calls;
         self.report.settle.compared += compared;
-        self.report.settle.owed = u32::try_from(owed.len()).unwrap_or(u32::MAX);
-        self.report.settle.settled = u32::try_from(settled.len()).unwrap_or(u32::MAX);
+        self.report.settle.owed = u32::try_from(owed.len()).unwrap_or(u32::MAX).saturating_add(settled_moved);
+        self.report.settle.settled = u32::try_from(settled.len()).unwrap_or(u32::MAX).saturating_add(settled_moved);
         for id in settled.iter() {
             self.view.settle(*id);
         }
