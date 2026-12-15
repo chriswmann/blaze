@@ -957,7 +957,8 @@ pub(crate) struct RowsFolded<'w, 'a> {
 impl<'w, 'a> Fold<'w> for RowsAnswer<'a> {
     type Out = RowsFolded<'w, 'a>;
 
-    fn fold(self, work: Work<'w>) -> Result<RowsFolded<'w, 'a>, EngineError> {
+    /// The work is held as it stands whatever `ColdFold` says: the commit writes it as rows.
+    fn fold(self, work: Work<'w>, _cold: blaze_engine::ColdFold) -> Result<RowsFolded<'w, 'a>, EngineError> {
         Ok(RowsFolded { last: self, work })
     }
 }

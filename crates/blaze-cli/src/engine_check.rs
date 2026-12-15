@@ -5691,7 +5691,9 @@ fn checking<'f, 's: 'f>(
         let finishing = clock.now();
         // The engine's answer: the phase path's finished now, the ready path's by its drive.
         let (mut finished, driver_line) = match drove {
-            Drove::Phases(engine, why) => (blaze_own::Box::into_inner(engine).finish()?, DriverLine::Phases(why)),
+            // A cold answer kept as its work, not listed (blaze-engine overlay.rs `ColdFold`): a
+            // whole-workspace check cannot hold every read listed.
+            Drove::Phases(engine, why) => (blaze_own::Box::into_inner(engine).finish_as(blaze_engine::ColdFold::Keep)?, DriverLine::Phases(why)),
             Drove::Ready(ReadyDrove { finished, facts }) => (finished, DriverLine::Ready(facts)),
         };
         finished.report.settle.finish_ns = clock.now().since(finishing).map_or(0, crate::engine_times::ns);

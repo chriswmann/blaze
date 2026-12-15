@@ -481,7 +481,7 @@ pub(crate) fn drive_edit<'a, 'f>(
     };
     let mut sunk = sink.into_sunk();
     let blaze_engine::shell::Drove { quiet, panicked } = drove.map_err(|error| stopped(error, &mut sunk, heap))?;
-    let finished = quiet.finish()?;
+    let finished = quiet.finish_as(blaze_engine::ColdFold::Keep)?;
     Ok(Driven { finished, sunk, panicked })
 }
 
