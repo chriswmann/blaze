@@ -1968,7 +1968,7 @@ impl<'f, 'r> Group<'f, 'r> {
                     let cache = match self.own_module_cache.get() {
                         Some(cache) => Some(cache),
                         None => {
-                            let built = own.records.names_proof.new_module_cache(heap.shared());
+                            let built = own.records.names_proof.new_module_cache(crate::engine_memory::MODULES_HEAP.shared());
                             let _ = self.own_module_cache.set(built);
                             self.own_module_cache.get()
                         }
@@ -3401,7 +3401,7 @@ impl DependencyFiles {
         let vec = match cell.get() {
             Some(v) => Some(v),
             None => {
-                let table = Vec::from_iter_in((0..count).map(|_| bstd::sync::PublishOnce::new()), heap.shared());
+                let table = Vec::from_iter_in((0..count).map(|_| bstd::sync::PublishOnce::new()), crate::engine_memory::DEP_FILES_HEAP.shared());
                 let _ = cell.set(table);
                 cell.get()
             }
@@ -3519,7 +3519,7 @@ impl DependencyFiles {
                 return Ok(ColdDepOutline::Uncached(blaze_scope::items_record::CurrentFile { view, text, surface }));
             }
             let head = crate::front_load::pack_file_items_head(cas_key, digest, surface, raw.len(), alloc);
-            let candidate = CachedDepFile::from_record(world_at, index, ed, text.len(), digest, surface, cas_key, pin, &head, &raw, self.heap.shared());
+            let candidate = CachedDepFile::from_record(world_at, index, ed, text.len(), digest, surface, cas_key, pin, &head, &raw, crate::engine_memory::DEP_FILES_HEAP.shared());
             Ok(ColdDepOutline::Publish { hash, world_at, index, edition: ed, text_len: text.len(), digest, candidate })
         })
     }
@@ -3945,7 +3945,7 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         let resolved = match self.resolved.get() {
             Some(resolved) => resolved,
             None => {
-                let slots = blaze_own::Vec::from_iter_in((0..self.crates).map(|_| bstd::sync::PublishOnce::new()), self.heap.shared());
+                let slots = blaze_own::Vec::from_iter_in((0..self.crates).map(|_| bstd::sync::PublishOnce::new()), crate::engine_memory::SCOPES_HEAP.shared());
                 let _ = self.resolved.set(slots);
                 match self.resolved.get() {
                     Some(resolved) => resolved,
@@ -4817,7 +4817,7 @@ impl<'f> BodiesStage<'f> {
         let snapshot: &StoreSnapshot = snapshot_owner.as_ref();
         // In the request's heap through its handle that crosses threads: the body workers insert
         // (a frame is one thread's, and the set's `insert` takes a `'static` allocator).
-        let expansion_keys: SharedSet<Key, SharedAlloc<'static>> = SharedSet::new_in("engine bodies expansion text record keys", heap.shared());
+        let expansion_keys: SharedSet<Key, SharedAlloc<'static>> = SharedSet::new_in("engine bodies expansion text record keys", crate::engine_memory::KEYS_HEAP.shared());
         let stopped_out = |stage: &mut BodiesStage<'f>, reach, snapshot_owner, expansion_keys| {
             stage.reach = reach;
             let procs = handles.names.and_then(|inputs| inputs.stage().names.as_ref()).and_then(|names| names.procs());
@@ -7483,6 +7483,8 @@ impl<'f> BodiesStage<'f> {
             taken.held_cells,
             core::mem::size_of::<CellId>()
         );
+        let _ = crate::engine_memory::phase_heaps_line(into);
+        let _ = writeln!(into);
         // What the plan left to no unit (engine_body_plan.rs): entries, and files, counted; and
         // the rows entered by view (D191): a row is called checked only when its own check ran
         // to a verdict ([`BodiesStage::not_checked`] is false), a view row by its own unit.
@@ -8824,7 +8826,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         if let Some(key) = front_key {
             match shared.snapshot.get(key) {
                 Ok(Some(bytes)) => {
-                    return Ok::<_, core::convert::Infallible>(match blaze_ladder::front2::tables::task::StretchFront::decode(bytes, shared.heap.shared()) {
+                    return Ok::<_, core::convert::Infallible>(match blaze_ladder::front2::tables::task::StretchFront::decode(bytes, crate::engine_memory::FRONTS_HEAP.shared()) {
                         Ok(front) => GroupFrontState::Ready { front, key: Some(key), put: None },
                         Err(err) => GroupFrontState::Error(leak(
                             g,
@@ -8840,7 +8842,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 }
             }
         }
-        match blaze_ladder::front2::tables::task::StretchFront::new(tables, fa, shared.heap.shared()) {
+        match blaze_ladder::front2::tables::task::StretchFront::new(tables, fa, crate::engine_memory::FRONTS_HEAP.shared()) {
             Ok(front) => {
                 if let Some(key) = front_key
                     && stretch_front_reads_in_lang_crates(group, &front)
@@ -8915,7 +8917,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 share: blaze_ladder::front2::tables::goals::share_opts_same_scope(),
                 most: blaze_ladder::front2::tables::goals::MOST_GOALS,
             };
-            Ok::<_, core::convert::Infallible>(blaze_ladder::front2::tables::goals::GoalTable::new_in(opts, shared.heap.shared()))
+            Ok::<_, core::convert::Infallible>(blaze_ladder::front2::tables::goals::GoalTable::new_in(opts, crate::engine_memory::GOALS_HEAP.shared()))
         }) {
             Ok(table) => Some(table as &dyn blaze_ladder::front2::tables::goals::GoalShare),
             Err(_) => None,

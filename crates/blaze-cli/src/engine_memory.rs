@@ -353,3 +353,29 @@ pub(crate) fn profile(ledger: &Ledger, names: Option<&NamesStage<'_>>, into: &mu
         }
     }
 }
+
+use blaze_mem::counted::Tally;
+
+/// The Bodies phase's shared tables on the heap, each counted ([`Tally`]) so the profile names
+/// which holds the heap (rule 16): each member's trait goals, each member's stretch front, the
+/// dependency files read, the scope crates opened by need, the members' module caches, and the
+/// expansion text keys.
+pub(crate) static GOALS_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("goal tables"));
+pub(crate) static FRONTS_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("stretch fronts"));
+pub(crate) static DEP_FILES_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("dependency files"));
+pub(crate) static SCOPES_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("scope crates by need"));
+pub(crate) static MODULES_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("module caches"));
+pub(crate) static KEYS_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("expansion keys"));
+
+/// Every counted table, in the profile's order.
+pub(crate) static PHASE_HEAPS: [&blaze_own::Erased<Tally>; 6] = [&GOALS_HEAP, &FRONTS_HEAP, &DEP_FILES_HEAP, &SCOPES_HEAP, &MODULES_HEAP, &KEYS_HEAP];
+
+/// The profile's line: each table's live bytes now and its most.
+pub(crate) fn phase_heaps_line(into: &mut impl core::fmt::Write) -> core::fmt::Result {
+    write!(into, "bodies: the phase's shared tables on the heap (bytes, now and most):")?;
+    for heap in PHASE_HEAPS.iter() {
+        let (name, live, most) = heap.inner().held();
+        write!(into, " · {name} {live} ({most})")?;
+    }
+    Ok(())
+}

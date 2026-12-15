@@ -240,3 +240,93 @@ unsafe impl GlobalAlloc for Counted {
         new
     }
 }
+
+/// A heap handle that counts what it holds, live and at most, under a name: give one to each
+/// table whose heap a profile must name (rule 16). Its blocks are the process heap's (`Global`,
+/// counted by [`Counted`] as before); this adds two relaxed counters a call.
+pub struct Tally {
+    name: &'static str,
+    live: core::sync::atomic::AtomicI64,
+    most: core::sync::atomic::AtomicI64,
+}
+
+impl Tally {
+    /// A tally named `name`, holding nothing.
+    pub const fn new(name: &'static str) -> Tally {
+        Tally {
+            name,
+            live: core::sync::atomic::AtomicI64::new(0),
+            most: core::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    fn moved(&self, by: i64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let now = self.live.fetch_add(by, Relaxed).saturating_add(by);
+        self.most.fetch_max(now, Relaxed);
+    }
+
+    /// Its name, its live bytes now and its most.
+    pub fn held(&self) -> (&'static str, i64, i64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        (self.name, self.live.load(Relaxed), self.most.load(Relaxed))
+    }
+}
+
+fn signed(size: usize) -> i64 {
+    i64::try_from(size).unwrap_or(i64::MAX)
+}
+
+// SAFETY: every call goes to `Global` with the caller's own arguments, so `Global`'s guarantees
+// are the caller's; the counters move only after a call that succeeded, by the sizes it was
+// asked for, and never touch the blocks.
+unsafe impl core::alloc::Allocator for Tally {
+    fn allocate(&self, layout: Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        let got = std::alloc::Global.allocate(layout)?;
+        self.moved(signed(layout.size()));
+        Ok(got)
+    }
+
+    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: Layout) {
+        // SAFETY: the caller's contract for `deallocate`, passed on to the allocator that made
+        // the block.
+        unsafe { std::alloc::Global.deallocate(ptr, layout) };
+        self.moved(-signed(layout.size()));
+    }
+
+    unsafe fn grow(
+        &self,
+        ptr: core::ptr::NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        // SAFETY: the caller's contract for `grow`, passed on.
+        let got = unsafe { std::alloc::Global.grow(ptr, old, new) }?;
+        self.moved(signed(new.size()) - signed(old.size()));
+        Ok(got)
+    }
+
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: core::ptr::NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        // SAFETY: the caller's contract for `grow_zeroed`, passed on.
+        let got = unsafe { std::alloc::Global.grow_zeroed(ptr, old, new) }?;
+        self.moved(signed(new.size()) - signed(old.size()));
+        Ok(got)
+    }
+
+    unsafe fn shrink(
+        &self,
+        ptr: core::ptr::NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        // SAFETY: the caller's contract for `shrink`, passed on.
+        let got = unsafe { std::alloc::Global.shrink(ptr, old, new) }?;
+        self.moved(signed(new.size()) - signed(old.size()));
+        Ok(got)
+    }
+}
