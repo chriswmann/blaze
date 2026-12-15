@@ -879,6 +879,12 @@ impl<'a> Paired<'a> {
     }
 }
 
+/// The bits a number below `n` takes: 0 for `n <= 1`.
+fn bits_for(n: usize) -> u32 {
+    let most = n.saturating_sub(1) as u64;
+    u64::BITS - most.leading_zeros()
+}
+
 fn merge_compact_runs<'a>(older: &[CompactEdge], newer: &[CompactEdge], alloc: SharedAlloc<'a>) -> SVec<'a, CompactEdge> {
     let mut out: SVec<'a, CompactEdge> = Vec::with_capacity_in(older.len().saturating_add(newer.len()), alloc);
     let (mut i, mut j) = (0usize, 0usize);
@@ -1012,20 +1018,24 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         drop(cell_map);
         drop(tail);
         drop(scratch);
-        while runs.len() >= 2 {
+        // The runs are moved into one column, each given back once copied, and sorted once there:
+        // the peak is the column and one run, where merging them pairwise held the last two runs
+        // and their merge at once, twice the column (`blaze check .` of blaze, 2026-12-15: killed
+        // for memory in this sort). A run holds each (cell, reader) once and a newer run's edge
+        // wins, so each edge carries its run's age between its reader's rank and its bit; the
+        // newest runs are merged first until the age fits in the reader word.
+        while runs.len() >= 2 && bits_for(names.len()) + bits_for(runs.len()) > 31 {
             let (Some(newer), Some(older)) = (runs.pop(), runs.pop()) else {
                 break;
             };
             let both = merge_compact_runs(&older, &newer, alloc);
             runs.push(both);
         }
-        let Some(mut merged) = runs.pop() else {
-            return ReaderEdits::new_in(alloc);
-        };
-        drop(runs);
-        if merged.is_empty() {
+        let total: usize = runs.iter().map(Vec::len).sum();
+        if total == 0 {
             return ReaderEdits::new_in(alloc);
         }
+        let name_shift = 1 + bits_for(runs.len());
 
         // Compute canonical ascending `Name` and `CellId` ranks so we remap and sort the 8-byte
         // `CompactEdge` column in place without materializing 83-byte tuples.
@@ -1083,15 +1093,36 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         drop(cell_order);
         drop(cells);
 
-        for edge in merged.iter_mut() {
-            let cr = cell_rank.get(usize::try_from(edge.cell).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-            let nr = name_rank.get(usize::try_from(edge.reader()).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-            edge.cell = cr;
-            edge.reader_and_bit = (nr << 1) | u32::from(edge.reads());
+        // Newest run first; each run is dropped, its pages given back, before the next is copied.
+        let mut merged: SVec<'a, CompactEdge> = Vec::with_capacity_in(total, alloc);
+        while let Some(run) = runs.pop() {
+            let age = u32::try_from(runs.len()).unwrap_or(0);
+            for edge in run.iter() {
+                let cr = cell_rank.get(usize::try_from(edge.cell).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+                let nr = name_rank.get(usize::try_from(edge.reader()).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+                merged.push(CompactEdge { cell: cr, reader_and_bit: (nr << name_shift) | (age << 1) | u32::from(edge.reads()) });
+            }
         }
+        drop(runs);
         drop(cell_rank);
         drop(name_rank);
         merged.sort_unstable_by_key(|edge| (u64::from(edge.cell) << 32) | u64::from(edge.reader_and_bit));
+        // Each (cell, reader)'s edges are now adjacent, oldest run first: keep the last, its age
+        // taken out.
+        let mut kept = 0usize;
+        for at in 0..merged.len() {
+            let Some(&edge) = merged.get(at) else { break };
+            let reader = edge.reader_and_bit >> name_shift;
+            let superseded = merged.get(at + 1).is_some_and(|next| next.cell == edge.cell && next.reader_and_bit >> name_shift == reader);
+            if superseded {
+                continue;
+            }
+            if let Some(slot) = merged.get_mut(kept) {
+                *slot = CompactEdge { cell: edge.cell, reader_and_bit: (reader << 1) | (edge.reader_and_bit & 1) };
+            }
+            kept += 1;
+        }
+        merged.truncate(kept);
 
         ReaderEdits {
             repr: EditsRepr::Compact {
