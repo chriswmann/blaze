@@ -519,7 +519,19 @@ fn scale_twenty_thousand_tasks_of_five_hundred_reads() {
 /// (well below the 82-byte un-interned `(CellId, Name)` floor).
 #[test]
 fn interned_soa_reader_index_round_trip_and_memory_density() {
-    let mut paired = Paired::new_in(alloc(), Plant::None);
+    round_trip_against_mapped(Paired::new_in(alloc(), Plant::None));
+}
+
+/// The same history with the tail sealed every 1,000 writes and no run merged past 20,000 edges
+/// (`Paired::bounded_in`): many seals within a phase, several runs that never merge, and the
+/// newest write still wins across them, as the maps say, question by question and at finish.
+#[test]
+fn a_bounded_tail_and_capped_runs_answer_as_the_maps() {
+    let paired = Paired::bounded_in(alloc(), Plant::None, 1_000, 20_000);
+    round_trip_against_mapped(paired);
+}
+
+fn round_trip_against_mapped(mut paired: Paired<'static>) {
     let mut mapped = Mapped::new_in(alloc(), Plant::None);
     let mut out_p: SVec<'static, (Name, bool)> = blaze_own::Vec::new_in(alloc());
     let mut out_m: SVec<'static, (Name, bool)> = blaze_own::Vec::new_in(alloc());

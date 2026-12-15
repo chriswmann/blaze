@@ -42,6 +42,18 @@ const MAX_READER_ID: u32 = u32::MAX >> 1;
 /// allocator so a heavy phase does not pin idle scratch for the rest of the request.
 const TAIL_RETAIN_BYTES: usize = 64 * 1024;
 
+/// Unsealed writes at most: a write past it seals the tail first. A merge asks no question
+/// until every row of its phase is applied, so without it the tail held every edge of the phase
+/// at 12 bytes (and its doublings) before the seal copied them all at 8: the Bodies merge of a
+/// cold `blaze check .` (about 280M reads) was killed for memory there (traced 2026-12-15).
+/// 4M writes: 48 MB of tail.
+const TAIL_SEAL_WRITES: usize = 1 << 22;
+
+/// Edges a run is merged up to at most: two runs whose merge would pass it stay apart, so a
+/// merge's transient copy is at most 2 × 256 MB, not the whole index, and a question searches
+/// one more run each 32M edges.
+const RUN_MERGE_MAX: usize = 1 << 25;
+
 #[inline(always)]
 const fn kind_u8(kind: Kind) -> u8 {
     match kind {
@@ -779,9 +791,20 @@ pub struct Paired<'a> {
     seals: u32,
     writes: u64,
     plant: Plant,
+    /// The tail's bound ([`TAIL_SEAL_WRITES`]; smaller in a test, [`Paired::bounded_in`]).
+    seal_writes: usize,
+    /// The largest run a merge makes ([`RUN_MERGE_MAX`]; smaller in a test).
+    run_merge_max: usize,
 }
 
 impl<'a> Paired<'a> {
+    /// An index whose tail is sealed every `seal_writes` writes and whose runs are merged up to
+    /// `run_merge_max` edges: the bounds [`ReaderIndex::new_in`] sets to [`TAIL_SEAL_WRITES`] and
+    /// [`RUN_MERGE_MAX`], small here so a test crosses them.
+    pub fn bounded_in(alloc: SharedAlloc<'a>, plant: Plant, seal_writes: usize, run_merge_max: usize) -> Paired<'a> {
+        Paired { seal_writes: seal_writes.max(1), run_merge_max, ..<Paired<'a> as ReaderIndex<'a>>::new_in(alloc, plant) }
+    }
+
     fn intern_name(&mut self, name: Name) -> u32 {
         let key = NameKey(name);
         if let Some(&id) = self.name_map.get(&key) {
@@ -843,7 +866,7 @@ impl<'a> Paired<'a> {
             let n = self.runs.len();
             let older_len = self.runs.get(n - 2).map_or(0, Vec::len);
             let newer_len = self.runs.get(n - 1).map_or(0, Vec::len);
-            if older_len > newer_len.saturating_mul(2) {
+            if older_len > newer_len.saturating_mul(2) || older_len.saturating_add(newer_len) > self.run_merge_max {
                 break;
             }
             let (Some(newer), Some(older)) = (self.runs.pop(), self.runs.pop()) else {
@@ -900,12 +923,14 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
             seals: 0,
             writes: 0,
             plant,
+            seal_writes: TAIL_SEAL_WRITES,
+            run_merge_max: RUN_MERGE_MAX,
         }
     }
 
     fn reserve(&mut self, writes: usize) {
-        let cap = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
-        let want = writes.min(cap.saturating_sub(self.tail.len()));
+        // Never past the seal's bound: the write that reaches it seals the tail.
+        let want = writes.min(self.seal_writes.saturating_sub(self.tail.len()));
         let had = self.tail.capacity();
         self.tail.reserve(want);
         self.allocations += u64::from(self.tail.capacity() != had);
@@ -929,8 +954,7 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
     }
 
     fn write(&mut self, id: CellId, reader: Name, reads: bool) {
-        let cap = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
-        if self.tail.len() >= cap {
+        if self.tail.len() >= self.seal_writes {
             self.seal();
         }
         let cell = self.intern_cell(id);
