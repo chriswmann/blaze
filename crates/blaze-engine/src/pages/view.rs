@@ -327,10 +327,16 @@ impl<'b> StoredRow<'b> {
     pub fn to_owned<'a>(&self, alloc: SharedAlloc<'a>) -> Row<'a> {
         let f = self.facts;
         let reads = self.reads();
-        let mut by_cell = SVec::with_capacity_in(reads.len(), alloc);
-        for at in 0..reads.len() {
-            by_cell.push(u32::try_from(self.position(at)).unwrap_or(u32::MAX));
-        }
+        let by_cell = match self.by_cell.is_empty() {
+            true => crate::ByCell::in_order(),
+            false => {
+                let mut positions = SVec::with_capacity_in(reads.len(), alloc);
+                for at in 0..reads.len() {
+                    positions.push(u32::try_from(self.position(at)).unwrap_or(u32::MAX));
+                }
+                crate::ByCell::from_positions(positions)
+            }
+        };
         let mut reads_vec = SVec::with_capacity_in(reads.len(), alloc);
         reads_vec.extend(reads);
         let defs = self.defines();

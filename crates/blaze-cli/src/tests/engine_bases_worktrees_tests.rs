@@ -459,7 +459,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
             serial: decoded.answer.serial,
             defines: blaze_own::Vec::new_in(opts.heap.shared()),
             reads,
-            by_cell,
+            by_cell: blaze_engine::ByCell::from_positions(by_cell),
             findings: 0,
             inline: false,
             failed: false,

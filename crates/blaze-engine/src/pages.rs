@@ -640,7 +640,7 @@ fn put_u32(out: &mut SVec<'_, u8>, value: usize) {
 }
 
 fn row_is_indexed<R>(row: &Row<'_, R>) -> bool {
-    row.by_cell.iter().enumerate().any(|(i, &at)| i != usize::try_from(at).unwrap_or(usize::MAX))
+    row.by_cell.is_indexed()
 }
 
 /// `name`'s row, its reads resolved in `pool` (`&()` for a listed row, the work's pool for a
@@ -668,7 +668,7 @@ fn put_row<R: HeldRead>(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_, R>, po
         put_id(out, &digest);
     }
     if indexed {
-        for at in &row.by_cell { out.extend_from_slice(&at.to_le_bytes()); }
+        for at in row.by_cell.positions().unwrap_or(&[]) { out.extend_from_slice(&at.to_le_bytes()); }
     }
 }
 
@@ -1625,7 +1625,7 @@ mod codex_regression_tests {
             kept.places.insert(file, FilePlace { unit: file, edition: 3, flags: 1 });
             kept.answer.rows.insert(name, Row {
                 key: Key(src), phase, file, source: src, out, serial: Gen(7),
-                defines, reads, by_cell, findings: i % 3, inline: i % 5 == 0, failed: i % 7 == 0,
+                defines, reads, by_cell: crate::ByCell::from_positions(by_cell), findings: i % 3, inline: i % 5 == 0, failed: i % 7 == 0,
             });
             kept.causes.insert(name, (Gen(7), Cause::New));
             kept.records.insert(name, rec_key);
@@ -1738,7 +1738,7 @@ mod codex_regression_tests {
             kept.places.insert(file, FilePlace { unit: file, edition: 3, flags: 1 });
             kept.answer.rows.insert(name, Row {
                 key: Key(src), phase, file, source: src, out, serial: Gen(3),
-                defines, reads, by_cell, findings: 0, inline: false, failed: false,
+                defines, reads, by_cell: crate::ByCell::from_positions(by_cell), findings: 0, inline: false, failed: false,
             });
             kept.causes.insert(name, (Gen(3), Cause::New));
             kept.records.insert(name, rec);
@@ -1875,7 +1875,7 @@ mod codex_regression_tests {
             cold.answer.rows.insert(producer, Row {
                 key: tools.key(producer, &producer_src), phase: phase_names, file: producer_file,
                 source: producer_src, out: producer_rec.0, serial: Gen(1),
-                defines, reads: Vec::new_in(alloc), by_cell: Vec::new_in(alloc),
+                defines, reads: Vec::new_in(alloc), by_cell: crate::ByCell::in_order(),
                 findings: 0, inline: false, failed: false,
             });
             cold.causes.insert(producer, (Gen(1), Cause::New));
@@ -1893,7 +1893,7 @@ mod codex_regression_tests {
             cold.answer.rows.insert(existing_body, Row {
                 key: tools.key(existing_body, &body_src), phase: phase_bodies, file: ws_file,
                 source: body_src, out: body_rec.0, serial: Gen(1),
-                defines: Vec::new_in(alloc), reads: b0_reads, by_cell: b0_idx,
+                defines: Vec::new_in(alloc), reads: b0_reads, by_cell: crate::ByCell::from_positions(b0_idx),
                 findings: 0, inline: false, failed: false,
             });
             cold.causes.insert(existing_body, (Gen(1), Cause::New));

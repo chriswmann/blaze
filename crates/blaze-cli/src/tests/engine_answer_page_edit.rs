@@ -71,7 +71,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
         cold.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(alloc)).push(name);
         cold.answer.rows.insert(name, Row {
             key: tools.key(name, &old_source), phase, file, source: old_source, out: old_payload.0, serial: first,
-            defines: Vec::new_in(alloc), reads, by_cell,
+            defines: Vec::new_in(alloc), reads, by_cell: blaze_engine::ByCell::from_positions(by_cell),
             findings: 0, inline: false, failed: false,
         });
         cold.causes.insert(name, (first, Cause::New));

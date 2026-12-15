@@ -606,14 +606,62 @@ pub struct Row<'a, R = Read> {
     /// In read order, as the result gave them (invariant 9).
     pub reads: SVec<'a, R>,
     /// The positions in `reads` sorted by cell ([`by_cell`]): a read of one cell is found by a
-    /// binary search ([`Row::read_of`]), never a walk (plan row B1).
-    pub by_cell: SVec<'a, u32>,
+    /// binary search ([`Row::read_of`]), never a walk (plan row B1). None held when `reads` are
+    /// in cell order already (every body's).
+    pub by_cell: ByCell<'a>,
     pub findings: u32,
     /// Made inline: no file's plan lists it.
     pub inline: bool,
     /// The task failed on these reads: it defines nothing, its failure is a finding, and it
     /// stands like any row until a read or its key moves (invariant 7).
     pub failed: bool,
+}
+
+/// A row's reads' positions in cell order ([`Row::by_cell`]): none held when the reads are in
+/// cell order themselves, the positions otherwise. Canonical, so equal rows compare equal: an
+/// identity list is never held ([`ByCell::from_positions`]). Measured 2026-12-15: every body
+/// row's reads are sorted, and holding their identity lists cost 4 bytes a read, about 1.1 GB
+/// in the Bodies merge of a cold `blaze check .`.
+#[derive(PartialEq, Eq, Debug)]
+pub struct ByCell<'a> {
+    /// `None`: in cell order. `Some`: a permutation that is not the identity.
+    positions: Option<SVec<'a, u32>>,
+}
+
+impl<'a> ByCell<'a> {
+    /// The reads are in cell order (or there are none).
+    pub fn in_order() -> ByCell<'a> {
+        ByCell { positions: None }
+    }
+
+    /// `positions` (the reads' places in cell order), held only when it is not the identity.
+    pub fn from_positions(positions: SVec<'a, u32>) -> ByCell<'a> {
+        let identity = positions.iter().enumerate().all(|(i, &at)| usize::try_from(at).is_ok_and(|at| at == i));
+        ByCell { positions: (!identity).then_some(positions) }
+    }
+
+    /// The place in `reads` of the `i`th read in cell order.
+    pub fn at(&self, i: usize) -> usize {
+        match &self.positions {
+            None => i,
+            Some(positions) => positions[i] as usize,
+        }
+    }
+
+    /// The positions when they are not the identity: what a page holds (its `INDEXED` flag).
+    pub fn positions(&self) -> Option<&[u32]> {
+        self.positions.as_deref()
+    }
+
+    /// Whether positions are held: the reads are not in cell order.
+    pub fn is_indexed(&self) -> bool {
+        self.positions.is_some()
+    }
+
+    /// A copy in `alloc`.
+    pub fn copy_in<'b>(&self, alloc: SharedAlloc<'b>) -> ByCell<'b> {
+        ByCell { positions: self.positions.as_ref().map(|positions| SVec::from_slice_in(positions, alloc)) }
+    }
 }
 
 /// A row this request made, its reads interned in the request's [`ReadPool`] (read_pool.rs).
@@ -623,8 +671,8 @@ impl Row<'_> {
     /// What this row saw of `id`, `None` when it did not read it, and the reads compared: a
     /// binary search over [`Row::by_cell`], at most `floor(log2 reads) + 1`.
     pub fn read_of(&self, id: &CellId) -> (Option<ContentId>, u32) {
-        let (at, compared) = crate::last::search(self.by_cell.len(), |i| self.reads[self.by_cell[i] as usize].0.cmp(id));
-        (at.map(|i| self.reads[self.by_cell[i] as usize].1), compared)
+        let (at, compared) = crate::last::search(self.reads.len(), |i| self.reads[self.by_cell.at(i)].0.cmp(id));
+        (at.map(|i| self.reads[self.by_cell.at(i)].1), compared)
     }
 }
 
@@ -663,8 +711,8 @@ impl<R: HeldRead> Row<'_, R> {
 
     /// What this row saw of `id`, as [`Row::read_of`], its reads resolved in `pool`.
     pub fn read_of_in(&self, id: &CellId, pool: &R::Pool<'_>) -> (Option<ContentId>, u32) {
-        let (at, compared) = crate::last::search(self.by_cell.len(), |i| self.read_in(self.by_cell[i] as usize, pool).0.cmp(id));
-        (at.map(|i| self.read_in(self.by_cell[i] as usize, pool).1), compared)
+        let (at, compared) = crate::last::search(self.reads.len(), |i| self.read_in(self.by_cell.at(i), pool).0.cmp(id));
+        (at.map(|i| self.read_in(self.by_cell.at(i), pool).1), compared)
     }
 }
 
@@ -691,7 +739,7 @@ impl<'a> MadeRow<'a> {
             serial: self.serial,
             defines: SVec::from_slice_in(&self.defines, alloc),
             reads,
-            by_cell: SVec::from_slice_in(&self.by_cell, alloc),
+            by_cell: self.by_cell.copy_in(alloc),
             findings: self.findings,
             inline: self.inline,
             failed: self.failed,
@@ -706,29 +754,29 @@ pub const READS_CAP: usize = blaze_answer::MAX_READS_PER_ROW;
 /// where a row is made (`Engine::apply`) or read back (pages.rs `decode`). `name`'s list past
 /// [`READS_CAP`] is refused, and so is one holding a cell twice (invariant 9; the sort finds it
 /// for free, in every build).
-pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc<'a>) -> Result<SVec<'a, u32>, EngineError> {
+pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc<'a>) -> Result<ByCell<'a>, EngineError> {
     by_cell_of(name, reads.len(), |at| reads[at].0, alloc)
 }
 
 /// [`by_cell`] over `len` reads whose cell at each position `cell` gives.
-pub fn by_cell_of<'a>(name: Name, len: usize, cell: impl Fn(usize) -> CellId, alloc: SharedAlloc<'a>) -> Result<SVec<'a, u32>, EngineError> {
+pub fn by_cell_of<'a>(name: Name, len: usize, cell: impl Fn(usize) -> CellId, alloc: SharedAlloc<'a>) -> Result<ByCell<'a>, EngineError> {
     if len > READS_CAP {
         return Err(EngineError::ReadsTooMany { name, count: len });
+    }
+    // A row already in canonical order (strictly ascending: the body writer sorts its distinct
+    // ids once, lane BD4) is its own index: none held, and strict order proves no cell twice.
+    if (1..len).all(|at| cell(at - 1) < cell(at)) {
+        return Ok(ByCell::in_order());
     }
     let mut order: SVec<'a, u32> = Vec::with_capacity_in(len, alloc);
     for at in 0..len {
         order.push(at as u32);
     }
-    // A row already in canonical order (strictly ascending: the body writer sorts its distinct
-    // ids once, lane BD4) is its own index: no second sort, and strict order proves no cell twice.
-    if (1..len).all(|at| cell(at - 1) < cell(at)) {
-        return Ok(order);
-    }
     order.sort_unstable_by_key(|at| cell(*at as usize));
     if let Some(pair) = order.windows(2).find(|pair| cell(pair[0] as usize) == cell(pair[1] as usize)) {
         return Err(EngineError::ReadTwice { name, read: cell(pair[0] as usize) });
     }
-    Ok(order)
+    Ok(ByCell::from_positions(order))
 }
 
 /// Flat Compressed Sparse Row reverse index of cell readers (`CellId -> sorted unique &[Name]`).
@@ -2890,7 +2938,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// Update the reverse index from the two sets of selectors. The forward observations
     /// retain both their order and their digests. Only the detached old list is scratch.
     /// `reads` are ids of the request's pool ([`Overlay::pool`]).
-    fn replace_reads(&mut self, reader: Name, old: &mut [CellId], reads: &[ReadId], order: &[u32]) -> Result<(), EngineError> {
+    fn replace_reads(&mut self, reader: Name, old: &mut [CellId], reads: &[ReadId], order: &ByCell<'_>) -> Result<(), EngineError> {
         if old.is_empty() || reads.is_empty() || self.plant == Plant::RewriteAllMemberships {
             self.index.reserve(old.len() + reads.len());
             for &id in old.iter() {
@@ -2909,8 +2957,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             old.sort_unstable();
         }
         let (mut i, mut j) = (0, 0);
-        while i < old.len() && j < order.len() {
-            let now = self.view.pool().get(reads[order[j] as usize]).0;
+        while i < old.len() && j < reads.len() {
+            let now = self.view.pool().get(reads[order.at(j)]).0;
             match old[i].cmp(&now) {
                 core::cmp::Ordering::Less => {
                     self.unread(old[i], reader)?;
@@ -2926,12 +2974,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
             }
         }
-        self.index.reserve((old.len() - i) + (order.len() - j));
+        self.index.reserve((old.len() - i) + (reads.len() - j));
         for &id in &old[i..] {
             self.unread(id, reader)?;
         }
-        for &at in &order[j..] {
-            let id = self.view.pool().get(reads[at as usize]).0;
+        for k in j..reads.len() {
+            let id = self.view.pool().get(reads[order.at(k)]).0;
             self.index.write(id, reader, true);
         }
         Ok(())

@@ -78,7 +78,7 @@ mod sim;
 
 pub use crate::engine::{
     Answer, Buffer, Cause, CellDigests, CellId, Done, Edit, Engine, EngineError, Entered, Everything, Finished, Gen, Made, Phase, Plant,
-    Planned, Pool, Report, Row, SMap, SSet, STAGES, SVec, Scope, Settle, Stage, StageCount, Stands, Task, Tools, View, by_cell, drive, drive_growing, GROWN_CAP,
+    ByCell, Planned, Pool, Report, Row, SMap, SSet, STAGES, SVec, Scope, Settle, Stage, StageCount, Stands, Task, Tools, View, by_cell, drive, drive_growing, GROWN_CAP,
     READS_CAP, WAVE_CAP,
 };
 pub use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};

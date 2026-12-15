@@ -863,7 +863,7 @@ mod dictionary_tests {
             Row {
                 key: Key(task.subject), phase: Phase::new(Stage::Bodies, 0), file, source: task.subject, out: task.subject,
                 serial: blaze_engine::Gen(2), defines: Vec::from_iter_in([(selector, task.subject)], shared),
-                reads: Vec::from_iter_in(reads, shared), by_cell: Vec::from_iter_in([1, 0], shared),
+                reads: Vec::from_iter_in(reads, shared), by_cell: blaze_engine::ByCell::from_positions(Vec::from_iter_in([1, 0], shared)),
                 findings: 0, inline: false, failed: false,
             }
         });

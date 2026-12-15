@@ -746,7 +746,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         file_tasks.entry(fl).or_default().push(tn);
         cold.answer.rows.insert(tn, Row {
             key: tools.key(tn, &old_source), phase, file: fl, source: old_source, out: old_rec.0, serial: Gen(1),
-            defines: blaze_own::Vec::new_in(alloc()), reads: blaze_own::Vec::new_in(alloc()), by_cell: blaze_own::Vec::new_in(alloc()),
+            defines: blaze_own::Vec::new_in(alloc()), reads: blaze_own::Vec::new_in(alloc()), by_cell: crate::ByCell::in_order(),
             findings: 0, inline: false, failed: false,
         });
         cold.causes.insert(tn, (Gen(1), Cause::New));

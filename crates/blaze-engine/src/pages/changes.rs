@@ -601,8 +601,8 @@ fn bytes_of_cap<'a>(alloc: SharedAlloc<'a>, cap: usize, write: impl FnOnce(&mut 
 }
 
 fn row_byte_len<R>(row: &Row<'_, R>) -> usize {
-    let indexed = row.by_cell.iter().enumerate().any(|(i, &at)| i != usize::try_from(at).unwrap_or(usize::MAX));
-    ROW_FIXED + DEFINE * row.defines.len() + READ * row.reads.len() + if indexed { 4 * row.by_cell.len() } else { 0 }
+    let positions = row.by_cell.positions().map_or(0, <[u32]>::len);
+    ROW_FIXED + DEFINE * row.defines.len() + READ * row.reads.len() + 4 * positions
 }
 
 /// Fast upper bound on `BEP6` bytes added by `work` and `kept` (used to decide whether the merged

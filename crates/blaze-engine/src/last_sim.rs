@@ -139,7 +139,7 @@ impl SimLast {
                     inline: row.inline,
                     failed: row.failed,
                     reads,
-                    by_cell: row.by_cell.iter().copied().collect(),
+                    by_cell: (0..row.reads.len()).map(|i| row.by_cell.at(i) as u32).collect(),
                     defines,
                 };
                 (task(name), kept)
@@ -195,7 +195,7 @@ impl SimLast {
                 serial: Gen(row.serial),
                 defines,
                 reads,
-                by_cell,
+                by_cell: crate::ByCell::from_positions(by_cell),
                 findings: row.findings,
                 inline: row.inline,
                 failed: row.failed,

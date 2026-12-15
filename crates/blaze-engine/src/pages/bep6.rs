@@ -313,7 +313,7 @@ pub(super) fn write_row_v6<A: Allocator + Copy>(
         put_idx(out, dicts.id_idx(&digest));
     }
     if indexed {
-        for at in row.by_cell.iter() {
+        for at in row.by_cell.positions().unwrap_or(&[]) {
             out.extend_from_slice(&at.to_le_bytes());
         }
     }

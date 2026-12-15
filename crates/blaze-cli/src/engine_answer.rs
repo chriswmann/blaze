@@ -3218,7 +3218,7 @@ fn copy_row<'a>(row: &blaze_engine::Row<'_>, alloc: SharedAlloc<'a>) -> blaze_en
         serial: row.serial,
         defines: blaze_engine::SVec::from_slice_in(&row.defines, alloc),
         reads: blaze_engine::SVec::from_slice_in(&row.reads, alloc),
-        by_cell: blaze_engine::SVec::from_slice_in(&row.by_cell, alloc),
+        by_cell: row.by_cell.copy_in(alloc),
         findings: row.findings,
         inline: row.inline,
         failed: row.failed,
@@ -4354,7 +4354,7 @@ mod reach_shard_tests {
             cold.places.insert(file, pages::FilePlace { unit: file, edition: 3, flags: 1 });
             cold.answer.rows.insert(name, Row {
                 key: tools.key(name, &source), phase, file, source, out: payload_v1.0, serial: Gen(1),
-                defines: blaze_own::Vec::new_in(alloc), reads: blaze_own::Vec::new_in(alloc), by_cell: blaze_own::Vec::new_in(alloc),
+                defines: blaze_own::Vec::new_in(alloc), reads: blaze_own::Vec::new_in(alloc), by_cell: blaze_engine::ByCell::in_order(),
                 findings: 0, inline: false, failed: false,
             });
             cold.causes.insert(name, (Gen(1), Cause::New));
@@ -4615,7 +4615,7 @@ mod reach_shard_tests {
             serial: Gen(1),
             defines: blaze_own::Vec::new_in(alloc),
             reads: blaze_own::Vec::new_in(alloc),
-            by_cell: blaze_own::Vec::new_in(alloc),
+            by_cell: blaze_engine::ByCell::in_order(),
             findings: 0,
             inline: false,
             failed: false,
@@ -4798,7 +4798,7 @@ mod reach_shard_tests {
             by_cell.push(0);
             cold.answer.rows.insert(name, Row {
                 key: tools.key(name, &src), phase, file, source: src, out: payload.0, serial: Gen(1),
-                defines: blaze_own::Vec::new_in(alloc), reads, by_cell,
+                defines: blaze_own::Vec::new_in(alloc), reads, by_cell: blaze_engine::ByCell::from_positions(by_cell),
                 findings: 0, inline: false, failed: false,
             });
             cold.causes.insert(name, (Gen(1), Cause::New));

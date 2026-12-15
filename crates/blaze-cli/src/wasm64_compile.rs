@@ -7445,7 +7445,7 @@ dependencies = [
                     serial: Gen(1),
                     defines: blaze_own::Vec::new_in(alloc),
                     reads: blaze_own::Vec::new_in(alloc),
-                    by_cell: blaze_own::Vec::new_in(alloc),
+                    by_cell: blaze_engine::ByCell::in_order(),
                     findings: 0,
                     inline: false,
                     failed: false,
