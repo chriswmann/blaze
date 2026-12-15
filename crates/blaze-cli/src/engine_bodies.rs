@@ -19,7 +19,8 @@
 //! member none of whose files is owed is not opened.
 //!
 //! THE RUNS: entered bodies are scheduled as LPT (largest-first) work-stealing items across long-
-//! lived pool workers; each worker keeps its current member's stretch frame (`BODIES_FRAME`) and
+//! lived pool workers, member group by member group (largest groups first), so only the groups in
+//! flight hold their shared tables (`GroupGoals`); each worker keeps its current member's stretch frame (`BODIES_FRAME`) and
 //! `Records` alive across consecutive stolen items of the same member group (`Records` opens lazily
 //! through `RefCell`s: never shared between threads, view.rs), resetting its per-body scratch frame
 //! (`BODY_SCRATCH`, trimmed to `SCRATCH_KEEP`) between bodies. The stretch memoizes the IDs of

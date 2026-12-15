@@ -717,6 +717,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       1.45 GB, every member group's held to the phase's end; stretch fronts 63 MB, dependency
       files 24 MB, expansion keys 4.6 MB, module caches 25 KB. A group's goal table is now
       dropped when its last scheduled body has run (`GroupGoals`).
+    - That alone changed little (`fs10`/`fs11`: goal tables 1.41 GB): 638 of 654 tables were
+      open at once, because the work queue sorted by cost tier before group, so every group
+      was entered in the first tier and left in the last. The queue now runs group by group,
+      largest groups first, largest runs first within a group (`fs12`): 4 tables open at once
+      at most, goal tables 60 MB at most, the heap's most 3.89 → 2.70 GB, malloc held 4.7 →
+      3.0 GB, the process's footprint at most 14.2–14.6 → 13.5 GB, and Bodies 322–332 →
+      292 s on 4 cores. Same answer: exit 1, 120 errors, 144 warnings.
+    - The peak is now at the finish and save, in the request arena (`api` 9.8 GB).
   - **Mistake (rule 72):** `Tally`'s first draft was appended to engine_memory.rs with a shell
     heredoc. It also put `unsafe` in blaze-cli, which forbids it; the compiler caught that one.
   - **Mistake a check would have caught:** a doc-comment count in root_tests.rs was edited with
