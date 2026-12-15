@@ -660,6 +660,11 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     encoder, `changes::directory` and `Headers::after_with` read either form. Sim
     `a_cold_answer_kept_saves_as_listed`: equal page roots, header shards and audits, cold and
     after an edit; control `control_a_kept_row_lost_is_caught`.
+  - **Measured (2026-12-15, 4 cores, 15 GB, run `cf1`):** with `Keep`, `Engine::finish`
+    completes and the answer prints; anon RSS stays at 11.93 GB through the fold. The kill
+    (exit 137 at 13.75 GB anon) moved after `lines_of`'s `plan_lines`: anon rose
+    11.99 → 13.75 GB within 10 s, in the printing or the save. Also: `FileWords::fmt`
+    (engine_body_plan.rs) walks every outline for each file it names: quadratic in outlines.
   - **Mistake (rule 72):** an import line in `sim.rs` was edited with `sed -i`. A hook that
     refuses `sed -i`, `perl -i` and redirections onto `*.rs` would have caught it.
   - **Next:**
