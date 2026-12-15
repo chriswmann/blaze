@@ -638,6 +638,21 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       the Bodies merge finished for the first time; killed at Lints 0/5185.
     - stderr to a file is flushed only by the status ticks or SIGUSR1; a killed run's log ends
       wherever the last flush was.
+  - **Then (same day):** the trim before a merge let Bodies' merge and all of Lints finish;
+    the kill moved into `Engine::finish`, sampled with gdb after Lints (scratch
+    `after_lints.sh`): first the reader index's final sort (its pairwise merge of runs held
+    twice the column; now one column, `794d6d90`), then `owe_moved_cells` (every moved cell
+    inserted into the owed B-tree; now only stale ones, `88d1f29f`). Anon RSS at finish fell
+    12.8 → 11.5 GB. The kill is now in the cold fold, `Work::apply_to`: a cold request has no
+    stored base, so the fold lists every row (`Row::listed`, 48 B a read against 4 B interned:
+    about 5.8 GB for 120M reads) and builds the reverse index as a map
+    (`Readers::apply_edits`), and the cold save (`pages::encode_par`, `Headers::after_with`)
+    reads those tables. A warm request keeps its interned `Work` above its pages
+    (`Answer::keep_work`) and its accessors already read `work` first with or without a
+    stored base. The port: a cold fold keeps its `Work` too, and the cold save's whole-page
+    encoder (`WholePageJob`, which takes listed rows) reads rows through the pool (as
+    `put_row(.., &work.pool)` in pages/changes.rs does), cells from the cell table, files from
+    `work.by_file` and readers from the `ReaderEdits` column.
   - **Next:**
     1. Name the global heap's allocation sites in Bodies (3 GB resident added there; the end
        state is no global heap); then the request arena's 6 GB: rows, the read pool, the cell
