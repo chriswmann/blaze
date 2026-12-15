@@ -5351,18 +5351,36 @@ impl<'f> BodiesStage<'f> {
             }
             self.seeds.add(&tally);
         } else if !runs.is_empty() {
-            // Dynamic LPT work stealing: sort heavy items strictly largest-first (and bucket
-            // medium/small items into 512B tiers grouped by member + original file/item order for
-            // worker-local stretch and cache reuse), then pull dynamically from one 128B-padded
-            // atomic cursor across `min(workers, runs.len())` long-lived workers.
+            // Dynamic LPT work stealing, group by group: member groups largest-first by their
+            // runs' predicted cost, and within a group heavy items strictly largest-first (medium
+            // and small ones bucketed into 512B tiers, then original file/item order); pulled
+            // dynamically from one 128B-padded atomic cursor across `min(workers, runs.len())`
+            // long-lived workers. Group-major keeps only the groups in flight holding their goal
+            // tables (`GroupGoals`): sorted by tier first, every group was entered in the first
+            // tier and left in the last, and on blaze's cold check 638 of 654 tables (1.41 GB)
+            // were open at once. The smallest groups' smallest items still come last, so the
+            // tail stays short.
+            let mut group_cost: std::vec::Vec<u64, Global> = std::vec::Vec::new_in(Global);
+            let run_cost = |run: &[One<'f>]| -> u64 { run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum() };
+            for run in runs.iter() {
+                let group = run.first().map_or(0, |one| one.group);
+                let at = usize::try_from(group).unwrap_or(usize::MAX);
+                if at >= group_cost.len() && at != usize::MAX {
+                    group_cost.resize(at + 1, 0);
+                }
+                if let Some(total) = group_cost.get_mut(at) {
+                    *total = total.saturating_add(run_cost(run));
+                }
+            }
             let mut dispatch: SVec<'p, usize> = SVec::with_capacity_in(runs.len(), at_phase);
             dispatch.extend(0..runs.len());
             dispatch.sort_unstable_by_key(|&at| {
                 let run = runs.get(at).copied().unwrap_or(&[]);
-                let cost: u64 = run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum();
+                let cost = run_cost(run);
                 let tier = if cost >= LPT_EXACT_BYTES { cost } else { cost & !511 };
                 let group = run.first().map_or(0, |one| one.group);
-                (core::cmp::Reverse(tier), group, at)
+                let total = usize::try_from(group).ok().and_then(|g| group_cost.get(g)).copied().unwrap_or(0);
+                (core::cmp::Reverse(total), group, core::cmp::Reverse(tier), at)
             });
             let worker_count = workers.min(runs.len());
             let cursor = CachePadded::new(AtomicUsize::new(0));
