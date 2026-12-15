@@ -374,7 +374,13 @@ impl HeaderPages {
     where
         F: FnOnce(&[HeaderShardJob<'_, '_, '_>]) -> SVec<'a, Result<HeaderShardBuilt<'a>, PagesError>>,
     {
-        let work = kept.answer.work();
+        // A cold request's answer kept its work over no base (overlay.rs `Fold`): its headers are
+        // its standing rows', as a listed answer's are, and no base is read.
+        let cold = match super::Tables::of(&kept.answer) {
+            super::Tables::Made(work) => Some(work),
+            super::Tables::Listed(_) => None,
+        };
+        let work = kept.answer.work().filter(|_| cold.is_none());
         if work.is_some() && last.is_none() { return Err(PagesError::Base { serial: kept.answer.serial }); }
         let mut names: [SVec<'a, Name>; Self::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
         let mut select = |name: &Name| {
@@ -383,6 +389,8 @@ impl HeaderPages {
         if let Some(work) = work {
             work.rows.keys().for_each(&mut select);
             kept.causes.keys().for_each(&mut select);
+        } else if let Some(cold) = cold {
+            cold.rows.iter().filter(|(_, row)| row.is_some()).for_each(|(name, _)| select(name));
         } else {
             kept.answer.rows.keys().for_each(select);
         }
@@ -413,8 +421,13 @@ impl HeaderPages {
                         Some(None) => changes.push(HeaderChange::Remove(name)),
                         None => changes.push(HeaderChange::RecordOnly { name, record: kept.records.get(&name).copied() }),
                     },
-                    None => if let Some(row) = kept.answer.rows.get(&name) {
-                        changes.push(HeaderChange::Set { name, row: SetRow::Listed(row), record: kept.records.get(&name).copied() });
+                    None => match cold {
+                        Some(cold) => if let Some(Some(row)) = cold.rows.get(&name) {
+                            changes.push(HeaderChange::Set { name, row: SetRow::Made(row, &cold.pool), record: kept.records.get(&name).copied() });
+                        },
+                        None => if let Some(row) = kept.answer.rows.get(&name) {
+                            changes.push(HeaderChange::Set { name, row: SetRow::Listed(row), record: kept.records.get(&name).copied() });
+                        },
                     },
                 }
             }

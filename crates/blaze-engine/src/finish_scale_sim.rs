@@ -327,7 +327,7 @@ impl<'s> LastAnswer for &'s ScaleLast {
 impl<'s> Fold<'static> for &'s ScaleLast {
     type Out = Work<'static>;
 
-    fn fold(self, work: Work<'static>) -> Result<Work<'static>, EngineError> {
+    fn fold(self, work: Work<'static>, _cold: crate::overlay::ColdFold) -> Result<Work<'static>, EngineError> {
         Ok(work)
     }
 }

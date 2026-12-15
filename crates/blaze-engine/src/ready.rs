@@ -508,6 +508,11 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Quiet<'a, S, L, R> {
     pub fn finish(self) -> Result<Finished<'a, L::Out>, EngineError> {
         self.engine.finish()
     }
+
+    /// [`Quiet::finish`], a cold request's work kept as `cold` says.
+    pub fn finish_as(self, cold: crate::overlay::ColdFold) -> Result<Finished<'a, L::Out>, EngineError> {
+        self.engine.finish_as(cold)
+    }
 }
 
 /// One kind's part of a request (rule 15; D167 (b)): what its runs took and what its parked

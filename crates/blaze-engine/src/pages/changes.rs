@@ -67,11 +67,11 @@ fn empty_directory(alloc: SharedAlloc<'_>) -> Root<'_> {
 }
 
 pub(super) fn directory<'a>(kept: &Kept<'_>, alloc: SharedAlloc<'a>) -> Root<'a> {
-    let answer = &kept.answer;
+    let tables = super::Tables::of(&kept.answer);
     let mut root = empty_directory(alloc);
-    root.owed_cells.extend(answer.owed_cells.iter().map(|(&id, &at)| (id, at)));
-    root.owed_tasks.extend(answer.owed_tasks.iter().map(|(&name, &plan)| (name, plan)));
-    for (&name, row) in answer.rows.iter() {
+    root.owed_cells.extend(tables.owed_cells().iter().map(|(&id, &at)| (id, at)));
+    root.owed_tasks.extend(tables.owed_tasks().iter().map(|(&name, &plan)| (name, plan)));
+    for (name, row, _, _) in tables.rows() {
         if row.phase.stage == Stage::Units { root.units.push(name); }
         root.outlines += u32::from(row.phase.stage == Stage::Outlines);
         if row.failed || row.findings > 0 { root.findings.insert(name, row.findings); }

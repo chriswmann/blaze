@@ -460,7 +460,7 @@ impl LastAnswer for SimLast {
 impl Fold<'static> for SimLast {
     type Out = Answer<'static>;
 
-    fn fold(self, work: Work<'static>) -> Result<Answer<'static>, EngineError> {
+    fn fold(self, work: Work<'static>, _cold: crate::overlay::ColdFold) -> Result<Answer<'static>, EngineError> {
         let mut answer = self.to_answer(work.alloc());
         work.apply_to(&mut answer);
         Ok(answer)

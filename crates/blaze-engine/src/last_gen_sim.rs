@@ -317,7 +317,7 @@ impl Fold<'static> for GenLast {
     /// The request's writes by the rule (overlay.rs `Work::generations`): cells first (a moved
     /// one takes the request's serial, one re-made to equal bytes keeps its own), then rows with
     /// the serial each stands from, then the reverse index, plans, findings and owed sets.
-    fn fold(mut self, work: Work<'static>) -> Result<GenLast, EngineError> {
+    fn fold(mut self, work: Work<'static>, _cold: crate::overlay::ColdFold) -> Result<GenLast, EngineError> {
         let serial = work.serial().0;
         let generations = work.generations();
         let moved = generations.moved(|id| CellDigest::of(&self.content(*id)));

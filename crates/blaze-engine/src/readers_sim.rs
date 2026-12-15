@@ -67,7 +67,7 @@ fn request<R: ReaderIndex<'static>>(
         grow_names(world, &mut engine)?;
     }
     let mut changes = Delta::new();
-    let finished = engine.finish_with_readers(|delta| {
+    let finished = engine.finish_with_readers(crate::ColdFold::List, |delta| {
         changes.extend(delta.pairs());
         Ok(())
     })?;
@@ -241,7 +241,7 @@ fn membership_history(tape: &Tape, plant: Plant, rows: u32, common: u32) -> Resu
                 }
                 buffer.done.push(Done { name, key: task.key, out: digest, reads, defines, findings: 0, failed: false });
             })?;
-            engine.finish_with_readers(|delta| {
+            engine.finish_with_readers(crate::ColdFold::List, |delta| {
                 if revision == 1 {
                     edits.extend(delta.pairs());
                 }
@@ -312,7 +312,7 @@ fn membership_reversed_in_a_later_wave_is_absent_from_the_fold() {
                     }
                     buffer.done.push(Done { name, key: task.key, out: ContentId([17; 32]), reads, defines, findings: 0, failed: false });
                 })?;
-                engine.finish_with_readers(|changes| {
+                engine.finish_with_readers(crate::ColdFold::List, |changes| {
                     delta.extend(changes.pairs());
                     Ok(())
                 })

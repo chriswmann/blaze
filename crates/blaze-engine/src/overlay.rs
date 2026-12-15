@@ -609,14 +609,37 @@ impl<'a> Work<'a> {
 /// form the caller keeps.
 pub trait Fold<'a>: LastAnswer + Sized {
     type Out;
-    fn fold(self, work: Work<'a>) -> Result<Self::Out, EngineError>;
+    fn fold(self, work: Work<'a>, cold: ColdFold) -> Result<Self::Out, EngineError>;
+}
+
+/// What a cold request's fold (nothing listed, nothing stored before it) makes of its work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdFold {
+    /// Listed into the answer's public tables (`rows`, `cells`, `readers`, `by_file`): each read
+    /// 48 bytes against its 4-byte id, and a readers map besides. Oracles that compare those
+    /// tables take this.
+    List,
+    /// Kept as it stands (`Answer::work`), read through the accessors and saved through
+    /// `pages::Tables::Made`: the command's form, which a whole-workspace check can hold.
+    Keep,
 }
 
 impl<'a> Fold<'a> for Answer<'a> {
     type Out = Answer<'a>;
 
-    fn fold(mut self, work: Work<'a>) -> Result<Answer<'a>, EngineError> {
-        if self.stored.is_some() {
+    fn fold(mut self, work: Work<'a>, cold: ColdFold) -> Result<Answer<'a>, EngineError> {
+        let is_cold = self.stored.is_none() && self.work.is_none()
+            && self.rows.is_empty() && self.cells.is_empty() && self.readers.is_empty() && self.by_file.is_empty();
+        if is_cold && cold == ColdFold::Keep {
+            let alloc = work.alloc;
+            self.keep_work(work);
+            // The cold proof `apply_to` certifies and advances, taken from the kept tables.
+            self.read_audit = Some(Ok(ReadAudit::from_pages(&self, alloc)?));
+            return Ok(self);
+        }
+        // Kept work (over pages, or over nothing after `ColdFold::Keep`) takes the next request's
+        // as well: listing it now would leave one table in two forms.
+        if self.stored.is_some() || self.work.is_some() {
             let audited = self.read_audit.take().transpose()?.is_some();
             let alloc = work.alloc;
             self.keep_work(work);

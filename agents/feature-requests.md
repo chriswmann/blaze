@@ -653,6 +653,15 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     encoder (`WholePageJob`, which takes listed rows) reads rows through the pool (as
     `put_row(.., &work.pool)` in pages/changes.rs does), cells from the cell table, files from
     `work.by_file` and readers from the `ReaderEdits` column.
+  - **Built (2026-12-15):** `ColdFold { List, Keep }` (overlay.rs), taken by `Fold::fold` and
+    `Engine::finish_as`. `Keep` keeps a cold request's `Work` and takes its read audit from
+    the kept tables (`ReadAudit::from_pages`); the command's two finishes take it, the sims
+    keep `List` (their oracles compare listed tables). `pages::Tables` lets the whole-page
+    encoder, `changes::directory` and `Headers::after_with` read either form. Sim
+    `a_cold_answer_kept_saves_as_listed`: equal page roots, header shards and audits, cold and
+    after an edit; control `control_a_kept_row_lost_is_caught`.
+  - **Mistake (rule 72):** an import line in `sim.rs` was edited with `sed -i`. A hook that
+    refuses `sed -i`, `perl -i` and redirections onto `*.rs` would have caught it.
   - **Next:**
     1. Name the global heap's allocation sites in Bodies (3 GB resident added there; the end
        state is no global heap); then the request arena's 6 GB: rows, the read pool, the cell

@@ -88,7 +88,10 @@ use blaze_drive::key::{Key, Kind, Name, content_key};
 use blaze_id::ContentId;
 use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
 
-use crate::engine::{Answer, Cause, CellId, Entered, Gen, HeldRead, Phase, Planned, Readers, Row, SMap, SVec, Stage};
+use crate::engine::{Answer, Cause, CellId, Entered, Gen, HeldRead, MadeRow, Phase, Planned, Readers, Row, SMap, SVec, Stage};
+use crate::overlay::RowFacts;
+use crate::read_pool::ReadPool;
+use crate::readers::Edits;
 
 mod bep6;
 mod view;
@@ -781,16 +784,163 @@ pub struct WholePageJob<'k, 'm> {
     index: u32,
     bits: u8,
     last_flat_key: Option<Key>,
-    all_rows: &'k SMap<'m, Name, Row<'m>>,
+    all_rows: AllRows<'k, 'm>,
     all_owed_tasks: &'k SMap<'m, Name, Planned>,
-    rows: &'k [(&'k Name, &'k Row<'m>)],
+    rows: PageRows<'k, 'm>,
     cells: &'k [(&'k CellId, &'k (ContentId, Gen))],
     owed_cells: &'k [(&'k CellId, &'k Gen)],
     owed_tasks: &'k [(&'k Name, &'k Planned)],
     files: &'k [(&'k Name, &'k SVec<'m, Name>)],
     causes: &'k [(&'k Name, &'k (Gen, Cause))],
     records: &'k [(&'k Name, &'k Key)],
-    readers: &'k [(&'k CellId, &'k [Name])],
+    readers: &'k [(CellId, PageReaders<'k>)],
+}
+
+/// The tables a whole answer is encoded from: a listed answer's own, or, for an answer folded
+/// from a cold request, that request's kept work (overlay.rs `Fold`: a cold fold keeps its
+/// interned `Work` rather than listing every read at 48 bytes; `blaze check .` of blaze,
+/// 2026-12-15, was killed for memory listing them).
+#[derive(Clone, Copy)]
+pub(crate) enum Tables<'k, 'm> {
+    Listed(&'k Answer<'m>),
+    Made(&'k crate::Work<'m>),
+}
+
+impl<'k, 'm> Tables<'k, 'm> {
+    /// `answer`'s: its kept work where it has one and no stored base, else its own tables.
+    pub(crate) fn of(answer: &'k Answer<'m>) -> Tables<'k, 'm> {
+        match (answer.stored(), answer.work()) {
+            (None, Some(work)) => Tables::Made(work),
+            _ => Tables::Listed(answer),
+        }
+    }
+
+    /// Each standing row's facts and its numbers of defines and reads, in name order.
+    pub(crate) fn rows(self) -> impl Iterator<Item = (Name, RowFacts, usize, usize)> + 'k {
+        let (listed, made) = match self {
+            Tables::Listed(answer) => (Some(answer.rows.iter().map(|(&name, row)| (name, RowFacts::of(row), row.defines.len(), row.reads.len()))), None),
+            Tables::Made(work) => (None, Some(work.rows.iter().filter_map(|(&name, row)| row.as_ref().map(|row| (name, RowFacts::of(row), row.defines.len(), row.reads.len()))))),
+        };
+        listed.into_iter().flatten().chain(made.into_iter().flatten())
+    }
+
+    pub(crate) fn has_row(self, name: &Name) -> bool {
+        match self {
+            Tables::Listed(answer) => answer.rows.contains_key(name),
+            Tables::Made(work) => work.rows.get(name).is_some_and(Option::is_some),
+        }
+    }
+
+    pub(crate) fn owed_cells(self) -> &'k SMap<'m, CellId, Gen> {
+        match self {
+            Tables::Listed(answer) => &answer.owed_cells,
+            Tables::Made(work) => &work.owed_cells,
+        }
+    }
+
+    pub(crate) fn owed_tasks(self) -> &'k SMap<'m, Name, Planned> {
+        match self {
+            Tables::Listed(answer) => &answer.owed_tasks,
+            Tables::Made(work) => &work.owed_tasks,
+        }
+    }
+
+    fn all_rows(self) -> AllRows<'k, 'm> {
+        match self {
+            Tables::Listed(answer) => AllRows::Listed(&answer.rows),
+            Tables::Made(work) => AllRows::Made(&work.rows),
+        }
+    }
+}
+
+/// Every row of the answer a page is cut from, for a file entry's claims: a listed answer's
+/// (`Answer::rows`) or a cold request's kept work (`Work::rows`, its reads ids of its pool).
+#[derive(Clone, Copy)]
+enum AllRows<'k, 'm> {
+    Listed(&'k SMap<'m, Name, Row<'m>>),
+    Made(&'k SMap<'m, Name, Option<MadeRow<'m>>>),
+}
+
+impl AllRows<'_, '_> {
+    fn claim(self, name: Name, file: Name, owed: bool) -> Option<changes::Claim> {
+        match self {
+            AllRows::Listed(rows) => rows.get(&name).and_then(|row| changes::claim(row, file, owed)),
+            AllRows::Made(rows) => rows.get(&name).and_then(Option::as_ref).and_then(|row| changes::claim(row, file, owed)),
+        }
+    }
+}
+
+/// One page's rows, in name order: listed, or made with the pool their reads are ids of.
+#[derive(Clone, Copy)]
+enum PageRows<'k, 'm> {
+    Listed(&'k [(&'k Name, &'k Row<'m>)]),
+    Made(&'k [(&'k Name, &'k MadeRow<'m>)], &'k ReadPool<'m>),
+}
+
+impl PageRows<'_, '_> {
+    fn len(self) -> usize {
+        match self {
+            PageRows::Listed(rows) => rows.len(),
+            PageRows::Made(rows, _) => rows.len(),
+        }
+    }
+
+    /// Each row's dictionary entries; pushes whether it is indexed and its length.
+    fn collect<A: core::alloc::Allocator + Copy>(self, dicts: &mut bep6::DictBuilder<A>, indexed: &mut Vec<bool, A>, lengths: &mut Vec<usize, A>) -> usize {
+        fn each<A: core::alloc::Allocator + Copy, R: HeldRead>(rows: &[(&Name, &Row<'_, R>)], pool: &R::Pool<'_>, dicts: &mut bep6::DictBuilder<A>, indexed: &mut Vec<bool, A>, lengths: &mut Vec<usize, A>) -> usize {
+            let mut body = 0usize;
+            for &(&name, row) in rows {
+                let one = row_is_indexed(row);
+                indexed.push(one);
+                let len = bep6::collect_row_v6(name, row, pool, one, dicts);
+                lengths.push(len);
+                body = body.saturating_add(len);
+            }
+            body
+        }
+        match self {
+            PageRows::Listed(rows) => each(rows, &(), dicts, indexed, lengths),
+            PageRows::Made(rows, pool) => each(rows, pool, dicts, indexed, lengths),
+        }
+    }
+
+    /// Each row as [`PageRows::collect`] collected it.
+    fn write<A: core::alloc::Allocator + Copy>(self, page: &mut SVec<'_, u8>, indexed: &[bool], dicts: &bep6::DictBuilder<A>) {
+        fn each<A: core::alloc::Allocator + Copy, R: HeldRead>(rows: &[(&Name, &Row<'_, R>)], pool: &R::Pool<'_>, page: &mut SVec<'_, u8>, indexed: &[bool], dicts: &bep6::DictBuilder<A>) {
+            for (&(&name, row), &one) in rows.iter().zip(indexed.iter()) {
+                bep6::write_row_v6(page, name, row, pool, one, dicts);
+            }
+        }
+        match self {
+            PageRows::Listed(rows) => each(rows, &(), page, indexed, dicts),
+            PageRows::Made(rows, pool) => each(rows, pool, page, indexed, dicts),
+        }
+    }
+}
+
+/// One cell's readers as a page writes them, ascending: a listed answer's names, or a cold
+/// request's edits of the cell, of which the added are its readers (its base is empty).
+#[derive(Clone, Copy)]
+pub enum PageReaders<'k> {
+    Listed(&'k [Name]),
+    Added(Edits<'k>),
+}
+
+impl PageReaders<'_> {
+    fn names(self) -> impl Iterator<Item = Name> {
+        let (listed, added) = match self {
+            PageReaders::Listed(names) => (Some(names.iter().copied()), None),
+            PageReaders::Added(edits) => (None, Some(edits.iter().filter_map(|(name, reads)| reads.then_some(name)))),
+        };
+        listed.into_iter().flatten().chain(added.into_iter().flatten())
+    }
+
+    fn len(self) -> usize {
+        match self {
+            PageReaders::Listed(names) => names.len(),
+            PageReaders::Added(_) => self.names().count(),
+        }
+    }
 }
 
 /// The serialized and content-hashed result of one [`WholePageJob`].
@@ -830,15 +980,7 @@ impl WholePageJob<'_, '_> {
         let mut dicts = bep6::DictBuilder::new_in(scratch);
         let mut row_indexed: Vec<bool, A> = Vec::with_capacity_in(self.rows.len(), scratch);
         let mut lengths: Vec<usize, A> = Vec::with_capacity_in(entries, scratch);
-        let mut body_len = 0usize;
-
-        for &(&name, row) in self.rows {
-            let indexed = row_is_indexed(row);
-            row_indexed.push(indexed);
-            let len = bep6::collect_row_v6(name, row, indexed, &mut dicts);
-            lengths.push(len);
-            body_len = body_len.saturating_add(len);
-        }
+        let mut body_len = self.rows.collect(&mut dicts, &mut row_indexed, &mut lengths);
         for &(id, &(digest, _)) in self.cells {
             dicts.add_cell(*id);
             dicts.add_id(digest);
@@ -870,10 +1012,7 @@ impl WholePageJob<'_, '_> {
             let mut standing = true;
             for &name in names.iter() {
                 dicts.add_name(name);
-                let claim = self
-                    .all_rows
-                    .get(&name)
-                    .and_then(|row| changes::claim(row, file, self.all_owed_tasks.contains_key(&name)));
+                let claim = self.all_rows.claim(name, file, self.all_owed_tasks.contains_key(&name));
                 standing &= claim.is_some();
                 file_claims.push(claim);
                 file_buf.push(bep6::kind_u8(name.kind));
@@ -911,8 +1050,8 @@ impl WholePageJob<'_, '_> {
             body_len = body_len.saturating_add(bep6::RECORD_V6);
         }
         for &(id, names) in self.readers {
-            dicts.add_cell(*id);
-            for &name in names.iter() {
+            dicts.add_cell(id);
+            for name in names.names() {
                 dicts.add_name(name);
             }
             let len = bep6::IDX + 4 + bep6::IDX * names.len();
@@ -936,9 +1075,7 @@ impl WholePageJob<'_, '_> {
 
         dicts.write_dicts(&mut page);
 
-        for (&(&name, row), &indexed) in self.rows.iter().zip(row_indexed.iter()) {
-            bep6::write_row_v6(&mut page, name, row, indexed, &dicts);
-        }
+        self.rows.write(&mut page, &row_indexed, &dicts);
         for &(id, &(digest, moved)) in self.cells {
             bep6::put_idx(&mut page, dicts.cell_idx(id));
             bep6::put_idx(&mut page, dicts.id_idx(&digest));
@@ -984,9 +1121,9 @@ impl WholePageJob<'_, '_> {
             bep6::put_idx(&mut page, dicts.id_idx(&rec_key.0));
         }
         for &(id, names) in self.readers {
-            bep6::put_idx(&mut page, dicts.cell_idx(id));
+            bep6::put_idx(&mut page, dicts.cell_idx(&id));
             put_u32(&mut page, names.len());
-            for &name in names.iter() {
+            for name in names.names() {
                 bep6::put_idx(&mut page, dicts.name_idx(name));
             }
         }
@@ -1119,33 +1256,65 @@ where
     F: FnOnce(&[WholePageJob<'_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
     let answer = &kept.answer;
+    let tables = Tables::of(answer);
     let files_kept = plant != PagesPlant::FilesDropped;
+    // Each table's standing entries, in key order: the listed answer's, or the kept work's (its
+    // tombstones dropped; a cold request's readers are its added edges, over an empty base).
+    let (listed_rows, made_rows, pool) = match tables {
+        Tables::Listed(answer) => (Some(&answer.rows), None, None),
+        Tables::Made(work) => (None, Some(&work.rows), Some(&*work.pool)),
+    };
+    let cells = || -> SVec<'_, (&CellId, &(ContentId, Gen))> {
+        let mut out = Vec::new_in(alloc);
+        match tables {
+            Tables::Listed(answer) => out.extend(answer.cells.iter()),
+            Tables::Made(work) => out.extend(work.cells.iter().filter_map(|(id, cell)| cell.as_ref().map(|cell| (id, cell)))),
+        }
+        out
+    };
+    let files = || -> SVec<'_, (&Name, &SVec<'_, Name>)> {
+        let mut out = Vec::new_in(alloc);
+        match tables {
+            Tables::Listed(answer) => out.extend(answer.by_file.iter()),
+            Tables::Made(work) => out.extend(work.by_file.iter().filter_map(|(file, names)| names.as_ref().map(|names| (file, names)))),
+        }
+        out
+    };
+    let readers = || -> SVec<'_, (CellId, PageReaders<'_>)> {
+        let mut out = Vec::new_in(alloc);
+        match tables {
+            Tables::Listed(answer) => out.extend(answer.readers.iter().map(|(&id, names)| (id, PageReaders::Listed(names)))),
+            Tables::Made(work) => out.extend(work.readers.iter().filter(|(_, edits)| edits.iter().any(|(_, reads)| reads)).map(|(id, edits)| (id, PageReaders::Added(edits)))),
+        }
+        out
+    };
+    let (cells, files, readers) = (cells(), files(), readers());
     debug_assert!(
         !files_kept
-            || answer.rows.iter().all(|(name, row)| {
+            || tables.rows().all(|(name, row, _, _)| {
                 row.inline
-                    || answer.by_file.get(&row.file).is_some_and(|members| members.binary_search(name).is_ok())
+                    || files.binary_search_by(|(file, _)| (*file).cmp(&row.file)).ok().and_then(|at| files.get(at)).is_some_and(|(_, members)| members.binary_search(&name).is_ok())
             }),
         "every non-inline row in Answer.rows must be listed under its `row.file` in Answer.by_file (otherwise Edit.files cannot retire stale rows)"
     );
-    let has_row = |name: &Name| answer.rows.contains_key(name);
+    let has_row = |name: &Name| tables.has_row(name);
     let bits = match forced_bits {
         Some(bits) => bits.clamp(1, blaze_drive::answers::MOST_BITS),
         None => {
             // The estimated BEP6 bytes in all, which size the paging.
             let mut total = 0u64;
-            for row in answer.rows.values() {
-                total = total.saturating_add(bep6::estimate_row_v6(row.defines.len(), row.reads.len()));
+            for (_, _, defines, reads) in tables.rows() {
+                total = total.saturating_add(bep6::estimate_row_v6(defines, reads));
             }
-            let fixed = (bep6::CELL_ENTRY_V6 + bep6::DICT_CELL) * answer.cells.len()
-                + (bep6::OWED_CELL_V6 + bep6::DICT_CELL) * answer.owed_cells.len()
-                + (bep6::OWED_TASK_V6 + NAME) * answer.owed_tasks.len();
+            let fixed = (bep6::CELL_ENTRY_V6 + bep6::DICT_CELL) * cells.len()
+                + (bep6::OWED_CELL_V6 + bep6::DICT_CELL) * tables.owed_cells().len()
+                + (bep6::OWED_TASK_V6 + NAME) * tables.owed_tasks().len();
             total = total.saturating_add(u64::try_from(fixed).unwrap_or(u64::MAX));
-            for names in answer.by_file.values().filter(|_| files_kept) {
+            for (_, names) in files.iter().filter(|_| files_kept) {
                 let f = NAME + 4 + bep6::FILE_MEMBER_V6 * names.len();
                 total = total.saturating_add(u64::try_from(f).unwrap_or(u64::MAX));
             }
-            for names in answer.readers.values() {
+            for (_, names) in readers.iter() {
                 let r = bep6::IDX + 4 + bep6::IDX * names.len();
                 total = total.saturating_add(u64::try_from(r).unwrap_or(u64::MAX));
             }
@@ -1161,12 +1330,17 @@ where
         }
     };
     let count = 1usize << bits;
-    let rows_part = partition_by_page(count, answer.rows.iter().map(|(name, row)| (content_page_of(*name, bits), (name, row))), alloc);
-    let cells_part = partition_by_page(count, answer.cells.iter().map(|(id, val)| (content_page_of(id.of, bits), (id, val))), alloc);
-    let owed_cells_part = partition_by_page(count, answer.owed_cells.iter().map(|(id, moved)| (content_page_of(id.of, bits), (id, moved))), alloc);
-    let owed_tasks_part = partition_by_page(count, answer.owed_tasks.iter().map(|(name, planned)| (content_page_of(*name, bits), (name, planned))), alloc);
+    let rows_part = partition_by_page(count, listed_rows.into_iter().flat_map(|rows| rows.iter()).map(|(name, row)| (content_page_of(*name, bits), (name, row))), alloc);
+    let made_part = partition_by_page(
+        count,
+        made_rows.into_iter().flat_map(|rows| rows.iter()).filter_map(|(name, row)| row.as_ref().map(|row| (content_page_of(*name, bits), (name, row)))),
+        alloc,
+    );
+    let cells_part = partition_by_page(count, cells.iter().map(|&(id, val)| (content_page_of(id.of, bits), (id, val))), alloc);
+    let owed_cells_part = partition_by_page(count, tables.owed_cells().iter().map(|(id, moved)| (content_page_of(id.of, bits), (id, moved))), alloc);
+    let owed_tasks_part = partition_by_page(count, tables.owed_tasks().iter().map(|(name, planned)| (content_page_of(*name, bits), (name, planned))), alloc);
     let files_part = if files_kept {
-        partition_by_page(count, answer.by_file.iter().map(|(file, names)| (content_page_of(*file, bits), (file, names))), alloc)
+        partition_by_page(count, files.iter().map(|&(file, names)| (content_page_of(*file, bits), (file, names))), alloc)
     } else {
         Partitioned::empty(alloc)
     };
@@ -1180,17 +1354,16 @@ where
         kept.records.iter().filter(|(name, _)| has_row(name)).map(|(name, key)| (content_page_of(*name, bits), (name, key))),
         alloc,
     );
-    let readers_part = partition_by_page(
-        count,
-        answer.readers.iter().map(|(id, names)| (readers_page_of(id, bits), (id, names))),
-        alloc,
-    );
+    let readers_part = partition_by_page(count, readers.iter().map(|&(id, names)| (readers_page_of(&id, bits), (id, names))), alloc);
 
     let same_paging = last.filter(|root| root.bits == bits);
     let radix_same_paging = bits > RADIX_FLAT_MAX_BITS && same_paging.is_some();
     let mut jobs: SVec<'_, WholePageJob<'_, '_>> = Vec::new_in(alloc);
     for index in 0..count {
-        let rows = rows_part.slice(index);
+        let rows = match pool {
+            Some(pool) => PageRows::Made(made_part.slice(index), pool),
+            None => PageRows::Listed(rows_part.slice(index)),
+        };
         let cells = cells_part.slice(index);
         let owed_cells = owed_cells_part.slice(index);
         let owed_tasks = owed_tasks_part.slice(index);
@@ -1198,7 +1371,7 @@ where
         let causes = causes_part.slice(index);
         let records = records_part.slice(index);
         let readers = readers_part.slice(index);
-        if rows.is_empty()
+        if rows.len() == 0
             && cells.is_empty()
             && owed_cells.is_empty()
             && owed_tasks.is_empty()
@@ -1218,8 +1391,8 @@ where
             index: u32::try_from(index).unwrap_or(u32::MAX),
             bits,
             last_flat_key,
-            all_rows: &answer.rows,
-            all_owed_tasks: &answer.owed_tasks,
+            all_rows: tables.all_rows(),
+            all_owed_tasks: tables.owed_tasks(),
             rows,
             cells,
             owed_cells,
@@ -1234,6 +1407,7 @@ where
     let mut built = run_pages(&jobs);
     drop(jobs);
     drop(rows_part);
+    drop(made_part);
     drop(cells_part);
     drop(owed_cells_part);
     drop(owed_tasks_part);

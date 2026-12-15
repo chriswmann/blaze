@@ -19,8 +19,8 @@ use crate::engine::{
     Stands, Task, View, drive, drive_growing,
 };
 use crate::last::LastAnswer;
-use crate::overlay::Fold;
-use crate::pages::{Kept, PagesPlant, Root};
+use crate::overlay::{ColdFold, Fold};
+use crate::pages::{Headers, HeadersPlant, Kept, PagesPlant, Root, Writer};
 
 pub(crate) const TOOL: Tool = Tool(ContentId([7; 32]));
 
@@ -428,6 +428,19 @@ pub(crate) fn request<L: Fold<'static> + Sync>(
     plant: Plant,
     pool: Pools,
 ) -> Result<Finished<'static, L::Out>, EngineError> {
+    request_as(world, answer, changed, scope, plant, pool, ColdFold::List)
+}
+
+/// [`request`], a cold answer folded as `cold` says.
+pub(crate) fn request_as<L: Fold<'static> + Sync>(
+    world: &World,
+    answer: L,
+    changed: &BTreeMap<Name, StdVec<Planned>>,
+    scope: Crates,
+    plant: Plant,
+    pool: Pools,
+    cold: ColdFold,
+) -> Result<Finished<'static, L::Out>, EngineError> {
     let files: StdVec<(Name, &[Planned])> = changed.iter().map(|(name, plan)| (*name, plan.as_slice())).collect();
     let mut engine = Engine::new_in(crate::engine::Tools([TOOL; key::KINDS]), answer, &Edit { files: &files }, scope, plant, alloc())?;
     // Two buffers intern into their own pools (re-interned at the merge), two into the
@@ -437,7 +450,7 @@ pub(crate) fn request<L: Fold<'static> + Sync>(
     drive_growing(&mut engine, &mut pool.clone(), &mut buffers, &|_, view, task, buffer| work(world, plant, view, task, buffer), &mut |engine| {
         grow_names(world, engine)
     })?;
-    engine.finish()
+    engine.finish_as(cold)
 }
 
 pub(crate) fn first_world(tape: &Tape) -> World {
@@ -759,6 +772,77 @@ impl History {
         self.answer = Some(restored.answer);
         Ok(step)
     }
+}
+
+/// What [`cold_kept_as_listed`] plants in the kept form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeptPlant {
+    None,
+    /// The kept work loses its last row before it is saved.
+    RowLost,
+}
+
+/// A cold request folded `ColdFold::Keep` (the command's form) saves the same pages and header
+/// shards, and holds the same read audit, as the same request folded `ColdFold::List`; and the
+/// request after it folds over either form to the same pages and audit.
+fn cold_kept_as_listed(tape: &Tape, plant: KeptPlant) -> Result<(), Broke> {
+    let world = first_world(tape);
+    let crate_of = Crates::of(&world, BTreeSet::new()).crate_of;
+    let scope = || Crates { asked: (0..world.crates.len()).collect(), crate_of: crate_of.clone() };
+    let plans = world.plans();
+    let cold = |form: ColdFold| {
+        request_as(&world, Answer::new_in(alloc()), &plans, scope(), Plant::None, Pools::One, form)
+            .map_err(|error| Broke::Harness(format!("a cold request ({form:?}) failed: {error}")))
+    };
+    let listed = cold(ColdFold::List)?;
+    let mut kept = cold(ColdFold::Keep)?;
+    oracle(kept.answer.rows.is_empty() && kept.answer.work().is_some(), || String::from("the kept form listed its rows"))?;
+    if plant == KeptPlant::RowLost
+        && let Some(work) = kept.answer.work.as_mut()
+    {
+        work.rows.pop_last();
+    }
+    // Saved alike: the pages' root (each page's bytes) and the header shards.
+    let save = |finished: Finished<'static, Answer<'static>>, at: &str| -> Result<(Key, Headers, StdVec<StdVec<u8>>, Answer<'static>), Broke> {
+        let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), finished.answer, &finished.causes, blaze_own::BTreeMap::new_in(alloc()));
+        let root = crate::pages::encode(&kept, None, alloc()).root;
+        let (headers, shards) = Headers::after(None, &kept, Writer::Phases, kept.answer.serial, HeadersPlant::None, |_| Ok(None), alloc())
+            .map_err(|error| Broke::Harness(format!("{at}: the header shards did not write: {error}")))?;
+        let shards = shards.iter().map(|(_, bytes)| bytes.to_vec()).collect();
+        Ok((root, headers, shards, kept.answer))
+    };
+    let audit = |answer: &Answer<'_>| answer.read_audit().map(|audit| (audit.heads(), audit.undefined_counts(), audit.examples().collect::<StdVec<_>>())).map_err(|error| Broke::Harness(format!("no read audit: {error}")));
+    let (listed_root, listed_headers, listed_shards, listed) = save(listed, "listed")?;
+    let (kept_root, kept_headers, kept_shards, kept) = save(kept, "kept")?;
+    oracle(listed_root == kept_root, || format!("the cold pages differ: listed {listed_root:?}, kept {kept_root:?}"))?;
+    oracle(listed_headers == kept_headers && listed_shards == kept_shards, || String::from("the cold header shards differ"))?;
+    let (listed_audit, kept_audit) = (audit(&listed)?, audit(&kept)?);
+    oracle(listed_audit == kept_audit, || format!("the cold read audits differ: listed {listed_audit:?}, kept {kept_audit:?}"))?;
+    // The request after: an edit over each form.
+    let next = edit(tape, &world);
+    let next_plans = next.plans();
+    let changed: BTreeMap<Name, StdVec<Planned>> =
+        next_plans.iter().filter(|(name, plan)| plans.get(*name) != Some(*plan)).map(|(name, plan)| (*name, plan.clone())).collect();
+    let next_scope = Crates { asked: (0..next.crates.len()).collect(), crate_of: Crates::of(&next, BTreeSet::new()).crate_of };
+    let again = |answer: Answer<'static>, at: &str| {
+        request(&next, answer, &changed, next_scope.clone(), Plant::None, Pools::One).map_err(|error| Broke::Harness(format!("the request after ({at}) failed: {error}")))
+    };
+    let (listed_root, _, _, listed) = save(again(listed, "listed")?, "listed after")?;
+    let (kept_root, _, _, kept) = save(again(kept, "kept")?, "kept after")?;
+    oracle(listed_root == kept_root, || format!("the pages after an edit differ: listed {listed_root:?}, kept {kept_root:?}"))?;
+    let (listed_audit, kept_audit) = (audit(&listed)?, audit(&kept)?);
+    oracle(listed_audit == kept_audit, || format!("the read audits after an edit differ: listed {listed_audit:?}, kept {kept_audit:?}"))
+}
+
+/// Expected: "test sim::a_cold_answer_kept_saves_as_listed ... ok".
+#[test]
+fn a_cold_answer_kept_saves_as_listed() {
+    check(SimConfig::cases(300), |tape| cold_kept_as_listed(tape, KeptPlant::None));
+}
+
+#[test]
+fn control_a_kept_row_lost_is_caught() {
+    control(SimConfig::cases(300), KeptPlant::None, KeptPlant::RowLost, "differ", cold_kept_as_listed);
 }
 
 /// Expected: "test sim::histories_answer_as_fresh_builds ... ok".

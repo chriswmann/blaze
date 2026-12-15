@@ -161,7 +161,7 @@ use blaze_own::{AVec, Alloc, Arc, BTreeMap, BTreeSet, Csr, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
-use crate::overlay::{Fold, Overlay, ReadAudit, RowFacts};
+use crate::overlay::{ColdFold, Fold, Overlay, ReadAudit, RowFacts};
 use crate::read_pool::{ReadId, ReadPool, SharedPool};
 use crate::readers::{IndexCost, Paired, ReaderEdits, ReaderIndex};
 
@@ -3081,12 +3081,17 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// each whose every reader's row saw its digest; this request's writes go to the form
     /// ([`Fold`]).
     pub fn finish(self) -> Result<Finished<'a, L::Out>, EngineError> {
-        self.finish_with_readers(|_| Ok(()))
+        self.finish_with_readers(ColdFold::List, |_| Ok(()))
+    }
+
+    /// [`Engine::finish`], a cold request's work kept as `cold` says ([`ColdFold`]).
+    pub fn finish_as(self, cold: ColdFold) -> Result<Finished<'a, L::Out>, EngineError> {
+        self.finish_with_readers(cold, |_| Ok(()))
     }
 
     /// Hand the canonical, base-relative membership delta to a writer before the form consumes
     /// the very same column. A refused write prevents the fold.
-    pub fn finish_with_readers(mut self, readers: impl FnOnce(&ReaderEdits<'a>) -> Result<(), EngineError>) -> Result<Finished<'a, L::Out>, EngineError> {
+    pub fn finish_with_readers(mut self, cold: ColdFold, readers: impl FnOnce(&ReaderEdits<'a>) -> Result<(), EngineError>) -> Result<Finished<'a, L::Out>, EngineError> {
         self.view.check_last()?;
         if self.open.is_some() || !self.saved.is_empty() {
             return Err(EngineError::OutOfTurn);
@@ -3151,7 +3156,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let touched = self.view.touched();
         let (last, work) = self.view.into_parts();
         readers(&work.readers)?;
-        let answer = last.fold(work)?;
+        let answer = last.fold(work, cold)?;
         Ok(Finished { answer, report: self.report, entered: self.entered, causes: self.causes, touched })
     }
 }

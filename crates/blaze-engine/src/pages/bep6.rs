@@ -18,7 +18,7 @@ use super::{
     OWED_CELLS, OWED_TASKS, PAGE_MAGIC, READ, READERS, RECORDS, ROW_FIXED, ROWS, SECTIONS, SVec,
     put_id, put_name, put_phase, put_u32,
 };
-use crate::engine::{Cause, CellId, Gen, Phase, Planned, Row, Stage};
+use crate::engine::{Cause, CellId, Gen, HeldRead, Phase, Planned, Row, Stage};
 
 pub(super) const IDX: usize = 4;
 /// Fixed header before the `(n + 1)` start table:
@@ -264,9 +264,12 @@ pub(super) fn put_idx(out: &mut SVec<'_, u8>, idx: u32) {
     out.extend_from_slice(&idx.to_le_bytes());
 }
 
-pub(super) fn collect_row_v6<A: Allocator + Copy>(
+/// `name`'s row's dictionary entries and its length; its reads resolved in `pool` (`&()` for a
+/// listed row, the work's pool for a made one: engine.rs `HeldRead`).
+pub(super) fn collect_row_v6<A: Allocator + Copy, R: HeldRead>(
     name: Name,
-    row: &Row<'_>,
+    row: &Row<'_, R>,
+    pool: &R::Pool<'_>,
     indexed: bool,
     dicts: &mut DictBuilder<A>,
 ) -> usize {
@@ -279,17 +282,20 @@ pub(super) fn collect_row_v6<A: Allocator + Copy>(
         dicts.add_cell(CellId { of: name, cell });
         dicts.add_id(digest);
     }
-    for &(id, digest) in row.reads.iter() {
+    for read in row.reads.iter() {
+        let (id, digest) = read.read(pool);
         dicts.add_cell(id);
         dicts.add_id(digest);
     }
     row_len_v6(row.defines.len(), row.reads.len(), indexed)
 }
 
-pub(super) fn write_row_v6<A: Allocator + Copy>(
+/// `name`'s row as [`collect_row_v6`] collected it.
+pub(super) fn write_row_v6<A: Allocator + Copy, R: HeldRead>(
     out: &mut SVec<'_, u8>,
     name: Name,
-    row: &Row<'_>,
+    row: &Row<'_, R>,
+    pool: &R::Pool<'_>,
     indexed: bool,
     dicts: &DictBuilder<A>,
 ) {
@@ -308,7 +314,8 @@ pub(super) fn write_row_v6<A: Allocator + Copy>(
         put_idx(out, dicts.cell_idx(&CellId { of: name, cell }));
         put_idx(out, dicts.id_idx(&digest));
     }
-    for &(id, digest) in row.reads.iter() {
+    for read in row.reads.iter() {
+        let (id, digest) = read.read(pool);
         put_idx(out, dicts.cell_idx(&id));
         put_idx(out, dicts.id_idx(&digest));
     }
