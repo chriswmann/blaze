@@ -1165,46 +1165,44 @@ impl<'a, T> Partitioned<'a, T> {
     }
 }
 
-fn partition_by_page<'a, T: Copy>(
+/// The items `items` yields, grouped by page in yield order: a counting pass, then a placing
+/// pass, each over a fresh iterator from `items`, so only the placed copy is ever held (a whole
+/// workspace's cells and readers are tens of millions of items).
+fn partition_by_page<'a, T: Copy, I: Iterator<Item = (u32, T)>>(
     count: usize,
-    iter: impl Iterator<Item = (u32, T)>,
+    items: impl Fn() -> I,
     alloc: SharedAlloc<'a>,
 ) -> Partitioned<'a, T> {
-    let mut iter = iter.peekable();
-    if iter.peek().is_none() {
-        return Partitioned::empty(alloc);
-    }
-    let (lower, _) = iter.size_hint();
-    let mut tagged: SVec<'a, (u32, T)> = Vec::with_capacity_in(lower, alloc);
     let mut counts: SVec<'a, usize> = Vec::from_elem_in(0usize, count + 1, alloc);
-    for (page, item) in iter {
+    let mut first = None;
+    for (page, item) in items() {
         let p = usize::try_from(page).unwrap_or(0);
         if let Some(slot) = counts.get_mut(p + 1) {
             *slot += 1;
         }
-        tagged.push((page, item));
+        first.get_or_insert(item);
     }
+    let Some(first_item) = first else {
+        return Partitioned::empty(alloc);
+    };
     let mut sum = 0usize;
     for slot in counts.iter_mut() {
         sum += *slot;
         *slot = sum;
     }
-    let Some(&(_, first_item)) = tagged.first() else {
-        return Partitioned::empty(alloc);
-    };
     let mut cursors: SVec<'a, usize> = Vec::from_slice_in(counts.get(..count).unwrap_or(&[]), alloc);
-    let mut items: SVec<'a, T> = Vec::from_elem_in(first_item, tagged.len(), alloc);
-    for (page, item) in tagged {
+    let mut items_placed: SVec<'a, T> = Vec::from_elem_in(first_item, sum, alloc);
+    for (page, item) in items() {
         let p = usize::try_from(page).unwrap_or(0);
         if let Some(cursor) = cursors.get_mut(p) {
             let at = *cursor;
             *cursor = at + 1;
-            if let Some(dst) = items.get_mut(at) {
+            if let Some(dst) = items_placed.get_mut(at) {
                 *dst = item;
             }
         }
     }
-    Partitioned { items, offsets: counts }
+    Partitioned { items: items_placed, offsets: counts }
 }
 
 fn run_whole_serial<'a>(jobs: &[WholePageJob<'_, '_>], alloc: SharedAlloc<'a>) -> SVec<'a, WholePageBuilt<'a>> {
@@ -1264,36 +1262,34 @@ where
         Tables::Listed(answer) => (Some(&answer.rows), None, None),
         Tables::Made(work) => (None, Some(&work.rows), Some(&*work.pool)),
     };
-    let cells = || -> SVec<'_, (&CellId, &(ContentId, Gen))> {
-        let mut out = Vec::new_in(alloc);
-        match tables {
-            Tables::Listed(answer) => out.extend(answer.cells.iter()),
-            Tables::Made(work) => out.extend(work.cells.iter().filter_map(|(id, cell)| cell.as_ref().map(|cell| (id, cell)))),
-        }
-        out
+    // Walked where needed, never collected: each is tens of millions of entries on a whole
+    // workspace, and a page job reads its own page's part alone (`partition_by_page`).
+    let (listed, made) = match tables {
+        Tables::Listed(answer) => (Some(answer), None),
+        Tables::Made(work) => (None, Some(work)),
     };
-    let files = || -> SVec<'_, (&Name, &SVec<'_, Name>)> {
-        let mut out = Vec::new_in(alloc);
-        match tables {
-            Tables::Listed(answer) => out.extend(answer.by_file.iter()),
-            Tables::Made(work) => out.extend(work.by_file.iter().filter_map(|(file, names)| names.as_ref().map(|names| (file, names)))),
-        }
-        out
+    let cells = || {
+        listed.into_iter().flat_map(|answer| answer.cells.iter())
+            .chain(made.into_iter().flat_map(|work| work.cells.iter().filter_map(|(id, cell)| cell.as_ref().map(|cell| (id, cell)))))
     };
-    let readers = || -> SVec<'_, (CellId, PageReaders<'_>)> {
-        let mut out = Vec::new_in(alloc);
-        match tables {
-            Tables::Listed(answer) => out.extend(answer.readers.iter().map(|(&id, names)| (id, PageReaders::Listed(names)))),
-            Tables::Made(work) => out.extend(work.readers.iter().filter(|(_, edits)| edits.iter().any(|(_, reads)| reads)).map(|(id, edits)| (id, PageReaders::Added(edits)))),
-        }
-        out
+    let files = || {
+        listed.into_iter().flat_map(|answer| answer.by_file.iter())
+            .chain(made.into_iter().flat_map(|work| work.by_file.iter().filter_map(|(file, names)| names.as_ref().map(|names| (file, names)))))
     };
-    let (cells, files, readers) = (cells(), files(), readers());
+    let readers = || {
+        listed.into_iter().flat_map(|answer| answer.readers.iter().map(|(&id, names)| (id, PageReaders::Listed(names))))
+            .chain(made.into_iter().flat_map(|work| {
+                work.readers.iter().filter(|(_, edits)| edits.iter().any(|(_, reads)| reads)).map(|(id, edits)| (id, PageReaders::Added(edits)))
+            }))
+    };
+    let members_of = |file: &Name| match tables {
+        Tables::Listed(answer) => answer.by_file.get(file),
+        Tables::Made(work) => work.by_file.get(file).and_then(Option::as_ref),
+    };
     debug_assert!(
         !files_kept
             || tables.rows().all(|(name, row, _, _)| {
-                row.inline
-                    || files.binary_search_by(|(file, _)| (*file).cmp(&row.file)).ok().and_then(|at| files.get(at)).is_some_and(|(_, members)| members.binary_search(&name).is_ok())
+                row.inline || members_of(&row.file).is_some_and(|members| members.binary_search(&name).is_ok())
             }),
         "every non-inline row in Answer.rows must be listed under its `row.file` in Answer.by_file (otherwise Edit.files cannot retire stale rows)"
     );
@@ -1306,15 +1302,15 @@ where
             for (_, _, defines, reads) in tables.rows() {
                 total = total.saturating_add(bep6::estimate_row_v6(defines, reads));
             }
-            let fixed = (bep6::CELL_ENTRY_V6 + bep6::DICT_CELL) * cells.len()
+            let fixed = (bep6::CELL_ENTRY_V6 + bep6::DICT_CELL) * cells().count()
                 + (bep6::OWED_CELL_V6 + bep6::DICT_CELL) * tables.owed_cells().len()
                 + (bep6::OWED_TASK_V6 + NAME) * tables.owed_tasks().len();
             total = total.saturating_add(u64::try_from(fixed).unwrap_or(u64::MAX));
-            for (_, names) in files.iter().filter(|_| files_kept) {
+            for (_, names) in files().filter(|_| files_kept) {
                 let f = NAME + 4 + bep6::FILE_MEMBER_V6 * names.len();
                 total = total.saturating_add(u64::try_from(f).unwrap_or(u64::MAX));
             }
-            for (_, names) in readers.iter() {
+            for (_, names) in readers() {
                 let r = bep6::IDX + 4 + bep6::IDX * names.len();
                 total = total.saturating_add(u64::try_from(r).unwrap_or(u64::MAX));
             }
@@ -1330,31 +1326,31 @@ where
         }
     };
     let count = 1usize << bits;
-    let rows_part = partition_by_page(count, listed_rows.into_iter().flat_map(|rows| rows.iter()).map(|(name, row)| (content_page_of(*name, bits), (name, row))), alloc);
+    let rows_part = partition_by_page(count, || listed_rows.into_iter().flat_map(|rows| rows.iter()).map(|(name, row)| (content_page_of(*name, bits), (name, row))), alloc);
     let made_part = partition_by_page(
         count,
-        made_rows.into_iter().flat_map(|rows| rows.iter()).filter_map(|(name, row)| row.as_ref().map(|row| (content_page_of(*name, bits), (name, row)))),
+        || made_rows.into_iter().flat_map(|rows| rows.iter()).filter_map(|(name, row)| row.as_ref().map(|row| (content_page_of(*name, bits), (name, row)))),
         alloc,
     );
-    let cells_part = partition_by_page(count, cells.iter().map(|&(id, val)| (content_page_of(id.of, bits), (id, val))), alloc);
-    let owed_cells_part = partition_by_page(count, tables.owed_cells().iter().map(|(id, moved)| (content_page_of(id.of, bits), (id, moved))), alloc);
-    let owed_tasks_part = partition_by_page(count, tables.owed_tasks().iter().map(|(name, planned)| (content_page_of(*name, bits), (name, planned))), alloc);
+    let cells_part = partition_by_page(count, || cells().map(|(id, val)| (content_page_of(id.of, bits), (id, val))), alloc);
+    let owed_cells_part = partition_by_page(count, || tables.owed_cells().iter().map(|(id, moved)| (content_page_of(id.of, bits), (id, moved))), alloc);
+    let owed_tasks_part = partition_by_page(count, || tables.owed_tasks().iter().map(|(name, planned)| (content_page_of(*name, bits), (name, planned))), alloc);
     let files_part = if files_kept {
-        partition_by_page(count, files.iter().map(|&(file, names)| (content_page_of(*file, bits), (file, names))), alloc)
+        partition_by_page(count, || files().map(|(file, names)| (content_page_of(*file, bits), (file, names))), alloc)
     } else {
         Partitioned::empty(alloc)
     };
     let causes_part = partition_by_page(
         count,
-        kept.causes.iter().filter(|(name, _)| has_row(name)).map(|(name, cause)| (content_page_of(*name, bits), (name, cause))),
+        || kept.causes.iter().filter(|(name, _)| has_row(name)).map(|(name, cause)| (content_page_of(*name, bits), (name, cause))),
         alloc,
     );
     let records_part = partition_by_page(
         count,
-        kept.records.iter().filter(|(name, _)| has_row(name)).map(|(name, key)| (content_page_of(*name, bits), (name, key))),
+        || kept.records.iter().filter(|(name, _)| has_row(name)).map(|(name, key)| (content_page_of(*name, bits), (name, key))),
         alloc,
     );
-    let readers_part = partition_by_page(count, readers.iter().map(|&(id, names)| (readers_page_of(&id, bits), (id, names))), alloc);
+    let readers_part = partition_by_page(count, || readers().map(|(id, names)| (readers_page_of(&id, bits), (id, names))), alloc);
 
     let same_paging = last.filter(|root| root.bits == bits);
     let radix_same_paging = bits > RADIX_FLAT_MAX_BITS && same_paging.is_some();
