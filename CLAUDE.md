@@ -110,10 +110,11 @@ Known gaps, as found in the tree:
   exception) and cuts the toolchain shelf, refusing a `PINNED` the cut does not reproduce (re-cut
   it after `library/` or bstd's crates change, then commit it). The merge gate
   (`.github/workflows/blaze.yaml`) runs the hello-world smoke and the x86-64 port's cargo tests;
-  not `blaze test .`, which the selector's gaps keep red, nor `blaze check .`, which fills a 16 GB
-  machine. As of 2026-12-09 it reaches Bodies at 11.3 GB. The kernel kills it at about 14 GB,
-  48k of 268k body tasks in, as the global heap grows in Bodies (`agents/feature-requests.md`,
-  "Traced and fixed 2026-12-09"). GitHub Actions must be enabled on the
+  not `blaze test .`, which the selector's gaps keep red, nor `blaze check .`, which nearly fills
+  a 16 GB machine. Since 2026-12-15 a cold `blaze check .` of blaze finishes on 4 cores and
+  15 GB (978 s; 120 errors, 144 warnings; exit 1), peaking at 13.2 GB anonymous memory against
+  the kernel's kill at about 13.9 GB (`agents/feature-requests.md`, "Measured (2026-12-15)").
+  GitHub Actions must be enabled on the
   repository (Settings, Actions) for any of it to run. `release.yaml` builds
   `x86_64-unknown-linux-gnu` only and publishes to this repository's GitHub Releases (upstream's
   R2 bucket is not written); `site/install.sh` installs from there. `llvm.yaml` runs by hand

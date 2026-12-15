@@ -665,6 +665,19 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     (exit 137 at 13.75 GB anon) moved after `lines_of`'s `plan_lines`: anon rose
     11.99 → 13.75 GB within 10 s, in the printing or the save. Also: `FileWords::fmt`
     (engine_body_plan.rs) walks every outline for each file it names: quadratic in outlines.
+  - **Then (runs `cf2`–`cf6`):** the kill was in the save's whole-page encoder. Fixed in
+    turn: each table walked by iterators and placed once by page (`partition_by_page` held
+    four copies of the readers at its peak); malloc's free heap given back before the save
+    (it gave back little: malloc still reported 4.6 GB held for 2.2 GB live, so the free
+    memory is fragmented rather than at arena tops); and each batch of 1,024 pages put as it
+    is built (`WholePageBuilt::take_put`), not every page held to the end.
+  - **Result (`cf6`, 4 cores, 15 GB):** a cold `blaze check .` of blaze finishes: exit 1 with
+    120 errors and 144 warnings, 462,752 tasks entered, 421,705 records put, 65,536 pages
+    written, 978 s in main. Peak anonymous RSS in the samples is 13.17 GB against the kill
+    at about 13.9 GB: under 0.8 GB of headroom.
+  - **Disk:** five cold runs grew the store to 19 GB and filled the disk mid-save (`cf5`).
+    `blaze gc` reported 14.88 → 2.99 GiB freed, but only about 4 GB came back on disk: it
+    does not shrink segment files.
   - **Mistake (rule 72):** an import line in `sim.rs` was edited with `sed -i`. A hook that
     refuses `sed -i`, `perl -i` and redirections onto `*.rs` would have caught it.
   - **Next:**
