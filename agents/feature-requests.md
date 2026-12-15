@@ -700,6 +700,25 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   - **Disk (rule 16):** the backtrace run filled the session's disk. `blaze gc` reported 13.6 →
     2.7 GiB, but the store's segment files still took 24 GB (apparent size) afterwards; gc
     did not shrink them.
+  - **Measured (2026-12-15, runs `fs1`–`fs9`, 4 cores, 15 GB):**
+    - The setup of Bodies took 1.30 GB of the request's frame for its members' groups, held to
+      the command's end; each member's turn now has its own frame (`MEMBER_TURN_FRAME`), and
+      the groups take 12.6 MB (`9d76e37f`). Peak footprint 14.8 → 14.2 GB.
+    - The request arena's committed growth overstates its live growth by 0.7–1.2 GB a stage
+      (Bodies: 2.7–2.9 GB committed, 2.1 GB live); 1.11 GB of free blocks sit in its size
+      classes at the end (12 KiB 180 MB, 768 B 95 MB, 10 KiB 76 MB, 192 KiB 45 MB). The
+      profile now prints the free-block census (`Root::free_census`).
+    - Real RSS at the peak (smaps): the request arena 5.9–6.1 GB, glibc's thread arenas
+      2.1–2.3 GB, `[heap]` 0.9 GB, file-backed 1.5–2.3 GB.
+    - Malloc keeps 4.6 GB held after Bodies for 2.2 GB live. `mallopt(M_MMAP_THRESHOLD)` to
+      map large blocks changed nothing (4.6 GB held against 4.7) and was dropped.
+    - Each of Bodies' shared heap tables now has a counted handle (`blaze_mem::counted::Tally`),
+      printed as "bodies: the phase's shared tables on the heap". The goal tables peaked at
+      1.45 GB, every member group's held to the phase's end; stretch fronts 63 MB, dependency
+      files 24 MB, expansion keys 4.6 MB, module caches 25 KB. A group's goal table is now
+      dropped when its last scheduled body has run (`GroupGoals`).
+  - **Mistake (rule 72):** `Tally`'s first draft was appended to engine_memory.rs with a shell
+    heredoc. It also put `unsafe` in blaze-cli, which forbids it; the compiler caught that one.
   - **Mistake a check would have caught:** a doc-comment count in root_tests.rs was edited with
     `sed` (rule 72). A pre-commit hook that refuses shell edits of `.rs` files cannot tell them
     apart, so this stays a rule.

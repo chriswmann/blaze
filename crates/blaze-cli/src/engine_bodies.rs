@@ -1944,12 +1944,66 @@ struct Group<'f, 'r> {
     /// Scheduled body items in this member group for this phase: groups with fewer than 2 bodies
     /// leave `goals` uninitialized so 1-body incremental edits pay zero table overhead.
     bodies: u32,
-    /// Group-scoped shared trait goals table allocated lazily in `shared.heap.shared()` when
-    /// `bodies >= 2` and dropped when `Bodies` ends (rule 70): never shared across member groups.
-    goals: bstd::sync::Once<blaze_ladder::front2::tables::goals::GoalTable<SharedAlloc<'static>>>,
+    /// Group-scoped shared trait goals table, made when `bodies >= 2` and dropped when the
+    /// group's last scheduled body has run ([`GroupGoals`]): never shared across member groups.
+    goals: GroupGoals,
     /// Group-scoped lock-free per-module verification bitmap for the member's own lazy
     /// `CrateRecords::names_proof`, initialized once per group across all stretches and workers.
     own_module_cache: bstd::sync::PublishOnce<blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>>,
+}
+
+/// A member group's shared trait goals table, held by count.
+type GoalTableHeld = blaze_own::Arc<blaze_ladder::front2::tables::goals::GoalTable<SharedAlloc<'static>>, SharedAlloc<'static>>;
+
+/// A member group's shared trait goals table ([`Group::goals`]): made by the first stretch that
+/// asks, and dropped once the group's stretches have run as many bodies as it was scheduled
+/// (the last stretch's own hold going with it). Bodies run sorted by group, so only the groups
+/// in flight hold a table: kept to the phase's end, every group's table was live at once (1.45 GB
+/// on blaze's cold check, the Bodies stage's largest heap table). The table is a cache of what
+/// bodies rebuild (blaze-ladder goals.rs), so a body that comes back after the drop (parked on a
+/// `Need`) makes a new one and changes no answer.
+struct GroupGoals {
+    table: bstd::sync::Lock<Option<GoalTableHeld>>,
+    /// Bodies the group's stretches have run (a parked body counted at each run).
+    ran: bstd::sync::Counter,
+}
+
+impl GroupGoals {
+    fn new() -> GroupGoals {
+        GroupGoals { table: bstd::sync::Lock::new("bodies group goals", None), ran: bstd::sync::Counter::new() }
+    }
+
+    /// The table, made on the first ask; `None` when the wait for it stopped (the stretch then
+    /// shares no goals, and the stop is the request's).
+    fn open(&self, cx: &Cx) -> Option<GoalTableHeld> {
+        let mut slot = self.table.lock(cx).ok()?;
+        let held = slot.get_or_insert_with(|| {
+            let opts = blaze_ladder::front2::tables::goals::GoalTableOpts {
+                share: blaze_ladder::front2::tables::goals::share_opts_same_scope(),
+                most: blaze_ladder::front2::tables::goals::MOST_GOALS,
+            };
+            let heap = crate::engine_memory::GOALS_HEAP.shared();
+            blaze_own::Arc::new_in(blaze_ladder::front2::tables::goals::GoalTable::new_in(opts, heap), heap)
+        });
+        Some(held.clone())
+    }
+
+    /// A stretch of the group has run `bodies` bodies and lets its hold go: when the group's
+    /// stretches have run all `scheduled`, the table is dropped (once no stretch holds it).
+    fn ran(&self, cx: &Cx, bodies: u64, scheduled: u32, hold: Option<GoalTableHeld>) {
+        drop(hold);
+        let before = self.ran.add(bodies);
+        if before.saturating_add(bodies) < u64::from(scheduled) {
+            return;
+        }
+        // A stopped wait leaves the table to the phase's end, where the group goes; the stop
+        // is the request's own.
+        if let Ok(mut slot) = self.table.lock(cx) {
+            let gone = slot.take();
+            drop(slot);
+            drop(gone);
+        }
+    }
 }
 
 impl<'f, 'r> Group<'f, 'r> {
@@ -6269,7 +6323,7 @@ impl<'f> BodiesStage<'f> {
                         (Some(rest), Some(own)) => Some(GroupCrates::ByNeed { own, rest }),
                         (Some(_), None) => None,
                     };
-                    (whole, cut_words, cut_missing, scope_cells, crates.map(|crates| Group { list, own: own.name, tool: handles.tool, crates, env, script, lang: scope.lang, scope: scope.scope, front: bstd::sync::Once::new("bodies group front"), bodies: 0, goals: bstd::sync::Once::new("bodies group goals"), own_module_cache: bstd::sync::PublishOnce::new() }))
+                    (whole, cut_words, cut_missing, scope_cells, crates.map(|crates| Group { list, own: own.name, tool: handles.tool, crates, env, script, lang: scope.lang, scope: scope.scope, front: bstd::sync::Once::new("bodies group front"), bodies: 0, goals: GroupGoals::new(), own_module_cache: bstd::sync::PublishOnce::new() }))
                 }
                 None => (true, None, None, own_cells, None),
             };
@@ -8908,23 +8962,13 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     // `ProjectWorld::over_prepared` allocates 0 bytes in `frame` per body and macros are prepared
     // once per stretch rather than leaked per body.
     let prepared: &blaze_scope::prepares::Prepares<'_> = blaze_scope::prepares::Prepares::new_in(fb);
-    // Per-group shared trait goals table (rule 70: dropped when `Bodies` ends; never shared
-    // across member groups; uses `ReplayMode::SameScope` so verified reads memoize per body;
+    // Per-group shared trait goals table (rule 70: dropped when the group's last body has run,
+    // `GroupGoals`; never shared across member groups; uses `ReplayMode::SameScope` so verified reads memoize per body;
     // skipped when this group has < 2 scheduled bodies so 1-body edits pay 0).
-    let goals_ref: Option<&dyn blaze_ladder::front2::tables::goals::GoalShare> = if group.bodies >= 2 {
-        match group.goals.get_or_make(cx, |_| {
-            let opts = blaze_ladder::front2::tables::goals::GoalTableOpts {
-                share: blaze_ladder::front2::tables::goals::share_opts_same_scope(),
-                most: blaze_ladder::front2::tables::goals::MOST_GOALS,
-            };
-            Ok::<_, core::convert::Infallible>(blaze_ladder::front2::tables::goals::GoalTable::new_in(opts, crate::engine_memory::GOALS_HEAP.shared()))
-        }) {
-            Ok(table) => Some(table as &dyn blaze_ladder::front2::tables::goals::GoalShare),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+    // Held by the stretch to its end, then given to `GroupGoals::ran` with the bodies it ran.
+    let goals_held: Option<GoalTableHeld> = if group.bodies >= 2 { group.goals.open(cx) } else { None };
+    let goals_ref: Option<&dyn blaze_ladder::front2::tables::goals::GoalShare> =
+        goals_held.as_deref().map(|table| table as &dyn blaze_ladder::front2::tables::goals::GoalShare);
     let body_frame = BodyFrame { frame, alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads: seed.map(|s| s as &dyn HeadSeed<'_>), sources: Some(opened.sources), goals: goals_ref, prepared: Some(prepared), front: front_ref };
     // Each crate's listing from the request's table (engine_heads.rs `Listings`): made once a
     // request, not once a stretch that places a read in it.
@@ -8962,8 +9006,11 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         None
     };
     let mut taken = 0usize;
+    // The body items this stretch has run, counted as `Group::bodies` counts them.
+    let mut items_run = 0u64;
     while let Some((one, out, ran, run_out)) = driver.next_body(taken, frame.used(), shared, clock, alloc, at_phase) {
         taken += 1;
+        items_run = items_run.saturating_add(u64::try_from(one.items.len()).unwrap_or(u64::MAX));
         // The body's scratch starts empty (rule 11): the last body's findings and words were
         // copied out as it ended. Kept only under the plant (the answers must not change).
         run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
@@ -9789,6 +9836,9 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     // The stretch's records opened each expansion's origin column once (front2 source.rs
     // `Records::text_marks`): how many, for the stage's line.
     tally.origins_opened = tally.origins_opened.saturating_add(opened.records.opened().origins);
+    // The stretch's store reads the table through `body_frame`: gone first, then the hold.
+    drop(stretch_store);
+    group.goals.ran(cx, items_run, group.bodies, goals_held);
     taken
 }
 
