@@ -5821,6 +5821,10 @@ fn checking<'f, 's: 'f>(
         } else {
             crate::engine_answer::SaveBase::Skip
         };
+        // The answer is printed and every phase's pool has joined: their heap churn is free, so
+        // its pages go back before the save's page encoding, the command's last peak (a cold
+        // check of blaze: malloc held 4.6 GB for 2.2 GB live there).
+        blaze_mem::counted::give_back_free_heap();
         let saved = match (chosen, stored.as_ref()) {
             (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, &tools, &kept_answer, printed, (lines_key, &lines_bytes), last, &rows, &journal, alloc, frame, &kept_beside[..], (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
             _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, &tools, &kept_answer, printed, (lines_key, &lines_bytes), stored.as_ref(), &rows, &journal, alloc, frame, &kept_beside[..], (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
