@@ -406,17 +406,6 @@ impl<'a> Done<'a> {
         }
         Done { name: self.name, key: self.key, out: self.out, defines: self.defines, reads, findings: self.findings, failed: self.failed }
     }
-
-    /// [`Done::intern`], the interned result (its ids and its defines) made in `alloc`.
-    pub fn intern_in<'b>(self, pool: &ReadPool<'_>, alloc: SharedAlloc<'b>) -> Done<'b, ReadId> {
-        let mut reads: SVec<'b, ReadId> = Vec::with_capacity_in(self.reads.len(), alloc);
-        for read in self.reads.iter() {
-            reads.push(pool.intern(*read));
-        }
-        let mut defines: SVec<'b, (Cell, ContentId)> = Vec::with_capacity_in(self.defines.len(), alloc);
-        defines.extend_from_slice(&self.defines);
-        Done { name: self.name, key: self.key, out: self.out, defines, reads, findings: self.findings, failed: self.failed }
-    }
 }
 
 impl<'a> Done<'a, ReadId> {
@@ -509,17 +498,13 @@ impl<'a> Buffer<'a> {
     }
 
     /// [`Buffer::push`], the result's reads interned in [`Buffer::pool`] and its read list
-    /// dropped: it waits on [`Buffer::interned`], not [`Buffer::done`]. The interned result is
-    /// made in the buffer's own allocator, whatever `done`'s is: a driver may list a result in
-    /// a shorter-lived arena (Bodies: the phase's), so the listed form, dropped here, never
-    /// leaves its blocks free in the buffer's.
-    pub fn push_interned(&mut self, done: Done<'_>, stands: Stands) {
+    /// dropped: it waits on [`Buffer::interned`], not [`Buffer::done`].
+    pub fn push_interned(&mut self, done: Done<'a>, stands: Stands) {
         match stands {
             Stands::OwedNextRequest => self.owed.push(done.name),
             Stands::ByKey | Stands::ByReads => {}
         }
-        let alloc = *self.owed.allocator();
-        let done = done.intern_in(self.pool_in(), alloc);
+        let done = done.intern(self.pool_in());
         self.interned.push(done);
     }
 
