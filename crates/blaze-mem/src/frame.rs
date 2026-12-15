@@ -613,6 +613,19 @@ impl Frame {
         Ok(())
     }
 
+    /// `more` bytes held from now (a chunk or committed pages), counted at the place the frame
+    /// was opened ([`crate::frame_sites`]).
+    fn hold(&self, more: usize) {
+        self.held.set(self.held.get() + more);
+        crate::frame_sites::add(self.opened_at, i64::try_from(more).unwrap_or(i64::MAX));
+    }
+
+    /// `less` bytes no longer held (given up or decommitted): [`Frame::hold`]'s inverse.
+    fn unhold(&self, less: usize) {
+        self.held.set(self.held.get() - less);
+        crate::frame_sites::add(self.opened_at, -i64::try_from(less).unwrap_or(i64::MAX));
+    }
+
     /// Commits the current span `block` up to address `end` and moves the bump's end there.
     fn commit_span(&self, block: *mut Block, end: usize) -> Result<(), MemError> {
         let Some(region) = header(block).span.as_deref() else {
@@ -621,7 +634,7 @@ impl Frame {
         let len = end - region.base().addr().get();
         let before = region.committed();
         region.ensure(len)?;
-        self.held.set(self.held.get() + region.committed() - before);
+        self.hold(region.committed() - before);
         self.end.set(self.usable_end(block, header(block).before));
         Ok(())
     }
@@ -696,7 +709,7 @@ impl Frame {
                 span: None,
             })
         };
-        self.held.set(self.held.get() + CHUNK);
+        self.hold(CHUNK);
         Ok(block)
     }
 
@@ -719,7 +732,7 @@ impl Frame {
             let committed = head.span.as_deref().map_or(0, Region::committed);
             head.prev = ptr::null_mut();
             head.next = ptr::null_mut();
-            self.held.set(self.held.get() + committed);
+            self.hold(committed);
             return Ok(block);
         }
         let reserve = span_reserve(need);
@@ -744,7 +757,7 @@ impl Frame {
                 span: Some(ManuallyDrop::new(region)),
             })
         };
-        self.held.set(self.held.get() + committed);
+        self.hold(committed);
         Ok(block)
     }
 
@@ -754,7 +767,7 @@ impl Frame {
     fn release(&self, block: *mut Block, cold: bool) {
         let head = header_mut(block);
         if head.span.is_none() {
-            self.held.set(self.held.get() - CHUNK);
+            self.unhold(CHUNK);
             let index = head.chunk;
             let given = self.task
                 && SHELF_OF
@@ -769,7 +782,7 @@ impl Frame {
             return;
         }
         let committed = head.span.as_deref().map_or(0, Region::committed);
-        self.held.set(self.held.get() - committed);
+        self.unhold(committed);
         if cold {
             pool_cold_or_drop_span(block);
             return;
@@ -1020,7 +1033,7 @@ impl Frame {
             // A refused decommit leaves the pages committed: memory held, nothing broken.
             _ = region.decommit_after(in_use.max(HEADER));
             let freed = before - region.committed();
-            self.held.set(self.held.get() - freed);
+            self.unhold(freed);
             self.end.set(self.usable_end(current, head.before));
         }
     }
@@ -1040,7 +1053,7 @@ impl Frame {
             // A refused decommit leaves the pages committed: memory held, nothing broken.
             _ = region.decommit_after(in_use.max(HEADER));
             let freed = before - region.committed();
-            self.held.set(self.held.get() - freed);
+            self.unhold(freed);
             self.end.set(self.usable_end(current, head.before));
         }
     }

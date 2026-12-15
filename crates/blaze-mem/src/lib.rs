@@ -72,6 +72,7 @@ pub mod column;
 pub mod counted;
 mod error;
 pub mod frame;
+pub mod frame_sites;
 pub mod handle;
 pub mod host;
 pub mod huge;

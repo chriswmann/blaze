@@ -64,6 +64,8 @@ pub(crate) const LONGEST: usize = 10;
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(2);
 /// The watcher's wake: a tenth of [`STOP_BOUND`].
 const TICK: Duration = Duration::from_millis(100);
+/// Frame bytes live from which the status names the frames holding them.
+const FRAME_SITES_FROM: u64 = 256 << 20;
 /// The status text's most bytes, on the watcher's stack.
 const TEXT: usize = 32 << 10;
 /// The watcher's context's scratch.
@@ -651,6 +653,17 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     write!(into, " · frames {} GB · heap {} GB", Gb(s.get(blaze_mem::Tag::Frames).live), Gb(s.heap_outside.saturating_add(s.heap())))?;
     if let Some(committed) = s.heap_committed {
         write!(into, " (malloc holds {})", Gb(committed))?;
+    }
+    // The frames holding the most, by where each was opened (blaze-mem frame_sites.rs): the
+    // frames tag named down to its holders once it is large enough to matter.
+    if s.get(blaze_mem::Tag::Frames).live >= FRAME_SITES_FROM {
+        let mut sites = [(core::panic::Location::caller(), 0u64); 3];
+        let len = blaze_mem::frame_sites::largest(&mut sites);
+        write!(into, " · frames held at")?;
+        for (at, held) in sites.iter().take(len) {
+            write!(into, " {}:{} {} GB,", at.file().rsplit('/').next().unwrap_or(at.file()), at.line(), Gb(*held))?;
+        }
+        write!(into, " elsewhere {} GB", Gb(blaze_mem::frame_sites::elsewhere()))?;
     }
     // The stage whose ended phases kept the most on the heap (engine_phase_mem.rs): the debt
     // named as it grows; the whole row a stage is the status's.
