@@ -1983,6 +1983,7 @@ impl GroupGoals {
                 most: blaze_ladder::front2::tables::goals::MOST_GOALS,
             };
             let heap = crate::engine_memory::GOALS_HEAP.shared();
+            crate::engine_memory::GOAL_TABLES.made();
             blaze_own::Arc::new_in(blaze_ladder::front2::tables::goals::GoalTable::new_in(opts, heap), heap)
         });
         Some(held.clone())
@@ -2001,7 +2002,10 @@ impl GroupGoals {
         if let Ok(mut slot) = self.table.lock(cx) {
             let gone = slot.take();
             drop(slot);
-            drop(gone);
+            if let Some(table) = gone {
+                crate::engine_memory::GOAL_TABLES.dropped(table.len());
+                drop(table);
+            }
         }
     }
 }

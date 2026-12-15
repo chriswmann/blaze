@@ -370,6 +370,51 @@ pub(crate) static KEYS_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(T
 /// Every counted table, in the profile's order.
 pub(crate) static PHASE_HEAPS: [&blaze_own::Erased<Tally>; 6] = [&GOALS_HEAP, &FRONTS_HEAP, &DEP_FILES_HEAP, &SCOPES_HEAP, &MODULES_HEAP, &KEYS_HEAP];
 
+/// The member groups' goal tables (engine_bodies.rs `GroupGoals`), counted: how many were made
+/// and dropped, how many were open at once at most, and their rows when dropped.
+pub(crate) struct GoalTables {
+    made: bstd::sync::Counter,
+    dropped: bstd::sync::Counter,
+    open: core::sync::atomic::AtomicU64,
+    open_most: core::sync::atomic::AtomicU64,
+    rows: bstd::sync::Counter,
+    rows_largest: core::sync::atomic::AtomicU64,
+}
+
+impl GoalTables {
+    const fn new() -> GoalTables {
+        GoalTables {
+            made: bstd::sync::Counter::new(),
+            dropped: bstd::sync::Counter::new(),
+            open: core::sync::atomic::AtomicU64::new(0),
+            open_most: core::sync::atomic::AtomicU64::new(0),
+            rows: bstd::sync::Counter::new(),
+            rows_largest: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// A table was made.
+    pub(crate) fn made(&self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.made.add(1);
+        let now = self.open.fetch_add(1, Relaxed).saturating_add(1);
+        self.open_most.fetch_max(now, Relaxed);
+    }
+
+    /// A table of `rows` rows was dropped.
+    pub(crate) fn dropped(&self, rows: usize) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let rows = u64::try_from(rows).unwrap_or(u64::MAX);
+        self.dropped.add(1);
+        self.open.fetch_sub(1, Relaxed);
+        self.rows.add(rows);
+        self.rows_largest.fetch_max(rows, Relaxed);
+    }
+}
+
+/// Every goal table of the process's requests ([`GoalTables`]).
+pub(crate) static GOAL_TABLES: GoalTables = GoalTables::new();
+
 /// The profile's line: each table's live bytes now and its most.
 pub(crate) fn phase_heaps_line(into: &mut impl core::fmt::Write) -> core::fmt::Result {
     write!(into, "bodies: the phase's shared tables on the heap (bytes, now and most):")?;
@@ -377,5 +422,15 @@ pub(crate) fn phase_heaps_line(into: &mut impl core::fmt::Write) -> core::fmt::R
         let (name, live, most) = heap.inner().held();
         write!(into, " · {name} {live} ({most})")?;
     }
-    Ok(())
+    use core::sync::atomic::Ordering::Relaxed;
+    let goals = &GOAL_TABLES;
+    write!(
+        into,
+        "\nbodies: goal tables made {} · dropped as their group's bodies ended {} · open at once at most {} · rows in the dropped {} · the largest {} rows",
+        goals.made.get(),
+        goals.dropped.get(),
+        goals.open_most.load(Relaxed),
+        goals.rows.get(),
+        goals.rows_largest.load(Relaxed),
+    )
 }
