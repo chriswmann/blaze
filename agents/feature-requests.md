@@ -621,10 +621,28 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     ran all 268,134 bodies (before: stalled at about 23k), the footprint 13.8–14.1 GB
     throughout and the global heap 3.1 → 3.9 GB; the process was then killed for memory after
     Bodies' last body, before its profile was written (the join, merge or put).
+  - **Measured 2026-12-15, after `ByCell` (a sorted row holds no positions):** still killed
+    (cgroup OOM, anon RSS 13.9 GB) in the Bodies merge. `/proc/<pid>/smaps` grouped every 30 s
+    (scratch `rss_groups.py`) at Bodies' last body, anonymous resident: the request arena
+    (`Api`, 64 GiB reservation) 6.12 GB; glibc malloc about 5.3 GB (`[heap]` 1.12 GB, 68 thread
+    arena heaps of 64 MiB 2.74 GB, 456 smaller maps 1.48 GB) while the status said heap 1.9 GB
+    live; `Query` 0.59 GB; the rest under 0.7 GB. At Bodies' start `Api` was 4.0 GB resident
+    (6.1 GB committed) and the heap 0.5 GB, so Bodies adds about 2 GB to `Api` and 3 GB to malloc.
+    Store segments mapped read-only (4.6 GB at Bodies' start) are page cache, not the kill.
+    - On Linux the footprint counted the global heap's live bytes only: `heap_committed` was
+      macOS-only. Now `mallinfo2` (`3c54746e`); the status says `malloc holds`: 4.66 GB for
+      2.19 GB live at Bodies' last body.
+    - `malloc_trim(0)` called from gdb at Bodies' last body: anon RSS 13.21 → 12.26 GB. Now
+      called before a whole phase's merge (`01d4c6f1`).
+    - `GLIBC_TUNABLES=glibc.malloc.arena_max=4`: malloc resident about 4.7 GB (from 5.3), and
+      the Bodies merge finished for the first time; killed at Lints 0/5185.
+    - stderr to a file is flushed only by the status ticks or SIGUSR1; a killed run's log ends
+      wherever the last flush was.
   - **Next:**
-    1. Find what is held after Bodies' last body (its join, the merge, `put_phase`) and why
-       the kill comes there; then the pre-Bodies footprint: the cell table's doublings (1.75 GB
-       at `set_cell`), Heads' `run_items`, the `Query` and `Chunks` tags.
+    1. Name the global heap's allocation sites in Bodies (3 GB resident added there; the end
+       state is no global heap); then the request arena's 6 GB: rows, the read pool, the cell
+       table, the reader index (8 B an edge), and `finish()`'s merge of every run. Then the
+       pre-Bodies footprint: Heads' `run_items`, the `Query` and `Chunks` tags.
     2. `owed_cells` still takes every moved cell at finish before settling it. A cell is owed
        only when its count is not 0, so the zero-count cells need not be inserted at all.
     3. Count `given_back` in the tag line, so that `memory by tag` stops reporting purged
