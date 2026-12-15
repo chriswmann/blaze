@@ -594,6 +594,11 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
     board.bodies_mem.line(into)?;
     let s = blaze_mem::tag::snapshot();
     write!(into, "memory now (bytes): regions {} frames {} heap {}", s.resident_committed(), s.get(blaze_mem::Tag::Frames).live, s.heap_outside.saturating_add(s.heap()))?;
+    // What the system allocator keeps from the system, live and free blocks together, where it
+    // says (blaze-mem counted.rs): the gap to `heap` is its fragmentation.
+    if let Some(committed) = s.heap_committed {
+        write!(into, " (malloc holds {committed})")?;
+    }
     match blaze_core::own_footprint() {
         Some((now_bytes, most)) => writeln!(into, " · footprint {now_bytes} (most {most})")?,
         None => writeln!(into, " · footprint unknown (the system did not answer)")?,
@@ -644,6 +649,9 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     }
     let s = blaze_mem::tag::snapshot();
     write!(into, " · frames {} GB · heap {} GB", Gb(s.get(blaze_mem::Tag::Frames).live), Gb(s.heap_outside.saturating_add(s.heap())))?;
+    if let Some(committed) = s.heap_committed {
+        write!(into, " (malloc holds {})", Gb(committed))?;
+    }
     // The stage whose ended phases kept the most on the heap (engine_phase_mem.rs): the debt
     // named as it grows; the whole row a stage is the status's.
     let phase_mem = *board.phase_mem.lock();

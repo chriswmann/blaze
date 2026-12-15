@@ -92,6 +92,52 @@ fn fold(local: &Local, totals: (u64, u64), churn: (u64, u64), moved: i64) {
 fn committed_said() {
     #[cfg(target_os = "macos")]
     crate::tag::heap_committed_by(zones::committed);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    crate::tag::heap_committed_by(arenas::committed);
+}
+
+/// glibc's malloc arenas, asked what they hold (`<malloc.h>`, glibc 2.33 and later).
+///
+/// Why: on Linux the footprint took the heap's live bytes alone, so what glibc's arenas keep
+/// beyond them was in no measure. `blaze check .` of blaze, 2026-12-15 (4 cores, 15 GB), at
+/// Bodies' last body: the status said heap 1.9 GB live; resident were `[heap]` 1.12 GB, 68
+/// thread-arena heaps of 64 MiB 2.74 GB, and 1.48 GB of smaller anonymous maps.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+mod arenas {
+    /// `struct mallinfo2`: ten `size_t` fields in the header's order.
+    #[repr(C)]
+    struct MallInfo2 {
+        /// Bytes the arenas took from the system (the main arena's `sbrk` and every other
+        /// arena's heaps), live blocks and free ones together.
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        /// Chunks mapped on their own (`mmap`, past the mapping threshold).
+        hblks: usize,
+        /// Their bytes.
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+
+    unsafe extern "C" {
+        /// `struct mallinfo2 mallinfo2(void)`: every arena's totals, taken under each arena's lock.
+        fn mallinfo2() -> MallInfo2;
+    }
+
+    /// The bytes glibc's malloc has taken from the system: its arenas' (live and free blocks)
+    /// and its separately mapped chunks'. Takes every arena's lock; called by a snapshot, never
+    /// by the allocator.
+    pub(super) fn committed() -> u64 {
+        // SAFETY: `mallinfo2` takes no argument and returns its struct by value; it allocates
+        // nothing, so it does not reenter the global allocator.
+        let info = unsafe { mallinfo2() };
+        (info.arena as u64).saturating_add(info.hblkhd as u64)
+    }
 }
 
 /// macOS's malloc zones, asked what they hold (public API, `<malloc/malloc.h>`).
