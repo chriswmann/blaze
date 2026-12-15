@@ -27,6 +27,9 @@ blaze-answer.workspace = true
 # `DigestKey` for `CellId`: a cell's table hash is its digest's word, its other fields folded
 # in (blaze-hash digest.rs). No cycle: blaze-hash depends on blaze-own and blaze-swiss only.
 blaze-hash.workspace = true
+# `Lock`: each read pool shard's probe index, taken by the phase's workers as they intern
+# (read_pool.rs). No cycle: blaze-core depends on no engine crate.
+blaze-core.workspace = true
 
 [dev-dependencies]
 # `check` and `control`: the history simulations and their planted-bug controls.

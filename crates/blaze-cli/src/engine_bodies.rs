@@ -47,7 +47,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_core::SharedSet;
-use blaze_engine::{Buffer, CellDigests, CellId, Done, Phase, Planned, SVec, Stage, Stands, Task, View};
+use blaze_engine::{Buffer, CellDigests, CellId, Done, Phase, Planned, SVec, Stage, Stands, Task, View, read_pool::SharedPool};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet};
@@ -1037,6 +1037,10 @@ impl BodyMem {
         self.row_floor = fixed + done.reads.len() as u64 * read + done.defines.len() as u64 * define;
     }
 }
+
+/// How many bodies a worker records before folding its totals into the board
+/// ([`BodyMemLive::merge`]): one lock a fold, and the board at most this many bodies behind.
+const BODY_MEM_FOLD: u64 = 256;
 
 /// How many largest bodies by recorded reads are tracked for the profile's `bodies memory:` line.
 const LARGEST_BODIES: usize = 3;
@@ -4069,6 +4073,7 @@ impl<'v, 'f, 'r> BodyRunner<'v, 'f, 'r> {
             heads: self.heads,
             reads,
             rows_in: core::marker::PhantomData,
+            pool: None,
             heap: self.heap,
             shelf: self.stage.shelf,
             source: self.stage.source,
@@ -5210,14 +5215,14 @@ impl<'f> BodiesStage<'f> {
                 Some(source) => self.reads_paged(source),
                 None => self.reads_view(),
             };
-            let shared = prepared.shared(found, stage_reads, &view, &by_need);
+            let shared = Shared { pool: Some(view.shared_pool()), ..prepared.shared(found, stage_reads, &view, &by_need) };
             let caps = WorkerFrameCaps::for_workers(1);
             let mut scratch = Frame::with_reserve(BODY_SCRATCH, bstd::mem::Tag::Diagnostics).ok();
             let mut freeze_scratch = blaze_ladder::front2::tables::head::FreezeScratch::new(FREEZE_SCRATCH, caps.freeze_scratch_keep, bstd::mem::Tag::Infer).ok();
             let mut stretch = Frame::with_reserve(BODIES_FRAME, bstd::mem::Tag::Infer).ok();
             let mut tally = crate::engine_seeds::SeedTally::default();
             for &run in runs.iter() {
-                let mut out = Buffer::new_in(alloc);
+                let mut out = buffer_in(shared.pool, alloc);
                 let mut ran = SVec::new_in(at_phase);
                 let mut run_out = RunOut::new(at_phase);
                 let span = if shared.board.stopping().is_some() {
@@ -5274,7 +5279,7 @@ impl<'f> BodiesStage<'f> {
                     Some(source) => self.reads_paged(source),
                     None => self.reads_view(),
                 };
-                let shared = prepared.shared(found, stage_reads, &view, &by_need);
+                let shared = Shared { pool: Some(view.shared_pool()), ..prepared.shared(found, stage_reads, &view, &by_need) };
                 let runs_slice = runs.as_slice();
                 let dispatch_slice = dispatch.as_slice();
                 let cursor_ref = &cursor;
@@ -7642,9 +7647,12 @@ struct Shared<'s, 'a, 'f, 'r, R: ?Sized + CellDigests> {
     heads: &'s crate::engine_heads::Subjects,
     /// Today's digests ([`CellDigests`]): the phase's view, or the `Ready` driver's record.
     reads: &'s R,
-    /// The runs' rows are made in `'a` (the phase's [`Buffer`]s); no field holds it now that the
-    /// view is behind [`CellDigests`].
+    /// The runs' rows are made in `'a` (the phase's [`Buffer`]s).
     rows_in: core::marker::PhantomData<&'a ()>,
+    /// The request's read pool, which a run's buffer interns into ([`buffer_in`]): the phase's
+    /// view's, set by the phase path; `None` for a run whose results are listed back before any
+    /// merge (the `Ready` driver's one body), whose buffer keeps its own.
+    pool: Option<&'s SharedPool<'a>>,
     heap: &'static blaze_own::Heap,
     /// Every crate's impl tables (the Heads stage's), read only.
     shelf: &'s ImplShelf,
@@ -7843,6 +7851,15 @@ const STRETCH_FULL: usize = BODIES_FRAME / 2;
 
 /// One completed work item from a work-stealing Bodies worker, tagged with its original index
 /// `at` in `0..runs.len()` so the coordinator reassembles results in deterministic order (rule 25).
+/// A run's buffer: interning into the request's pool when the run has it (the phase path,
+/// [`Shared::pool`]; the merge adopts its ids as they are), else into its own.
+fn buffer_in<'a>(pool: Option<&SharedPool<'a>>, alloc: SharedAlloc<'a>) -> Buffer<'a> {
+    match pool {
+        Some(pool) => Buffer::sharing_in(pool.clone(), alloc),
+        None => Buffer::new_in(alloc),
+    }
+}
+
 struct ItemDone<'a, 'b, 'f> {
     at: usize,
     out: Buffer<'a>,
@@ -7852,10 +7869,10 @@ struct ItemDone<'a, 'b, 'f> {
 }
 
 impl<'a, 'b, 'f> ItemDone<'a, 'b, 'f> {
-    fn new(at: usize, len: usize, clock: &Clock, alloc: SharedAlloc<'a>, at_phase: SharedAlloc<'b>) -> Self {
+    fn new(at: usize, len: usize, clock: &Clock, pool: Option<&SharedPool<'a>>, alloc: SharedAlloc<'a>, at_phase: SharedAlloc<'b>) -> Self {
         // Filing a refusal must work even when the allocation for the successful row failed.
         // Each body consumes at most one slot in each of these four lists.
-        let mut out = Buffer::new_in(alloc);
+        let mut out = buffer_in(pool, alloc);
         out.done.reserve_exact(len);
         out.owed.reserve_exact(len);
         let ran = SVec::with_capacity_in(len, at_phase);
@@ -8043,7 +8060,7 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                             *pending = Some(Pending::Whole(next_at));
                             return None;
                         }
-                        *current = Some((ItemDone::new(next_at, next_run.len(), clock, alloc, at_phase), 0));
+                        *current = Some((ItemDone::new(next_at, next_run.len(), clock, shared.pool, alloc, at_phase), 0));
                         continue;
                     }
                     if taken > 0 && frame_used > STRETCH_FULL {
@@ -8115,7 +8132,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             let slot = cursor.fetch_add(1, Ordering::Relaxed);
             let Some(&at) = dispatch.get(slot) else { return };
             let Some(run) = runs.get(at).copied() else { continue };
-            let mut item = ItemDone::new(at, run.len(), clock, alloc, at_phase);
+            let mut item = ItemDone::new(at, run.len(), clock, shared.pool, alloc, at_phase);
             let _ = refuse::<R>(run, "the scratch frame of its run's bodies could not be reserved (engine_bodies.rs `BODY_SCRATCH`)", None, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
             item.span.1 = crate::engine_times::ns(clock.now().since_start());
             worker.items.push(item);
@@ -8129,7 +8146,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             let slot = cursor.fetch_add(1, Ordering::Relaxed);
             let Some(&at) = dispatch.get(slot) else { return };
             let Some(run) = runs.get(at).copied() else { continue };
-            let mut item = ItemDone::new(at, run.len(), clock, alloc, at_phase);
+            let mut item = ItemDone::new(at, run.len(), clock, shared.pool, alloc, at_phase);
             let _ = refuse::<R>(run, "the dependency-head freeze scratch frame could not be reserved (engine_bodies.rs `FREEZE_SCRATCH`)", None, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
             item.span.1 = crate::engine_times::ns(clock.now().since_start());
             worker.items.push(item);
@@ -8143,7 +8160,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             let slot = cursor.fetch_add(1, Ordering::Relaxed);
             let Some(&at) = dispatch.get(slot) else { return };
             let Some(run) = runs.get(at).copied() else { continue };
-            let mut item = ItemDone::new(at, run.len(), clock, alloc, at_phase);
+            let mut item = ItemDone::new(at, run.len(), clock, shared.pool, alloc, at_phase);
             let _ = refuse::<R>(run, "the frame of its run's stretch could not be reserved (engine_bodies.rs `BODIES_FRAME`)", None, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
             item.span.1 = crate::engine_times::ns(clock.now().since_start());
             worker.items.push(item);
@@ -8178,7 +8195,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         let (item, offset) = match next {
             Pending::Whole(at) => {
                 let Some(run) = runs.get(at).copied() else { continue };
-                (ItemDone::new(at, run.len(), clock, alloc, at_phase), 0)
+                (ItemDone::new(at, run.len(), clock, shared.pool, alloc, at_phase), 0)
             }
             Pending::Partial { item, offset } => (item, offset),
         };
@@ -8375,10 +8392,7 @@ fn join_slices<'a, 'b, 'f>(
     // Each slice's row listed again (its run interned it, `run_stretch`): the join reads and
     // rewrites its reads.
     for (out, _, _) in slices.iter_mut() {
-        while let Some(done) = out.interned.pop() {
-            let done = done.listed(&out.pool);
-            out.done.push(done);
-        }
+        out.list_interned();
     }
     for (at, (out, ran, run_out)) in slices.iter_mut().enumerate() {
         if ran.len() != 1 || out.done.len() != 1 {
@@ -9695,10 +9709,17 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         let ns = clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let bytes = frame.used().saturating_sub(at_start) as u64;
         ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.file, stretch });
-        // Interned in the run's pool (blaze-engine `Buffer::push_interned`): the stage's every
-        // body waits for one merge, 4 bytes a read rather than the pair's 81.
+        // Interned in the buffer's pool (blaze-engine `Buffer::push_interned`): the request's
+        // own on the phase path (`Buffer::sharing_in`), so the stage's every body waits for its
+        // one merge at 4 bytes a read, each distinct pair held once for the request.
         out.push_interned(result.done, result.stands);
         local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
+        // Folded into the board every `BODY_MEM_FOLD` bodies, not only at the worker's exit: a
+        // stop's profile and the status then say the bodies done so far, not the first few.
+        if local_mem.bodies >= BODY_MEM_FOLD {
+            shared.board.bodies_mem.merge(local_mem);
+            *local_mem = LocalBodyMem::default();
+        }
         running.end(shared.board.now(clock));
         if driver.after_body(stopped, clock) {
             break;

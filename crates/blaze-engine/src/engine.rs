@@ -157,12 +157,12 @@ use blaze_answer::CellDigest;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, ABSENT, Key, Name, Tool};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, Csr, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, Arc, BTreeMap, BTreeSet, Csr, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
 use crate::overlay::{Fold, Overlay, ReadAudit, RowFacts};
-use crate::read_pool::{ReadId, ReadPool};
+use crate::read_pool::{ReadId, ReadPool, SharedPool};
 use crate::readers::{IndexCost, Paired, ReaderEdits, ReaderIndex};
 
 /// A vector over a `Sync` allocator: what a buffer holds and a view reads.
@@ -399,7 +399,7 @@ impl<R: HeldRead> Done<'_, R> {
 
 impl<'a> Done<'a> {
     /// This result with its reads interned in `pool`, its read list dropped.
-    pub fn intern(self, pool: &mut ReadPool<'a>) -> Done<'a, ReadId> {
+    pub fn intern(self, pool: &ReadPool<'_>) -> Done<'a, ReadId> {
         let mut reads: SVec<'a, ReadId> = Vec::with_capacity_in(self.reads.len(), *self.reads.allocator());
         for read in self.reads.iter() {
             reads.push(pool.intern(*read));
@@ -410,7 +410,7 @@ impl<'a> Done<'a> {
 
 impl<'a> Done<'a, ReadId> {
     /// This result with each read id of `from` replaced by the same pair's id in `to`.
-    pub fn moved_to(mut self, from: &ReadPool<'_>, to: &mut ReadPool<'_>) -> Done<'a, ReadId> {
+    pub fn moved_to(mut self, from: &ReadPool<'_>, to: &ReadPool<'_>) -> Done<'a, ReadId> {
         for id in self.reads.iter_mut() {
             *id = to.intern(from.get(*id));
         }
@@ -470,15 +470,31 @@ pub struct Buffer<'a> {
     /// and dedups the phase's whole list.
     pub owed: SVec<'a, Name>,
     /// Results pushed with [`Buffer::push_interned`]: their reads are ids in `pool`. A phase of
-    /// many results each reading many cells (Bodies: 268k bodies, about 900 reads each) waits
+    /// many results each reading many cells (Bodies: 268k bodies, about 1,000 reads each) waits
     /// for its one merge in this form, 4 bytes a read and each distinct pair once.
     pub interned: SVec<'a, Done<'a, ReadId>>,
-    pub pool: ReadPool<'a>,
+    /// The pool `interned`'s ids are of: the request's, shared ([`Buffer::sharing_in`], whose
+    /// ids the merge adopts as they are), or the buffer's own, made at its first interned
+    /// result (re-interned at the merge). `None` until then.
+    pub pool: Option<SharedPool<'a>>,
 }
 
 impl<'a> Buffer<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Buffer<'a> {
-        Buffer { done: Vec::new_in(alloc), made: Vec::new_in(alloc), owed: Vec::new_in(alloc), interned: Vec::new_in(alloc), pool: ReadPool::new_in(alloc) }
+        Buffer { done: Vec::new_in(alloc), made: Vec::new_in(alloc), owed: Vec::new_in(alloc), interned: Vec::new_in(alloc), pool: None }
+    }
+
+    /// A buffer that interns into `pool`: the request's ([`crate::Overlay::shared_pool`]), so a
+    /// result's reads are interned once, by the worker that made it, and each distinct pair is
+    /// held once for the whole request rather than once a buffer.
+    pub fn sharing_in(pool: SharedPool<'a>, alloc: SharedAlloc<'a>) -> Buffer<'a> {
+        Buffer { pool: Some(pool), ..Buffer::new_in(alloc) }
+    }
+
+    /// The pool its interned results' ids are of, made (its own) if it has none yet.
+    fn pool_in(&mut self) -> &SharedPool<'a> {
+        let alloc = *self.owed.allocator();
+        self.pool.get_or_insert_with(|| ReadPool::shared_in(alloc))
     }
 
     /// [`Buffer::push`], the result's reads interned in [`Buffer::pool`] and its read list
@@ -488,21 +504,50 @@ impl<'a> Buffer<'a> {
             Stands::OwedNextRequest => self.owed.push(done.name),
             Stands::ByKey | Stands::ByReads => {}
         }
-        let done = done.intern(&mut self.pool);
+        let done = done.intern(self.pool_in());
         self.interned.push(done);
     }
 
-    /// Moves every result of `other` into this buffer, its interned ones re-interned in this
-    /// buffer's pool; `other` is left empty, its pool new.
+    /// Moves every result of `other` into this buffer; `other` is left empty. Its interned
+    /// results keep their ids when both buffers share one pool (or this one has none yet, and
+    /// takes `other`'s), and are re-interned in this buffer's pool otherwise.
     pub fn append(&mut self, other: &mut Buffer<'a>) {
         self.done.append(&mut other.done);
         self.made.append(&mut other.made);
         self.owed.append(&mut other.owed);
-        let alloc = *other.owed.allocator();
-        let from = core::mem::replace(&mut other.pool, ReadPool::new_in(alloc));
-        self.interned.reserve(other.interned.len());
-        for done in other.interned.drain(..) {
-            self.interned.push(done.moved_to(&from, &mut self.pool));
+        if other.interned.is_empty() {
+            return;
+        }
+        let Some(from) = other.pool.take() else {
+            panic!("a buffer with {} interned results has no pool", other.interned.len());
+        };
+        match &self.pool {
+            None => {
+                self.pool = Some(from);
+                self.interned.append(&mut other.interned);
+            }
+            Some(to) if Arc::ptr_eq(to, &from) => self.interned.append(&mut other.interned),
+            Some(to) => {
+                self.interned.reserve(other.interned.len());
+                for done in other.interned.drain(..) {
+                    self.interned.push(done.moved_to(&from, to));
+                }
+            }
+        }
+    }
+
+    /// Moves every interned result back onto [`Buffer::done`], its reads listed: for a driver
+    /// that reads and rewrites a result's reads before the merge (a sliced body's join).
+    pub fn list_interned(&mut self) {
+        if self.interned.is_empty() {
+            return;
+        }
+        let Some(pool) = &self.pool else {
+            panic!("a buffer with {} interned results has no pool", self.interned.len());
+        };
+        self.done.reserve(self.interned.len());
+        for done in self.interned.drain(..) {
+            self.done.push(done.listed(pool));
         }
     }
 
@@ -521,7 +566,10 @@ impl<'a> Buffer<'a> {
     pub fn take_result(&mut self, name: Name) -> Option<Done<'a>> {
         if let Some(at) = self.interned.iter().position(|done| done.name == name) {
             let done = self.interned.remove_swap(at);
-            return Some(done.listed(&self.pool));
+            let Some(pool) = &self.pool else {
+                panic!("a buffer with interned results has no pool");
+            };
+            return Some(done.listed(pool));
         }
         let at = self.done.iter().position(|done| done.name == name)?;
         Some(self.done.remove_swap(at))
@@ -623,7 +671,7 @@ impl<R: HeldRead> Row<'_, R> {
 impl<'a> MadeRow<'a> {
     /// This row with each read id of `from` replaced by the same pair's id in `to`: a row moved
     /// from one request's [`crate::Work`] into another's.
-    pub fn moved_to(mut self, from: &ReadPool<'_>, to: &mut ReadPool<'_>) -> MadeRow<'a> {
+    pub fn moved_to(mut self, from: &ReadPool<'_>, to: &ReadPool<'_>) -> MadeRow<'a> {
         for id in self.reads.iter_mut() {
             *id = to.intern(from.get(*id));
         }
@@ -1418,6 +1466,14 @@ impl<'e, 'a, L> View<'e, 'a, L> {
     /// result compared and never merged).
     pub fn from_overlay(overlay: &'e Overlay<'a, L>) -> Self {
         Self { overlay }
+    }
+}
+
+impl<'e, 'a, L: LastAnswer> View<'e, 'a, L> {
+    /// The request's read pool, to share with a phase's buffers ([`Buffer::sharing_in`]): a
+    /// worker interns its results' reads into it as it runs.
+    pub fn shared_pool(&self) -> &'e SharedPool<'a> {
+        self.overlay.shared_pool()
     }
 }
 
@@ -2311,7 +2367,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.report.entered += 1;
             self.report.results += 1;
             self.entered.push(file);
-            let outline = outline.intern(self.view.pool_mut());
+            let outline = outline.intern(self.view.pool());
             let identical = self.apply(own, outline, own.phase, false, &mut changes)?;
             self.count(own, cause, identical);
             for (id, digest) in changes.iter() {
@@ -2401,6 +2457,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         View::from_overlay(&self.view)
     }
 
+    /// The request's read pool, to share with a phase's buffers ([`Buffer::sharing_in`]).
+    pub fn shared_pool(&self) -> &SharedPool<'a> {
+        self.view.shared_pool()
+    }
+
     /// The read ids this request's rows hold and the distinct pairs among them
     /// ([`Overlay::read_counts`]).
     pub fn read_counts(&self) -> (u64, u64) {
@@ -2475,16 +2536,23 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let mut made: SVec<'a, Made<'a, ReadId>> = Vec::new_in(self.alloc);
         let mut owed: SVec<'a, Name> = Vec::new_in(self.alloc);
         for buffer in buffers.iter_mut() {
-            let pool = self.view.pool_mut();
+            let pool = self.view.pool();
             done.reserve(buffer.done.len() + buffer.interned.len());
             for one in buffer.done.drain(..) {
                 done.push(one.intern(pool));
             }
-            let from = core::mem::replace(&mut buffer.pool, ReadPool::new_in(self.alloc));
-            for one in buffer.interned.drain(..) {
-                done.push(one.moved_to(&from, pool));
+            // A buffer sharing the request's pool holds its ids already; its own pool's are
+            // re-interned.
+            match buffer.pool.take() {
+                Some(from) if Arc::ptr_eq(&from, self.view.shared_pool()) => done.append(&mut buffer.interned),
+                Some(from) => {
+                    for one in buffer.interned.drain(..) {
+                        done.push(one.moved_to(&from, pool));
+                    }
+                }
+                None if buffer.interned.is_empty() => {}
+                None => panic!("a buffer with {} interned results has no pool", buffer.interned.len()),
             }
-            drop(from);
             for one in buffer.made.drain(..) {
                 made.push(Made { planned: one.planned, done: one.done.intern(pool), by: one.by });
             }

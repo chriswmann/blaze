@@ -92,7 +92,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::engine::{Answer, Cause, CellId, EngineError, Gen, MadeRow, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
-use crate::read_pool::ReadPool;
+use crate::read_pool::{ReadPool, SharedPool};
 use crate::last::{Found, LastAnswer, LastError, LastRow, Touched};
 use crate::readers::ReaderEdits;
 
@@ -364,9 +364,11 @@ impl<'a> Answer<'a> {
             return;
         };
         prior.serial = next.serial;
-        // `next`'s rows hold ids of `next.pool`: each read moves into `prior.pool`.
+        // `next`'s rows hold ids of `next.pool`: each read moves into `prior.pool` (kept as they
+        // are when both are one pool).
+        let same = blaze_own::Arc::ptr_eq(&next.pool, &prior.pool);
         for (name, row) in core::mem::replace(&mut next.rows, BTreeMap::new_in(next.alloc)) {
-            let row = row.map(|row| row.moved_to(&next.pool, &mut prior.pool));
+            let row = if same { row } else { row.map(|row| row.moved_to(&next.pool, &prior.pool)) };
             prior.rows.insert(name, row);
         }
         prior.by_file.append(&mut next.by_file);
@@ -441,8 +443,9 @@ pub struct Work<'a> {
     plant: Plant,
     /// The rows this request put (`Some`) or took out (`None`), by name, their reads in `pool`.
     pub rows: SMap<'a, Name, Option<MadeRow<'a>>>,
-    /// Each distinct read of the rows in `rows`, once (read_pool.rs).
-    pub pool: ReadPool<'a>,
+    /// Each distinct read of the rows in `rows`, once (read_pool.rs), shared with the phase's
+    /// buffers ([`crate::Buffer::sharing_in`]), whose workers intern into it as they run.
+    pub pool: SharedPool<'a>,
     /// The cells this request moved: their digest and this request's serial, or `None`: absent.
     pub cells: CellTable<'a, Option<(ContentId, Gen)>>,
     /// The net additions and removals since the base, sorted by cell then reader.
@@ -682,7 +685,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             serial,
             plant,
             rows: BTreeMap::new_in(alloc),
-            pool: ReadPool::new_in(alloc),
+            pool: ReadPool::shared_in(alloc),
             cells: CellTable::new_in(alloc),
             readers: ReaderEdits::new_in(alloc),
             by_file: BTreeMap::new_in(alloc),
@@ -757,9 +760,10 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         &self.work.pool
     }
 
-    /// The request's pool, to intern a result's reads in as it enters the merge.
-    pub fn pool_mut(&mut self) -> &mut ReadPool<'a> {
-        &mut self.work.pool
+    /// The request's pool as a handle to share: a phase's buffers made with it
+    /// ([`crate::Buffer::sharing_in`]) intern into it as they run, and the merge adopts their ids.
+    pub fn shared_pool(&self) -> &SharedPool<'a> {
+        &self.work.pool
     }
 
     /// Whether `name` is a made record no plan lists: re-validated only while still needed
@@ -873,7 +877,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     /// Puts `name`'s row as this request made it; its stale reads of counted cells join the
     /// counts (the module's "Stale counts").
-    /// Its reads are ids of the request's pool ([`Overlay::pool_mut`]).
+    /// Its reads are ids of the request's pool ([`Overlay::pool`]).
     pub fn put_row(&mut self, name: Name, row: MadeRow<'a>) {
         for read in row.reads.iter() {
             let (id, seen) = self.work.pool.get(*read);

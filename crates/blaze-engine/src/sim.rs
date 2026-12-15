@@ -430,7 +430,10 @@ pub(crate) fn request<L: Fold<'static> + Sync>(
 ) -> Result<Finished<'static, L::Out>, EngineError> {
     let files: StdVec<(Name, &[Planned])> = changed.iter().map(|(name, plan)| (*name, plan.as_slice())).collect();
     let mut engine = Engine::new_in(crate::engine::Tools([TOOL; key::KINDS]), answer, &Edit { files: &files }, scope, plant, alloc())?;
-    let mut buffers: StdVec<Buffer<'static>> = (0..4).map(|_| Buffer::new_in(alloc())).collect();
+    // Two buffers intern into their own pools (re-interned at the merge), two into the
+    // request's (adopted as they are, a body run's way): the merge holds all four to one answer.
+    let mut buffers: StdVec<Buffer<'static>> =
+        (0..4).map(|at| if at < 2 { Buffer::new_in(alloc()) } else { Buffer::sharing_in(engine.shared_pool().clone(), alloc()) }).collect();
     drive_growing(&mut engine, &mut pool.clone(), &mut buffers, &|_, view, task, buffer| work(world, plant, view, task, buffer), &mut |engine| {
         grow_names(world, engine)
     })?;

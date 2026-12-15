@@ -1077,6 +1077,7 @@ name = "blaze-engine"
 version = "0.0.0"
 dependencies = [
  "blaze-answer",
+ "blaze-core",
  "blaze-drive",
  "blaze-hash",
  "blaze-id",
