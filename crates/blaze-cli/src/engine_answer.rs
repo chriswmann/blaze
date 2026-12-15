@@ -1847,6 +1847,9 @@ const PAGE_SCRATCH_TRIM: usize = 2 << 20;
 /// Minimum changed/non-empty answer pages to fan out across workers (0..=3 run inline with zero
 /// thread-spawn overhead on 1-line incremental edits).
 const PAGE_PAR_MIN: usize = 4;
+/// The pages a whole encode builds before it puts them (32 KiB each on average,
+/// blaze-drive answers.rs `PAGE_BYTES`): about 32 MiB of page bytes held at once.
+const PAGE_PUT_BATCH: usize = 1024;
 /// Minimum dirty producer header shards to fan out across workers (0..=1 run inline with zero
 /// thread-spawn overhead on 1-line incremental edits).
 const HEADER_PAR_MIN: usize = 2;
@@ -2109,6 +2112,8 @@ fn save<'m, D: Driver, S: Sharing>(
     };
     let inline_scratch = small_edit.then_some(frame);
     let result = (|| -> Result<Saved, CliError> {
+    // The new pages put as each batch was built (the whole encode's): (count, bytes, largest).
+    let mut taken_puts = (0u32, 0u64, 0u64);
     let mut encoded = match last {
         Some(stored) => {
             let mut pool_err: Option<CliError> = None;
@@ -2141,17 +2146,38 @@ fn save<'m, D: Driver, S: Sharing>(
             encoded.map_err(page_error)?
         }
         None => {
+            // A whole encode writes every page: each batch's new pages are put as soon as it is
+            // built (`WholePageBuilt::take_put`), so the save holds one batch's page bytes, not
+            // the answer's (a cold check of blaze was killed holding them all).
             let mut pool_err: Option<CliError> = None;
+            let mut put_err: Option<CliError> = None;
             let encoded = pages::encode_par(kept, None, alloc, |jobs| {
-                match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
-                    Ok(built) => built,
-                    Err(error) => {
-                        keep_first(&mut pool_err, error);
-                        blaze_own::Vec::new_in(alloc)
+                let mut all = blaze_own::Vec::with_capacity_in(jobs.len(), alloc);
+                for batch in jobs.chunks(PAGE_PUT_BATCH) {
+                    let built = match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", batch, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut pool_err, error);
+                            return blaze_own::Vec::new_in(alloc);
+                        }
+                    };
+                    for mut one in built {
+                        if let Some((key, bytes)) = one.take_put() {
+                            if let Err(error) = store.put_local(cx, key, &bytes) {
+                                keep_first(&mut put_err, error);
+                                return blaze_own::Vec::new_in(alloc);
+                            }
+                            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                            taken_puts.0 += 1;
+                            taken_puts.1 += len;
+                            taken_puts.2 = taken_puts.2.max(len);
+                        }
+                        all.push(one);
                     }
                 }
+                all
             });
-            if let Some(error) = pool_err {
+            if let Some(error) = pool_err.or(put_err) {
                 return Err(error);
             }
             encoded
@@ -2162,12 +2188,16 @@ fn save<'m, D: Driver, S: Sharing>(
     let task_puts = usize::try_from(encoded.task_puts).unwrap_or(0);
     let mut saved = Saved {
         bytes: encoded.bytes,
-        new_pages: encoded.task_puts,
+        new_pages: encoded.task_puts.saturating_add(encoded.task_puts_taken),
         root: encoded.root,
         pages_digest: None,
         changed: (encoded.changed_entries, encoded.changed_pages),
+        puts: taken_puts.0,
+        new_page_bytes: taken_puts.1,
+        largest_new_page: taken_puts.2,
         ..Saved::default()
     };
+    debug_assert_eq!(taken_puts.0, encoded.task_puts_taken, "every page the encoder counts as taken was put here");
     // Drain `encoded.puts` as each record is written into `store` so encoded page buffers return
     // to `save_mem` immediately rather than remaining live until after the whole loop.
     let puts = core::mem::replace(&mut encoded.puts, blaze_own::Vec::new_in(alloc));

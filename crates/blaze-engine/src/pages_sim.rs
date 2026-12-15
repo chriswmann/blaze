@@ -557,6 +557,38 @@ fn file_places_are_in_the_root_and_read_back_equal() {
     assert_eq!(crate::pages::encode(&stray, None, alloc()).root, encoded.root, "a place of no planned file is not written");
 }
 
+/// Pages taken as they are built (`WholePageBuilt::take_put`, the command's bounded save) leave
+/// the root as it is, and the records the caller put plus `Encoded::puts` are the records a
+/// plain encode puts, each once.
+#[test]
+fn pages_taken_as_built_write_the_same_records() {
+    let rows: BTreeMap<u64, u64> = (0..3000).map(|i| (i, i)).collect();
+    let kept = answer(&rows, 7, 1);
+    let plain = crate::pages::encode(&kept, None, alloc());
+    let mut put: StdVec<(Key, StdVec<u8>)> = StdVec::new();
+    let taking = crate::pages::encode_par(&kept, None, alloc(), |jobs| {
+        let mut built = Vec::new_in(alloc());
+        for (at, job) in jobs.iter().enumerate() {
+            let mut one = job.run(alloc());
+            // Every other page taken, so both paths are held to the plain encode.
+            if at % 2 == 0 && let Some((key, bytes)) = one.take_put() {
+                put.push((key, bytes.iter().copied().collect()));
+            }
+            built.push(one);
+        }
+        built
+    });
+    assert_eq!(taking.root, plain.root, "taking pages moves no page and no root");
+    assert!(!put.is_empty() && taking.task_puts_taken as usize == put.len(), "the taken pages are counted: {} taken, {} counted", put.len(), taking.task_puts_taken);
+    assert_eq!(taking.task_puts + taking.task_puts_taken, plain.task_puts, "the new task pages in all are the plain encode's");
+    let mut written: StdVec<(Key, StdVec<u8>)> = put;
+    written.extend(taking.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())));
+    written.sort();
+    let mut expected: StdVec<(Key, StdVec<u8>)> = plain.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())).collect();
+    expected.sort();
+    assert!(written == expected, "the records written equal the plain encode's, each once");
+}
+
 /// A flipped bit or a cut page is a typed refusal naming the page, never an answer.
 #[test]
 fn a_flipped_or_cut_page_is_refused_by_name() {

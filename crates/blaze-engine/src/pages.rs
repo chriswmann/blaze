@@ -518,6 +518,9 @@ pub struct Encoded<'a> {
     /// Prefix length of [`Encoded::puts`] that are new task pages (excluding radix shards, directory
     /// sub-records, and the top root).
     pub task_puts: u32,
+    /// New task pages the caller took and put as they were built ([`WholePageBuilt::take_put`]):
+    /// not in [`Encoded::puts`]. The new task pages in all are `task_puts + task_puts_taken`.
+    pub task_puts_taken: u32,
     /// Non-zero auxiliary records owned by the root (radix page leaf shards, file directory shards,
     /// places record, and summary record) that GC reachability MUST pin alongside [`Encoded::root`].
     pub tree_keys: SVec<'a, Key>,
@@ -952,6 +955,25 @@ pub struct WholePageBuilt<'a> {
     records: SVec<'a, (Name, Key)>,
     files: SVec<'a, (Name, Option<ContentId>)>,
     changed: bool,
+    /// The page's record was taken by [`WholePageBuilt::take_put`] (and put by the caller): it
+    /// is not in [`Encoded::puts`].
+    taken: bool,
+}
+
+impl<'a> WholePageBuilt<'a> {
+    /// The page's record, when the store lacks it (the page changed): its key and bytes, taken
+    /// so the caller puts it now and the encoder holds no page's bytes past its batch (a whole
+    /// workspace's pages are gigabytes). The encoder leaves a taken page out of
+    /// [`Encoded::puts`] and counts it in [`Encoded::task_puts_taken`]. `None` once taken, or
+    /// for an unchanged page.
+    pub fn take_put(&mut self) -> Option<(Key, SVec<'a, u8>)> {
+        if !self.changed || self.taken {
+            return None;
+        }
+        self.taken = true;
+        let alloc = *self.bytes.allocator();
+        Some((self.key, core::mem::replace(&mut self.bytes, Vec::new_in(alloc))))
+    }
 }
 
 impl WholePageJob<'_, '_> {
@@ -1141,7 +1163,7 @@ impl WholePageJob<'_, '_> {
         } else {
             (Vec::new_in(alloc), Vec::new_in(alloc))
         };
-        WholePageBuilt { index: self.index, byte_len, key, bytes, records, files: file_digests, changed }
+        WholePageBuilt { index: self.index, byte_len, key, bytes, records, files: file_digests, changed, taken: false }
     }
 }
 
@@ -1423,6 +1445,8 @@ where
     let mut records = Vec::new_in(alloc);
     let mut bytes = 0u64;
     let mut live_pages = 0u32;
+    // New pages whose records the caller took as they were built (`WholePageBuilt::take_put`).
+    let mut taken = 0u32;
 
     if radix_same_paging {
         for one in built.iter_mut() {
@@ -1451,7 +1475,10 @@ where
             let (shard_idx, _) = Root::shard_of(usize::try_from(one.index).unwrap_or(0));
             if !shard_unchanged.get(shard_idx).copied().unwrap_or(false) {
                 records.push((one.key, one.records));
-                puts.push((one.key, one.bytes));
+                match one.taken {
+                    true => taken = taken.saturating_add(1),
+                    false => puts.push((one.key, one.bytes)),
+                }
             }
         }
     } else {
@@ -1467,7 +1494,10 @@ where
             }
             if one.changed {
                 records.push((one.key, one.records));
-                puts.push((one.key, one.bytes));
+                match one.taken {
+                    true => taken = taken.saturating_add(1),
+                    false => puts.push((one.key, one.bytes)),
+                }
             }
         }
     }
@@ -1477,7 +1507,9 @@ where
     directory.bits = bits;
     directory.bytes = bytes;
     directory.live_pages = live_pages;
-    directory.finish_whole(pages, same_paging, puts, records, plant, alloc)
+    let mut encoded = directory.finish_whole(pages, same_paging, puts, records, plant, alloc);
+    encoded.task_puts_taken = taken;
+    encoded
 }
 
 

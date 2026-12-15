@@ -217,7 +217,7 @@ impl<'a> Root<'a> {
         puts.push((root, bytes));
         Encoded {
             serial: self.serial, bits: self.bits, bytes: self.bytes, root, pages: self.pages,
-            page_shards: SVec::new_in(alloc), live_pages: self.live_pages, puts, task_puts,
+            page_shards: SVec::new_in(alloc), live_pages: self.live_pages, puts, task_puts, task_puts_taken: 0,
             tree_keys: SVec::new_in(alloc), page_deltas, plant, records,
             files: self.outlines, findings: u32::try_from(self.findings.len()).unwrap_or(u32::MAX),
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
@@ -257,7 +257,7 @@ impl<'a> Root<'a> {
         puts.push((root, bytes));
         Encoded {
             serial: self.serial, bits: self.bits, bytes: self.bytes, root, pages: SVec::new_in(alloc),
-            page_shards: self.page_shards, live_pages: self.live_pages, puts, task_puts,
+            page_shards: self.page_shards, live_pages: self.live_pages, puts, task_puts, task_puts_taken: 0,
             tree_keys, page_deltas, plant, records,
             files: self.outlines, findings: u32::try_from(self.findings.len()).unwrap_or(u32::MAX),
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
