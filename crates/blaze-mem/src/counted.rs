@@ -96,6 +96,21 @@ fn committed_said() {
     crate::tag::heap_committed_by(arenas::committed);
 }
 
+/// Gives the pages of the system allocator's free blocks back to the kernel, in every arena.
+/// Called where a phase's workers have ended and their churn is free (blaze-cli engine_check.rs,
+/// before a phase's merge), never by the allocator. On glibc, `malloc_trim(0)`.
+///
+/// Why: glibc returns a thread arena's free pages only from the top of its heap, so a free run
+/// below a live block stays resident. Measured on `blaze check .` of blaze, 2026-12-15 (4 cores,
+/// 15 GB), at Bodies' last body, by calling it from gdb: anonymous RSS 13.21 → 12.26 GB, with
+/// malloc holding 4.63 GB for 2.19 GB live.
+///
+/// On other systems it does nothing yet (macOS's `malloc_zone_pressure_relief` is the like call).
+pub fn give_back_free_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    arenas::trim();
+}
+
 /// glibc's malloc arenas, asked what they hold (`<malloc.h>`, glibc 2.33 and later).
 ///
 /// Why: on Linux the footprint took the heap's live bytes alone, so what glibc's arenas keep
@@ -127,6 +142,17 @@ mod arenas {
     unsafe extern "C" {
         /// `struct mallinfo2 mallinfo2(void)`: every arena's totals, taken under each arena's lock.
         fn mallinfo2() -> MallInfo2;
+        /// `int malloc_trim(size_t pad)`: gives back free pages of every arena, keeping `pad`
+        /// bytes at the main heap's top; 1 when any were given back.
+        fn malloc_trim(pad: usize) -> core::ffi::c_int;
+    }
+
+    /// Every arena's free pages back to the kernel ([`super::give_back_free_heap`]).
+    pub(super) fn trim() {
+        // SAFETY: `malloc_trim` takes a byte count and touches only malloc's own state under
+        // each arena's lock; it allocates nothing. Whether any page was given back is not an
+        // error either way, so its answer is not read.
+        let _ = unsafe { malloc_trim(0) };
     }
 
     /// The bytes glibc's malloc has taken from the system: its arenas' (live and free blocks)

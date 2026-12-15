@@ -6931,6 +6931,11 @@ where
         let _ = crate::engine_status::write_status(board, crate::engine_status::Heading::Asked { by }, board.now(clock), &mut text);
         crate::engine_status::put(cx, rq.root, rq.err, text.as_bytes())?;
     }
+    // A whole phase's pool has joined: its workers' heap churn is free, so its pages go back
+    // before the merge, the request's peak (blaze-mem counted.rs `give_back_free_heap`).
+    if mixed.is_none() {
+        blaze_mem::counted::give_back_free_heap();
+    }
     let merging = clock.now();
     if mixed.is_some() { engine.merge_tasks(phase, &mut *rq.buffers)?; } else { engine.merge(&mut *rq.buffers)?; }
     let merge = clock.now().since(merging).map_or(0, ns);
