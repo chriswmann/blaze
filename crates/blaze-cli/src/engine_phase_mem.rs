@@ -135,6 +135,10 @@ pub(crate) struct RequestMem {
     made: AtomicU32,
     dropped: AtomicU32,
     returned: AtomicU64,
+    /// What it had committed at its last trim, and its live bytes' most at a phase's edge
+    /// since ([`RequestMem::trim`]).
+    trim_committed: AtomicU64,
+    trim_live_most: AtomicU64,
 }
 
 /// What a request's phases did with their arenas ([`RequestMem::counts`]).
@@ -157,6 +161,8 @@ impl RequestMem {
             made: AtomicU32::new(0),
             dropped: AtomicU32::new(0),
             returned: AtomicU64::new(0),
+            trim_committed: AtomicU64::new(0),
+            trim_live_most: AtomicU64::new(0),
         })
     }
 
@@ -173,7 +179,7 @@ impl RequestMem {
             None => Root::new(RootOpts { reserve: PHASE_RESERVE, tag: PHASE_TAG, live_at_drop: LiveAtDrop::Refused }).map_err(|error| PhaseMemError::Phase { stage, error })?,
         };
         self.made.fetch_add(1, Ordering::AcqRel);
-        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now(), request_at_start: self.committed(), request_live_at_start: self.live() })
+        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now(), request_at_start: self.committed(), request_live_at_start: self.note_live() })
     }
 
     /// The bytes the request's arena has committed now: what its handle's values hold, since it
@@ -205,12 +211,38 @@ impl RequestMem {
     /// next take, which may never come before the request ends, is resident to the end
     /// otherwise. The bytes given back.
     pub(crate) fn trim(&self) -> u64 {
-        if self.committed() < CENSUS_FROM {
+        let committed = self.committed();
+        if committed < CENSUS_FROM {
             return 0;
         }
-        u64::try_from(self.root.trim_free()).unwrap_or(u64::MAX)
+        // Only when there may be blocks freed since the last trim: the arena carved
+        // [`TRIM_AFTER`] more (a vector's old buffers), or its live bytes fell that far below
+        // their most at a phase's edge since. A trim purges every free block again, so without
+        // this each of Names' thousand phases purged the same pages (22 GB counted on blaze's
+        // cold check, 1.8 s of its Names stage).
+        let live = self.live();
+        let most = self.trim_live_most.fetch_max(live, Ordering::AcqRel).max(live);
+        let carved_since = committed.saturating_sub(self.trim_committed.load(Ordering::Acquire));
+        if carved_since < TRIM_AFTER && most.saturating_sub(live) < TRIM_AFTER {
+            return 0;
+        }
+        let given = u64::try_from(self.root.trim_free()).unwrap_or(u64::MAX);
+        self.trim_committed.store(committed, Ordering::Release);
+        self.trim_live_most.store(live, Ordering::Release);
+        given
+    }
+
+    /// Its live bytes noted at a phase's start, for [`RequestMem::trim`]'s most.
+    fn note_live(&self) -> u64 {
+        let live = self.live();
+        self.trim_live_most.fetch_max(live, Ordering::AcqRel);
+        live
     }
 }
+
+/// What the request's arena must carve, or its live bytes fall, before [`RequestMem::trim`]
+/// walks its free lists again.
+const TRIM_AFTER: u64 = 64 << 20;
 
 /// The request's arena committed past which a phase's end takes its free blocks' census.
 const CENSUS_FROM: u64 = 256 << 20;

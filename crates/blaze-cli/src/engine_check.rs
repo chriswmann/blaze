@@ -4749,6 +4749,10 @@ fn checking<'f, 's: 'f>(
     // The request's handle: the plan, the engine, the buffers the workers fill (merged into the
     // answer), the lines printed. Nothing over it outlives this call.
     let alloc = request;
+    // The engine's own part of the request's arena, counted (the profile's "tail request arena"
+    // line): its rows, its reader index, its read pool and its cell table, apart from the
+    // buffers it adopts (each counted where it was made).
+    let engine_tally = blaze_own::Erased::new(blaze_mem::counted::Tally::over("the engine", request));
     let mut scripts = made_boxed(heap, || ScriptsStage::new(frame));
     scripts.status_view = script_sweep.as_ref().map(crate::engine_script_reads::CheckoutSweep::view);
     let aux_read_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
@@ -5475,7 +5479,7 @@ fn checking<'f, 's: 'f>(
     // 2. Drive: each phase run, merged, its records put; or, on the ready path, the start held
     // for the engine the wake scopes ([`ready_drive`]).
     let driving = match chosen {
-        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
+        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, engine_tally.shared()).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
         crate::engine_ready_edit::Chosen::Wake { .. } => Driving::Ready(start),
     };
     // Made in a call of its own and boxed ([`made_boxed`]): 6.6 KiB by value (its `used_all`
@@ -5683,7 +5687,7 @@ fn checking<'f, 's: 'f>(
         // request arena" line), from the phases' end on: where the peak past Bodies grows.
         // Committed overstates the resident: pages given back stay counted (engine_phase_mem.rs).
         let request_at = || (request_mem.live(), request_mem.committed());
-        let request_phases = request_at();
+        let request_phases = (request_at(), engine_tally.inner().held());
         // Every expansion of this command is done: its proc-macro answers to their store, once, so
         // the next command reads them by key (proc_runner.rs `keep`, lane M14).
         // The macro modules this command loaded: compiled now, or taken from their compiled records
@@ -5976,7 +5980,7 @@ fn checking<'f, 's: 'f>(
             let _ = writeln!(text, "tail heap (bytes): engine finished {heap_engine}, lines made {heap_lines_made}, answer printed {heap_printed}, answer stored {heap_stored}");
             let _ = writeln!(
                 text,
-                "tail request arena (bytes, live and committed): phases ended {:?}, engine finished (and its free blocks' pages then given back) {:?}, lines made {:?}, answer printed {:?}, answer stored {:?}",
+                "tail request arena (bytes, live and committed): phases ended (and the engine's own part: live now, most) {:?}, engine finished (and its free blocks' pages then given back) {:?}, lines made {:?}, answer printed {:?}, answer stored {:?}",
                 request_phases, request_engine, request_lines_made, request_printed, request_stored
             );
         }
