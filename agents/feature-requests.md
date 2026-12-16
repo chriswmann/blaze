@@ -762,7 +762,16 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       their put), the checkout cache 91 MB, Bodies' groups 57 MB, `Unframe::owned` 67 MB,
       `join_runs` 50 MB, zstd decodes 56 MB, then a tail of 20–40 MB holders. No single holder
       past the listings is worth a change of design; the listings' record bytes could go after
-      their put (about 0.24 GB) once `Listings` reads a put record back by key.
+      their put (about 0.24 GB) once `Listings` reads a put record back by key. Of those, the
+      joins' bytes (128 MB) are the opened listing's string storage and stay; the parts' bytes
+      (about 115 MB; a cold run makes 6,077 parts and asks for none again) are dead after their
+      put but leaked `&'static`, so freeing them needs `Listings`' lifetimes re-plumbed.
+    - Owner's decision (2026-12-16): the memory work stops here. Not done, each about 1–3% of the
+      peak: freeing the parts' bytes, and interning cell ids so the read pool and cell table
+      share them. blaze-cli's engine, body and listing tests on the final code: 499 passed, 12
+      failed, the same 12 as before this work (`path_text`, `toolchain_base`,
+      `a_failed_dependency`, `engine_check_keeps_a_refused_body`, `head_stopped_by_an_unresolved_path`,
+      `incremental_heads_opens_only_active`, five `engine_ready_edit`, `ready_body_edit_with_impl_lookup`).
   - **Mistake a check would have caught:** a cold run (`fs16`, about 40 minutes) measured a
     stale blaze: the build's output was cut to its first 30 lines, all cargo's manifest
     warnings, so neither its end nor its exit was seen. A measuring script should refuse a
