@@ -357,6 +357,32 @@ pub(crate) fn shift_cl<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, d
     buf.push(modrm(3, ext, dst));
 }
 
+/// The operand-size prefix and `REX` of an 8- or 16-bit register operand: `66` for 16 bits, and
+/// a `REX` for 8 bits whenever `dst >= 4` (`spl`..`dil` and `r8b`..`r15b`, not `ah`..`bh`).
+fn narrow_prefix<A: Allocator>(buf: &mut Vec<u8, A>, bits: u32, dst: XReg) {
+    if bits == 16 {
+        buf.push(0x66);
+        emit_rex(buf, false, 0, 0, dst);
+    } else if dst >= 4 {
+        buf.push(rex(false, 0, 0, dst));
+    }
+}
+
+/// Shift/rotate of the low `bits` (8 or 16) of `dst` by immediate `imm` (`ext` as [`shift_ri`]):
+/// `[REX] C0 /ext ib` or `66 [REX] C1 /ext ib`. Bits above them are left as they were.
+pub(crate) fn shift_ri_narrow<A: Allocator>(buf: &mut Vec<u8, A>, bits: u32, ext: u8, dst: XReg, imm: u8) {
+    narrow_prefix(buf, bits, dst);
+    buf.extend_from_slice(&[if bits == 8 { 0xc0 } else { 0xc1 }, modrm(3, ext, dst), imm]);
+}
+
+/// Shift/rotate of the low `bits` (8 or 16) of `dst` by `CL` (`ext` as [`shift_ri`]): `[REX] D2
+/// /ext` or `66 [REX] D3 /ext`. The hardware takes `CL` modulo 32, not modulo `bits`: a rotate is
+/// the same either way, a shift is not.
+pub(crate) fn shift_cl_narrow<A: Allocator>(buf: &mut Vec<u8, A>, bits: u32, ext: u8, dst: XReg) {
+    narrow_prefix(buf, bits, dst);
+    buf.extend_from_slice(&[if bits == 8 { 0xd2 } else { 0xd3 }, modrm(3, ext, dst)]);
+}
+
 /// `cmovcc dst, src` (conditional move: `if cc { dst = src }`).
 pub(crate) fn cmovcc<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, cc: Cc, dst: XReg, src: XReg) {
     emit_rex(buf, w64, dst, 0, src);

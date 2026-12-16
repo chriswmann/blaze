@@ -791,6 +791,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   - **Mistake a check would have caught:** a doc-comment count in root_tests.rs was edited with
     `sed` (rule 72). A pre-commit hook that refuses shell edits of `.rs` files cannot tell them
     apart, so this stays a rule.
+  - **P0 again (2026-12-16, run `shr1`, after `569c04d1`):** with x86-64 vector shifts built,
+    the native build scripts of blaze-cli and blaze-emit run, so about 28,000 more of blaze's
+    bodies are checked (their "bodies not checked" notes are gone). `blaze check .` (scripts
+    rebuilt, store warm) then reaches the end of Lints and the kernel kills it (exit 137) at
+    footprint 13.9 GB (most 14.2): the status names a `query` region that grew 1.6 → 5.0 GB in
+    10 s at the end of Lints, beside `api` 8.2 GB. The sampler saw a second 64 GiB reservation
+    grow to 4.07 GB (in `fs22` the same phase held 0.9 GB there) on top of the engine arena's
+    4.4 GB. Not yet traced: what the `query` region holds at the end of Lints.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with
@@ -917,3 +925,19 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   the next run passed. The only other process is the previous command's helper (serve), so the
   helper's cleanup slice and a command's commit race. A DST of the slice against a commit is
   the proof wanted (rule 43).
+
+## 2026-12-16 — x86-64 scalar bit operations below 32 bits done at the register's width
+- **Bug (found by blaze-hex's `digits_bytes_and_integers`, built once vector shifts were)**:
+  `encode_u16(0x0a0b)` gave `"0a00"`. Sota's x86-64 `bswap` of an `i16` was `ror r32, 8` then
+  `movzx`, which rotates 32 bits: `0x0a0b` became `0x000a`. Swept for the class (an 8- or
+  16-bit value held zero-extended, operated on at 32 or 64 bits): `ctz` of zero gave 64, not
+  the width; `ashr` filled with zeros, not the sign; `rotl`/`rotr` carried bits out of the
+  value; a variable `shl`/`lshr`/`ashr` count was not taken modulo the width. Also found in
+  the same arm: the variable-count path wrote `rd` before reading the count, so a destination
+  given the count's register lost it. All fixed; `x64_run_tests::bit_ops_below_32_bits_keep_their_width`
+  covers each op at 8, 16, 32 and 64 bits (planted controls: the old `bswap` and an unmasked
+  count each fail it).
+- **Stricter check**: a selector arm reads `bits` and picks `w64 = bits != 32`, so every
+  sub-32-bit width silently takes the 64-bit form. A typed width (`enum OpWidth { B8, B16,
+  B32, B64 }`) that each arm must match on whole would have made the 8- and 16-bit cases
+  visible where they were missing.

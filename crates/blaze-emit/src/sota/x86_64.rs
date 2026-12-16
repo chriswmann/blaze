@@ -5051,14 +5051,48 @@ pub(crate) fn emit_sota_x64<'a>(
                         Op::Lshr => 5,
                         _ => 7,
                     };
+                    // An 8- or 16-bit value is shifted or rotated at its own width (its register's
+                    // bits above it are zero, so a wider `sar` would fill with zeros and a wider
+                    // rotate would carry bits out of it), by a count taken modulo that width.
+                    let narrow = bits == 8 || bits == 16;
                     let rl = load_gpr(&mut code, lhs, R10)?;
                     if let Some(k) = at_opt(&const_u64, to_idx(rhs)) {
                         let sh = u8_of(k & u64::from(bits - 1));
                         if rd != rl {
                             x64::mov_rr(&mut code, w64, rd, rl);
                         }
-                        if sh > 0 {
+                        if sh > 0 && narrow {
+                            x64::shift_ri_narrow(&mut code, bits, ext, rd, sh);
+                        } else if sh > 0 {
                             x64::shift_ri(&mut code, w64, ext, rd, sh);
+                        }
+                    } else if narrow {
+                        // By `cl`, which the hardware takes modulo 32 at these widths: a shift's
+                        // count is masked to the width first (a rotate's is the same either way).
+                        // The count goes to `r11` before `rd` is written, as `rd` may be its
+                        // register; `rcx` is pushed unless it is `rd`.
+                        let rr = load_gpr(&mut code, rhs, R11)?;
+                        if rr != R11 {
+                            x64::mov_rr(&mut code, true, R11, rr);
+                        }
+                        let save_rcx = rd != RCX;
+                        if save_rcx {
+                            x64::push_r64(&mut code, RCX);
+                        }
+                        let target = if rd == RCX { R10 } else { rd };
+                        if target != rl {
+                            x64::mov_rr(&mut code, true, target, rl);
+                        }
+                        x64::mov_rr(&mut code, true, RCX, R11);
+                        if !matches!(op, Op::Rotl | Op::Rotr) {
+                            x64::alu_ri(&mut code, false, 4, RCX, i32_of(bits - 1)); // and ecx, bits - 1
+                        }
+                        x64::shift_cl_narrow(&mut code, bits, ext, target);
+                        if rd == RCX {
+                            x64::mov_rr(&mut code, true, RCX, R10);
+                        }
+                        if save_rcx {
+                            x64::pop_r64(&mut code, RCX);
                         }
                     } else if has_bmi2 && matches!(op, Op::Shl | Op::Lshr | Op::Ashr) && (bits == 64 || bits == 32) {
                         // BMI2 3-operand variable shift (`shlx`/`shrx`/`sarx`) — ZERO `rcx` clobber!
@@ -5070,25 +5104,27 @@ pub(crate) fn emit_sota_x64<'a>(
                         };
                         x64::bmi2_shiftx(&mut code, w64, pp, rd, rl, rr);
                     } else {
-                        // Variable shift uses `CL`: save `RCX` into `R11` if needed.
+                        // By `cl` (taken modulo 32 or 64 by the hardware, as LIR takes it). The
+                        // count goes to `r11` before `rd` is written, as `rd` may be its register;
+                        // `rcx` is pushed unless it is `rd` or already holds the count.
                         let rr = load_gpr(&mut code, rhs, R11)?;
+                        if rr != R11 {
+                            x64::mov_rr(&mut code, true, R11, rr);
+                        }
                         let save_rcx = rr != RCX && rd != RCX;
                         if save_rcx {
                             x64::push_r64(&mut code, RCX);
                         }
+                        let target = if rd == RCX { R10 } else { rd };
+                        if target != rl {
+                            x64::mov_rr(&mut code, w64, target, rl);
+                        }
+                        if rr != RCX {
+                            x64::mov_rr(&mut code, true, RCX, R11);
+                        }
+                        x64::shift_cl(&mut code, w64, ext, target);
                         if rd == RCX {
-                            x64::mov_rr(&mut code, true, R10, rl);
-                            x64::mov_rr(&mut code, true, RCX, rr);
-                            x64::shift_cl(&mut code, w64, ext, R10);
-                            x64::mov_rr(&mut code, true, rd, R10);
-                        } else {
-                            if rd != rl {
-                                x64::mov_rr(&mut code, w64, rd, rl);
-                            }
-                            if rr != RCX {
-                                x64::mov_rr(&mut code, true, RCX, rr);
-                            }
-                            x64::shift_cl(&mut code, w64, ext, rd);
+                            x64::mov_rr(&mut code, true, RCX, R10);
                         }
                         if save_rcx {
                             x64::pop_r64(&mut code, RCX);
@@ -5362,6 +5398,14 @@ pub(crate) fn emit_sota_x64<'a>(
                                 x64::alu_ri(&mut code, true, 5, rd, i32_of(64 - bits));
                             }
                         }
+                        Op::Ctz if bits < 32 => {
+                            // A stop bit just above the value, so a zero counts `bits`, not 32.
+                            if rd != rs {
+                                x64::mov_rr(&mut code, false, rd, rs);
+                            }
+                            x64::alu_ri(&mut code, false, 1, rd, 1i32 << bits); // or
+                            x64::tzcnt(&mut code, false, rd, rd);
+                        }
                         Op::Ctz => x64::tzcnt(&mut code, w64, rd, rs),
                         Op::Popcnt => x64::popcnt(&mut code, w64, rd, rs),
                         Op::Bswap => {
@@ -5371,8 +5415,9 @@ pub(crate) fn emit_sota_x64<'a>(
                             if bits == 64 || bits == 32 {
                                 x64::bswap(&mut code, bits == 64, rd);
                             } else if bits == 16 {
-                                x64::shift_ri(&mut code, false, 1, rd, 8);
-                                x64::movzx_w(&mut code, rd, rd);
+                                // The two bytes swapped into the top half, then shifted down.
+                                x64::bswap(&mut code, false, rd);
+                                x64::shift_ri(&mut code, false, 5, rd, 16);
                             }
                         }
                         _ => {

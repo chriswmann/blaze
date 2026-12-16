@@ -474,11 +474,54 @@ fn binary_of(op: Op, ty: Ty) -> Func<A> {
     b.begin(entry);
     let (x, y) = (b.param(ty), b.param(ty));
     let r = match op {
-        Op::Bitrev => b.unary(op, Flags::NONE, x),
+        Op::Bitrev | Op::Bswap | Op::Clz | Op::Ctz | Op::Popcnt => b.unary(op, Flags::NONE, x),
         _ => b.binary(op, Flags::NONE, x, y),
     };
     b.ret(&[r]);
     b.finish_checked().expect("builds")
+}
+
+/// `bswap`, `clz`, `ctz`, `popcnt`, `rotl` and `rotr` at 8, 16, 32 and 64 bits match Rust's
+/// `swap_bytes`, `leading_zeros`, `trailing_zeros`, `count_ones`, `rotate_left` and
+/// `rotate_right` (a rotate's count taken modulo the width, as LIR's evaluator takes it): each
+/// done at its own width, not the register's.
+#[test]
+fn bit_ops_below_32_bits_keep_their_width() {
+    let values = [0u64, 1, 2, 0x0a0b, 0x7f, 0x80, 0xfe, 0xff, 0x7fff, 0x8000, 0xffff, 0x1234_5678, 0xffff_ffff, u64::MAX, 0x0123_4567_89ab_cdef];
+    let counts = [0u64, 1, 3, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64, 100];
+    for (ty, w) in [(Ty::I8, 8u32), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        for op in [Op::Bswap, Op::Clz, Op::Ctz, Op::Popcnt, Op::Rotl, Op::Rotr, Op::Shl, Op::Lshr, Op::Ashr] {
+            if op == Op::Bswap && w == 8 {
+                continue;
+            }
+            let exec = placed(&binary_of(op, ty));
+            let takes_a_count = matches!(op, Op::Rotl | Op::Rotr | Op::Shl | Op::Lshr | Op::Ashr);
+            for &x in &values {
+                for &n in if takes_a_count { &counts[..] } else { &counts[..1] } {
+                    let (a, k) = (x & mask, (n & mask) % u64::from(w));
+                    let want = match (op, w) {
+                        (Op::Bswap, 16) => u64::from((a as u16).swap_bytes()),
+                        (Op::Bswap, 32) => u64::from((a as u32).swap_bytes()),
+                        (Op::Bswap, _) => a.swap_bytes(),
+                        (Op::Clz, _) => u64::from(a.leading_zeros() - (64 - w)),
+                        (Op::Ctz, _) if a == 0 => u64::from(w),
+                        (Op::Ctz, _) => u64::from(a.trailing_zeros()),
+                        (Op::Popcnt, _) => u64::from(a.count_ones()),
+                        (Op::Rotl, _) if k == 0 => a,
+                        (Op::Rotl, _) => ((a << k) | (a >> (u64::from(w) - k))) & mask,
+                        (Op::Shl, _) => (a << k) & mask,
+                        (Op::Lshr, _) => a >> k,
+                        (Op::Ashr, _) => ((((a << (64 - w)) as i64) >> (64 - w) >> k) as u64) & mask,
+                        (_, _) if k == 0 => a,
+                        (_, _) => ((a >> k) | (a << (u64::from(w) - k))) & mask,
+                    };
+                    let got = call3(&exec, a, n & mask, 0) & mask;
+                    bstd::test::assert_eq!(got, want, show_with(|o| _ = o.str(op.name()).str(" i").int(w).str(" 0x").hex(a).str(" by ").int(n & mask)));
+                }
+            }
+        }
+    }
 }
 
 /// `uadd_sat`, `usub_sat` and `bitrev` at 8, 16, 32 and 64 bits match Rust's `saturating_*`

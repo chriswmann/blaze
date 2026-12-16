@@ -102,8 +102,8 @@ Known gaps, as found in the tree:
   thunks, resolver and thread-local root). Build the launcher beside blaze:
   `cargo +"$(cat pins/toolchain)" build --locked --release -p blaze-launcher` (a `--bin blaze`
   build skips it). A test project's plain, `#[should_panic]` and failing tests are reported
-  as such. `blaze test crates/blaze-hex`: 3 pass, 7 not built (a vector `shr` of `u8` lanes,
-  an i128 parameter). With `RUST_BACKTRACE=1` a failing test takes about 20 s and its backtrace
+  as such. `blaze test crates/blaze-hex` (2026-12-16): 9 pass, 1 not built (an
+  i128 used by an operation the selector has no form for). With `RUST_BACKTRACE=1` a failing test takes about 20 s and its backtrace
   prints no frames (not traced yet).
 - **CI and the release run on GitHub's x86_64 Linux runners (2026-11-30).** `.github/actions/blaze`
   builds blaze, blaze-launcher and blaze-fact-shim from the checkout with cargo (the interim
@@ -118,7 +118,12 @@ Known gaps, as found in the tree:
   "Measured (2026-12-15, runs `fs1`", to `fs22`). The peak is at the end of Bodies: the
   request arena (the engine's reader index, cells and read pool, each counted in the profile's
   "tail request arena" line) and about 1.4 GB of heap made in Heads, 0.33 GB of it the crate
-  listings.
+  listings. Those runs left about 31,000 bodies unchecked behind failed scripts. Since
+  x86-64 vector shifts were built (2026-12-16), blaze-cli's and blaze-emit's scripts run, about
+  28,000 more bodies are checked, and `blaze check .` is killed for memory at the end of Lints
+  (a `query` region 1.6 → 5.0 GB; feature-requests, run `shr1`). Still unchecked: cranelift's,
+  zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
+  a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
   GitHub Actions must be enabled on the
   repository (Settings, Actions) for any of it to run. `release.yaml` builds
   `x86_64-unknown-linux-gnu` only and publishes to this repository's GitHub Releases (upstream's
