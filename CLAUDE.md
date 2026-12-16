@@ -113,11 +113,11 @@ Known gaps, as found in the tree:
   not `blaze test .`, which the selector's gaps keep red, nor `blaze check .`, which takes most
   of a 16 GB machine. Since 2026-12-15 a cold `blaze check .` of blaze finishes on 4 cores and
   15 GB (about 500 s after the scripts are built; 120 errors, 144 warnings; exit 1). Since
-  2026-12-16 it peaks at 9.0–9.2 GB anonymous memory (13.7–14.3 GB footprint with file pages)
+  2026-12-16 it peaks at 9.0–9.2 GB anonymous memory (13.6–14.3 GB footprint with file pages)
   against the kernel's kill at about 13.9 GB anonymous (`agents/feature-requests.md`,
-  "Measured (2026-12-15, runs `fs1`", to `fs21`). The peak is at the end of Bodies: the
+  "Measured (2026-12-15, runs `fs1`", to `fs22`). The peak is at the end of Bodies: the
   request arena (the engine's reader index, cells and read pool, each counted in the profile's
-  "tail request arena" line) and about 1.5 GB of heap made in Heads, a third of it the crate
+  "tail request arena" line) and about 1.4 GB of heap made in Heads, 0.33 GB of it the crate
   listings.
   GitHub Actions must be enabled on the
   repository (Settings, Actions) for any of it to run. `release.yaml` builds

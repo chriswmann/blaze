@@ -766,6 +766,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       joins' bytes (128 MB) are the opened listing's string storage and stay; the parts' bytes
       (about 115 MB; a cold run makes 6,077 parts and asks for none again) are dead after their
       put but leaked `&'static`, so freeing them needs `Listings`' lifetimes re-plumbed.
+    - The parts' bytes are now freed (owner's choice, after the stop below): a read part's bytes
+      are borrowed from the snapshot (or owned) for its join alone, a made part's copy waits in
+      `Listings::to_put` until the merge's put, and each part's key and digest stay
+      (`Listings::parts`) for rule 21 and the root. `fs22`: crate listings at the end 492 →
+      331 MB (most 446 MB), the heap at the end of Bodies 1.52 → 1.36 GB, anonymous peak 8.97 GB
+      (within `fs18`/`fs19`'s 8.97–9.19), footprint at most 13.61 GB; same answer. The listing
+      tests pass; a planted control (parts never put) fails
+      `an_item_added_to_one_file_makes_that_files_part_alone` (4 made, 0 read).
     - Owner's decision (2026-12-16): the memory work stops here. Not done, each about 1–3% of the
       peak: freeing the parts' bytes, and interning cell ids so the read pool and cell table
       share them. blaze-cli's engine, body and listing tests on the final code: 499 passed, 12
