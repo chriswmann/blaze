@@ -199,6 +199,17 @@ impl RequestMem {
         let len = census.largest(&mut classes);
         Some(FreeLargest { kept: census.kept(), classes, len })
     }
+
+    /// Gives its free blocks' pages back to the kernel (blaze-mem `Root::trim_free`), once it
+    /// has committed [`CENSUS_FROM`] (a trim walks every free list): what a class keeps for its
+    /// next take, which may never come before the request ends, is resident to the end
+    /// otherwise. The bytes given back.
+    pub(crate) fn trim(&self) -> u64 {
+        if self.committed() < CENSUS_FROM {
+            return 0;
+        }
+        u64::try_from(self.root.trim_free()).unwrap_or(u64::MAX)
+    }
 }
 
 /// The request's arena committed past which a phase's end takes its free blocks' census.
@@ -291,6 +302,8 @@ impl PhaseMem<'_> {
             request_grew: self.request.committed().saturating_sub(self.request_at_start),
             request_live_grew: signed(self.request.live()).saturating_sub(signed(self.request_live_at_start)),
             request_free: self.request.free_largest(),
+            // After the census, which so names what the trim faced.
+            request_trimmed: self.request.trim(),
         };
         drop(self);
         // Trigger trim when either the phase arena or the warm chunk cache crossed its threshold:
@@ -350,6 +363,9 @@ pub(crate) struct PhaseRow {
     pub(crate) request_live_grew: i64,
     /// Its free blocks at the phase's end ([`RequestMem::free_largest`]).
     pub(crate) request_free: Option<FreeLargest>,
+    /// The bytes of the request arena's free blocks given back to the kernel at the phase's end
+    /// ([`RequestMem::trim`]).
+    pub(crate) request_trimmed: u64,
 }
 
 /// A stage's phases' memory, summed ([`PhaseLedger::add`]): the arena's most is the most of any
@@ -365,6 +381,7 @@ pub(crate) struct StageMem {
     pub(crate) request_live_grew: i64,
     /// The request arena's free blocks at its last phase's end that took a census.
     pub(crate) request_free: Option<FreeLargest>,
+    pub(crate) request_trimmed: u64,
 }
 
 /// Every stage's [`StageMem`] of one request, and its phases' arenas made and dropped.
@@ -393,6 +410,7 @@ impl PhaseLedger {
         if row.request_free.is_some() {
             at.request_free = row.request_free;
         }
+        at.request_trimmed = at.request_trimmed.saturating_add(row.request_trimmed);
         *at
     }
 }
@@ -421,6 +439,9 @@ pub(crate) fn row(stage: Stage, at: &StageMem, into: &mut impl fmt::Write) -> fm
         for &(size, blocks, kept) in free.classes.iter().take(free.len) {
             write!(into, " {size}-byte blocks {blocks} ({kept} bytes),")?;
         }
+    }
+    if at.request_trimmed > 0 {
+        write!(into, " · its free blocks' pages given back at its phases' ends {} bytes", at.request_trimmed)?;
     }
     Ok(())
 }

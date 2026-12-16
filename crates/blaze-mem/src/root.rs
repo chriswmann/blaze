@@ -639,6 +639,63 @@ impl Root {
         census
     }
 
+    /// Gives back the pages of its free blocks of a class from three pages up to [`PURGE_FROM`]
+    /// (larger ones give theirs as they are given, [`Root::give_large`]): each block keeps the
+    /// page holding its link, and the rest go to the kernel, to be taken again (zeros on Linux;
+    /// [`Region::reuse`] elsewhere) when the block is next taken. The bytes given back, counted
+    /// in [`RootUsed::given_back`].
+    ///
+    /// For an owner between stretches of work (a request's arena at each phase's end): a class's
+    /// free blocks are kept for its next take, which a long-lived root may never make (blaze's
+    /// cold check left 1.1 GB so). Each class's list is detached under its lock, walked and
+    /// purged with the lock released (a purge is a system call, and a waiter on the lock may
+    /// not wait that long, rule 18), then spliced back on in one step; a take of the class
+    /// meanwhile carves a new block. A walk past the blocks the carved part can hold is a broken
+    /// list, and stops the process naming the class (rule 3).
+    pub fn trim_free(&self) -> usize {
+        let page = crate::page_size().max(GRAIN);
+        let carved = self.carved.0.load(Ordering::Acquire);
+        let mut given = 0usize;
+        for (class, list) in self.lists.iter().enumerate() {
+            let size = class_size(class);
+            if class < LOCAL_CLASSES || size < 3 * page || size >= PURGE_FROM {
+                continue;
+            }
+            let head = {
+                let _held = list.lock(class, self.region.tag());
+                let top = list.top.load(Ordering::Relaxed);
+                list.top.store(0, Ordering::Relaxed);
+                top
+            };
+            let bound = carved / size;
+            let mut walked = 0usize;
+            let mut tail = None;
+            let mut top = head;
+            while let Some(at) = top.checked_sub(1) {
+                walked += 1;
+                assert!(
+                    walked <= bound.saturating_add(1),
+                    "blaze_mem::Root ({}): the free list of class {size} holds more blocks than the {carved} carved bytes can (a broken list)",
+                    self.region.tag(),
+                );
+                // SAFETY: `at` is on the detached chain of this class (only `push`/`push_chain`
+                // put it on the list, and the chain was taken off under the list's lock, so no
+                // other thread reaches it): a carved block whose first word is its link.
+                top = unsafe { self.region.at(at).cast::<usize>().read() };
+                // SAFETY: the block is free and on no list a taker can reach until the splice
+                // below; `purge` rounds inward, so the page holding the link and every
+                // neighbour's page stay.
+                given = given.saturating_add(unsafe { self.region.purge(at + GRAIN, size - GRAIN) });
+                tail = Some(at);
+            }
+            if let Some(tail) = tail {
+                self.push_chain(class, head, tail);
+            }
+        }
+        self.given_back.fetch_add(given, Ordering::Relaxed);
+        given
+    }
+
     /// The tag its pages count to.
     pub fn tag(&self) -> Tag {
         self.region.tag()
@@ -1136,9 +1193,9 @@ unsafe impl Allocator for Root {
         } else {
             match self.pop(class) {
                 Some(at) => {
-                    // A large free block's pages may have gone back (`give_large`): made the
-                    // process's again before the taker writes them.
-                    if class_size(class) >= PURGE_FROM
+                    // A free block's pages may have gone back (`give_large`, or `trim_free` from
+                    // three pages up): made the process's again before the taker writes them.
+                    if class_size(class) >= 3 * crate::page_size().max(GRAIN)
                         && let Err(error) = self.region.reuse(at, class_size(class))
                     {
                         self.push(class, at);

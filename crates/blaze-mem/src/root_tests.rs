@@ -3,7 +3,7 @@
 //! eight threads on one shared handle, a leak caught at the root's drop, a full reservation
 //! refused by name, and the same offsets for the same calls on two roots.
 //!
-//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 12 passed (11 in a release build,
+//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 13 passed (12 in a release build,
 //! which has no leak check).
 
 use core::{
@@ -422,4 +422,43 @@ fn the_free_census_counts_each_class_free_blocks_and_their_kept_bytes() {
     assert_eq!(largest, [(middle, 10, 10 * middle), (large, 3, 3 * page_size().max(GRAIN))], "the two keeping the most, most first");
     // SAFETY: taken from `a` with this layout above, given back once.
     unsafe { a.deallocate(guard, Layout::from_size_align(small, GRAIN).expect("layout")) };
+}
+
+#[test]
+fn trimming_gives_back_the_pages_of_mid_class_free_blocks_past_each_link() {
+    let r = root();
+    let a = r.alloc();
+    let page = page_size().max(GRAIN);
+    let layout = |size: usize| Layout::from_size_align(size, GRAIN).expect("layout");
+    let take = |size: usize| a.allocate(layout(size)).expect("a block").cast::<u8>();
+    // A class of 16 pages (trimmed) and one of a page (under three pages: kept whole).
+    let (mid, one_page) = (16 * page, page);
+    let mut blocks: std::vec::Vec<(core::ptr::NonNull<u8>, usize)> = std::vec::Vec::new();
+    for _ in 0..8 {
+        blocks.push((take(mid), mid));
+        blocks.push((take(one_page), one_page));
+    }
+    // Carved after them all, so no give below ends the carved part (which would uncarve it).
+    let guard = take(GRAIN);
+    for (at, size) in blocks.drain(..) {
+        // SAFETY: each block was taken from `a` with this layout above and is given back once.
+        unsafe { a.deallocate(at, layout(size)) };
+    }
+    let before = r.used();
+    let given = r.trim_free();
+    // Each mid block keeps the page holding its link (two when it starts inside a page).
+    assert!(given >= 8 * (mid - 2 * page) && given <= 8 * (mid - page), "{given} bytes given back by 8 free blocks of {mid}");
+    assert_eq!(r.used().given_back, before.given_back + given, "counted as given back");
+    // The class's blocks are still on its list: retaken without a new carve.
+    let committed = r.used().committed;
+    for _ in 0..8 {
+        blocks.push((take(mid), mid));
+    }
+    assert_eq!(r.used().committed, committed, "the trimmed blocks taken again, nothing carved");
+    for (at, size) in blocks.drain(..) {
+        // SAFETY: taken from `a` with this layout just above, given back once.
+        unsafe { a.deallocate(at, layout(size)) };
+    }
+    // SAFETY: taken from `a` with this layout above, given back once.
+    unsafe { a.deallocate(guard, layout(GRAIN)) };
 }
