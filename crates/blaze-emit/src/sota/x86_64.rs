@@ -782,6 +782,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     // A vector as another of the same width: the same register.
                     Op::Bitcast => is_x64_vec_ty(ty_at(view.tys, to_idx(at_u32(view.data, inst))), has_avx2, has_avx512).is_some_and(|(_, _, w)| w == vw),
                     Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => !vfp,
+                    // Every integer lane width (the emitter's `Op::Shl | Op::Lshr | Op::Ashr`).
+                    Op::Shl | Op::Lshr | Op::Ashr => !vfp,
                     Op::Mul => !vfp && (vsize == 1 || (has_avx2 && vsize == 2)), // pmullw / vpmulld
                     Op::Smin | Op::Smax | Op::Umin | Op::Umax => !vfp && has_avx2 && vsize <= 2,
                     Op::Fadd | Op::Fsub | Op::Fmul => vfp,
@@ -2848,6 +2850,123 @@ pub(crate) fn emit_sota_x64<'a>(
                                     x64::movdqa_rr(&mut code, vd, va);
                                 }
                                 x64::vec_int_bin(&mut code, opc, vd, vb);
+                            }
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Shl | Op::Lshr | Op::Ashr => {
+                        // Each lane of `a` shifted by `n`'s matching lane, the count taken modulo
+                        // the lane's width (LIR's `arith::binary`), so every form below masks it.
+                        let at = to_idx(at_u32(view.data, inst));
+                        let (a_v, n_v) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                        let lane_bits = 8u32 << vsize;
+                        let count_mask = u64::from(lane_bits - 1);
+                        // One count for every lane, known when built: a splat of a constant, or
+                        // the `and` of two (portable-simd's `wrap_bitshift` masks its count so).
+                        let const_splat = |v: u32| -> Option<u64> {
+                            let i = to_idx(v);
+                            if view.op(i) == Op::Splat { at_opt(&const_u64, to_idx(at_u32(view.data, i))) } else { None }
+                        };
+                        let n_i = to_idx(n_v);
+                        let splat_count = match view.op(n_i) {
+                            Op::Splat => const_splat(n_v),
+                            Op::And => {
+                                let nat = to_idx(at_u32(view.data, n_i));
+                                const_splat(at_u32(view.extra, nat)).zip(const_splat(at_u32(view.extra, nat + 1))).map(|(x, y)| x & y)
+                            }
+                            _ => None,
+                        }
+                        .map(|k| k & count_mask);
+                        // `shl`/`shr`/`sar`'s `/ext`, which the SSE2 and AVX2 immediate forms share
+                        // as `6`/`2`/`4`.
+                        let (gpr_ext, vec_ext) = match op {
+                            Op::Shl => (4u8, 6u8),
+                            Op::Lshr => (5, 2),
+                            _ => (7, 4),
+                        };
+                        let (vd, sp) = dst_vec(inst)?;
+                        // `psra` has no 64-bit lanes before AVX-512, and no lane form has bytes.
+                        let imm_form = vsize >= 1 && !(op == Op::Ashr && vsize == 3);
+                        let var_form = has_avx2 && (vsize == 2 || (vsize == 3 && op != Op::Ashr));
+                        if let (Some(k), true) = (splat_count, imm_form) {
+                            let opc = 0x70 + u8_of(u64::from(vsize));
+                            let va = load_vec(&mut code, a_v, XMM15)?;
+                            if has_avx2 {
+                                x64::avx_vec_shift_imm(&mut code, l256, opc, vec_ext, vd, va, u8_of(k));
+                            } else {
+                                if vd != va {
+                                    x64::movdqa_rr(&mut code, vd, va);
+                                }
+                                x64::vec_shift_imm(&mut code, opc, vec_ext, vd, u8_of(k));
+                            }
+                        } else if var_form {
+                            // `vpsllv`/`vpsrlv`/`vpsrav` of the counts masked to the lane's width.
+                            x64::mov_imm64(&mut code, R10, count_mask);
+                            x64::mov_gpr_to_xmm(&mut code, vsize == 3, XMM15, R10);
+                            x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM15, XMM15);
+                            let vn = load_vec(&mut code, n_v, XMM14)?;
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xdb, XMM15, vn, XMM15); // vpand
+                            let va = load_vec(&mut code, a_v, XMM14)?;
+                            let opc = match op {
+                                Op::Shl => 0x47,
+                                Op::Lshr => 0x45,
+                                _ => 0x46,
+                            };
+                            x64::avx2_shift_var(&mut code, l256, vsize == 3, opc, vd, va, XMM15);
+                        } else {
+                            // Lane by lane through the red zone: `a` and `n` stored below `rsp`,
+                            // `rcx` pushed (the count goes in `cl`), each lane loaded into `r10`
+                            // (sign-extended for `sar`), shifted by its count masked to the
+                            // lane's width, stored, and the result loaded back.
+                            //
+                            // ASSUMPTION: the bytes below `rsp` used here (at most 8 + 3 * 32 =
+                            // 104) are within the SysV x86-64 red zone (System V AMD64 ABI 3.2.2:
+                            // 128 bytes below `rsp` that signal and interrupt handlers leave
+                            // alone). The only `rsp` move between the stores and the last load is
+                            // the `push rcx`, which writes the 8 bytes directly below the old
+                            // `rsp`, above every region used; this function's own frame is all at
+                            // or above `rsp` (as for `Op::Shuffle`).
+                            let n_bytes: i32 = if l256 { 32 } else { 16 };
+                            let lane_bytes = 1u8 << vsize;
+                            let lanes = n_bytes / i32::from(lane_bytes);
+                            // Offsets from `rsp` before the push.
+                            let red_a = -8 - n_bytes;
+                            let red_n = red_a - n_bytes;
+                            let red_out = red_n - n_bytes;
+                            let store_whole = |buf: &mut Vec<u8, Alloc<'a>>, r: XReg, off: i32| {
+                                if has_avx2 {
+                                    x64::vmovdqu_store(buf, l256, r, RSP, off);
+                                } else {
+                                    x64::movdqu_store(buf, r, RSP, off);
+                                }
+                            };
+                            let va = load_vec(&mut code, a_v, XMM15)?;
+                            store_whole(&mut code, va, red_a);
+                            let vn = load_vec(&mut code, n_v, XMM15)?;
+                            store_whole(&mut code, vn, red_n);
+                            x64::push_r64(&mut code, RCX);
+                            for lane in 0..lanes {
+                                // `+ 8`: `rsp` is 8 lower after the push.
+                                let off = lane * i32::from(lane_bytes) + 8;
+                                x64::load_disp(&mut code, lane_bytes, R10, RSP, red_a + off);
+                                if op == Op::Ashr {
+                                    match vsize {
+                                        0 => x64::movsx_b(&mut code, R10, R10),
+                                        1 => x64::movsx_w(&mut code, R10, R10),
+                                        2 => x64::movsxd(&mut code, R10, R10),
+                                        _ => {}
+                                    }
+                                }
+                                x64::load_disp(&mut code, lane_bytes, RCX, RSP, red_n + off);
+                                x64::alu_ri(&mut code, false, 4, RCX, i32_of(lane_bits - 1)); // and ecx, bits - 1
+                                x64::shift_cl(&mut code, true, gpr_ext, R10);
+                                x64::store_disp(&mut code, lane_bytes, R10, RSP, red_out + off);
+                            }
+                            x64::pop_r64(&mut code, RCX);
+                            if has_avx2 {
+                                x64::vmovdqu_load(&mut code, l256, vd, RSP, red_out);
+                            } else {
+                                x64::movdqu_load(&mut code, vd, RSP, red_out);
                             }
                         }
                         store_vec_spill(&mut code, vd, sp);

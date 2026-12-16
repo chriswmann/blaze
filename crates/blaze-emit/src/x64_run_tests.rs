@@ -52,12 +52,7 @@ fn bulk_then_dst(op: Op) -> Func<A> {
 }
 
 fn placed(func: &Func<A>) -> Executable {
-    let alloc = blaze_own::testing::heap().alloc();
-    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
-    let emitted = Sota::standalone().emit(verified, &NoNames, X86_64_LINUX, alloc).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
-    assert!(emitted.relocs.is_empty(), "the function names nothing outside itself");
-    let code = emitted.code;
-    Executable::written(code.len(), 0, |out, _| out.copy_from_slice(&code)).expect("the code maps")
+    placed_on(func, X86_64_LINUX)
 }
 
 fn call3(exec: &Executable, a: u64, b: u64, c: u64) -> u64 {
@@ -1254,4 +1249,124 @@ fn syscall0_plus() -> Func<A> {
 fn syscall_template_answers_getpid() {
     let exec = placed(&syscall0_plus());
     bstd::test::assert_eq!(call3(&exec, 39, 1000, 0), u64::from(std::process::id()) + 1000);
+}
+
+/// `f(a, n, out, keep) -> keep + 1`: `*out = op(*a, count)` of `<lanes x elem>`, the count `*n`
+/// or, given `k`, a splat of the constant `k`. `keep` arrives in `rcx`, which the lane-by-lane
+/// form borrows for its counts, so its return shows `rcx` restored.
+fn vector_shift_of(op: Op, elem: blaze_lir::Scalar, lanes: u32, k: Option<u64>) -> Func<A> {
+    let v = Ty::vector(elem, lanes).expect("a vector type");
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (pa, pn, out, keep) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::I64));
+    let x = b.load(v, Flags::NONE, pa, 0, MemAttrs::default());
+    let n = match k {
+        Some(k) => {
+            let lane = b.iconst(v.lane(), u128::from(k));
+            b.convert(Op::Splat, Flags::NONE, v, lane)
+        }
+        None => b.load(v, Flags::NONE, pn, 0, MemAttrs::default()),
+    };
+    let r = b.binary(op, Flags::NONE, x, n);
+    b.store(Flags::NONE, r, out, 0, MemAttrs::default());
+    let one = b.iconst(Ty::I64, 1);
+    let kept = b.binary(Op::Add, Flags::NONE, keep, one);
+    b.ret(&[kept]);
+    b.finish_checked().expect("builds")
+}
+
+/// What LIR's shift gives one lane of `bits` bits (`blaze_lir::arith::binary`): the count taken
+/// modulo `bits`.
+fn shifted_lane(op: Op, a: u64, n: u64, bits: u32) -> u64 {
+    let m = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let amount = (n % u64::from(bits)) as u32;
+    match op {
+        Op::Shl => (a << amount) & m,
+        Op::Lshr => a >> amount,
+        _ => {
+            let up = 64 - bits;
+            ((((a << up) as i64) >> up >> amount) as u64) & m
+        }
+    }
+}
+
+/// A vector `shl`/`lshr`/`ashr` matches LIR's lane-wise shift for 8-, 16-, 32- and 64-bit
+/// lanes, by loaded counts (in range and past the lane's width) and by constant splats, on the
+/// baseline machine (SSE2 immediates, lane by lane otherwise) and with AVX2 (`vpsllv`/`vpsrlv`/
+/// `vpsrav`, and 256-bit vectors). `rcx` (the fourth argument) is whole after it.
+#[test]
+fn vector_shifts_match_lir() {
+    use blaze_lir::Scalar;
+    let avx2 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::AVX2 };
+    let host_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for (machine, width) in [(X86_64_LINUX, 16usize), (avx2, 16), (avx2, 32)] {
+        if machine.features != 0 && !host_avx2 {
+            continue;
+        }
+        for elem in [Scalar::I8, Scalar::I16, Scalar::I32, Scalar::I64] {
+            let lane_bytes = match elem {
+                Scalar::I8 => 1usize,
+                Scalar::I16 => 2,
+                Scalar::I32 => 4,
+                _ => 8,
+            };
+            let bits = 8 * lane_bytes as u32;
+            let lanes = (width / lane_bytes) as u32;
+            for op in [Op::Shl, Op::Lshr, Op::Ashr] {
+                let consts = [None, Some(0), Some(1), Some(u64::from(bits) - 1), Some(u64::from(bits) + 3)];
+                for k in consts {
+                    let exec = placed_on(&vector_shift_of(op, elem, lanes, k), machine);
+                    for round in 0..4 {
+                        let a: [u8; 32] = core::array::from_fn(|_| next() as u8);
+                        // Counts in range, then (round 3) any byte, past the lane's width too.
+                        let n: [u8; 32] = core::array::from_fn(|i| {
+                            let r = next() as u8;
+                            if i % lane_bytes != 0 { 0 } else if round < 3 { r % bits as u8 } else { r }
+                        });
+                        let mut out = [0x55u8; 32];
+                        let got = call4(&exec, a.as_ptr() as u64, n.as_ptr() as u64, out.as_mut_ptr() as u64, 0x1234_5678);
+                        bstd::test::assert_eq!(got, 0x1234_5679, show_with(|o| _ = o.str("rcx whole after the shift")));
+                        for lane in 0..lanes as usize {
+                            let at = lane * lane_bytes;
+                            let read = |bytes: &[u8]| bytes[at..at + lane_bytes].iter().rev().fold(0u64, |acc, &x| (acc << 8) | u64::from(x));
+                            let count = k.unwrap_or_else(|| read(&n));
+                            let want = shifted_lane(op, read(&a), count, bits);
+                            bstd::test::assert_eq!(
+                                read(&out),
+                                want,
+                                show_with(|o| _ = o.str(op.name()).str(" of ").int(lanes).str(" x i").int(bits).str(", lane ").int(lane).str(", count ").int(count).str(", features ").int(machine.features))
+                            );
+                        }
+                        assert!(out[width..].iter().all(|&x| x == 0x55), "nothing past the vector written");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn placed_on(func: &Func<A>, machine: Machine) -> Executable {
+    let alloc = blaze_own::testing::heap().alloc();
+    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
+    let emitted = Sota::standalone().emit(verified, &NoNames, machine, alloc).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
+    assert!(emitted.relocs.is_empty(), "the function names nothing outside itself");
+    let code = emitted.code;
+    Executable::written(code.len(), 0, |out, _| out.copy_from_slice(&code)).expect("the code maps")
+}
+
+fn call4(exec: &Executable, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the code is an emitted System V function of four integer parameters and one
+    // integer return, mapped executable for as long as `exec` lives, naming nothing outside.
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64) -> u64>(exec.code_address() as usize) };
+    f(a, b, c, d)
 }

@@ -984,6 +984,16 @@ pub(crate) fn psrldq<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, imm8: u8) {
     buf.extend_from_slice(&[0x0f, 0x73, modrm(3, 3, dst), imm8]);
 }
 
+/// SSE2 shift of each lane of `dst` by `imm8` (`66 [REX] 0F <opc> /ext ib`). `opc`: `0x71`
+/// (16-bit lanes), `0x72` (32-bit), `0x73` (64-bit). `ext`: `6` (`psll`), `2` (`psrl`), `4`
+/// (`psra`, 16- and 32-bit lanes only). A count at or past the lane's width gives zero (`psll`,
+/// `psrl`) or the sign in every bit (`psra`).
+pub(crate) fn vec_shift_imm<A: Allocator>(buf: &mut Vec<u8, A>, opc: u8, ext: u8, dst: XReg, imm8: u8) {
+    buf.push(0x66);
+    emit_rex(buf, false, 0, 0, dst);
+    buf.extend_from_slice(&[0x0f, opc, modrm(3, ext, dst), imm8]);
+}
+
 // -----------------------------------------------------------------------------
 // x86-64 Native Target-CPU Intrinsics: VEX3, BMI2 (`mulx`/`shlx`/`shrx`/`sarx`),
 // FMA3 (`vfmadd213sd`/`ss`/`pd`/`ps`), and AVX2 3-operand non-destructive SIMD!
@@ -1126,6 +1136,38 @@ pub(crate) fn avx_vec_int_0f38<A: Allocator>(
 ) {
     emit_vex3(buf, false, dst, 0, src2, 2, src1, l256, 1); // VEX.{128,256}.66.0F38.WIG <opc> /r
     buf.extend_from_slice(&[opc, modrm(3, dst, src2)]);
+}
+
+/// AVX/AVX2 3-operand form of [`vec_shift_imm`]: `VEX.{128,256}.66.0F <opc> /ext ib`, the result in
+/// `dst` (`VEX.vvvv`), the shifted vector `src`.
+pub(crate) fn avx_vec_shift_imm<A: Allocator>(
+    buf: &mut Vec<u8, A>,
+    l256: bool,
+    opc: u8,
+    ext: u8,
+    dst: XReg,
+    src: XReg,
+    imm8: u8,
+) {
+    emit_vex3(buf, false, 0, 0, src, 1, dst, l256, 1);
+    buf.extend_from_slice(&[opc, modrm(3, ext, src), imm8]);
+}
+
+/// AVX2 per-lane variable shift, `VEX.{128,256}.66.0F38.W{0,1} <opc> /r`: `dst = src` shifted by
+/// `count`'s matching lane. `opc`: `0x45` (`vpsrlvd`, `w64`: `vpsrlvq`), `0x46` (`vpsravd`, 32-bit
+/// lanes only), `0x47` (`vpsllvd`, `w64`: `vpsllvq`). A count at or past the lane's width gives
+/// zero (logical) or the sign in every bit (`vpsravd`).
+pub(crate) fn avx2_shift_var<A: Allocator>(
+    buf: &mut Vec<u8, A>,
+    l256: bool,
+    w64: bool,
+    opc: u8,
+    dst: XReg,
+    src: XReg,
+    count: XReg,
+) {
+    emit_vex3(buf, w64, dst, 0, count, 2, src, l256, 1);
+    buf.extend_from_slice(&[opc, modrm(3, dst, count)]);
 }
 
 /// AVX 3-operand non-destructive 128-bit or 256-bit FP SIMD (`vaddpd/ps`, `vmulpd/ps`, `vsubpd/ps`).
