@@ -741,6 +741,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       4.97 GB live at the phases' end (4.07 GB at most), the reader index 1.14 GB of them. Its
       parts now each take their own handle (`EngineAllocs`: index, rows, read pool, cells,
       rest), printed in the tail line.
+  - **Mistake a check would have caught:** a cold run (`fs16`, about 40 minutes) measured a
+    stale blaze: the build's output was cut to its first 30 lines, all cargo's manifest
+    warnings, so neither its end nor its exit was seen. A measuring script should refuse a
+    binary older than the tree's newest source file, or print the binary's build stamp first.
   - **Mistake (rule 72), twice more:** import lists in blaze-engine edited with a Python
     script, and a tuple in engine_check.rs with `sed`, both while adding `EngineAllocs`.
   - **Mistake (rule 72):** `Tally`'s first draft was appended to engine_memory.rs with a shell
