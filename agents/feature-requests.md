@@ -746,7 +746,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       and the rest grows to 1.02 GB (the reader edits built from it). Anonymous peak 9.19 GB.
     - The cell table (6.5M cells) now takes 8-byte slots (a 32-bit tag, a u32 row; 16 before),
       a u32 sorted index, and ids and values in columns of their own (`fs18`): cells 1.14 →
-      0.95 GB, anonymous peak 9.19 → 8.97 GB, footprint at most 14.05 → 13.75 GB. Same answer.
+      0.95 GB (counted). The anonymous peak was 8.97 GB (`fs18`) and 9.19 GB (`fs19`) on the
+      same binary, 9.19 GB before (`fs17`): the spread between two runs, about 0.2 GB, is as
+      large as the saving, so no drop in the peak is claimed. `fs18`/`fs19` ran on a new VM,
+      Bodies 254–257 s against 219–244 s on the old (Heads' CPU rose too). Same answer.
   - **Mistake a check would have caught:** a cold run (`fs16`, about 40 minutes) measured a
     stale blaze: the build's output was cut to its first 30 lines, all cargo's manifest
     warnings, so neither its end nor its exit was seen. A measuring script should refuse a
