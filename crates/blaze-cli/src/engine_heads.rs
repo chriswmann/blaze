@@ -2748,9 +2748,16 @@ pub(crate) struct Listings {
     /// The tool every stored listing's key holds (rule 52).
     tool: blaze_drive::Tool,
     lists: blaze_core::SharedMap<ListingKey, &'static Listing, SharedAlloc<'static>>,
-    /// Each listing record this request read or made, by key, with its bytes on the heap.
+    /// Each crate's join record this request read or made, by key, with its bytes on the heap.
     held: blaze_core::SharedMap<Key, Held, SharedAlloc<'static>>,
-    /// The keys of `held` already put ([`HeadsStage::put_listings`]).
+    /// Each file's part record this request read or made, by key, its bytes not kept (traced
+    /// 2026-12-16: a cold `blaze check .` of blaze held 115 MB of parts' bytes to its end, none
+    /// asked for again).
+    parts: blaze_core::SharedMap<Key, PartHeld, SharedAlloc<'static>>,
+    /// The bytes of each part made and not yet put, each key once: taken, put and freed by the
+    /// merge ([`Listings::put_made`]).
+    to_put: blaze_core::lock::Lock<Vec<(Key, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>>,
+    /// The keys of `held` and `parts` already put ([`HeadsStage::put_listings`]).
     put: blaze_core::SharedSet<Key, SharedAlloc<'static>>,
     /// Each crate's `CrateScope` CAS record key (`Input::at`, which cryptographically covers
     /// the whole `CrateScope` payload: `names`, `items`, and `expansions`), avoiding O(bytes)
@@ -2771,13 +2778,46 @@ pub(crate) struct Listings {
     full: CachePadded<AtomicU32>,
 }
 
-/// A listing record this request holds ([`Listings::held`]): read from the store (named by the
-/// root, not put) or made now (put at the merge), a crate's join or a file's part.
+/// A crate's join record this request holds ([`Listings::held`]): read from the store (named by
+/// the root, not put) or made now (put at the merge). Its bytes are the opened listing's strings,
+/// so they live as long as the listing does.
 #[derive(Clone, Copy)]
 struct Held {
     bytes: &'static [u8],
     made: bool,
-    join: bool,
+}
+
+/// A file's part this request read or made ([`Listings::parts`]): its bytes' digest, so a second
+/// value under its key is refused (rule 21), and whether it was made now (put at the merge) or
+/// read (named by the root). Its bytes are not kept: its rows go into its crate's join, which is
+/// what the listing holds, and a made part's bytes wait in [`Listings::to_put`] only until the put.
+#[derive(Clone, Copy)]
+struct PartHeld {
+    digest: ContentId,
+    made: bool,
+}
+
+/// A file part's bytes for one join ([`Listings::list_crate`]): borrowed from the store's
+/// snapshot, or owned (decoded from an envelope, or made now). Dropped once the join is encoded.
+enum PartBytes<'s> {
+    Store(&'s [u8]),
+    Owned(Vec<u8, Alloc<'static>>),
+}
+
+impl PartBytes<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            PartBytes::Store(bytes) => bytes,
+            PartBytes::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+/// What a part's key found ([`Listings::stored_part`]): as [`Found`], its bytes not kept.
+enum PartFound<'s> {
+    Bytes(PartBytes<'s>),
+    Absent,
+    NoStore,
 }
 
 /// What a listing record's key found ([`Listings::stored`]). A read that failed is not here: it
@@ -2844,7 +2884,9 @@ impl Listings {
             snapshot,
             tool,
             lists: blaze_core::SharedMap::new_in("engine.heads: each crate's listing once a request", heap.shared()),
-            held: blaze_core::SharedMap::new_in("engine.heads: each listing record read or made, by key", heap.shared()),
+            held: blaze_core::SharedMap::new_in("engine.heads: each listing join read or made, by key", heap.shared()),
+            parts: blaze_core::SharedMap::new_in("engine.heads: each listing part read or made, by key", heap.shared()),
+            to_put: blaze_core::lock::Lock::new("engine.heads: the listing parts made and not yet put", Vec::new_in(heap.shared())),
             put: blaze_core::SharedSet::new_in("engine.heads: each listing record put", heap.shared()),
             scope_keys: blaze_core::SharedMap::new_in("engine.heads: each crate scope's CAS key", heap.shared()),
             made: CachePadded::new(AtomicU32::new(0)),
@@ -2895,12 +2937,55 @@ impl Listings {
         }
     }
 
-    /// `bytes` held under `key` (read, or `made` now and put at the merge). Two makes of one key
-    /// that are not equal are two values under one key (rule 21): refused by name.
-    fn hold(&self, key: Key, bytes: &'static [u8], made: bool, join: bool) -> Result<(), &'static str> {
-        match self.held.pin().try_insert(key, Held { bytes, made, join }) {
+    /// File part `key`'s record in the store, its bytes borrowed from the snapshot (or owned,
+    /// when an envelope decodes), never kept past the caller's join. A part made earlier this
+    /// request is not in the snapshot (it was put after it was taken): `Absent`, and made again,
+    /// equal bytes under its key (`hold_part`), not put twice.
+    fn stored_part(&self, key: Key) -> Result<PartFound<'_>, ListingError> {
+        let Some(snapshot) = self.snapshot.as_ref() else { return Ok(PartFound::NoStore) };
+        match snapshot.get(key) {
+            Ok(Some(bytes)) => match crate::store::record_codec::decode_if_envelope_in(
+                bytes,
+                crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
+                self.heap.handle(),
+            ) {
+                Ok(crate::store::record_codec::Decoded::Borrowed(raw)) => Ok(PartFound::Bytes(PartBytes::Store(raw))),
+                Ok(crate::store::record_codec::Decoded::Owned(decompressed)) => Ok(PartFound::Bytes(PartBytes::Owned(decompressed))),
+                Err(why) => Err(ListingError::Decode { key, why }),
+            },
+            Ok(None) => Ok(PartFound::Absent),
+            Err(why) => Err(ListingError::StoreRead { key, why: crate::front_load::store_refusal(key, why) }),
+        }
+    }
+
+    /// `bytes` held under join `key` (read, or `made` now and put at the merge). Two makes of one
+    /// key that are not equal are two values under one key (rule 21): refused by name.
+    fn hold(&self, key: Key, bytes: &'static [u8], made: bool) -> Result<(), &'static str> {
+        match self.held.pin().try_insert(key, Held { bytes, made }) {
             Ok(_) => Ok(()),
             Err(occupied) if occupied.current.bytes == bytes => Ok(()),
+            Err(_) => {
+                self.unequal.fetch_add(1, Ordering::Relaxed);
+                Err(LISTINGS_UNEQUAL)
+            }
+        }
+    }
+
+    /// Part `key`'s `bytes` noted (read, or `made` now): the first make's copy waits in
+    /// [`Listings::to_put`] for the merge; a second value of other bytes under one key is refused
+    /// by name (rule 21); an equal second is nothing more.
+    fn hold_part(&self, key: Key, bytes: &[u8], made: bool) -> Result<(), &'static str> {
+        let digest = listing_record::bytes_digest(bytes);
+        match self.parts.pin().try_insert(key, PartHeld { digest, made }) {
+            Ok(_) => {
+                if made {
+                    let mut owned: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(bytes.len(), self.heap.shared());
+                    owned.extend_from_slice(bytes);
+                    self.to_put.lock().push((key, owned));
+                }
+                Ok(())
+            }
+            Err(occupied) if occupied.current.digest == digest => Ok(()),
             Err(_) => {
                 self.unequal.fetch_add(1, Ordering::Relaxed);
                 Err(LISTINGS_UNEQUAL)
@@ -2998,7 +3083,7 @@ impl Listings {
             match self.stored(at)? {
                 Found::Bytes(bytes) => match listing_record::open_join(bytes, listing_record::Check::Store, g) {
                     Ok(joined) => {
-                        self.hold(at, bytes, false, true)?;
+                        self.hold(at, bytes, false)?;
                         self.read.fetch_add(1, Ordering::Relaxed);
                         return Ok(listing_of(joined, g));
                     }
@@ -3017,8 +3102,9 @@ impl Listings {
         // MADE: the walk (no text), then each file's part.
         let before = Self::filed(records);
         let walked = walk_crate(records, &over.expansions, k, g);
-        let mut all: listing_record::Rows<'static, 'static> = listing_record::Rows::new(g);
-        all.unlisted.extend_from_slice(&walked.unlisted);
+        // Each part's bytes first, then each opened, so its rows borrow its bytes until the join
+        // is encoded and no longer: the listing holds the join's bytes alone.
+        let mut parts: Vec<PartBytes<'_>, Alloc<'static>> = Vec::with_capacity_in(walked.files.len(), g);
         for file in walked.files.iter().copied() {
             // A file no member row holds lists nothing (its heads are a dependency's).
             let Ok(at) = mine.binary_search_by_key(&file, |one| one.file) else { continue };
@@ -3031,33 +3117,42 @@ impl Listings {
             called.extend(calls.iter().map(|(_, one)| *one));
             let part_key = join_key.map(|_| listing_record::part_key(&listing_record::PartKey { krate, file: files[at], heads: &placed, calls: &called }));
             let stored = match part_key {
-                Some(at) => Some((at, self.stored(at)?)),
+                Some(at) => Some((at, self.stored_part(at)?)),
                 None => None,
             };
-            let rows = match stored {
-                Some((at, Found::Bytes(bytes))) => match listing_record::open_part(bytes, g) {
-                    Ok(rows) => {
-                        self.hold(at, bytes, false, false)?;
+            let bytes = match stored {
+                // Opened here to find a damaged record (made again), and again below for its rows.
+                Some((at, PartFound::Bytes(bytes))) => match listing_record::open_part(bytes.bytes(), g) {
+                    Ok(_) => {
+                        self.hold_part(at, bytes.bytes(), false)?;
                         self.parts_read.fetch_add(1, Ordering::Relaxed);
-                        rows
+                        bytes
                     }
                     Err(_) => {
                         self.damaged.fetch_add(1, Ordering::Relaxed);
                         self.make_part(records, k, subject, edition, heads, calls, None)?
                     }
                 },
-                Some((at, Found::Absent)) => self.make_part(records, k, subject, edition, heads, calls, Some(at))?,
-                Some((_, Found::NoStore)) => {
+                Some((at, PartFound::Absent)) => self.make_part(records, k, subject, edition, heads, calls, Some(at))?,
+                Some((_, PartFound::NoStore)) => {
                     self.unstored.fetch_add(1, Ordering::Relaxed);
                     self.make_part(records, k, subject, edition, heads, calls, None)?
                 }
                 None => self.make_part(records, k, subject, edition, heads, calls, None)?,
             };
+            parts.push(bytes);
+        }
+        let mut all: listing_record::Rows<'_, 'static> = listing_record::Rows::new(g);
+        all.unlisted.extend_from_slice(&walked.unlisted);
+        for part in parts.iter() {
+            let rows = listing_record::open_part(part.bytes(), g).map_err(|_| LISTING_NOT_OPENED)?;
             all.append(&rows);
         }
         let joined = listing_record::join(all, g);
         let mut bytes: Vec<u8, Alloc<'static>> = Vec::new_in(g);
         listing_record::encode_join(&joined, &mut bytes);
+        drop(joined);
+        drop(parts);
         let bytes: &'static [u8] = bytes.leak_static();
         let open_check = if cfg!(test) { listing_record::Check::Full } else { listing_record::Check::Store };
         let joined = listing_record::open_join(bytes, open_check, g).map_err(|_| LISTING_NOT_OPENED)?;
@@ -3067,13 +3162,14 @@ impl Listings {
             put_join = false;
         }
         if let Some(at) = join_key.filter(|_| put_join) {
-            self.hold(at, bytes, true, true)?;
+            self.hold(at, bytes, true)?;
         }
         Ok(listing_of(joined, g))
     }
 
-    /// File `subject`'s part, made from its text ([`file_rows`]) and opened from its own bytes;
-    /// held under `key` to be put, unless its make filed an error in `records`' log.
+    /// File `subject`'s part, made from its text ([`file_rows`]): its bytes, which the caller
+    /// opens (rule 26: a part made is a part read); noted under `key` and its copy kept to be put,
+    /// unless its make filed an error in `records`' log.
     #[expect(clippy::too_many_arguments, reason = "a part's inputs: each one of its key's")]
     fn make_part<'n>(
         &self,
@@ -3084,7 +3180,7 @@ impl Listings {
         heads: &[(u32, listing_record::PlacedHead<'n>)],
         calls: &[(u32, listing_record::PlacedCall)],
         key: Option<Key>,
-    ) -> Result<listing_record::Rows<'static, 'static>, &'static str> {
+    ) -> Result<PartBytes<'static>, &'static str> {
         let g = self.heap.handle();
         let before = Self::filed(records);
         let mut rows: listing_record::Rows<'n, 'static> = listing_record::Rows::new(g);
@@ -3107,17 +3203,16 @@ impl Listings {
         });
         let mut bytes: Vec<u8, Alloc<'static>> = Vec::new_in(g);
         listing_record::encode_part(&rows, &mut bytes);
-        let bytes: &'static [u8] = bytes.leak_static();
-        let opened = listing_record::open_part(bytes, g).map_err(|_| LISTING_NOT_OPENED)?;
+        drop(rows);
         self.parts_made.fetch_add(1, Ordering::Relaxed);
         match key {
             Some(_) if Self::filed(records) > before => {
                 self.faulted.fetch_add(1, Ordering::Relaxed);
             }
-            Some(at) => self.hold(at, bytes, true, false)?,
+            Some(at) => self.hold_part(at, &bytes, true)?,
             None => {}
         }
-        Ok(opened)
+        Ok(PartBytes::Owned(bytes))
     }
 
     /// Every listing record made this request and not yet put, put to `store` under its key,
@@ -3126,8 +3221,11 @@ impl Listings {
     fn put_made(&self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, ledger: &mut crate::engine_store::Ledger, stage: Stage) -> Result<u32, CliError> {
         let g = self.heap.handle();
         let put = self.put.pin();
-        let mut puts: Vec<(Key, &'static [u8]), Alloc<'static>> = Vec::new_in(g);
+        // The parts made since the last merge, taken: their bytes are freed once put.
+        let parts = core::mem::replace(&mut *self.to_put.lock(), Vec::new_in(self.heap.shared()));
+        let mut puts: Vec<(Key, &[u8]), Alloc<'static>> = Vec::new_in(g);
         puts.extend(self.held.pin().iter().filter(|(key, held)| held.made && !put.contains(*key)).map(|(key, held)| (*key, held.bytes)));
+        puts.extend(parts.iter().filter(|(key, _)| !put.contains(key)).map(|(key, bytes)| (*key, bytes.as_slice())));
         puts.sort_unstable_by_key(|(key, _)| *key);
         for (key, bytes) in puts.iter() {
             let encoded = crate::store::record_codec::encode_selective_in(
@@ -3148,8 +3246,9 @@ impl Listings {
     /// answer's root names, so each lives while the answer does and the next command reads it.
     fn keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
         let put = self.put.pin();
-        let mut keys: Vec<Key, Alloc<'static>> = Vec::with_capacity_in(self.held.len(), g);
+        let mut keys: Vec<Key, Alloc<'static>> = Vec::with_capacity_in(self.held.len() + self.parts.len(), g);
         keys.extend(self.held.pin().iter().filter(|(key, held)| !held.made || put.contains(*key)).map(|(key, _)| *key));
+        keys.extend(self.parts.pin().iter().filter(|(key, part)| !part.made || put.contains(*key)).map(|(key, _)| *key));
         keys.sort_unstable();
         keys
     }
@@ -3167,7 +3266,7 @@ impl Listings {
             each.push(ContentId(*krate), ContentId(*subjects), *digest);
         }
         let mut joins: Vec<(Key, ContentId), Alloc<'static>> = Vec::new_in(g);
-        joins.extend(self.held.pin().iter().filter(|(_, held)| held.join).map(|(key, held)| (*key, listing_record::bytes_digest(held.bytes))));
+        joins.extend(self.held.pin().iter().map(|(key, held)| (*key, listing_record::bytes_digest(held.bytes))));
         joins.sort_unstable_by_key(|(key, _)| *key);
         let mut bytes = blaze_ids::Hasher::new(LISTINGS_BYTES_DOMAIN);
         for (key, digest) in joins.iter() {
