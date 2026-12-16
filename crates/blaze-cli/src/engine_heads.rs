@@ -785,9 +785,9 @@ impl HeadsStage {
     /// committed records its listings are read from by key (`None`: each made, counted
     /// `unstored`); `tool`: the tool their keys hold (`Handles::tool`). Taken at the table's
     /// making only: a table a Heads phase made keeps that phase's.
-    pub(crate) fn listings(&mut self, heap: &'static blaze_own::Heap, snapshot: Option<&crate::store::SharedSnapshot>, tool: blaze_drive::Tool) -> &Listings {
+    pub(crate) fn listings(&mut self, snapshot: Option<&crate::store::SharedSnapshot>, tool: blaze_drive::Tool) -> &Listings {
         let plant = self.jobs.listings;
-        self.listings.get_or_insert_with(|| Listings::new(heap, plant, snapshot.cloned(), tool))
+        self.listings.get_or_insert_with(|| Listings::new(plant, snapshot.cloned(), tool))
     }
 
     /// The listing records made this request and not yet put, put under their keys at the
@@ -870,7 +870,7 @@ impl HeadsStage {
         // Reuse one immutable post-Names snapshot across all Heads waves so non-member scope
         // records (`core`, `alloc`, `std`, deps) open and validate at most once per request.
         let lazy_snap = heads_snap.get_or_init(|| blaze_own::Share::share(&snapshot_owner));
-        let _ = self.listings(handles.env.heap, Some(&snapshot_owner), handles.tool);
+        let _ = self.listings(Some(&snapshot_owner), handles.tool);
         // The per-item head tasks first ([`HeadsStage::run_items`]), then the crates' tables.
         // Closed-dep impl tables (`!member` with no member in scope) depend only on earlier Names
         // records and overlap directly with `HeadsSetup` and `HeadsSplit` on the same worker pool.
@@ -955,7 +955,7 @@ impl HeadsStage {
             buffer.done.extend(tasks.iter().map(|task| crate::engine_tasks::failed(task, alloc)));
             return Ok(());
         }
-        let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(heap, listings_plant, Some(snapshot_owner.clone()), handles.tool));
+        let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(listings_plant, Some(snapshot_owner.clone()), handles.tool));
         let refused = &mut self.refused;
         // A refusal with the cells it is a function of, each read as the view holds it today
         // (ABSENT where no task defines it: a crate whose names task failed or did not run), so
@@ -2739,7 +2739,8 @@ pub(crate) struct ListingCounts {
 ///
 /// [`HeadsOnce`]: crate::engine_heads_once::HeadsOnce
 pub(crate) struct Listings {
-    heap: &'static blaze_own::Heap,
+    /// Every table and record of it, counted for the profile.
+    heap: &'static blaze_own::Erased<blaze_mem::counted::Tally>,
     plant: ListingsPlant,
     /// The committed records read by key; `None`: none was handed (every listing made and
     /// counted `unstored`).
@@ -2833,8 +2834,10 @@ impl core::fmt::Display for ListingError {
 }
 
 impl Listings {
-    /// An empty table over the request's heap, reading listing records from `snapshot`.
-    pub(crate) fn new(heap: &'static blaze_own::Heap, plant: ListingsPlant, snapshot: Option<crate::store::SharedSnapshot>, tool: blaze_drive::Tool) -> Listings {
+    /// An empty table over the heap, counted as "crate listings" ([`crate::engine_memory::LISTINGS_HEAP`]),
+    /// reading listing records from `snapshot`.
+    pub(crate) fn new(plant: ListingsPlant, snapshot: Option<crate::store::SharedSnapshot>, tool: blaze_drive::Tool) -> Listings {
+        let heap = &crate::engine_memory::LISTINGS_HEAP;
         Listings {
             heap,
             plant,
@@ -2877,10 +2880,10 @@ impl Listings {
             Ok(Some(bytes)) => match crate::store::record_codec::decode_if_envelope_in(
                 bytes,
                 crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
-                self.heap.alloc(),
+                self.heap.handle(),
             ) {
                 Ok(crate::store::record_codec::Decoded::Borrowed(raw)) => {
-                    let mut copy: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(raw.len(), self.heap.alloc());
+                    let mut copy: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(raw.len(), self.heap.handle());
                     copy.extend_from_slice(raw);
                     Ok(Found::Bytes(copy.leak_static()))
                 }
@@ -2954,7 +2957,7 @@ impl Listings {
     /// key or made from its text, and the parts joined (engine_listing_record.rs). Opened from
     /// bytes on either path, so a listing read is a listing made (rule 26).
     fn list_crate<'n>(&self, records: &'n Records<'n>, over: &crate::front_load::CrateRecords<'n>, k: usize, key: blaze_id::CrateItemKey, subjects: &Subjects) -> Result<&'static Listing, ListingError> {
-        let g = self.heap.alloc();
+        let g = self.heap.handle();
         let prefix = key.prefix();
         let edition = NamesSource::edition_of(records, k);
         let krate = listing_record::CrateFacts { tool: self.tool, krate: key.0, edition: edition.map(|one| one.byte()), plant: self.plant.key_tag() };
@@ -3082,7 +3085,7 @@ impl Listings {
         calls: &[(u32, listing_record::PlacedCall)],
         key: Option<Key>,
     ) -> Result<listing_record::Rows<'static, 'static>, &'static str> {
-        let g = self.heap.alloc();
+        let g = self.heap.handle();
         let before = Self::filed(records);
         let mut rows: listing_record::Rows<'n, 'static> = listing_record::Rows::new(g);
         file_rows(records, k, subject, edition, heads, calls, self.plant, g, &mut |row| match row {
@@ -3121,7 +3124,7 @@ impl Listings {
     /// sorted (rule 25), and counted in `ledger` under `stage`; how many. On the coordinator,
     /// at a phase's merge (engine_check.rs, after `put_all`).
     fn put_made(&self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, ledger: &mut crate::engine_store::Ledger, stage: Stage) -> Result<u32, CliError> {
-        let g = self.heap.alloc();
+        let g = self.heap.handle();
         let put = self.put.pin();
         let mut puts: Vec<(Key, &'static [u8]), Alloc<'static>> = Vec::new_in(g);
         puts.extend(self.held.pin().iter().filter(|(key, held)| held.made && !put.contains(*key)).map(|(key, held)| (*key, held.bytes)));
@@ -3153,7 +3156,7 @@ impl Listings {
 
     /// The counts as they stand.
     pub(crate) fn counts(&self) -> ListingCounts {
-        let g = self.heap.alloc();
+        let g = self.heap.handle();
         let mut lists: Vec<([u8; 32], [u8; 32], ContentId), Alloc<'static>> = Vec::with_capacity_in(self.lists.len(), g);
         lists.extend(self.lists.pin().iter().map(|(key, listing)| (key.krate, key.subjects, listing.digest)));
         lists.sort_unstable();
@@ -4450,7 +4453,7 @@ impl HeadsStage {
         type Setup<'p> = Result<Result<CrateSetup<'p>, &'static str>, work::Panicked>;
         // The request's crate listings, lent to every worker as the frozen heads are.
         let head_jobs = self.jobs;
-        let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(heap, head_jobs.listings, Some(snapshot_owner.clone()), handles.tool));
+        let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(head_jobs.listings, Some(snapshot_owner.clone()), handles.tool));
         for (input, records) in cache.slots.iter().copied().flatten() {
             listings.record_scope_key(records.key, input.at);
         }

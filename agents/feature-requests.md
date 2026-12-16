@@ -740,7 +740,13 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     - The engine's own allocations (`Tally` over the request's handle) are 3.69 GB of the
       4.97 GB live at the phases' end (4.07 GB at most), the reader index 1.14 GB of them. Its
       parts now each take their own handle (`EngineAllocs`: index, rows, read pool, cells,
-      rest), printed in the tail line.
+      rest), printed in the tail line. At the phases' end (`fs17`): index 1.19 GB, cells
+      1.14 GB, read pool 0.81 GB (0.35 GB of pairs; the rest each shard's last doubling
+      segment, mostly untouched), rows 0.28 GB, rest 0.26 GB. At the finish the index is freed
+      and the rest grows to 1.02 GB (the reader edits built from it). Anonymous peak 9.19 GB.
+    - The cell table (6.5M cells) now takes 8-byte slots (a 32-bit tag, a u32 row; 16 before),
+      a u32 sorted index, and ids and values in columns of their own (`fs18`): cells 1.14 →
+      0.95 GB, anonymous peak 9.19 → 8.97 GB, footprint at most 14.05 → 13.75 GB. Same answer.
   - **Mistake a check would have caught:** a cold run (`fs16`, about 40 minutes) measured a
     stale blaze: the build's output was cut to its first 30 lines, all cargo's manifest
     warnings, so neither its end nor its exit was seen. A measuring script should refuse a

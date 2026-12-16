@@ -7870,7 +7870,7 @@ fn bodies_phase<'r, 'm, 'p>(
     // it ends and trimmed past `SCRATCH_KEEP`, engine_bodies.rs `run_bodies`, `run_stretch`.) The stored head listings are read by key
     // from the committed snapshot (engine_listing_record.rs): a one-body edit makes none.
     let listing_snapshot = crate::store::Store::snapshot(&*store)?;
-    let listings = rq.heads.listings(heap, listing_snapshot.as_ref(), handles.tool);
+    let listings = rq.heads.listings(listing_snapshot.as_ref(), handles.tool);
     let paged_source = stored_shelf.as_ref().map(|shelf| shelf as &dyn blaze_ladder::front2::buckets::ShelfSource);
     let facts = rq.bodies.run_phase(cx, &mut *store, &mut *read, &handles, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, frame, request_heads.as_ref(), listings, paged_source, at_phase)?;
     if let Some(stored) = lazy_shelf_stored.or(lazy_heads_stored) {
@@ -8902,7 +8902,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
         table.list_too(rq.heads.once_put_keys());
     }
     let listing_snapshot = crate::store::Store::snapshot(&*store)?;
-    let listings = rq.heads.listings(heap, listing_snapshot.as_ref(), handles.tool);
+    let listings = rq.heads.listings(listing_snapshot.as_ref(), handles.tool);
     let mut decided = Buffer::new_in(alloc);
     // The setup's standing strategy (engine_members_record.rs): the wake's names hold every
     // outline this edit moves, so a member none of whose files is among them, or among the

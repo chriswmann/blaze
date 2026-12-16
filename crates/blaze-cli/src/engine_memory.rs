@@ -366,9 +366,12 @@ pub(crate) static DEP_FILES_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::
 pub(crate) static SCOPES_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("scope crates by need"));
 pub(crate) static MODULES_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("module caches"));
 pub(crate) static KEYS_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("expansion keys"));
+/// Each crate's listing and its records (engine_heads.rs `Listings`), made in Heads and read by
+/// Bodies: the request's, not a phase's.
+pub(crate) static LISTINGS_HEAP: blaze_own::Erased<Tally> = blaze_own::Erased::new(Tally::new("crate listings"));
 
 /// Every counted table, in the profile's order.
-pub(crate) static PHASE_HEAPS: [&blaze_own::Erased<Tally>; 6] = [&GOALS_HEAP, &FRONTS_HEAP, &DEP_FILES_HEAP, &SCOPES_HEAP, &MODULES_HEAP, &KEYS_HEAP];
+pub(crate) static PHASE_HEAPS: [&blaze_own::Erased<Tally>; 7] = [&GOALS_HEAP, &FRONTS_HEAP, &DEP_FILES_HEAP, &SCOPES_HEAP, &MODULES_HEAP, &KEYS_HEAP, &LISTINGS_HEAP];
 
 /// The member groups' goal tables (engine_bodies.rs `GroupGoals`), counted: how many were made
 /// and dropped, how many were open at once at most, and their rows when dropped.
