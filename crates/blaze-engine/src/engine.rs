@@ -1615,6 +1615,31 @@ pub trait Pool<'a> {
     fn run(&mut self, tasks: &[Task], buffers: &mut [Buffer<'a>], work: &(dyn Fn(&Self::Cx, &Task, &mut Buffer<'a>) + Sync));
 }
 
+/// The allocators an engine's parts take, one each, so a driver can give each a counting handle
+/// and a profile can name who holds the request's memory (rule 16). [`EngineAllocs::one`] gives
+/// every part the same one.
+#[derive(Clone, Copy)]
+pub struct EngineAllocs<'a> {
+    /// The reader index ([`ReaderIndex`]).
+    pub index: SharedAlloc<'a>,
+    /// The rows this request put, their read lists and the work's own scratch
+    /// ([`crate::Work::rows`]).
+    pub rows: SharedAlloc<'a>,
+    /// The distinct reads ([`crate::Work::pool`]).
+    pub pool: SharedAlloc<'a>,
+    /// The cells moved, visited and owed ([`crate::Work::cells`], `owed_cells`, the stale counts).
+    pub cells: SharedAlloc<'a>,
+    /// Everything else: the plan, the candidates, the open phase's tasks and the scratch.
+    pub rest: SharedAlloc<'a>,
+}
+
+impl<'a> EngineAllocs<'a> {
+    /// Every part in `alloc`.
+    pub fn one(alloc: SharedAlloc<'a>) -> EngineAllocs<'a> {
+        EngineAllocs { index: alloc, rows: alloc, pool: alloc, cells: alloc, rest: alloc }
+    }
+}
+
 /// One request's engine, over the last answer in the form `L` (the module's "The last answer
 /// and this request's writes"), keeping its writes to the reverse index in the strategy `R`
 /// (readers.rs, rule 78: [`Paired`], columns, the engine's; `Mapped`, the old maps, for the
@@ -1675,6 +1700,11 @@ impl<'a, S: Scope, L: LastAnswer> Engine<'a, S, L, Paired<'a>> {
     pub fn new_in(tools: Tools, last: L, edit: &Edit<'_>, scope: S, plant: Plant, alloc: SharedAlloc<'a>) -> Result<Engine<'a, S, L>, EngineError> {
         Engine::with_index_in(tools, last, edit, scope, plant, alloc)
     }
+
+    /// [`Engine::new_in`] with each part in its own allocator ([`EngineAllocs`]).
+    pub fn new_parts_in(tools: Tools, last: L, edit: &Edit<'_>, scope: S, plant: Plant, allocs: EngineAllocs<'a>) -> Result<Engine<'a, S, L>, EngineError> {
+        Engine::with_index_parts_in(tools, last, edit, scope, plant, allocs)
+    }
 }
 
 impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
@@ -1682,11 +1712,17 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// tasks whose key moved, its tasks gone (their cells move to absent), the owed tasks, and
     /// the readers of the owed cells. Its writes to the reverse index are kept in `R`.
     pub fn with_index_in(tools: Tools, last: L, edit: &Edit<'_>, scope: S, plant: Plant, alloc: SharedAlloc<'a>) -> Result<Engine<'a, S, L, R>, EngineError> {
+        Engine::with_index_parts_in(tools, last, edit, scope, plant, EngineAllocs::one(alloc))
+    }
+
+    /// [`Engine::with_index_in`] with each part in its own allocator ([`EngineAllocs`]).
+    pub fn with_index_parts_in(tools: Tools, last: L, edit: &Edit<'_>, scope: S, plant: Plant, allocs: EngineAllocs<'a>) -> Result<Engine<'a, S, L, R>, EngineError> {
+        let alloc = allocs.rest;
         let serial = Gen(last.serial().0 + 1);
-        let view = Overlay::new_in(last, serial, plant, alloc)?;
+        let view = Overlay::new_parts_in(last, serial, plant, &allocs)?;
         let mut engine = Engine {
             alloc,
-            index: R::new_in(alloc, plant),
+            index: R::new_in(allocs.index, plant),
             names: Vec::new_in(alloc),
             edits: Vec::new_in(alloc),
             found: Vec::new_in(alloc),

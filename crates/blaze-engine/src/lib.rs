@@ -77,7 +77,7 @@ mod shell_sim;
 mod sim;
 
 pub use crate::engine::{
-    Answer, Buffer, Cause, CellDigests, CellId, Done, Edit, Engine, EngineError, Entered, Everything, Finished, Gen, Made, Phase, Plant,
+    Answer, Buffer, Cause, CellDigests, CellId, Done, Edit, Engine, EngineAllocs, EngineError, Entered, Everything, Finished, Gen, Made, Phase, Plant,
     ByCell, Planned, Pool, Report, Row, SMap, SSet, STAGES, SVec, Scope, Settle, Stage, StageCount, Stands, Task, Tools, View, by_cell, drive, drive_growing, GROWN_CAP,
     READS_CAP, WAVE_CAP,
 };

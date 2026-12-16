@@ -91,7 +91,7 @@ use blaze_id::ContentId;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
-use crate::engine::{Answer, Cause, CellId, EngineError, Gen, MadeRow, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
+use crate::engine::{Answer, Cause, CellId, EngineAllocs, EngineError, Gen, MadeRow, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
 use crate::read_pool::{ReadPool, SharedPool};
 use crate::last::{Found, LastAnswer, LastError, LastRow, Touched};
 use crate::readers::ReaderEdits;
@@ -694,22 +694,30 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// The request numbered `serial` over `last`: the owed tasks and cells read whole (small by
     /// construction), nothing else read.
     pub fn new_in(last: L, serial: Gen, plant: Plant, alloc: SharedAlloc<'a>) -> Result<Overlay<'a, L>, EngineError> {
+        Overlay::new_parts_in(last, serial, plant, &EngineAllocs::one(alloc))
+    }
+
+    /// [`Overlay::new_in`] with each part in its own allocator ([`EngineAllocs`]): the rows and
+    /// the work's scratch in `rows`, the read pool in `pool`, the cells moved, visited and owed
+    /// in `cells`, the rest in `rest`.
+    pub fn new_parts_in(last: L, serial: Gen, plant: Plant, allocs: &EngineAllocs<'a>) -> Result<Overlay<'a, L>, EngineError> {
+        let alloc = allocs.rest;
         let mut owed_tasks: SMap<'a, Name, Planned> = BTreeMap::new_in(alloc);
         for planned in last.owed(Alloc::from(alloc))?.iter() {
             owed_tasks.insert(planned.name, *planned);
         }
-        let mut owed_cells: SMap<'a, CellId, Gen> = BTreeMap::new_in(alloc);
+        let mut owed_cells: SMap<'a, CellId, Gen> = BTreeMap::new_in(allocs.cells);
         for (cell, at) in last.owed_cells(Alloc::from(alloc))?.iter() {
             let id = last.cell_id(*cell).ok_or(EngineError::LastUnnamed { what: "an owed cell", by: None })?;
             owed_cells.insert(id, Gen(at.0));
         }
         let work = Work {
-            alloc,
+            alloc: allocs.rows,
             serial,
             plant,
-            rows: BTreeMap::new_in(alloc),
-            pool: ReadPool::shared_in(alloc),
-            cells: CellTable::new_in(alloc),
+            rows: BTreeMap::new_in(allocs.rows),
+            pool: ReadPool::shared_in(allocs.pool),
+            cells: CellTable::new_in(allocs.cells),
             readers: ReaderEdits::new_in(alloc),
             by_file: BTreeMap::new_in(alloc),
             findings: BTreeMap::new_in(alloc),
@@ -717,8 +725,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             owed_cells,
         };
         Ok(Overlay {
-            last, work, plant, refused: AtomicBool::new(false), stale: BTreeMap::new_in(alloc),
-            owed_visited: BTreeSet::new_in(alloc), replaced_again: BTreeSet::new_in(alloc), saw_calls: 0, reads_held: 0, compared: 0,
+            last, work, plant, refused: AtomicBool::new(false), stale: BTreeMap::new_in(allocs.cells),
+            owed_visited: BTreeSet::new_in(allocs.cells), replaced_again: BTreeSet::new_in(alloc), saw_calls: 0, reads_held: 0, compared: 0,
         })
     }
 
