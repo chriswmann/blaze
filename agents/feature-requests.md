@@ -750,6 +750,19 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
       same binary, 9.19 GB before (`fs17`): the spread between two runs, about 0.2 GB, is as
       large as the saving, so no drop in the peak is claimed. `fs18`/`fs19` ran on a new VM,
       Bodies 254–257 s against 219–244 s on the old (Heads' CPU rose too). Same answer.
+    - The peak (8.97–9.19 GB anonymous) is now at the end of Bodies, not the save: the request
+      arena 5.8–5.9 GB resident against 4.8–5.0 GB live, glibc's heap about 2.15 GB resident.
+      1.5 GB of the heap made in Heads stays live to the end. The crate listings
+      (`LISTINGS_HEAP`, "crate listings") hold 492 MB of it. A cold run under jemalloc's
+      sampler (`fs21`: `LD_PRELOAD=libjemalloc.so.2`, `MALLOC_CONF=prof:true,
+      lg_prof_interval:33`; each dump's samples scaled by `1/(1-exp(-size/rate))` as jeprof
+      does, then the binary's frames named by `addr2line -a`; blaze keeps frame pointers on
+      Linux) names the rest at the end of Bodies (1.66 GB estimated against 1.51 GB counted):
+      the listings' opened tables 175 MB and their made record bytes 243 MB (leaked, kept after
+      their put), the checkout cache 91 MB, Bodies' groups 57 MB, `Unframe::owned` 67 MB,
+      `join_runs` 50 MB, zstd decodes 56 MB, then a tail of 20–40 MB holders. No single holder
+      past the listings is worth a change of design; the listings' record bytes could go after
+      their put (about 0.24 GB) once `Listings` reads a put record back by key.
   - **Mistake a check would have caught:** a cold run (`fs16`, about 40 minutes) measured a
     stale blaze: the build's output was cut to its first 30 lines, all cargo's manifest
     warnings, so neither its end nor its exit was seen. A measuring script should refuse a
