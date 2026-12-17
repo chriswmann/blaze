@@ -120,8 +120,11 @@ Known gaps, as found in the tree:
   "tail request arena" line) and about 1.4 GB of heap made in Heads, 0.33 GB of it the crate
   listings. Those runs left about 31,000 bodies unchecked behind failed scripts. Since
   x86-64 vector shifts were built (2026-12-16), blaze-cli's and blaze-emit's scripts run, about
-  28,000 more bodies are checked, and `blaze check .` is killed for memory at the end of Lints
-  (a `query` region 1.6 → 5.0 GB; feature-requests, run `shr1`). Still unchecked: cranelift's,
+  28,000 more bodies are checked. A save over a stored answer then made every changed
+  entry before running a page, and was killed for memory at the end of Lints (run `shr1`).
+  Since 2026-12-17 it makes 4096 pages' entries at a time (`DELTA_RANGE_PAGES`). Runs
+  `range1`–`range3` saved with no kill (`query` at most 3.1 GB), but each filled the
+  session's disk and stored no answer (feature-requests). Still unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
   GitHub Actions must be enabled on the

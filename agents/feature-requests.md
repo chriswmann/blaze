@@ -799,6 +799,24 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     10 s at the end of Lints, beside `api` 8.2 GB. The sampler saw a second 64 GiB reservation
     grow to 4.07 GB (in `fs22` the same phase held 0.9 GB there) on top of the engine arena's
     4.4 GB. Not yet traced: what the `query` region holds at the end of Lints.
+  - **Traced and fixed (2026-12-17, runs `save1`, `probe1`, `range1`–`range3`, `05c35f1c`):**
+    the `query` region is the save's scoped arena. The killed run saved over the last stored
+    answer (`fs22`'s; the killed runs stored none), so it took `encode_changes_radix`, which
+    made every changed entry of the answer (`Changed`: one serialised vector per row, cell,
+    cause, record, owed entry, file and reader) before running any page. Most entries had
+    changed, since the scripts now pass. A probe printed "before encode: live 0" and the
+    kill came before the first page batch, the arena at 5.26 GB. Streaming the page puts
+    alone (`PageBuilt::take_put`, run `save1`) did not stop the kill. Fix: `Changed` holds
+    one range of `DELTA_RANGE_PAGES` (4096) pages, an entry of another range is not made,
+    and each range's pages run and are put before the next range's entries are made. Three
+    runs since then end Lints and save with no kill: `query` at most 3.1 GB, footprint at
+    most 14.2–14.3 GB.
+  - **Open (2026-12-17): the save fills the session's disk.** Each of those runs wrote about
+    3–8 GB of pages into a 23 → 34 GB store, ran the volume out of space (the profile's
+    write failed with an empty `.bstd-new` file), and stored no answer the next run could use.
+    So each run started from `fs22`'s answer again. `blaze gc` was stopped before it finished
+    (no space). Not shown: whether a save that changes most pages completes with room to
+    write.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with
