@@ -817,6 +817,12 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     So each run started from `fs22`'s answer again. `blaze gc` was stopped before it finished
     (no space). Not shown: whether a save that changes most pages completes with room to
     write.
+  - **`blaze gc` over-reports what it freed (2026-12-17):** it printed "28.01 GiB -> 9.86 GiB
+    (18.14 GiB freed; budget 12.00 GiB); 9 slices, 0 roots evicted, 124 files unlinked". The
+    volume's free space went from 4.9 GB to 8.6 GB, and the store still held 141 segments,
+    33 GB apparent and 30 GB on disk. That includes four 4 GB segments written by the three
+    failed saves above. A check that would have caught it: gc reporting the store's bytes on
+    disk before and after, not its own accounting.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with
