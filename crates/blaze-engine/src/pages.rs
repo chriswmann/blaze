@@ -518,7 +518,8 @@ pub struct Encoded<'a> {
     /// Prefix length of [`Encoded::puts`] that are new task pages (excluding radix shards, directory
     /// sub-records, and the top root).
     pub task_puts: u32,
-    /// New task pages the caller took and put as they were built ([`WholePageBuilt::take_put`]):
+    /// New task pages the caller took and put as they were built ([`WholePageBuilt::take_put`],
+    /// [`PageBuilt::take_put`]):
     /// not in [`Encoded::puts`]. The new task pages in all are `task_puts + task_puts_taken`.
     pub task_puts_taken: u32,
     /// Non-zero auxiliary records owned by the root (radix page leaf shards, file directory shards,

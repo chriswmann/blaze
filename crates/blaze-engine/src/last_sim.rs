@@ -906,7 +906,27 @@ fn encode_changes_repages_when_growing_from_small_base() {
         let paged = dag_request(Answer::from_pages(&stored, base_root.serial, alloc()), &big_files, outline, scope, &values, &big_readers).expect("paged big");
         assert_eq!(&eager.entered[..], &paged.entered[..], "same tasks entered on paged vs in-memory base");
         let paged_kept = Kept::after(crate::SMap::new_in(alloc()), paged.answer, &paged.causes, crate::SMap::new_in(alloc()));
-        encode_changes(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b))).expect("repage encode_changes")
+        let plain = encode_changes(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b))).expect("repage encode_changes");
+        // The same repage with every other page taken as it is built (`PageBuilt::take_put`, the
+        // command's bounded save): the same root, the taken pages counted, none in `puts` twice.
+        let mut taken_keys: StdVec<Key> = StdVec::new();
+        let taking = crate::pages::encode_changes_radix(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b)), |jobs| {
+            let mut out = blaze_own::Vec::with_capacity_in(jobs.len(), alloc());
+            for (at, job) in jobs.iter().enumerate() {
+                let mut one = job.run(alloc());
+                if at % 2 == 0 && let Some((key, _)) = one.take_put() {
+                    taken_keys.push(key);
+                }
+                out.push(one);
+            }
+            out
+        })
+        .expect("repage encode_changes, pages taken");
+        assert_eq!(taking.root, plain.root, "taking pages moves no page and no root of a repage");
+        assert!(!taken_keys.is_empty() && taking.task_puts_taken as usize == taken_keys.len(), "the repage's taken pages are counted");
+        assert_eq!(taking.task_puts + taking.task_puts_taken, plain.task_puts, "the repage's new task pages in all are the plain encode's");
+        assert!(taken_keys.iter().all(|key| taking.puts.iter().all(|(put, _)| put != key)), "a taken page is not in `puts` as well");
+        plain
     };
     let mem_kept = Kept::after(base_kept.causes, eager.answer, &eager.causes, base_kept.records);
     let expected = encode(&mem_kept, Some(&base_root), alloc());

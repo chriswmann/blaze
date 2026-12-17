@@ -2116,8 +2116,14 @@ fn save<'m, D: Driver, S: Sharing>(
     let mut taken_puts = (0u32, 0u64, 0u64);
     let mut encoded = match last {
         Some(stored) => {
+            // The encoder makes one range of pages' entries at a time and calls this once per range;
+            // as in a whole encode below, each batch's changed pages are put as soon as it is built
+            // (`PageBuilt::take_put`). So the save holds one range's entries and one batch's page
+            // bytes, not every changed page's (runs `shr1`, `probe1`: an edit that changed most of
+            // blaze's pages was killed building them all, the save's arena at 5.26 GB).
             let mut pool_err: Option<CliError> = None;
             let mut snap_err: Option<CliError> = None;
+            let mut put_err: Option<CliError> = None;
             let encoded = pages::encode_changes_radix(
                 kept,
                 stored.root,
@@ -2129,18 +2135,41 @@ fn save<'m, D: Driver, S: Sharing>(
                         None
                     }
                 },
-                |jobs| match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
-                    Ok(built) => built,
-                    Err(error) => {
-                        keep_first(&mut pool_err, error);
-                        blaze_own::Vec::new_in(alloc)
+                |jobs| {
+                    // A failed range fails the save: no later range's pages are run or put.
+                    if pool_err.is_some() || put_err.is_some() {
+                        return blaze_own::Vec::new_in(alloc);
                     }
+                    let mut all = blaze_own::Vec::with_capacity_in(jobs.len(), alloc);
+                    for batch in jobs.chunks(PAGE_PUT_BATCH) {
+                        let built = match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", batch, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
+                            Ok(built) => built,
+                            Err(error) => {
+                                keep_first(&mut pool_err, error);
+                                return blaze_own::Vec::new_in(alloc);
+                            }
+                        };
+                        for mut one in built {
+                            if let Some((key, bytes)) = one.take_put() {
+                                if let Err(error) = store.put_local(cx, key, &bytes) {
+                                    keep_first(&mut put_err, error);
+                                    return blaze_own::Vec::new_in(alloc);
+                                }
+                                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                                taken_puts.0 += 1;
+                                taken_puts.1 += len;
+                                taken_puts.2 = taken_puts.2.max(len);
+                            }
+                            all.push(one);
+                        }
+                    }
+                    all
                 },
             );
             if let Some(error) = snap_err {
                 return Err(error);
             }
-            if let Some(error) = pool_err {
+            if let Some(error) = pool_err.or(put_err) {
                 return Err(error);
             }
             encoded.map_err(page_error)?

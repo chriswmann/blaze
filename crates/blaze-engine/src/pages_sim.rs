@@ -950,6 +950,39 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
     )
     .expect("incremental radix encode");
 
+    // The same edit with every other changed page taken as it is built (`PageBuilt::take_put`,
+    // the command's bounded save): the same root, and the records taken plus `puts` are the
+    // plain encode's, each once.
+    let mut taken_put: StdVec<(Key, StdVec<u8>)> = StdVec::new();
+    let taking = crate::pages::encode_changes_radix(
+        &edit_kept,
+        &root_v1,
+        alloc(),
+        |key| store.get(&key).map(|bytes| Sealed::hashed(key, bytes)),
+        |jobs| {
+            let mut out = blaze_own::Vec::with_capacity_in(jobs.len(), alloc());
+            for (at, job) in jobs.iter().enumerate() {
+                let mut one = job.run(alloc());
+                if at % 2 == 0 && let Some((key, bytes)) = one.take_put() {
+                    taken_put.push((key, bytes.iter().copied().collect()));
+                }
+                out.push(one);
+            }
+            out
+        },
+    )
+    .expect("incremental radix encode, pages taken");
+    assert_eq!(taking.root, edited.root, "taking pages moves no page and no root");
+    assert!(!taken_put.is_empty() && taking.task_puts_taken as usize == taken_put.len(), "the taken pages are counted: {} taken, {} counted", taken_put.len(), taking.task_puts_taken);
+    assert_eq!(taking.task_puts + taking.task_puts_taken, edited.task_puts, "the new task pages in all are the plain encode's");
+    let mut written = taken_put;
+    written.extend(taking.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())));
+    written.sort();
+    let mut expected: StdVec<(Key, StdVec<u8>)> = edited.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())).collect();
+    expected.sort();
+    assert!(written == expected, "the records written equal the plain encode's, each once");
+    drop(taking);
+
     assert_eq!(shards_fetched, 4, "4-page edit across 4 shards must fetch only those 4 leaf shards");
     assert_eq!(edited.task_puts, 4, "only the 4 changed task pages (3 tasks + 1 file) were written");
     let task_puts = edited.task_puts as usize;
