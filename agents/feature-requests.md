@@ -831,6 +831,31 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     in every cold run), `query` 0.4 GB. The engine arena's reservation held 6.7 GB at the end
     of Bodies. So the holder is not the save's arena this time but the request arena of a run
     over a stored answer. Not yet traced.
+  - **Traced (2026-12-19, runs `warm1`–`warm3`, `nob1`, `nob2`): two causes, neither fixed.**
+    1. **A rerun never finds the last answer.** Every rerun's profile says "base none:
+       answered in full", and its save takes the whole encode (no `encode_changes_radix`
+       call). After a run that stored its answer (`warm2`: 65,536 pages, 12.2 GB), `blaze gc
+       --dry-run` counts 174 MiB live in 13 roots, so the answer's root is gone. Probable
+       cause (read in the code, not yet shown by a run): the detached background gc
+       (`after_answer_printed`) evicts roots oldest first (blaze-cas core.rs
+       `evict_from_reach`) down to the low watermark, 9 GiB of the default 12 GiB budget.
+       A root is protected only if the gc's own process touched it or another command holds
+       a lease on it, and a detached gc touches nothing. So an answer bigger than 9 GiB is
+       always evicted, newest included. Small projects keep their answers: two checks of a
+       project with a native build script entered nothing the second time. Not shown: a run
+       with `BLAZE_STORE_MAX_GB=0` then a rerun that uses the base (both `nob` runs were
+       killed before they stored). Fix to decide: protect each checkout's newest answer
+       (its fate group) from LRU eviction, or size the default budget from the answers it
+       holds.
+    2. **Every full run is at the memory ceiling.** With nothing reused, each run is a full
+       check: 2 of 6 survived (`cold1`, `warm2`), 4 were killed within 10 s of Lints ending
+       (`warm1`, `warm3`, `nob1`; `nob2` with `--workers 3`). In `warm2`'s profile ("tail
+       request arena") the request arena holds 5.1 GB live and 11.4 GB committed when the
+       engine finishes, and `Root::trim_free` gives back only 1.6 GB. It purges only classes
+       of at least three pages (blaze-mem root.rs), so free blocks of the small classes keep
+       about 6 GB resident while the lines and the save take their own. The finish also grows
+       "the engine's rest" from 0.26 to 1.46 GB. Not measured: which classes hold the free
+       bytes (no per-class free count exists: build it first, rule 88).
   - **`blaze clean` refuses blaze's own temp files (2026-12-17):** three runs that filled the disk
     each left an empty `.blaze/v2/.profile.txt.<hex>.<pid>.bstd-new`, from bstd's atomic write
     (the temp file was made, the write failed, and nothing removed it). `blaze clean . --store`

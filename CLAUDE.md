@@ -126,7 +126,11 @@ Known gaps, as found in the tree:
   `range1`–`range3` saved with no kill (`query` at most 3.1 GB), but each filled the
   session's disk and stored no answer (feature-requests). From an empty store (2026-12-19) a
   cold run stores its answer (store 26 GB). The next run over it, with nothing edited, is
-  killed early in Lints with `api` at 11.5 GB (run `warm1`; not traced). Still unchecked: cranelift's,
+  killed early in Lints with `api` at 11.5 GB (run `warm1`). Traced (feature-requests,
+  2026-12-19): no rerun finds the last answer (probably the background gc's LRU eviction,
+  which an answer over 9 GiB never survives), so every run is a full check. Within 10 s of
+  Lints ending, about 6 GB of the request arena's free small blocks are still resident.
+  4 of 6 full runs were killed there. Still unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
   GitHub Actions must be enabled on the
