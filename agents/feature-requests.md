@@ -823,6 +823,20 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     33 GB apparent and 30 GB on disk. That includes four 4 GB segments written by the three
     failed saves above. A check that would have caught it: gc reporting the store's bytes on
     disk before and after, not its own accounting.
+  - **Measured (2026-12-19, runs `cold1`, `warm1`, store wiped first):** the cold run finishes
+    (exit 1 for its 120 errors; 826 s wall; footprint most 14.8 GB; `query` most 2.1 GB) and
+    stores its answer (57 s in "answer stored"; the store 0 → 26 GB, 13 GB of the disk left).
+    The next run, over that answer with nothing edited, is killed (exit 137) about 10 s into
+    Lints at 5186/5186. Its last status: footprint 11.9 GB (most 13.4), `api` 11.5 GB (8.2 GB
+    in every cold run), `query` 0.4 GB. The engine arena's reservation held 6.7 GB at the end
+    of Bodies. So the holder is not the save's arena this time but the request arena of a run
+    over a stored answer. Not yet traced.
+  - **`blaze clean` refuses blaze's own temp files (2026-12-17):** three runs that filled the disk
+    each left an empty `.blaze/v2/.profile.txt.<hex>.<pid>.bstd-new`, from bstd's atomic write
+    (the temp file was made, the write failed, and nothing removed it). `blaze clean . --store`
+    then refused: "is not a name blaze writes under .blaze/v2 ... nothing was removed". Two
+    fixes: the atomic write unlinks its temp file when the write fails, and `clean`'s list of
+    names takes the atomic write's temp names from the same home as the writer.
 
 ## 2026-11-30 — after `blaze warm-toolchain`, `blaze check` of hello-world stops (P0)
 - **Observed**: on x86_64, the smoke's `check` (and then `test`) exit 1 within 0.2 s with

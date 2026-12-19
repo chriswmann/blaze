@@ -124,7 +124,9 @@ Known gaps, as found in the tree:
   entry before running a page, and was killed for memory at the end of Lints (run `shr1`).
   Since 2026-12-17 it makes 4096 pages' entries at a time (`DELTA_RANGE_PAGES`). Runs
   `range1`–`range3` saved with no kill (`query` at most 3.1 GB), but each filled the
-  session's disk and stored no answer (feature-requests). Still unchecked: cranelift's,
+  session's disk and stored no answer (feature-requests). From an empty store (2026-12-19) a
+  cold run stores its answer (store 26 GB). The next run over it, with nothing edited, is
+  killed early in Lints with `api` at 11.5 GB (run `warm1`; not traced). Still unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
   GitHub Actions must be enabled on the
