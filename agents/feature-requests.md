@@ -847,6 +847,16 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
        killed before they stored). Fix to decide: protect each checkout's newest answer
        (its fate group) from LRU eviction, or size the default budget from the answers it
        holds.
+       **Fixed (2026-12-19, `e3567820`):** the roots the last flip wrote are protected
+       from root-LRU eviction (blaze-cas `the_last_written_answer_survives_a_detached_gc`,
+       control `LruEvictsLastWritten`). Runs `keep1`, `keep2`: a full check stores its
+       answer, the background gc leaves 13.77 GiB live against the 12 GiB budget, and the
+       next `blaze check .` uses it ("base this checkout's own answer"). It took 19 s wall
+       instead of about 14 min, peaked at 7.9 GB, and gave the same 120 errors.
+       **Open:** that no-edit rerun still entered one build-script task (its result
+       identical) and rewrote 12,055 of the 65,536 pages (2.4 GB, the largest 12 MB),
+       re-keying the 32,768 reach pages. So something in the answer differs on every run.
+       Not traced.
     2. **Every full run is at the memory ceiling.** With nothing reused, each run is a full
        check: 2 of 6 survived (`cold1`, `warm2`), 4 were killed within 10 s of Lints ending
        (`warm1`, `warm3`, `nob1`; `nob2` with `--workers 3`). In `warm2`'s profile ("tail
