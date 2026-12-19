@@ -5728,8 +5728,12 @@ fn checking<'f, 's: 'f>(
         let heap_engine = crate::engine_phase_mem::heap_now();
         // The finish freed what the merges held (its live bytes fall): their free blocks' pages
         // given back before the lines and the save take their own.
+        // Which classes its free blocks are, before the trim: what a trim cannot give back (a
+        // class under three pages) is resident while the lines and the save take their own
+        // (blaze's cold check: 5.1 GB live, 11.4 GB committed, 1.6 GB given back, 2026-12-19).
+        let free_at_finish = request_mem.free_largest().map(|free| (free.kept, free.classes));
         let request_trimmed_at_finish = request_mem.trim();
-        let request_engine = (request_at(), request_trimmed_at_finish, engine_held());
+        let request_engine = (request_at(), request_trimmed_at_finish, engine_held(), free_at_finish);
 
         // 3. Print: the whole answer's lines (engine_lines.rs), each entered task's block made from
         // its result now, each standing row's copied from the last request's record.
@@ -5994,7 +5998,7 @@ fn checking<'f, 's: 'f>(
             let _ = writeln!(text, "tail heap (bytes): engine finished {heap_engine}, lines made {heap_lines_made}, answer printed {heap_printed}, answer stored {heap_stored}");
             let _ = writeln!(
                 text,
-                "tail request arena (bytes, live and committed): phases ended (and the engine's parts: live now, most) {:?}, engine finished (and its free blocks' pages then given back, and the engine's parts then) {:?}, lines made {:?}, answer printed {:?}, answer stored {:?}",
+                "tail request arena (bytes, live and committed): phases ended (and the engine's parts: live now, most) {:?}, engine finished (and its free blocks' pages then given back, the engine's parts then, and its free blocks' bytes before that, with the classes keeping the most: size, blocks, bytes) {:?}, lines made {:?}, answer printed {:?}, answer stored {:?}",
                 request_phases, request_engine, request_lines_made, request_printed, request_stored
             );
         }

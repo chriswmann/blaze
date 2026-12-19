@@ -196,7 +196,7 @@ impl RequestMem {
 
     /// Its free blocks' committed bytes and the [`FREE_NAMED`] classes keeping the most, once it
     /// has committed [`CENSUS_FROM`] (a census walks every free list): `None` below that.
-    fn free_largest(&self) -> Option<FreeLargest> {
+    pub(crate) fn free_largest(&self) -> Option<FreeLargest> {
         if self.committed() < CENSUS_FROM {
             return None;
         }

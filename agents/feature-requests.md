@@ -866,6 +866,17 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
        about 6 GB resident while the lines and the save take their own. The finish also grows
        "the engine's rest" from 0.26 to 1.46 GB. Not measured: which classes hold the free
        bytes (no per-class free count exists: build it first, rule 88).
+       **Corrected (2026-12-19, run `census1`):** the "6 GB of free small blocks" above was a
+       misreading. `committed` is the region's mapped high-water mark (blaze-mem region.rs),
+       and a purge does not lower it. The "tail request arena" line now also gives the free
+       census before the finish's trim: free blocks keep 2.19 GB (98,304-byte blocks 0.84 GB,
+       16,384-byte 0.33 GB, 768-byte 0.11 GB, 2,048-byte 0.09 GB), and the trim gives back
+       1.60 GB of it. The sampler puts the request arena at 6.18 GB resident through the end
+       of Lints, against 5.08 GB live. So free blocks keep about 1.1 GB; the rest is the
+       engine's answer itself, held through the lines and the save (the engine's rest 1.46 GB,
+       cells 0.98, read pool 0.81, rows 0.29, about 1.5 GB of buffers it adopted). The save's
+       own arena adds about 1–3 GB on top of that. Lowering a full check's peak is now a design
+       question: what of the answer the save needs live, and what it could read from records.
   - **`blaze clean` refuses blaze's own temp files (2026-12-17):** three runs that filled the disk
     each left an empty `.blaze/v2/.profile.txt.<hex>.<pid>.bstd-new`, from bstd's atomic write
     (the temp file was made, the write failed, and nothing removed it). `blaze clean . --store`
