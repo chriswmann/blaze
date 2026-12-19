@@ -1639,6 +1639,8 @@ pub(crate) struct Saved {
     /// fell on (blaze-engine pages.rs `Encoded::changed_entries`), each page read once as its
     /// witness; (0, 0) for a whole encode.
     pub(crate) changed: (u32, u32),
+    /// Those entries by section (blaze-engine pages.rs `Encoded::changed_by_section`).
+    pub(crate) changed_by_section: [u32; pages::SECTIONS],
     /// What the save did with the home's bases ([`BASES_ROOT`]).
     pub(crate) base: BaseKept,
     /// The newly sealed pointer's key, lines key, and certificate facts (for the resident daemon
@@ -2221,6 +2223,7 @@ fn save<'m, D: Driver, S: Sharing>(
         root: encoded.root,
         pages_digest: None,
         changed: (encoded.changed_entries, encoded.changed_pages),
+        changed_by_section: encoded.changed_by_section,
         puts: taken_puts.0,
         new_page_bytes: taken_puts.1,
         largest_new_page: taken_puts.2,

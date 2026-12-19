@@ -817,6 +817,17 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     So each run started from `fs22`'s answer again. `blaze gc` was stopped before it finished
     (no space). Not shown: whether a save that changes most pages completes with room to
     write.
+  - **Corrected (2026-12-19): gc does not leak; it frees in steps.** It counts only the
+    manifest's segments, and removes a segment file the manifest no longer names in two runs
+    at least `GRACE_NS` (60 s) apart: one retires it, the next unlinks it. Three runs took the
+    store from 33 GB to 14 GB on disk. The report below misread a single run.
+  - **A no-edit rerun's 2.4 GB rewrite (2026-12-19, run `re2`):** 40 s wall, 11 GB peak.
+    It entered 4 tasks: 2 `Given` whose key moved, a `Script` owed, and a `Script` whose read
+    of one of those `Given` moved (2 of the 4 gave identical bytes). Yet 12,056 pages
+    changed. The profile now names the changed entries by section ("stored answer changed
+    entries", `Encoded::changed_by_section`, `593bb416`'s successor), but no run has printed
+    it yet. The rebuilt binary moves the tools' digest, so the next run is a full check, and
+    that one (`re3`) was killed at the save.
   - **`blaze gc` over-reports what it freed (2026-12-17):** it printed "28.01 GiB -> 9.86 GiB
     (18.14 GiB freed; budget 12.00 GiB); 9 slices, 0 roots evicted, 124 files unlinked". The
     volume's free space went from 4.9 GB to 8.6 GB, and the store still held 141 segments,

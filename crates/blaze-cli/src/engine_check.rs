@@ -5971,6 +5971,11 @@ fn checking<'f, 's: 'f>(
             let _ = writeln!(text, "stored answer: {from}; written: {} record(s) put, {} page(s), {} bytes", saved.puts, saved.pages, saved.bytes);
             let _ = writeln!(text, "stored answer base: {}", saved.base);
             let _ = writeln!(text, "stored answer pages read through publication: {task_pages_read} task, {header_pages_read} producer header; changed pages written: {} task ({} bytes, the largest {}), {} producer header", saved.new_pages, saved.new_page_bytes, saved.largest_new_page, saved.new_headers);
+            let _ = write!(text, "stored answer changed entries: {} on {} page(s); by section:", saved.changed.0, saved.changed.1);
+            for (name, count) in blaze_engine::pages::SECTION_NAMES.iter().zip(saved.changed_by_section.iter()) {
+                let _ = write!(text, " {name} {count},");
+            }
+            let _ = writeln!(text);
             let _ = writeln!(text, "{pages_read}");
             // The rows asked of the stored answer by kind, repeats and distinct names apart (rule
             // 17: which rows the request's reads are, before why they scale).

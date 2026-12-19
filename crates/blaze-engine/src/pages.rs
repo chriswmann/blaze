@@ -242,7 +242,7 @@ const NAME: usize = 1 + 32;
 const ID: usize = 32;
 const CELL: usize = 16;
 const CELL_ID: usize = NAME + CELL;
-const SECTIONS: usize = 8;
+pub const SECTIONS: usize = 8;
 const ROWS: usize = 0;
 const CELLS: usize = 1;
 const OWED_CELLS: usize = 2;
@@ -251,7 +251,8 @@ const FILES: usize = 4;
 const CAUSES: usize = 5;
 const RECORDS: usize = 6;
 const READERS: usize = 7;
-const SECTION_NAMES: [&str; SECTIONS] = ["rows", "cells", "owed cells", "owed tasks", "files", "causes", "records", "readers"];
+/// A page's sections by name, in their order on the page.
+pub const SECTION_NAMES: [&str; SECTIONS] = ["rows", "cells", "owed cells", "owed tasks", "files", "causes", "records", "readers"];
 const ROW_FIXED: usize = NAME + ID + 1 + 2 + NAME + ID + ID + 8 + 4 + 1 + 4 + 4;
 const DEFINE: usize = CELL + ID;
 const READ: usize = CELL_ID + ID;
@@ -539,6 +540,9 @@ pub struct Encoded<'a> {
     /// count, so the witness reads are bounded by the edit's own writes. 0 for a whole encode.
     pub changed_entries: u32,
     pub changed_pages: u32,
+    /// [`Encoded::changed_entries`] by section, in [`SECTION_NAMES`]' order: which kind of entry
+    /// an edit's pages were rewritten for (rule 88). All 0 for a whole encode.
+    pub changed_by_section: [u32; SECTIONS],
     records: SVec<'a, (Key, SVec<'a, (Name, Key)>)>,
     plant: PagesPlant,
 }

@@ -221,7 +221,7 @@ impl<'a> Root<'a> {
             tree_keys: SVec::new_in(alloc), page_deltas, plant, records,
             files: self.outlines, findings: u32::try_from(self.findings.len()).unwrap_or(u32::MAX),
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
-            changed_entries: 0, changed_pages: 0,
+            changed_entries: 0, changed_pages: 0, changed_by_section: [0; SECTIONS],
         }
     }
 
@@ -261,7 +261,7 @@ impl<'a> Root<'a> {
             tree_keys, page_deltas, plant, records,
             files: self.outlines, findings: u32::try_from(self.findings.len()).unwrap_or(u32::MAX),
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
-            changed_entries: 0, changed_pages: 0,
+            changed_entries: 0, changed_pages: 0, changed_by_section: [0; SECTIONS],
         }
     }
 
@@ -1656,6 +1656,7 @@ where
     let mut changed_file_shards = 0u16;
     let mut changed_pages = 0u32;
     let mut changed_entries = 0u32;
+    let mut changed_by_section = [0u32; SECTIONS];
     // New pages whose records the caller took as they were built (`PageBuilt::take_put`).
     let mut taken = 0u32;
     let all_pages = half_pages(last.bits).saturating_mul(2);
@@ -1674,6 +1675,11 @@ where
         changed_pages = changed_pages.saturating_add(u32::try_from(delta.pages.len()).unwrap_or(u32::MAX));
         let entries = delta.pages.values().map(|page| page.sections.iter().map(BTreeMap::len).sum::<usize>()).sum::<usize>();
         changed_entries = changed_entries.saturating_add(u32::try_from(entries).unwrap_or(u32::MAX));
+        for page in delta.pages.values() {
+            for (count, writes) in changed_by_section.iter_mut().zip(page.sections.iter()) {
+                *count = count.saturating_add(u32::try_from(writes.len()).unwrap_or(u32::MAX));
+            }
+        }
         let mut jobs: SVec<'_, PageJob<'_, '_>> = SVec::with_capacity_in(delta.pages.len(), alloc);
         for (&index, change) in delta.pages.iter() {
             let base = source.page_for(change.witness, Ask::Witness)?;
@@ -1779,6 +1785,7 @@ where
     };
     encoded.changed_entries = changed_entries;
     encoded.changed_pages = changed_pages;
+    encoded.changed_by_section = changed_by_section;
     encoded.task_puts_taken = taken;
     Ok(encoded)
 }
