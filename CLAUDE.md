@@ -129,8 +129,9 @@ Known gaps, as found in the tree:
   killed early in Lints with `api` at 11.5 GB (run `warm1`). Traced (feature-requests,
   2026-12-19): no rerun found the last answer, because the background gc's LRU eviction
   dropped any answer over 9 GiB. Since `e3567820` the last-written roots are kept, and a
-  no-edit rerun uses the answer: 19 s, 7.9 GB peak. It still rewrites 12,055 pages (2.4 GB;
-  not traced). A full check is still at the ceiling: 4 of 6 full runs were killed within
+  no-edit rerun uses the answer: 19 s, 7.9 GB peak. Over an answer of the same binary
+  (2026-12-19, runs `re4`, `re5`) a no-edit rerun takes about 5 s and rewrites 1 page: it
+  reruns hyperion-flecs-c's failed script, which stays owed. A full check is still at the ceiling: 4 of 6 full runs were killed within
   10 s of Lints ending. Through the save, the request arena keeps 6.2 GB resident, 5.1 GB of
   it the engine's live answer, and the save's arena adds 1–3 GB (run `census1`). Still unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from

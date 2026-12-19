@@ -828,6 +828,15 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     entries", `Encoded::changed_by_section`, `593bb416`'s successor), but no run has printed
     it yet. The rebuilt binary moves the tools' digest, so the next run is a full check, and
     that one (`re3`) was killed at the save.
+  - **Traced (2026-12-19, runs `full4`, `re4`, `re5`): the rewrite does not recur.** Over a
+    stored answer of the same binary, two no-edit reruns each took about 5 s in main and
+    changed 3 entries on 1 page (rows 1, causes 1, records 1). The one task entered is
+    `Script c7df8d9d699f` ("Scripts owed: 1"), hyperion-flecs-c's script, which exits 1 for
+    want of `flecs.h` (`vendor/flecs` is an empty submodule). A failed native run stays owed,
+    so each command runs it again, whereas the scripts refused before running (flecs-c,
+    zstd-safe) are not re-entered. Not shown: whether the failed run should be held as a
+    result (its key covers its inputs) rather than owed. `re2`'s 12,056 pages followed runs
+    whose base had been evicted, so its cause is not reproduced; not traced further.
   - **`blaze gc` over-reports what it freed (2026-12-17):** it printed "28.01 GiB -> 9.86 GiB
     (18.14 GiB freed; budget 12.00 GiB); 9 slices, 0 roots evicted, 124 files unlinked". The
     volume's free space went from 4.9 GB to 8.6 GB, and the store still held 141 segments,
