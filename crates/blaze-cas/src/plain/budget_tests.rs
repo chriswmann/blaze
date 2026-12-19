@@ -387,6 +387,41 @@ fn over_budget_evicts_oldest_preserves_touched_leased_and_active_toolchain_last(
     assert!(!p_tool_active, "control LruEvictsToolchainFirst must evict active toolchain early");
 }
 
+/// Whether `answer` (written last, alone over the low watermark) and `old` survive a gc in a
+/// process that touched neither and holds no lease, as blaze-cli's detached background gc.
+fn run_last_written_scenario(plant: Plant, root: &Frame) -> (bool, bool) {
+    // Budget 24 KiB (high ~20.9 KiB, low ~18.4 KiB): the answer alone is over both.
+    const CAP: u64 = 24 << 10;
+    let mut sim = Sim::new(203, Faults::default());
+    for (n, (name, rec_id, size)) in [("old", 20u32, 3200usize), ("answer", 21, 22 << 10)].into_iter().enumerate() {
+        sim.advance(HOUR);
+        let mut s = open_whole(&mut sim, 1 + u64::try_from(n).unwrap_or(0), 1, CAP, false, Plant::None, root);
+        let k = key(rec_id);
+        s.put(k, Namespace::LOCAL, TAG, &value(rec_id, size, root)).expect("put");
+        s.root_for(name, &[k], ROOT_LIFE_NS).expect("root");
+        s.release_lease();
+        commit_ok(&mut sim, &mut s);
+    }
+    let mut gc = open_whole(&mut sim, 99, 1, CAP, false, plant, root);
+    let (_, evicted) = compact_until_clean(&mut sim, &mut gc, 16);
+    assert!(evicted > 0, "over budget, a root is evicted under {plant:?}");
+    (gc.root_named("answer").is_some(), gc.root_named("old").is_some())
+}
+
+/// The roots the last flip wrote survive a gc that touched none of them, even when they alone
+/// are over the low watermark (blaze's own answer, 12.2 GB against 9 GiB, was evicted by each
+/// background gc, so every next check answered in full); older roots are evicted first.
+#[test]
+fn the_last_written_answer_survives_a_detached_gc() {
+    let root = test_root();
+    let (answer, old) = run_last_written_scenario(Plant::None, &root);
+    assert!(answer, "the last-written answer must survive a gc that did not touch it");
+    assert!(!old, "the older root is evicted");
+    // Control: the last-written roots taken like any other -> the answer is evicted.
+    let (p_answer, _) = run_last_written_scenario(Plant::LruEvictsLastWritten, &root);
+    assert!(!p_answer, "control LruEvictsLastWritten must evict the last-written answer");
+}
+
 /// Indexed roots sharing common records charge shared bytes to the newest surviving root:
 /// evicting the older indexed root drops its exclusive records while keeping every shared
 /// record intact for the newer root.

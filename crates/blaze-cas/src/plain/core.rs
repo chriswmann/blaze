@@ -1281,6 +1281,10 @@ pub(crate) enum Plant {
     LruEvictsNewest,
     /// Root-LRU eviction ignores roots touched by the current command (DST control).
     LruEvictsTouched,
+    /// Root-LRU eviction takes the roots the last flip wrote like any other, as before
+    /// 2026-12-19: an answer alone over the low watermark is evicted by a gc that did not
+    /// touch it (tests, budget_tests.rs `the_last_written_answer_survives_a_detached_gc`).
+    LruEvictsLastWritten,
     /// Root-LRU eviction treats the active toolchain root as a regular root instead of
     /// preserving it last (DST control).
     LruEvictsToolchainFirst,
@@ -5980,6 +5984,13 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             superseded_tool_bases.sort_unstable();
         }
+        // The roots the last flip that set or renewed a root wrote: what the next command asks for
+        // (blaze-cli's answer and its base). They are kept whatever the budget, so a home whose
+        // newest answer alone is over the low watermark keeps it: a detached gc touches nothing
+        // and holds no lease, and before this evicted every answer of blaze's own workspace
+        // (12.2 GB of pages against the default 9 GiB low watermark, 2026-12-19), so each next
+        // check answered in full.
+        let last_written = self.manifest.roots.iter().filter(|root| root.expires_ns > now_ns).map(|root| root.generation).max();
         let mut order: blaze_own::Vec<(usize, u8, u64), A> = self.own_vec();
         for (idx, root) in self.manifest.roots.iter().enumerate() {
             if root.expires_ns <= now_ns || (idx == 0 && skip_first) {
@@ -5987,7 +5998,8 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             let touched = self.plant() != Plant::LruEvictsTouched && self.is_touched_root(&root.name);
             let leased = min_other_lease_since.is_some_and(|since| root.generation >= since);
-            let tier = if root.expires_ns == NEVER || touched || leased {
+            let newest = self.plant() != Plant::LruEvictsLastWritten && last_written == Some(root.generation);
+            let tier = if root.expires_ns == NEVER || touched || leased || newest {
                 KEEP_TIER_PROTECTED
             } else if superseded_tool_bases.binary_search(&idx).is_ok() {
                 KEEP_TIER_SUPERSEDED_TOOL_BASE
