@@ -3682,6 +3682,9 @@ fn compile_unit_in<'a>(
     // The set is renewed whether this compile found it whole or makes some of it (the made
     // records are named by its root at the driver's next take).
     records.read(sysroot_set);
+    // Which way this compile took, counted in the profile: the set found whole (in the store or
+    // made earlier this command), or some of its crates solved here.
+    let _sysroot_way = cx.span(if sysroot_kept.has_missing() { "self-compile: solve sysroot crates the store lacks" } else { "self-compile: every sysroot crate found" });
     let ready = Ready::serial(core::time::Duration::from_secs(120));
     let resolved = resolve_kept(crates.as_slice(), sysroot, sources, &par, &ready, &sysroot_kept, bump);
     // A file the table form met unread first: the resolve's own error (an absent file, say)
