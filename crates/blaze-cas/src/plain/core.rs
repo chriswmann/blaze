@@ -365,6 +365,13 @@ pub const fn segments_most(bytes: u64) -> usize {
 /// practice: at most 20 open rows, and a split lands near the 4 GiB cap).
 pub const SEGMENTS_MOST: usize = segments_most(NAMESPACE_BYTES_STATED - 1);
 
+/// The least length of a CLOSED row of the store's tiers ([`Tiers::closed_from`], 1 GiB): a
+/// segment at least this long is never merged again. A writer that commits past this many
+/// bytes writes segments no merge copies (blaze-cli store/plain_place.rs `PAGE_COMMIT_BYTES`).
+pub const CLOSED_FROM_BYTES: u64 = Tiers::STORE.closed_from();
+
+const _: () = assert!(CLOSED_FROM_BYTES == 1 << 30);
+
 const _: () = assert!(SEGMENTS_MOST == 276);
 
 /// The most rows one tiered merge of a namespace that kept the invariant takes: `K + 1` in

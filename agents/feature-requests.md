@@ -949,9 +949,13 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     Bodies 8.81 GB anonymous and the save 8.30 GB, still below Bodies. Of the peak's 15.4 GB
     over the base, 11 GB is the new answer's pages, which stand beside the old answer until
     its root flips; the rest is the ordinary tier merging of the phases' checkpoint segments.
-    A save that streamed its pages to a temporary segment, as a merge's copy is, would also
-    drop the arena's layout copy (up to 1 GiB during the save). Not built: the save is below
-    Bodies' peak, which is the command's.
+    The commit holds no whole layout: the command's store (`Driven`) streams each commit
+    from the arena into 4 MiB write buffers, at most 16 MiB in flight (`stream_commits`,
+    `COMMIT_PIECES_IN_FLIGHT` x `COMMIT_PIECE_BYTES`); "copied out … to layouts" counts
+    those buffers' bytes. The save's 0.64 GB rise is the put arena at 1 GiB instead of
+    256 MiB. `PAGE_COMMIT_BYTES >= CLOSED_FROM_BYTES` is a compile-time assertion (planted
+    control: 256 MiB fails to build). My first account here, a whole layout copy of up to
+    1 GiB beside the arena, was wrong; I had not read `commit_stream_on`.
   - **A change to the tree during a check fails it (2026-12-20, run `base2`):** editing
     `agents/feature-requests.md` while a check ran stopped it with "changed while the command
     ran", because blaze-cli's build script reads that file. This is correct, but an agent that
