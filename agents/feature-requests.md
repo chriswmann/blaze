@@ -901,8 +901,16 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     a full check's save held 1.65 GB live in its own arena (range 1) and carved 3.09 GB; at
     1024 (`6f259aa7`), 0.46 GB live and 1.29 GB carved, the headers 0.13 GB either way. The
     sampler's anonymous memory in Lints and the save fell from 9.04 to 7.42 GB, and the run's
-    peak is now Bodies' (8.56 GB). Time in main fell from 1401 to 1159 s (not traced). One run
-    each. Not shown: 6 full runs with no kill.
+    peak is now Bodies' (8.56 GB). Time in main fell from 1401 to 1159 s (not traced). Five more
+    full runs (`alt1B`–`alt5B`), alternating two builds of one source (with and without
+    debuginfo, so each run's tools differ from the stored answer's), had no kill: the save at
+    7.36–7.59 GB anonymous, Bodies at 8.47–8.86 GB, the arena 0.46 GB live in each, time in
+    main 882–1071 s. The stopping rule (6 runs, no kill, 1.5 GB under the line) is met.
+  - **Two builds of one source give a full check without a rebuild (2026-12-20):** the tools'
+    digest is the binary's linker build id, so a release blaze built with and without
+    `CARGO_PROFILE_RELEASE_STRIP=debuginfo` are different tools. Running them in turn makes
+    each run a full check over the other's answer. A `blaze --tools-salt` (or a debug flag
+    that forces a full check) would make this explicit.
   - **A full save writes about twice its pages to the store (2026-12-20, run `base3`):** the
     store grew from 13.8 to 34.3 GB to save 10.2 GB of new task pages ("changed pages
     written"). Not traced: which records make the other 10 GB (the reach pages, the headers,

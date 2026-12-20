@@ -135,8 +135,10 @@ Known gaps, as found in the tree:
   request arena kept 6.2 GB resident, 5.1 GB of it the engine's live answer, and the save's
   arena added 1–3 GB (run `census1`). Since `6f259aa7` (2026-12-20) the save makes 1024
   pages' entries at a time: its arena holds at most 0.46 GB live instead of 1.65, and the
-  save's anonymous peak fell from 9.04 to 7.42 GB, below Bodies' 8.56 (runs `base3`,
-  `step1a`; one run each, `docs/v2/plan/design/spill-answer-by-phase.md`). A full save also
+  save's anonymous peak fell from 9.04 to 7.36–7.59 GB, below Bodies' 8.47–8.86. Six full
+  runs over another binary's answer then had no kill, with a peak 5.0 GB under the kill line
+  (runs `step1a`, `alt1B`–`alt5B`, `docs/v2/plan/design/spill-answer-by-phase.md`), so the
+  spec's steps 2 and 3 are not built. A full save also
   grows the store by about 20 GB to write 10 GB of pages; the gc frees the old answer over
   two runs. Still unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from

@@ -1,6 +1,6 @@
 ---
-status: plan
-summary: "How a full `blaze check` of blaze gets under the kernel's memory limit: the engine writes each finished phase's entries to a sorted run record and frees them, reads them back through the run, and the save merges the runs page range by page range. Measured: the engine's working set is 5.1 GB live when the save starts, and the save adds 1-3 GB. Built - step 1 (ranges of 1024 pages: the save's peak 9.04 to 7.42 GB anonymous, below Bodies' 8.56). Not built - steps 2 and 3."
+status: record
+summary: "How a full `blaze check` of blaze gets under the kernel's memory limit: the engine writes each finished phase's entries to a sorted run record and frees them, reads them back through the run, and the save merges the runs page range by page range. Measured: the engine's working set is 5.1 GB live when the save starts, and the save adds 1-3 GB. Built - step 1 (ranges of 1024 pages: the save's peak 9.04 to 7.36-7.59 GB anonymous, below Bodies' 8.47-8.86). Six full runs after it, no kill, peak 5.0 GB under the line: the stopping rule is met, and steps 2 and 3 are not needed."
 date: 2026-12-20
 ---
 # Spill the answer by phase
@@ -49,21 +49,24 @@ Two facts set the design:
 ## Step 1: bound the save's arena by range `[██░░░░░░░░]`
 
 **Built (2026-12-20, `6f259aa7`): ranges of 1024 pages.** The profile names the save's arena
-at its fullest ("stored answer's own arena", `engine_answer.rs` `SaveArenaPeak`). One full
-check each way, over a stored answer of other tools:
+at its fullest ("stored answer's own arena", `engine_answer.rs` `SaveArenaPeak`). Each run is a
+full check over a stored answer of other tools: two binaries of the same source (one with
+debuginfo, one without, so their build ids differ) take turns, each over the other's answer.
 
-| | `base3` (4096) | `step1a` (1024) |
-|---|---|---|
-| save arena live at most | 1.65 GB | 0.46 GB |
-| save arena carved | 3.09 GB | 1.29 GB |
-| anonymous memory at most in Lints and the save (sampler) | 9.04 GB | 7.42 GB |
-| anonymous memory at most in Bodies | 8.51 GB | 8.56 GB |
-| time in main | 1401 s | 1159 s |
+| | `base3` (4096) | `step1a` (1024) | `alt1B`–`alt5B` (1024) |
+|---|---|---|---|
+| save arena live at most | 1.65 GB | 0.46 GB | 0.46 GB, each run |
+| save arena carved | 3.09 GB | 1.29 GB | 1.29 GB, each run |
+| anonymous memory at most in Lints and the save (sampler) | 9.04 GB | 7.42 GB | 7.36–7.59 GB |
+| anonymous memory at most in Bodies | 8.51 GB | 8.56 GB | 8.47–8.86 GB |
+| time in main | 1401 s | 1159 s | 882–1071 s |
+| killed | no | no | no, in any run |
 
-The save is no longer a full check's peak: Bodies is, at 8.56 GB, and no full run has been
-killed in Bodies. One run is not the 6 the stopping rule asks for. Each further full run needs a
-new blaze binary (the tools' digest moves every key), and so a rebuild. The arena is not reset
-between ranges: its free blocks are taken again by the next range.
+Every run exited 1 (blaze's own errors) and stored its answer (65,536 pages, 12.2 GB). The save
+is no longer a full check's peak: Bodies is, at most 8.86 GB anonymous over the six runs, 5.0
+GB under the kernel's kill at about 13.9 GB. That meets the stopping rule below, so steps 2 and
+3 are not built. The arena is not reset between ranges: its free blocks are taken again by the
+next range.
 
 The text below is the step as planned.
 
@@ -82,6 +85,8 @@ save itself makes.
 
 ## Step 2: stream the reader edits into the save `[████░░░░░░]`
 
+**Not built:** the stopping rule was met after step 1. The text below is the step as planned.
+
 `Engine::finish_with_readers` builds the whole reader edits column (about 1.2 GB) while the
 reader index it came from is still live, and the save then reads it once, in cell order.
 Instead, the save asks the index for one range's edits at a time (a `ReaderIndex::edits_in(range)`
@@ -95,6 +100,8 @@ done.
 - Expected: the finish no longer grows the engine's rest by 1.2 GB.
 
 ## Step 3: spill each finished phase to a run `[████████░░]`
+
+**Not built:** the stopping rule was met after step 1. The text below is the step as planned.
 
 At each phase's merge (engine.rs `drive_growing`, after `Engine::merge`), the entries that the
 phase made final are written to one run record and dropped from `Work`. A final entry is a
