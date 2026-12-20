@@ -1641,6 +1641,9 @@ pub(crate) struct Saved {
     pub(crate) changed: (u32, u32),
     /// Those entries by section (blaze-engine pages.rs `Encoded::changed_by_section`).
     pub(crate) changed_by_section: [u32; pages::SECTIONS],
+    /// The save's own arena at its fullest ([`SaveArenaPeak`]); `None` when the save ran in the
+    /// request's arena (a small edit).
+    pub(crate) arena_peak: Option<SaveArenaPeak>,
     /// What the save did with the home's bases ([`BASES_ROOT`]).
     pub(crate) base: BaseKept,
     /// The newly sealed pointer's key, lines key, and certificate facts (for the resident daemon
@@ -1648,6 +1651,38 @@ pub(crate) struct Saved {
     pub(crate) pointer_key: Key,
     pub(crate) lines_key: Key,
     pub(crate) facts: Facts,
+}
+
+/// The save's own arena (`save_changes`' scoped `blaze_mem::Root`) at its fullest, by stage
+/// (rule 16: which part of the save holds the memory a full check is killed at). Sampled when
+/// each range's entries are made, after each batch of its pages is put, and once the headers
+/// are made; `carved` is the arena's high-water mark, which a free does not lower.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SaveArenaPeak {
+    /// The ranges of pages the encoder ran (`pages::DELTA_RANGE_PAGES` each).
+    pub(crate) ranges: u32,
+    /// The most live bytes while pages were built, and the range that held them (0-based).
+    pub(crate) pages_live: u64,
+    pub(crate) pages_live_range: u32,
+    /// The most live bytes once the headers were made, before their records were put.
+    pub(crate) headers_live: u64,
+    /// The arena's carved bytes at the end.
+    pub(crate) carved: u64,
+}
+
+impl SaveArenaPeak {
+    fn live_of(used: &blaze_mem::RootUsed) -> u64 {
+        u64::try_from(used.live_bytes).unwrap_or(u64::MAX)
+    }
+
+    /// A sample while range `range`'s pages are built.
+    fn pages(&mut self, used: &blaze_mem::RootUsed, range: u32) {
+        let live = SaveArenaPeak::live_of(used);
+        if live > self.pages_live {
+            self.pages_live = live;
+            self.pages_live_range = range;
+        }
+    }
 }
 
 /// Which pages a commit keys into the answer's reach root ([`page_indexes`]).
@@ -2116,6 +2151,13 @@ fn save<'m, D: Driver, S: Sharing>(
     let result = (|| -> Result<Saved, CliError> {
     // The new pages put as each batch was built (the whole encode's): (count, bytes, largest).
     let mut taken_puts = (0u32, 0u64, 0u64);
+    // The save's own arena at its fullest, sampled at each range and batch (`SaveArenaPeak`).
+    let mut peak = SaveArenaPeak::default();
+    let sample_pages = |peak: &mut SaveArenaPeak, range: u32| {
+        if let Some(mem) = save_mem.as_ref() {
+            peak.pages(&mem.used(), range);
+        }
+    };
     let mut encoded = match last {
         Some(stored) => {
             // The encoder makes one range of pages' entries at a time and calls this once per range;
@@ -2142,6 +2184,9 @@ fn save<'m, D: Driver, S: Sharing>(
                     if pool_err.is_some() || put_err.is_some() {
                         return blaze_own::Vec::new_in(alloc);
                     }
+                    let range = peak.ranges;
+                    peak.ranges = peak.ranges.saturating_add(1);
+                    sample_pages(&mut peak, range);
                     let mut all = blaze_own::Vec::with_capacity_in(jobs.len(), alloc);
                     for batch in jobs.chunks(PAGE_PUT_BATCH) {
                         let built = match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", batch, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
@@ -2164,6 +2209,7 @@ fn save<'m, D: Driver, S: Sharing>(
                             }
                             all.push(one);
                         }
+                        sample_pages(&mut peak, range);
                     }
                     all
                 },
@@ -2205,7 +2251,9 @@ fn save<'m, D: Driver, S: Sharing>(
                         }
                         all.push(one);
                     }
+                    sample_pages(&mut peak, 0);
                 }
+                peak.ranges = 1;
                 all
             });
             if let Some(error) = pool_err.or(put_err) {
@@ -2261,6 +2309,9 @@ fn save<'m, D: Driver, S: Sharing>(
         return Err(error);
     }
     saved.new_headers = writes.len() as u32;
+    if let Some(mem) = save_mem.as_ref() {
+        peak.headers_live = SaveArenaPeak::live_of(&mem.used());
+    }
     for (key, bytes) in &writes {
         store.put_local(cx, *key, bytes)?;
         saved.puts += 1;
@@ -2513,6 +2564,7 @@ fn save<'m, D: Driver, S: Sharing>(
         alloc,
         frame,
     )?;
+    saved.arena_peak = save_mem.as_ref().map(|mem| SaveArenaPeak { carved: u64::try_from(mem.used().carved).unwrap_or(u64::MAX), ..peak });
     Ok(saved)
     })();
     drop(save_mem);

@@ -5977,6 +5977,14 @@ fn checking<'f, 's: 'f>(
                 let _ = write!(text, "{sep} {name} {count}");
             }
             let _ = writeln!(text);
+            match saved.arena_peak {
+                Some(peak) => {
+                    let _ = writeln!(text, "stored answer's own arena: {} range(s); live at most {} bytes while pages were built (range {}), {} once the headers were made; {} carved", peak.ranges, peak.pages_live, peak.pages_live_range, peak.headers_live, peak.carved);
+                }
+                None => {
+                    let _ = writeln!(text, "stored answer's own arena: none (a small edit saves in the request's arena)");
+                }
+            }
             let _ = writeln!(text, "{pages_read}");
             // The rows asked of the stored answer by kind, repeats and distinct names apart (rule
             // 17: which rows the request's reads are, before why they scale).
