@@ -192,6 +192,56 @@ fn gc_dry_run_and_budget_eviction_reclaims_oldest_roots_and_old_formats() {
     assert!(home.dir().stat(&cx, &Path::new(STORE_DIR).expect("store dir")).expect("stat").is_some(), "active f5s3 preserved");
 }
 
+/// What a gc over budget leaves retired: `(waiting out their grace, ready to unlink)`.
+fn retired_after_gc(seed: u64, background: bool) -> (u32, u32) {
+    let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+    let fs = io.need_fs().expect("fs");
+    let host = io.need_host().expect("host");
+    let clock = io.need_clock().expect("clock");
+    let mut rng = io.need_rng().expect("rng");
+    let out = io.need_out().expect("out");
+    let err = io.need_err().expect("err");
+    let heap = blaze_own::testing::heap();
+    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    for (i, name) in ["ans.0", "ans.1", "ans.2", "ans.3", "ans.4"].iter().enumerate() {
+        let id = u32::try_from(i).unwrap_or(0);
+        let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 300 + u64::from(id) }, heap.alloc()).expect("open");
+        lent.put(&key(id), Namespace::LOCAL, TEST_TAG, &payload(id, 4000)).expect("put");
+        lent.root_for(name, &[key(id)], ROOT_LIFE_NS).expect("root");
+        lent.release_lease();
+        lent.commit().expect("commit");
+    }
+    let gc = run_with(
+        &cx,
+        &fs,
+        &host,
+        &clock,
+        &mut rng,
+        Some("/h"),
+        GcOpts { max_store_bytes: Some(14 << 10), dry_run: false, all_formats: false, background },
+        &out,
+        &err,
+        heap,
+    )
+    .expect("gc");
+    assert!(gc.evicted_roots >= 2, "over budget, the gc evicts and retires: {gc:?}");
+    let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 400 }, heap.alloc()).expect("reopen");
+    let plan = lent.plan_gc().expect("plan");
+    (plan.retired_waiting, plan.retired_ready)
+}
+
+/// A detached gc unlinks what it retired before it exits, so the store does not hold a merge's
+/// inputs beside its outputs until the next command (run `grow2`, 2026-12-20: 41 GB on disk
+/// after the gc, 30 GB before it). Control: a foreground gc, which does not wait, leaves them.
+#[test]
+fn a_background_gc_unlinks_what_it_retired_before_it_exits() {
+    let (waiting, ready) = retired_after_gc(73, true);
+    assert_eq!((waiting, ready), (0, 0), "a background gc leaves no retired file behind");
+    let (waiting, _) = retired_after_gc(73, false);
+    assert!(waiting > 0, "control: a foreground gc leaves its retired files waiting out their grace");
+}
+
 #[test]
 fn gc_lock_prevents_concurrent_background_gc() {
     let io = Io::simulated(SimWorld::new(72, Limits::USUAL));

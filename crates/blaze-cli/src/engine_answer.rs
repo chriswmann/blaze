@@ -2198,7 +2198,7 @@ fn save<'m, D: Driver, S: Sharing>(
                         };
                         for mut one in built {
                             if let Some((key, bytes)) = one.take_put() {
-                                if let Err(error) = store.put_local(cx, key, &bytes) {
+                                if let Err(error) = store.put_page(cx, key, &bytes) {
                                     keep_first(&mut put_err, error);
                                     return blaze_own::Vec::new_in(alloc);
                                 }
@@ -2240,7 +2240,7 @@ fn save<'m, D: Driver, S: Sharing>(
                     };
                     for mut one in built {
                         if let Some((key, bytes)) = one.take_put() {
-                            if let Err(error) = store.put_local(cx, key, &bytes) {
+                            if let Err(error) = store.put_page(cx, key, &bytes) {
                                 keep_first(&mut put_err, error);
                                 return blaze_own::Vec::new_in(alloc);
                             }
@@ -2282,7 +2282,7 @@ fn save<'m, D: Driver, S: Sharing>(
     // to `save_mem` immediately rather than remaining live until after the whole loop.
     let puts = core::mem::replace(&mut encoded.puts, blaze_own::Vec::new_in(alloc));
     for (at, (key, bytes)) in puts.into_iter().enumerate() {
-        store.put_local(cx, key, &bytes)?;
+        store.put_page(cx, key, &bytes)?;
         saved.puts += 1;
         if at < task_puts {
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);

@@ -1174,6 +1174,11 @@ pub struct GcPlan {
     pub lru_evict_roots: u32,
     pub segments: u32,
     pub retired_ready: u32,
+    /// Retired files still inside [`GRACE_NS`] (not lost): what a slice at
+    /// `retired_waiting_until_ns` unlinks, unless a live lease opened before then holds them.
+    pub retired_waiting: u32,
+    /// When the last of `retired_waiting` passes its grace (wall ns); 0 when none waits.
+    pub retired_waiting_until_ns: u64,
 }
 
 /// The most slices one command's cleanup runs ([`Plain::cleanup_goes_on`]; rule 18, a loop has
@@ -6411,6 +6416,9 @@ impl<A: Allocator + Clone> Plain<A> {
                     })
             })
             .count().saturate::<u32>();
+        let waiting = || self.manifest.retired.iter().filter(|it| it.lost.is_none() && it.since_ns.saturating_add(GRACE_NS) > now_ns);
+        let retired_waiting = waiting().count().saturate::<u32>();
+        let retired_waiting_until_ns = waiting().map(|it| it.since_ns.saturating_add(GRACE_NS)).max().unwrap_or(0);
         let reclaimable_bytes = total_bytes.saturating_sub(surviving_live);
         Ok(GcPlan {
             total_bytes,
@@ -6424,6 +6432,8 @@ impl<A: Allocator + Clone> Plain<A> {
             lru_evict_roots,
             segments: self.manifest.segments.len().saturate::<u32>(),
             retired_ready,
+            retired_waiting,
+            retired_waiting_until_ns,
         })
     }
 

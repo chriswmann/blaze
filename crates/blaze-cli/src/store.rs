@@ -1448,8 +1448,19 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
     /// Puts a record that is always `LOCAL` (answer pages, producer header shards, printed lines,
     /// sealed pointers, bases), skipping [`Sharing::all_names_public`] drive-record parsing.
     pub fn put_local(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
+        self.put_local_past(cx, key, bytes, plain_place::CommitPast::Records)
+    }
+
+    /// [`CommandStore::put_local`] of an answer's page, in the save's long run of them: the
+    /// arena commits past [`plain_place::PAGE_COMMIT_BYTES`], so the save writes segments of
+    /// about 256 MiB, not 32 MiB (plain_place.rs, the constant's doc).
+    pub fn put_page(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
+        self.put_local_past(cx, key, bytes, plain_place::CommitPast::AnswerPages)
+    }
+
+    fn put_local_past(&mut self, cx: &Cx, key: Key, bytes: &[u8], past: plain_place::CommitPast) -> Result<(), CliError> {
         let par = CxPar::new(cx);
-        match self.place.put_parts_par(key, false, &[bytes], &par) {
+        match self.place.put_parts_par_past(key, false, &[bytes], &par, past) {
             Ok(()) => Ok(()),
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;

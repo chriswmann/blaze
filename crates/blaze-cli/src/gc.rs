@@ -94,6 +94,8 @@ pub enum GcError {
     /// Failed to lower thread CPU/IO priority for background GC on Linux.
     #[cfg(target_os = "linux")]
     Priority { call: &'static str, errno: blaze_sys::Errno },
+    /// The background gc's wait for retired files' grace was cut (its deadline or a cancel).
+    Wait(bstd::clock::SleepError),
 }
 
 impl fmt::Display for GcError {
@@ -105,6 +107,7 @@ impl fmt::Display for GcError {
             GcError::Qos(error) => write!(f, "blaze gc --background: {error}"),
             #[cfg(target_os = "linux")]
             GcError::Priority { call, errno } => write!(f, "blaze gc --background: {call} failed with {errno}"),
+            GcError::Wait(error) => write!(f, "blaze gc --background: waiting out retired files' grace: {error}"),
         }
     }
 }
@@ -462,6 +465,29 @@ pub(crate) fn run_with(
                     totals = totals.and(*slice);
                     if slice.segments > 0 || slice.evicted_roots > 0 || slice.removed > 0 || slice.orphans > 0 {
                         summary.slices += 1;
+                    }
+                }
+            }
+        }
+        // A detached gc waits out the grace of what it (or the command before it) retired, then
+        // unlinks it: else the files stay until the next command's gc, and the store holds both
+        // a merge's inputs and its outputs on disk in between (run `grow2`, 2026-12-20: 30 GB
+        // after the save, 41 GB after its gc until the next command; agents/feature-requests.md).
+        // Bounded: one wait of at most `GRACE_NS` and a second, one unlink slice after it.
+        if opts.background {
+            let plan = lent.plan_gc().map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
+            if plan.retired_waiting > 0 {
+                let now = clock.wall().as_ns();
+                let wait_ns = plan.retired_waiting_until_ns.saturating_sub(now).min(blaze_cas::plain::GRACE_NS).saturating_add(1_000_000_000);
+                let _cx = cx.span("gc: wait out the grace of retired files, then unlink them");
+                clock.sleep(cx, core::time::Duration::from_nanos(wait_ns)).map_err(|error| CliError::Gc(GcError::Wait(error)))?;
+                let unlinked = lent.compact(1).map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
+                for slice in &unlinked {
+                    if !slice.aborted {
+                        totals = totals.and(*slice);
+                        if slice.segments > 0 || slice.evicted_roots > 0 || slice.removed > 0 || slice.orphans > 0 {
+                            summary.slices += 1;
+                        }
                     }
                 }
             }

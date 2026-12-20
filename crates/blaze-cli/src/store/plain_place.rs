@@ -106,6 +106,35 @@ const STORE_TAGS: u64 = 1 << 50;
 /// while incremental edits (a few KB to a few MB) still commit once after the answer.
 pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
 
+/// Past this many uncommitted bytes, a put of an answer's page commits first: 256 MiB, a
+/// segment of blaze-cas's tier 4 (256 MiB to 1 GiB), one merge under the closed tier
+/// (`Tiers::closed_from`, 1 GiB). At [`COMMIT_BYTES`], a full save of blaze (11.0 GB) wrote 331
+/// segments of 33 MB. Past 128 open segments, each commit also folded a tiered merge
+/// (blaze-cas `AUTO_TIER_MERGE_FG`), which copied 8.2 GB during the save (run `grow1`,
+/// 2026-12-20; agents/feature-requests.md). The arena and the commit's layout copy hold up to
+/// twice this, about 0.5 GB, during the save, whose peak is below Bodies'.
+pub(crate) const PAGE_COMMIT_BYTES: u64 = 256 << 20;
+
+/// How many uncommitted bytes a put lets the arena hold before it commits first: a bound on
+/// the arena and on the commit's layout copy (rule 50), named at each put site.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CommitPast {
+    /// A phase's records: [`COMMIT_BYTES`].
+    Records,
+    /// An answer's pages, put in one long run by the save: [`PAGE_COMMIT_BYTES`].
+    AnswerPages,
+}
+
+impl CommitPast {
+    /// The bytes past which a put commits first.
+    pub(crate) const fn bytes(self) -> u64 {
+        match self {
+            CommitPast::Records => COMMIT_BYTES,
+            CommitPast::AnswerPages => PAGE_COMMIT_BYTES,
+        }
+    }
+}
+
 /// Minimum uncommitted arena size before a stage boundary (`flush_puts_if_large`) flushes eagerly
 /// so large cold-stage arenas (`Names`/`Heads`) free before the next stage allocates while tiny
 /// incremental edits stay in the shared `InArena` and commit once in `after_answer`.
@@ -456,7 +485,12 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
 
     /// Parallel twin of [`PlainPlace::put_parts`]: commits past [`COMMIT_BYTES`] through `par`.
     pub fn put_parts_par<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P) -> Result<(), PlaceError> {
-        if self.lent.uncommitted_bytes() > COMMIT_BYTES {
+        self.put_parts_par_past(key, all_names_public, parts, par, CommitPast::Records)
+    }
+
+    /// [`PlainPlace::put_parts_par`], committing first past `past`'s bytes.
+    pub fn put_parts_par_past<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P, past: CommitPast) -> Result<(), PlaceError> {
+        if self.lent.uncommitted_bytes() > past.bytes() {
             self.commit_par(par)?;
         }
         self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), ReservedTag::Drive.tag(), parts)?;

@@ -927,9 +927,24 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     wrote segments twice, was wrong: a merge streams to `seg-<temp id>` and renames it to
     `seg-<digest id>`, one file under two names. The class is a command whose commits are
     small next to what it puts. A 10 GB save in 32 MiB segments climbs the tiers by copying,
-    up to the 1 GiB closed tier, and that copying is the write amplification. Not built: a
-    save that writes its pages into segments near the closed size, without growing the
-    arena (a commit streamed to a temporary segment, as a merge's copy is).
+    up to the 1 GiB closed tier, and that copying is the write amplification.
+    **Built (2026-12-20):** the save's pages commit past 256 MiB (`PAGE_COMMIT_BYTES`,
+    `CommitPast::AnswerPages`, `Store::put_page`); other puts keep `COMMIT_BYTES`. Run
+    `grow2`: 98 commits, 0 bytes merged, 9.4 s in commits (from 331, 8.2 GB, 20.4 s);
+    Bodies' anonymous peak 8.83 GB and the save's 7.66 GB, below Bodies, as before. The
+    store still reached 41.2 GB: the detached gc merged the save's segments into closed ones
+    (about 11 GB copied) and exited inside `GRACE_NS`, so the inputs stayed until the next
+    gc. Second fix: `blaze gc --background` now waits out the grace of what it retired
+    (`GcPlan::retired_waiting`, span "gc: wait out the grace of retired files, then unlink
+    them") and unlinks it before it exits (test
+    `a_background_gc_unlinks_what_it_retired_before_it_exits`, control: a foreground gc
+    leaves them waiting). Run `grow3`: 94 commits, 0 bytes merged; store 16.8 GB before,
+    40.8 GB at the gc's merge, 15.1 GB 84 s after the command ended, with no second gc;
+    Bodies 9.02 GB anonymous (heap included), the save below it. Still not built: the gc's
+    merge doubles the store for about a minute (11 GB transient), because the save's 256 MiB
+    segments are copied once into the closed tier. A save that streams its pages straight
+    into closed-size segments (a commit written to a temporary segment, as a merge's copy
+    is) would remove that copy.
   - **A change to the tree during a check fails it (2026-12-20, run `base2`):** editing
     `agents/feature-requests.md` while a check ran stopped it with "changed while the command
     ran", because blaze-cli's build script reads that file. This is correct, but an agent that

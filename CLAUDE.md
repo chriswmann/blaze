@@ -142,7 +142,11 @@ Known gaps, as found in the tree:
   grows the store by about 20 GB to write 10 GB of pages; the gc frees the old answer over
   two runs. Traced (run `grow1`): 11.0 GB are the command's records, put in 331 commits of
   32 MiB. Past 128 open segments, each foreground commit also runs a tiered merge
-  (`AUTO_TIER_MERGE_FG`), which copied 8.2 GB during the save (feature-requests). Still
+  (`AUTO_TIER_MERGE_FG`), which copied 8.2 GB during the save (feature-requests). Since
+  2026-12-20 the save's pages commit past 256 MiB (`PAGE_COMMIT_BYTES`): 94 commits, nothing
+  merged in the command (run `grow3`). The detached gc then merges them into closed segments
+  (the store briefly at 40.8 GB), waits out `GRACE_NS` and unlinks the inputs before it exits:
+  15.1 GB 84 s after the command. Still
   unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
