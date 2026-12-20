@@ -131,9 +131,14 @@ Known gaps, as found in the tree:
   dropped any answer over 9 GiB. Since `e3567820` the last-written roots are kept, and a
   no-edit rerun uses the answer: 19 s, 7.9 GB peak. Over an answer of the same binary
   (2026-12-19, runs `re4`, `re5`) a no-edit rerun takes about 5 s and rewrites 1 page: it
-  reruns hyperion-flecs-c's failed script, which stays owed. A full check is still at the ceiling: 4 of 6 full runs were killed within
-  10 s of Lints ending. Through the save, the request arena keeps 6.2 GB resident, 5.1 GB of
-  it the engine's live answer, and the save's arena adds 1–3 GB (run `census1`). Still unchecked: cranelift's,
+  reruns hyperion-flecs-c's failed script, which stays owed. 4 of 6 full runs were killed within 10 s of Lints ending, in the save: the
+  request arena kept 6.2 GB resident, 5.1 GB of it the engine's live answer, and the save's
+  arena added 1–3 GB (run `census1`). Since `6f259aa7` (2026-12-20) the save makes 1024
+  pages' entries at a time: its arena holds at most 0.46 GB live instead of 1.65, and the
+  save's anonymous peak fell from 9.04 to 7.42 GB, below Bodies' 8.56 (runs `base3`,
+  `step1a`; one run each, `docs/v2/plan/design/spill-answer-by-phase.md`). A full save also
+  grows the store by about 20 GB to write 10 GB of pages; the gc frees the old answer over
+  two runs. Still unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
   GitHub Actions must be enabled on the

@@ -897,6 +897,20 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
        cells 0.98, read pool 0.81, rows 0.29, about 1.5 GB of buffers it adopted). The save's
        own arena adds about 1–3 GB on top of that. Lowering a full check's peak is now a design
        question: what of the answer the save needs live, and what it could read from records.
+  - **A save's arena by range (2026-12-20, runs `base3`, `step1a`):** at 4096 pages a range,
+    a full check's save held 1.65 GB live in its own arena (range 1) and carved 3.09 GB; at
+    1024 (`6f259aa7`), 0.46 GB live and 1.29 GB carved, the headers 0.13 GB either way. The
+    sampler's anonymous memory in Lints and the save fell from 9.04 to 7.42 GB, and the run's
+    peak is now Bodies' (8.56 GB). Time in main fell from 1401 to 1159 s (not traced). One run
+    each. Not shown: 6 full runs with no kill.
+  - **A full save writes about twice its pages to the store (2026-12-20, run `base3`):** the
+    store grew from 13.8 to 34.3 GB to save 10.2 GB of new task pages ("changed pages
+    written"). Not traced: which records make the other 10 GB (the reach pages, the headers,
+    the segments' fill). It is what fills the session's disk during a full check.
+  - **A change to the tree during a check fails it (2026-12-20, run `base2`):** editing
+    `agents/feature-requests.md` while a check ran stopped it with "changed while the command
+    ran", because blaze-cli's build script reads that file. This is correct, but an agent that
+    edits notes during a long run loses the run: write notes only between runs.
   - **The host sysroot cache leaks one folder per blaze binary (2026-12-20):**
     `~/.blaze/v2/native-sysroot-v1/x86_64-unknown-linux-gnu` held 76 folders of 135–209 MB,
     13 GB in all, one per (toolchain, producers) digest (`wasm64_compile.rs`

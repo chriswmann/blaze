@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "How a full `blaze check` of blaze gets under the kernel's memory limit: the engine writes each finished phase's entries to a sorted run record and frees them, reads them back through the run, and the save merges the runs page range by page range. Measured: the engine's working set is 5.1 GB live when the save starts, and the save adds 1-3 GB. Not built."
+summary: "How a full `blaze check` of blaze gets under the kernel's memory limit: the engine writes each finished phase's entries to a sorted run record and frees them, reads them back through the run, and the save merges the runs page range by page range. Measured: the engine's working set is 5.1 GB live when the save starts, and the save adds 1-3 GB. Built - step 1 (ranges of 1024 pages: the save's peak 9.04 to 7.42 GB anonymous, below Bodies' 8.56). Not built - steps 2 and 3."
 date: 2026-12-20
 ---
 # Spill the answer by phase
@@ -47,6 +47,25 @@ Two facts set the design:
    single save.
 
 ## Step 1: bound the save's arena by range `[██░░░░░░░░]`
+
+**Built (2026-12-20, `6f259aa7`): ranges of 1024 pages.** The profile names the save's arena
+at its fullest ("stored answer's own arena", `engine_answer.rs` `SaveArenaPeak`). One full
+check each way, over a stored answer of other tools:
+
+| | `base3` (4096) | `step1a` (1024) |
+|---|---|---|
+| save arena live at most | 1.65 GB | 0.46 GB |
+| save arena carved | 3.09 GB | 1.29 GB |
+| anonymous memory at most in Lints and the save (sampler) | 9.04 GB | 7.42 GB |
+| anonymous memory at most in Bodies | 8.51 GB | 8.56 GB |
+| time in main | 1401 s | 1159 s |
+
+The save is no longer a full check's peak: Bodies is, at 8.56 GB, and no full run has been
+killed in Bodies. One run is not the 6 the stopping rule asks for. Each further full run needs a
+new blaze binary (the tools' digest moves every key), and so a rebuild. The arena is not reset
+between ranges: its free blocks are taken again by the next range.
+
+The text below is the step as planned.
 
 Reset the save's arena between ranges. Keep only what the root accumulates (touched shards,
 puts and record keys, a few MB), and lower `DELTA_RANGE_PAGES` until one range's page bytes are
