@@ -897,6 +897,15 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
        cells 0.98, read pool 0.81, rows 0.29, about 1.5 GB of buffers it adopted). The save's
        own arena adds about 1–3 GB on top of that. Lowering a full check's peak is now a design
        question: what of the answer the save needs live, and what it could read from records.
+  - **The host sysroot cache leaks one folder per blaze binary (2026-12-20):**
+    `~/.blaze/v2/native-sysroot-v1/x86_64-unknown-linux-gnu` held 76 folders of 135–209 MB,
+    13 GB in all, one per (toolchain, producers) digest (`wasm64_compile.rs`
+    `SelfTarget::sysroot_dir`). Each rebuild of blaze moves the producers, and nothing
+    removes the old folders (neither the store's gc nor `blaze clean`). It filled the
+    session's disk during a full check's save (run `base1`). Keeping the 3 newest freed
+    12 GB. `wasm64-sysroot-v2` (3.8 GB) is likely the same. Fix to decide: make the sysroot
+    records of the store (rooted, so the gc collects them) or have the gc keep only the
+    folder the current tools name.
   - **`blaze clean` refuses blaze's own temp files (2026-12-17):** three runs that filled the disk
     each left an empty `.blaze/v2/.profile.txt.<hex>.<pid>.bstd-new`, from bstd's atomic write
     (the temp file was made, the write failed, and nothing removed it). `blaze clean . --store`
