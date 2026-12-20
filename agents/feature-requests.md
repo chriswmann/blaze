@@ -925,9 +925,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     `SelfTarget::sysroot_dir`). Each rebuild of blaze moves the producers, and nothing
     removes the old folders (neither the store's gc nor `blaze clean`). It filled the
     session's disk during a full check's save (run `base1`). Keeping the 3 newest freed
-    12 GB. `wasm64-sysroot-v2` (3.8 GB) is likely the same. Fix to decide: make the sysroot
-    records of the store (rooted, so the gc collects them) or have the gc keep only the
-    folder the current tools name.
+    12 GB. `wasm64-sysroot-v2` is the same (checked 2026-12-20: 41 folders, 3.9 GB; 39 share
+    one toolchain id, so each is one set of tools). `build-script/` and `proc-macro/` do not
+    grow by folder per binary. Both caches sit outside the store, so they bypass rule 51 and
+    the gc's roots. They are `Toolchain`-class records (`store/roots.rs`): one set per
+    (toolchain, tools), read by every project on it. The end design puts them in the store
+    under a toolchain root. Not done yet, because `self_compile` takes only the store's path,
+    not the command's `Lent`, so the records' writer would have to be passed through the
+    task.
   - **`blaze clean` refuses blaze's own temp files (2026-12-17):** three runs that filled the disk
     each left an empty `.blaze/v2/.profile.txt.<hex>.<pid>.bstd-new`, from bstd's atomic write
     (the temp file was made, the write failed, and nothing removed it). `blaze clean . --store`
