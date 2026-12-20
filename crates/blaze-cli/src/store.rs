@@ -170,6 +170,11 @@ pub trait Store<'m> {
     /// toolchain's crates' records, by the answer's save ([`CommandStore::keep_toolchain`]),
     /// renewed with that root. A store with no roots keeps nothing.
     fn keep_with_toolchain(&mut self, key: Key) -> Result<(), CliError>;
+    /// A self-compile's sysroot set `set` read or made this command (sysroot_records.rs): its
+    /// root names `made` (this command's new records of it, put already) with what it named
+    /// before, or is renewed when `made` is empty (store/roots.rs `keep_sysroot`). A store with
+    /// no roots keeps nothing.
+    fn keep_sysroot(&mut self, set: ContentId, made: &[Key]) -> Result<(), CliError>;
     /// What this store's puts cost the process so far (rules 50, 51): the copies of records it
     /// made into the heap and the bytes of them it holds now, counted where it copies.
     fn kept(&self) -> StoreKept;
@@ -1491,6 +1496,14 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         let had = self.toolchain_records.len();
         self.toolchain_records.try_reserve(1).map_err(|_| CliError::EngineCheck(crate::engine_check::EngineCheckError::Grow { what: "the store's records of the toolchain alone", had }))?;
         self.toolchain_records.push(key);
+        Ok(())
+    }
+
+    fn keep_sysroot(&mut self, set: ContentId, made: &[Key]) -> Result<(), CliError> {
+        let alloc = *self.place.lent().alloc();
+        let mut keys = Vec::with_capacity_in(made.len(), alloc);
+        keys.extend(made.iter().map(|key| blaze_cas::Key(key.0)));
+        roots::keep_sysroot(self.place.lent(), &set, &keys).map_err(|why| CliError::Store(StoreFailure::Root(why)))?;
         Ok(())
     }
 

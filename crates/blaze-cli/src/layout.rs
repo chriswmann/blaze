@@ -121,7 +121,7 @@ pub const STORE: Row = home(crate::clean::HOME_STORE, "the store root: this blaz
 
 /// THE TABLE. A row's path is its writer's constant where the writer names it whole, else the
 /// writer's parts joined (the test below holds each equal to its writer's).
-pub const LAYOUT: [Row; 22] = [
+pub const LAYOUT: [Row; 24] = [
     CHECKOUT,
     Row {
         place: Place::Checkout,
@@ -161,6 +161,8 @@ pub const LAYOUT: [Row; 22] = [
     ),
     home(".blaze/v2/shared", "an old home's store (store.rs `OLD_HOME`): reported, never read", true, Scope::All),
     home(".blaze/v2/own", "an old home's store (store.rs `OLD_HOME`): reported, never read", true, Scope::All),
+    home(".blaze/v2/wasm64-sysroot-v2", "an old home's wasm64 sysroot folders, one per blaze binary (retired: the records are the store's, sysroot_records.rs; removed by the gc)", true, Scope::All),
+    home(".blaze/v2/native-sysroot-v1", "an old home's host sysroot folders, one per blaze binary (retired: the records are the store's, sysroot_records.rs; removed by the gc)", true, Scope::All),
 ];
 
 // The table's promises, checked when it compiles (rule 76): `--all` removes only rebuildable

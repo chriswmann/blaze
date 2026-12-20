@@ -1416,6 +1416,9 @@ mod tests {
             fn keep_with_toolchain(&mut self, _key: Key) -> Result<(), CliError> {
                 Ok(())
             }
+            fn keep_sysroot(&mut self, _set: ContentId, _made: &[Key]) -> Result<(), CliError> {
+                Ok(())
+            }
             fn index_beside(&mut self, _cx: &Cx, _owner: Key, _keys: &[Key]) -> Result<(), CliError> {
                 Ok(())
             }

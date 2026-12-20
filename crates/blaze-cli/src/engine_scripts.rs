@@ -184,6 +184,7 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
     fn public_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no public crate list") }
     fn toolchain_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no toolchain crate list") }
     fn keep_with_toolchain(&mut self, _: Key) -> Result<(), CliError> { Err(self.refused()) }
+    fn keep_sysroot(&mut self, _: ContentId, _: &[Key]) -> Result<(), CliError> { Err(self.refused()) }
     fn kept(&self) -> crate::store::StoreKept { crate::store::StoreKept::default() }
 }
 
@@ -386,6 +387,10 @@ impl<'s> ScriptQueue<'s> {
                 members.push((entry.id, work::held_str(entry.dir.as_str(), self.jobs), entry.kind));
             }
         }
+        // The command's sysroot records: read through the committed generation, made ones
+        // put by `observe_next` after each module answer and freed by `drain` (the frame runs
+        // no destructor).
+        let sysroot = &*self.jobs.alloc(crate::sysroot_records::SysrootRecords::new(store.snapshot()?));
         let built = crate::wasm64_compile::CompileInputs {
             graph: sections.graph,
             wasm_graph: sections.wasm_graph,
@@ -395,6 +400,7 @@ impl<'s> ScriptQueue<'s> {
             producers: handles.producers,
             heap: handles.env.heap,
             probes: Some(handles.probes),
+            sysroot,
         };
         self.compile_inputs = Some(built);
         Ok(self.compile_inputs)
@@ -450,6 +456,10 @@ impl<'s> ScriptQueue<'s> {
         }
         for handle in self.joined_later.drain(..) {
             if let Err(error) = handle.join(cx) { failure.get_or_insert(error); }
+        }
+        // Every job has joined: nothing reads the sysroot records any more.
+        if let Some(inputs) = self.compile_inputs {
+            inputs.sysroot.release();
         }
         failure.map_or(Ok(()), |error| Err(CliError::Pool(error)))
     }
@@ -1762,6 +1772,17 @@ impl<'f> ScriptsStage<'f> {
                     }
                     ModuleAnswer::Failed(failed, None, _) => Did::Failed(failed),
                 };
+                // The sysroot records the module's compile made or read: put here, where the
+                // store is, and named by their set's root (sysroot_records.rs).
+                if let Some(inputs) = queue.compile_inputs {
+                    let taken = inputs.sysroot.take_owed();
+                    for (key, bytes) in &taken.made {
+                        store.put(cx, *key, bytes)?;
+                    }
+                    for (set, made) in &taken.sets {
+                        store.keep_sysroot(set.id, made)?;
+                    }
+                }
                 Completed::answer(drive, did)?
             }
         };

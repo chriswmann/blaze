@@ -85,15 +85,18 @@ const COMPILE_CALL_SCRATCH_KEEP: usize = 2 << 20;
 /// Atomic counter for unique staging directory names during atomic module publication.
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Hash domain for the `<store>/wasm64-sysroot-v2/<dir>/` cache directory name (Rule 21, Rule 52):
-/// covers the pinned toolchain id and every producer row whose serialized record format or
-/// resolution semantics live inside that directory (`exports.bin`, `inner.bin`, `read.bin`,
-/// `names.bin`, `items.bin`, `expansions.bin`), so any compiler or record-format upgrade misses
-/// cleanly instead of reading stale bytes (`NotThisRecord`).
+/// Hash domain for a sysroot set's name (Rule 21, Rule 52; the name the home's folder had, folded
+/// into [`SelfTarget::sysroot_set`]): covers the pinned toolchain id and every producer row whose
+/// serialized record format or resolution semantics live in the set's records (sysroot_records.rs
+/// `Record`), so any compiler or record-format upgrade misses cleanly instead of reading stale
+/// bytes (`NotThisRecord`).
 const WASM64_SYSROOT_DIR_DOMAIN: &str = "blaze-cli wasm64 sysroot dir 1";
 
-/// Computes the content-addressed directory name under `<store>/wasm64-sysroot-v2/` covering
-/// `tc_id`, every producer row that produces or decodes sysroot records stored there, and
+/// The domain of a sysroot set's id ([`SelfTarget::sysroot_set`]).
+const SYSROOT_SET_DOMAIN: &str = "blaze-cli sysroot set 1";
+
+/// Computes a sysroot set's content-addressed name covering `tc_id`, every producer row that
+/// produces or decodes the set's sysroot records, and
 /// [`WASM64_TARGET_EXTRA_CFGS`] (Rule 21).
 fn wasm64_sysroot_dir_name<'a>(
     tc_id: ToolchainId,
@@ -154,8 +157,8 @@ fn fold_extra_cfgs_bytes<A: core::alloc::Allocator>(
     }
 }
 
-/// Single-flight guard used ONLY when `<store>/wasm64-sysroot-v2/<dir>/` has missing sysroot
-/// crate records on a completely cold store, preventing N parallel build-script/proc-macro
+/// Single-flight guard used ONLY when a sysroot set has missing crate records (sysroot_records.rs)
+/// on a completely cold store, preventing N parallel build-script/proc-macro
 /// workers from simultaneously re-parsing `core`/`alloc`/`std` (~3.5x peak RSS reduction).
 static SYSROOT_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -527,8 +530,8 @@ pub(crate) struct CompileInputs<'a> {
     pub checkout: Option<&'a blaze_proc_macro::script_sandbox::RealRoot>,
     /// Workspace members and external path packages by lock id.
     pub members: &'a [(LockId, &'a str, blaze_world::PathKind)],
-    /// Running binary's producer identities (Rule 21, Rule 52): keys `<store>/wasm64-sysroot-v2/`
-    /// and the internal LIR/wasm64 builder.
+    /// Running binary's producer identities (Rule 21, Rule 52): key the sysroot sets
+    /// (sysroot_records.rs) and the internal LIR/wasm64 builder.
     pub producers: Producers,
     /// Process heap for `Maker` tables (reclaimed when `Maker` drops).
     pub heap: &'static blaze_own::Heap,
@@ -536,24 +539,35 @@ pub(crate) struct CompileInputs<'a> {
     /// a unit has dependency build scripts or executes `run_dep_build_script` on cache miss, and
     /// shared with workspace `Script` tasks in `scripts.rs`).
     pub probes: Option<crate::scripts::CommandProbes<'a>>,
+    /// The command's solved sysroot records (sysroot_records.rs): read through the store's
+    /// snapshot, and what a compile makes handed to the driver to keep.
+    pub sysroot: &'a crate::sysroot_records::SysrootRecords,
 }
 
-/// Lazy command-level probe/pin handle threaded from [`CompileInputs`] into dependency build
-/// scripts executed during wasm64 self-compilation, plus the frozen `expected_probes` identity
-/// captured during keying for mid-compile revalidation before publishing (Rule 21).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct DepScriptProbes<'a> {
+/// What a self-compile shares with the compiles it starts (a dependency's build script, a
+/// dependency proc macro) for the whole command: the lazy command-level probe/pin handle, the
+/// frozen `expected_probes` identity captured during keying for mid-compile revalidation before
+/// publishing (Rule 21), and the command's sysroot records.
+#[derive(Clone, Copy)]
+pub(crate) struct SelfCompileShared<'a> {
     pub(crate) shared: Option<crate::scripts::CommandProbes<'a>>,
     pub(crate) expected_probes: Option<Hex64>,
+    pub(crate) sysroot: &'a crate::sysroot_records::SysrootRecords,
 }
 
-impl<'a> DepScriptProbes<'a> {
+impl<'a> SelfCompileShared<'a> {
     fn from_inputs(inputs: CompileInputs<'a>) -> Self {
-        Self { shared: inputs.probes, expected_probes: None }
+        Self { shared: inputs.probes, expected_probes: None, sysroot: inputs.sysroot }
+    }
+
+    /// No probes: a compile whose units have no dependency build scripts (the tests').
+    #[cfg(test)]
+    fn without_probes(sysroot: &'a crate::sysroot_records::SysrootRecords) -> Self {
+        Self { shared: None, expected_probes: None, sysroot }
     }
 
     fn with_expected(self, expected_probes: Option<Hex64>) -> Self {
-        Self { shared: self.shared, expected_probes }
+        Self { expected_probes, ..self }
     }
 }
 
@@ -1154,9 +1168,9 @@ pub(crate) enum SelfCompileError {
     /// file): outside the task's key and reads, so callers return `Did::Hole` and never persist it
     /// as a cached `MacroModule` failure.
     StoreError(std::string::String),
-    /// An entry of the `<store>/wasm64-sysroot-v2/` cache is there but cannot be read, decoded
-    /// or published ([`SysrootCacheError`]): outside the task's key, so a hole as `StoreError`.
-    /// An entry that is not there is a miss, never this.
+    /// A sysroot crate's records are partly in the store, or cannot be read, decoded or kept
+    /// ([`SysrootCacheError`]): outside the task's key, so a hole as `StoreError`. A crate none
+    /// of whose records is there is a miss, never this.
     SysrootCache(SysrootCacheError),
     /// A source file of the compiled closure (a checkout file, a fetched or toolchain pack's
     /// entry) could not be read for a reason other than its absence (blaze-own found.rs
@@ -1198,36 +1212,40 @@ impl SelfCompileError {
     }
 }
 
-/// Why an entry of the `<store>/wasm64-sysroot-v2/<dir>/<crate key>/` cache could not be used
-/// or kept: the path and the cause (rule 19). A missing entry folder is a miss and none of these.
+/// Why a solved sysroot crate's records (sysroot_records.rs) could not be used or kept: the
+/// set, the crate's key and the cause (rule 19). A crate none of whose records is found is a
+/// miss and none of these.
 #[derive(Debug)]
 pub(crate) struct SysrootCacheError {
-    pub(crate) path: PathBuf,
+    pub(crate) set: crate::sysroot_records::SysrootSet,
+    pub(crate) krate: ContentId,
     pub(crate) why: SysrootCacheWhy,
 }
 
 #[derive(Debug)]
 pub(crate) enum SysrootCacheWhy {
-    /// The entry's folder or one of its files could not be read (a file missing from an entry
-    /// that is there is `NotFound` here: entries are published whole, by one rename).
-    Read(std::io::Error),
-    /// The entry's `expansions.bin` is not the table [`encode_expansions_table`] writes.
+    /// The store refused a read.
+    Read(crate::sysroot_records::ReadRefused),
+    /// Some of the crate's records are in the store and `missing` is not: a crate's records
+    /// are made together and named by one root, so this is damage, never a miss.
+    Partial { missing: crate::sysroot_records::Record },
+    /// The crate's expansions record is not the table [`encode_expansions_table`] writes.
     Expansions(ExpansionsRefused),
     /// The resolve solved a sysroot crate but kept no `what` record for it (`Kept::made`,
-    /// `names` or `items` was not called): nothing whole to publish.
+    /// `names` or `items` was not called): nothing whole to keep.
     Incomplete { what: &'static str },
-    /// The entry could not be written (`what`: the folder or file) or published by its rename.
-    Write { what: &'static str, error: std::io::Error },
 }
 
 impl core::fmt::Display for SysrootCacheError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let path = self.path.display();
+        let set = blaze_hex::encode_array::<32, 64>(&self.set.id.0);
+        let krate = blaze_hex::encode_array::<32, 64>(&self.krate.0);
+        let (set, krate) = (hex_str(&set), hex_str(&krate));
         match &self.why {
-            SysrootCacheWhy::Read(error) => write!(f, "the wasm64 sysroot cache entry `{path}` could not be read: {error} (wasm64_compile.rs `Wasm64SysrootKept::open`; `blaze clean` removes it)"),
-            SysrootCacheWhy::Expansions(why) => write!(f, "the wasm64 sysroot cache entry `{path}`: {why} (`blaze clean` removes it)"),
-            SysrootCacheWhy::Incomplete { what } => write!(f, "the wasm64 sysroot crate for `{path}` was solved with no {what} record kept (wasm64_compile.rs `Wasm64SysrootKept`)"),
-            SysrootCacheWhy::Write { what, error } => write!(f, "the wasm64 sysroot cache entry `{path}`: writing {what}: {error} (wasm64_compile.rs `publish_sysroot_crate`)"),
+            SysrootCacheWhy::Read(why) => write!(f, "the sysroot crate {krate} of set {set}: {why} (sysroot_records.rs)"),
+            SysrootCacheWhy::Partial { missing } => write!(f, "the sysroot crate {krate} of set {set} has some records in the store but no {} record (sysroot_records.rs; `blaze clean --store` removes the set)", missing.name()),
+            SysrootCacheWhy::Expansions(why) => write!(f, "the sysroot crate {krate} of set {set}: its expansions record: {why} (`blaze clean --store` removes the set)"),
+            SysrootCacheWhy::Incomplete { what } => write!(f, "the sysroot crate {krate} of set {set} was solved with no {what} record kept (wasm64_compile.rs `Wasm64SysrootKept`)"),
         }
     }
 }
@@ -1484,7 +1502,7 @@ pub(crate) fn compile_build_script(
         inputs.members,
         &inputs.producers,
         inputs.heap,
-        DepScriptProbes::from_inputs(inputs).with_expected(expected_probes),
+        SelfCompileShared::from_inputs(inputs).with_expected(expected_probes),
         script_id,
         expected_deps,
         0,
@@ -1542,7 +1560,7 @@ pub(crate) fn compile_native_build_script(
         inputs.members,
         &inputs.producers,
         inputs.heap,
-        DepScriptProbes::from_inputs(inputs),
+        SelfCompileShared::from_inputs(inputs),
         script_id,
         0,
     )?;
@@ -1691,7 +1709,7 @@ fn ensure_build_script_unit(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
-    dep_probes: DepScriptProbes<'_>,
+    dep_probes: SelfCompileShared<'_>,
     script_id: UnitId,
     expected_deps: Option<&str>,
     depth: u8,
@@ -1859,7 +1877,7 @@ fn ensure_proc_macro_unit(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
-    dep_probes: DepScriptProbes<'_>,
+    dep_probes: SelfCompileShared<'_>,
     pm_id: UnitId,
     depth: u8,
 ) -> Result<(CrateItemKey, blaze_proc_macro::module::ModuleRecord, std::string::String, std::string::String), SelfCompileError> {
@@ -2105,7 +2123,7 @@ pub(crate) fn compile_proc_macro(
         inputs.members,
         &inputs.producers,
         inputs.heap,
-        DepScriptProbes::from_inputs(inputs).with_expected(frozen_probes),
+        SelfCompileShared::from_inputs(inputs).with_expected(frozen_probes),
         pm_id,
         CompileMode::ProcMacro,
         0,
@@ -2195,16 +2213,21 @@ impl SelfTarget {
         self == SelfTarget::Host
     }
 
-    /// The directory under the store holding this target's solved sysroot records.
-    fn sysroot_dir(self, store: &Path, tc_id: ToolchainId, producers: &Producers, alloc: Alloc<'_>) -> PathBuf {
-        match self {
-            SelfTarget::Wasm64 => store.join("wasm64-sysroot-v2").join(wasm64_sysroot_dir_name(tc_id, producers, alloc).as_str()),
+    /// The set of this target's solved sysroot records (sysroot_records.rs): the toolchain, the
+    /// producers' ids, the triple and the target's cfgs, folded by
+    /// [`wasm64_sysroot_dir_name_with_cfgs`] (the name the home's folder had) and the triple.
+    fn sysroot_set(self, tc_id: ToolchainId, producers: &Producers, alloc: Alloc<'_>) -> crate::sysroot_records::SysrootSet {
+        let name = match self {
+            SelfTarget::Wasm64 => wasm64_sysroot_dir_name(tc_id, producers, alloc),
             SelfTarget::Host => {
                 let cfgs = [("blaze_self_target", Some(self.triple()))];
-                let name = wasm64_sysroot_dir_name_with_cfgs(tc_id, producers, &cfgs, alloc);
-                store.join("native-sysroot-v1").join(self.triple()).join(name.as_str())
+                wasm64_sysroot_dir_name_with_cfgs(tc_id, producers, &cfgs, alloc)
             }
-        }
+        };
+        let mut h = blaze_ids::Hasher::new(SYSROOT_SET_DOMAIN);
+        h.part(self.triple().as_bytes());
+        h.part(name.as_str().as_bytes());
+        crate::sysroot_records::SysrootSet { id: h.finish() }
     }
 }
 
@@ -2365,7 +2388,7 @@ fn run_dep_build_script(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
-    dep_probes: DepScriptProbes<'_>,
+    dep_probes: SelfCompileShared<'_>,
     bs_id: UnitId,
     tc_cfg: &[(std::string::String, Option<std::string::String>)],
     tc_names: &[std::string::String],
@@ -2893,7 +2916,7 @@ fn compile_unit_to_wasm64(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
-    dep_probes: DepScriptProbes<'_>,
+    dep_probes: SelfCompileShared<'_>,
     root_unit: UnitId,
     mode: CompileMode,
     depth: u8,
@@ -2914,7 +2937,7 @@ fn compile_build_script_native(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
-    dep_probes: DepScriptProbes<'_>,
+    dep_probes: SelfCompileShared<'_>,
     root_unit: UnitId,
     depth: u8,
 ) -> Result<Compiled, SelfCompileError> {
@@ -2935,7 +2958,7 @@ fn compile_unit(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
-    dep_probes: DepScriptProbes<'_>,
+    dep_probes: SelfCompileShared<'_>,
     root_unit: UnitId,
     mode: CompileMode,
     target: SelfTarget,
@@ -3200,7 +3223,7 @@ fn compile_unit_in<'a>(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
-    dep_probes: DepScriptProbes<'_>,
+    dep_probes: SelfCompileShared<'_>,
     root_unit: UnitId,
     unit_order: &[UnitId],
     unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
@@ -3625,11 +3648,10 @@ fn compile_unit_in<'a>(
         bstd: role_id(Role::Bstd),
     };
 
-    // 5. Resolve all crates together with `blaze-scope`, reusing persisted disk records for
-    //    `wasm64-blaze-wasip1` sysroot crates (`krate >= tc_base`) under
-    //    `<store>/wasm64-sysroot-v2/<tc_id>-<producers_hash>/` (Rule 21 & Rule 51: content-addressed
-    //    records on disk keyed by toolchain + producer/format identity, page cache only, zero
-    //    in-memory cross-command cache).
+    // 5. Resolve all crates together with `blaze-scope`, reusing the store's records of the
+    //    sysroot crates (`krate >= tc_base`) of this (toolchain, target, tools) set
+    //    (sysroot_records.rs; Rule 21 & Rule 51: records keyed by toolchain + producer/format
+    //    identity, named by the set's root, page cache only, zero in-memory cross-command cache).
     let sources: &'a Wasm64Sources<'a, 'a> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
         Wasm64Sources {
             origins,
@@ -3644,18 +3666,22 @@ fn compile_unit_in<'a>(
         frame,
     ));
     let par = CompilePar::new()?;
-    let sysroot_dir = target.sysroot_dir(store, tc_id, producers, alloc);
+    let records = dep_probes.sysroot;
+    let sysroot_set = target.sysroot_set(tc_id, producers, alloc);
     let keeps_links = target.keeps_links();
-    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), keeps_links, bump).map_err(SelfCompileError::SysrootCache)?;
+    let mut sysroot_kept = Wasm64SysrootKept::open(records, sysroot_set, tc_base, crates.as_slice(), keeps_links, bump).map_err(SelfCompileError::SysrootCache)?;
     let sysroot_guard = if sysroot_kept.has_missing() {
         // A poisoned lock guards nothing (the `()` it holds has no state a panic could have
         // torn): the single flight goes on.
         let guard = SYSROOT_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), keeps_links, bump).map_err(SelfCompileError::SysrootCache)?;
+        sysroot_kept = Wasm64SysrootKept::open(records, sysroot_set, tc_base, crates.as_slice(), keeps_links, bump).map_err(SelfCompileError::SysrootCache)?;
         if sysroot_kept.has_missing() { Some(guard) } else { None }
     } else {
         None
     };
+    // The set is renewed whether this compile found it whole or makes some of it (the made
+    // records are named by its root at the driver's next take).
+    records.read(sysroot_set);
     let ready = Ready::serial(core::time::Duration::from_secs(120));
     let resolved = resolve_kept(crates.as_slice(), sysroot, sources, &par, &ready, &sysroot_kept, bump);
     // A file the table form met unread first: the resolve's own error (an absent file, say)
@@ -3765,9 +3791,8 @@ fn compile_unit_in<'a>(
                     && let Some(fresh) = fresh_sysroot.get(&krate)
                 {
                     let exp_bytes = encode_expansions_table(&e_map, &o_map);
-                    let key_hex_buf = blaze_hex::encode_array::<32, 64>(&crates[krate].key.0.0);
                     let links = if keeps_links { link_tables.last().copied() } else { None };
-                    publish_sysroot_crate(&sysroot_dir, hex_str(&key_hex_buf), fresh, &exp_bytes, links).map_err(SelfCompileError::SysrootCache)?;
+                    keep_sysroot_crate(records, sysroot_set, crates[krate].key.0, fresh, &exp_bytes, links).map_err(SelfCompileError::SysrootCache)?;
                 }
                 kept.expansions.push(e_map);
                 kept.origins.push(o_map);
@@ -3782,11 +3807,8 @@ fn compile_unit_in<'a>(
                 kept.names.push(cached.names);
                 kept.items.push(cached.items);
                 if keeps_links {
-                    // `open_entry` read `links.bin` for a host cache, or refused the entry.
-                    let table = cached.links.ok_or_else(|| {
-                        let words = text_in(alloc, |o| o.str("cached sysroot crate at ").put_display(&cached.dir.display()).str(" holds no link table"));
-                        SelfCompileError::StoreError(words.as_str().into())
-                    })?;
+                    // `open_entry` read the links record for a host set, or refused the entry.
+                    let table = cached.links.ok_or(SelfCompileError::SysrootCache(SysrootCacheError { set: sysroot_set, krate: cached.krate, why: SysrootCacheWhy::Partial { missing: crate::sysroot_records::Record::Links } }))?;
                     link_tables.push(table);
                 }
                 // Toolchain files are served directly from `tc_packs[krate]` (zero extra copy).
@@ -3794,7 +3816,7 @@ fn compile_unit_in<'a>(
                 let mut e_map = blaze_own::BTreeMap::new_in(alloc);
                 let mut o_map = blaze_own::BTreeMap::new_in(alloc);
                 decode_expansions_table(cached.expansions, &mut e_map, &mut o_map).map_err(|why| {
-                    SelfCompileError::SysrootCache(SysrootCacheError { path: cached.dir.join("expansions.bin"), why: SysrootCacheWhy::Expansions(why) })
+                    SelfCompileError::SysrootCache(SysrootCacheError { set: sysroot_set, krate: cached.krate, why: SysrootCacheWhy::Expansions(why) })
                 })?;
                 kept.expansions.push(e_map);
                 kept.origins.push(o_map);
@@ -4239,8 +4261,8 @@ fn publish_proc_macro_module(
 }
 
 struct CachedSysrootCrate<'a> {
-    /// The entry's folder: what an error about its bytes names.
-    dir: PathBuf,
+    /// The crate's key: what an error about its bytes names, with the set.
+    krate: ContentId,
     exports: &'a [u8],
     inner: &'a [u8],
     read: &'a [u8],
@@ -4261,11 +4283,12 @@ struct FreshSysrootCrate {
     items: std::vec::Vec<u8>,
 }
 
-/// Persisted disk record store for resolved `wasm64-blaze-wasip1` sysroot crates
-/// (`<store>/wasm64-sysroot-v2/<tc_id>-<producers_hash>/<crate_key_hex>/`). Follows Rule 21 &
-/// Rule 51: content-addressed records written once via atomic staging-dir rename, read in place
-/// via the kernel page cache, and verified by `resolve_kept`'s read-list check
-/// (`blaze_scope::asked::check`).
+/// The solved `wasm64-blaze-wasip1` or host sysroot crates of one set, as store records
+/// (sysroot_records.rs): read through the command's [`SysrootRecords`], made records handed to
+/// it to keep. Rule 51: written once, named by the set's root, read by key; the records' bytes
+/// are verified by `resolve_kept`'s read-list check (`blaze_scope::asked::check`).
+///
+/// [`SysrootRecords`]: crate::sysroot_records::SysrootRecords
 struct Wasm64SysrootKept<'a> {
     tc_base: usize,
     loaded: std::vec::Vec<Option<CachedSysrootCrate<'a>>>,
@@ -4273,54 +4296,56 @@ struct Wasm64SysrootKept<'a> {
 }
 
 impl<'a> Wasm64SysrootKept<'a> {
-    /// The cache's entry of each sysroot crate (`krate >= tc_base`): `None` (a miss) when its
-    /// folder is not there; an error naming the path when the folder is there and a file of
-    /// it cannot be read (entries are published whole by one rename, so a file missing from one
-    /// is damage, never a miss), or its folder cannot be looked at. The records' own bytes are
-    /// checked where they are read (`resolve_kept`'s read-list check, `decode_expansions_table`).
-    /// `links`: whether each entry holds its crate's link table (`links.bin`, a host target's
-    /// cache: [`SelfTarget::keeps_links`]).
-    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], links: bool, bump: Bump<'a>) -> Result<Self, SysrootCacheError> {
+    /// The set's records of each sysroot crate (`krate >= tc_base`): `None` (a miss) when none
+    /// is found; an error naming the set and crate when some but not all are (a crate's records
+    /// are made together, so that is damage, never a miss), or a read is refused. The records'
+    /// own bytes are checked where they are read (`resolve_kept`'s read-list check,
+    /// `decode_expansions_table`). `links`: whether each crate has its link table (a host
+    /// target's set: [`SelfTarget::keeps_links`]).
+    fn open(records: &crate::sysroot_records::SysrootRecords, set: crate::sysroot_records::SysrootSet, tc_base: usize, crates: &[CrateInput<'_>], links: bool, bump: Bump<'a>) -> Result<Self, SysrootCacheError> {
         let mut loaded = std::vec::Vec::with_capacity(crates.len());
         for (krate, input) in crates.iter().enumerate() {
             if krate < tc_base {
                 loaded.push(None);
                 continue;
             }
-            loaded.push(Self::open_entry(sysroot_dir.join(hex_str(&blaze_hex::encode_array::<32, 64>(&input.key.0.0))), links, bump)?);
+            loaded.push(Self::open_entry(records, set, input.key.0, links, bump)?);
         }
         Ok(Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) })
     }
 
-    /// One entry, the folder `dir`: `Ok(None)` (a miss) when it is not there, its six records
-    /// (seven with `links`) when it is, an error naming the path otherwise (a file of it missing
-    /// included).
-    fn open_entry(dir: PathBuf, links: bool, bump: Bump<'a>) -> Result<Option<CachedSysrootCrate<'a>>, SysrootCacheError> {
-        match std::fs::metadata(&dir) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(SysrootCacheError { path: dir, why: SysrootCacheWhy::Read(error) }),
+    /// One crate's records: `Ok(None)` (a miss) when none is found, its six (seven with `links`)
+    /// when all are, an error naming the first missing one otherwise.
+    fn open_entry(records: &crate::sysroot_records::SysrootRecords, set: crate::sysroot_records::SysrootSet, krate: ContentId, links: bool, bump: Bump<'a>) -> Result<Option<CachedSysrootCrate<'a>>, SysrootCacheError> {
+        use crate::sysroot_records::{Record, record_key};
+        let error = |why| SysrootCacheError { set, krate, why };
+        // Each found record copied into the bump, aligned for the in-place reads; the
+        // expansions table is decoded by bytes and needs no alignment, but is copied the same.
+        let mut found: [Option<&'a [u8]>; 7] = [None; 7];
+        let wanted = Record::of_crate(links);
+        for (at, &record) in wanted.iter().enumerate() {
+            found[at] = records.get(record_key(set, &krate, record), |bytes| aligned(bytes, bump)).map_err(|why| error(SysrootCacheWhy::Read(why)))?;
         }
-        let read_file = |name: &str| -> Result<std::vec::Vec<u8>, SysrootCacheError> {
-            let path = dir.join(name);
-            std::fs::read(&path).map_err(|error| SysrootCacheError { path, why: SysrootCacheWhy::Read(error) })
+        let present = found[..wanted.len()].iter().filter(|f| f.is_some()).count();
+        if present == 0 {
+            return Ok(None);
+        }
+        if let Some(at) = found[..wanted.len()].iter().position(Option::is_none) {
+            return Err(error(SysrootCacheWhy::Partial { missing: wanted[at] }));
+        }
+        let take = |record: Record| -> &'a [u8] {
+            let at = wanted.iter().position(|r| *r == record).expect("every wanted record has a slot");
+            found[at].expect("every wanted record was found")
         };
-        let exports = read_file("exports.bin")?;
-        let inner = read_file("inner.bin")?;
-        let read = read_file("read.bin")?;
-        let names = read_file("names.bin")?;
-        let items = read_file("items.bin")?;
-        let expansions = read_file("expansions.bin")?;
-        let links = if links { Some(&*bump.alloc_slice_copy(&read_file("links.bin")?)) } else { None };
         Ok(Some(CachedSysrootCrate {
-            exports: aligned(&exports, bump),
-            inner: aligned(&inner, bump),
-            read: aligned(&read, bump),
-            names: aligned(&names, bump),
-            items: aligned(&items, bump),
-            expansions: bump.alloc_slice_copy(&expansions),
-            links,
-            dir,
+            exports: take(Record::Exports),
+            inner: take(Record::Inner),
+            read: take(Record::Read),
+            names: take(Record::Names),
+            items: take(Record::Items),
+            expansions: take(Record::Expansions),
+            links: links.then(|| take(Record::Links)),
+            krate,
         }))
     }
 
@@ -4468,68 +4493,40 @@ fn decode_expansions_table<'a>(
     Ok(())
 }
 
-/// The error of writing `what` at `path` of the sysroot cache.
-fn sysroot_write_err(path: &Path, what: &'static str, error: std::io::Error) -> SysrootCacheError {
-    SysrootCacheError { path: path.to_path_buf(), why: SysrootCacheWhy::Write { what, error } }
-}
-
-/// `links`: the crate's link table, written as `links.bin` (a host target's cache), or `None`.
-fn publish_sysroot_crate(
-    sysroot_dir: &Path,
-    key_hex: &str,
+/// Hands a solved sysroot crate's records (the crate keyed `krate` of `set`) to the command's
+/// [`SysrootRecords`], which the driver puts and names by the set's root. `links`: the crate's
+/// link table (a host target's set), or `None`.
+///
+/// [`SysrootRecords`]: crate::sysroot_records::SysrootRecords
+fn keep_sysroot_crate(
+    records: &crate::sysroot_records::SysrootRecords,
+    set: crate::sysroot_records::SysrootSet,
+    krate: ContentId,
     fresh: &FreshSysrootCrate,
     expansions: &[u8],
     links: Option<&[u8]>,
 ) -> Result<(), SysrootCacheError> {
-    let final_dir = sysroot_dir.join(key_hex);
+    use crate::sysroot_records::{Record, record_key};
     // Each of the three is kept by the resolve of a solved crate (`Kept::made`, `names`,
     // `items`; `keeps_names`/`keeps_items` are true): one empty is a solve that kept nothing
-    // whole, refused by name, never published in part nor quietly left unpublished.
+    // whole, refused by name, never kept in part nor quietly left unkept.
     for (what, bytes) in [("exports", &fresh.exports), ("names", &fresh.names), ("items", &fresh.items)] {
         if bytes.is_empty() {
-            return Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Incomplete { what } });
+            return Err(SysrootCacheError { set, krate, why: SysrootCacheWhy::Incomplete { what } });
         }
     }
-    std::fs::create_dir_all(sysroot_dir).map_err(|error| sysroot_write_err(sysroot_dir, "the cache folder", error))?;
-    let stage_root = match sysroot_dir.parent() {
-        Some(parent) => parent.join(".stage"),
-        None => sysroot_dir.join(".stage"),
-    };
-    std::fs::create_dir_all(&stage_root).map_err(|error| sysroot_write_err(&stage_root, "the staging folder", error))?;
-    match std::fs::metadata(final_dir.join("expansions.bin")) {
-        // Published already (by an earlier compile, or another process's): written once.
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Read(error) }),
-    }
-    // The stage's name is this process's and this call's own (pid, sequence): nothing else
-    // writes it, so a fresh one is made, and one there already is refused by `create_dir`.
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage = stage_root.join(std::format!("{key_hex}.{}.{seq}", std::process::id()));
-    std::fs::create_dir(&stage).map_err(|error| sysroot_write_err(&stage, "the stage", error))?;
-    for (name, bytes) in [
-        ("exports.bin", fresh.exports.as_slice()),
-        ("inner.bin", fresh.inner.as_slice()),
-        ("read.bin", fresh.read.as_slice()),
-        ("names.bin", fresh.names.as_slice()),
-        ("items.bin", fresh.items.as_slice()),
-        ("expansions.bin", expansions),
+    for (record, bytes) in [
+        (Record::Exports, fresh.exports.as_slice()),
+        (Record::Inner, fresh.inner.as_slice()),
+        (Record::Read, fresh.read.as_slice()),
+        (Record::Names, fresh.names.as_slice()),
+        (Record::Items, fresh.items.as_slice()),
+        (Record::Expansions, expansions),
     ]
     .into_iter()
-    .chain(links.map(|links| ("links.bin", links)))
+    .chain(links.map(|links| (Record::Links, links)))
     {
-        std::fs::write(stage.join(name), bytes).map_err(|error| sysroot_write_err(&stage, name, error))?;
-    }
-    if let Err(error) = std::fs::rename(&stage, &final_dir) {
-        // Lost the race to another writer of the same entry (the rename onto its full folder
-        // fails): its entry is the same bytes (content-addressed), so it stands. Otherwise the
-        // publish failed. Harmless discard: the stage is this call's own and named by no
-        // entry; a stage left behind by a failed removal is garbage no reader opens.
-        let _ = std::fs::remove_dir_all(&stage);
-        return match std::fs::metadata(final_dir.join("expansions.bin")) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Write { what: "the entry's rename", error } }),
-        };
+        records.made(set, record_key(set, &krate, record), bytes);
     }
     Ok(())
 }
@@ -5080,6 +5077,7 @@ mod tests {
         let cx = io
             .cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME)
             .expect("root cx");
+        let sysroot = crate::sysroot_records::SysrootRecords::new(None);
         let compiled = compile_unit_to_wasm64(
             &cx,
             &store_dir,
@@ -5090,7 +5088,7 @@ mod tests {
             &members,
             &producers,
             heap,
-            DepScriptProbes::default(),
+            SelfCompileShared::without_probes(&sysroot),
             UnitId(0),
             CompileMode::BuildScript,
             0,
@@ -5100,20 +5098,17 @@ mod tests {
         let checked = check_wasm64(&compiled.image).expect("valid wasm64");
         assert!(checked.memory64, "emitted module must use memory64");
 
-        // Verify the persisted sysroot cache contains ONLY the minimal Rust sysroot closure
-        // (never bstd / sonic-rs) under its producer-keyed directory.
-        let sysroot_dir = store_dir
-            .join("wasm64-sysroot-v2")
-            .join(super::wasm64_sysroot_dir_name(blaze_toolchain::PINNED, &producers, heap.alloc()).as_str());
-        let cached_count = std::fs::read_dir(&sysroot_dir)
-            .expect("read wasm64-sysroot-v2")
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .count();
+        // The sysroot records made hold ONLY the minimal Rust sysroot closure (never bstd /
+        // sonic-rs), each crate's six records under one set, and nothing under the home.
+        let taken = sysroot.take_owed();
+        bstd::test::assert_eq!(taken.sets.len(), 1, "one wasm64 set");
+        let cached_count = taken.made.len() / 6;
+        bstd::test::assert_eq!(taken.made.len() % 6, 0, "six records a wasm64 crate");
         assert!(
             (4..30).contains(&cached_count),
-            "expected minimal Rust sysroot cache (~15 crates, zero bstd/sonic-rs), got {cached_count}"
+            "expected minimal Rust sysroot closure (~15 crates, zero bstd/sonic-rs), got {cached_count}"
         );
+        assert!(!store_dir.join("wasm64-sysroot-v2").exists(), "no sysroot folder is written under the home");
 
         drop_scratch(&tmp);
     }
@@ -5230,7 +5225,7 @@ fn main() {\n\
         let heap = blaze_own::testing::heap();
         let io = bstd::test::native(&checkout_dir).expect("native io");
         let cx = io.cx(core::time::Duration::from_secs(600), bstd::mem::TASK_FRAME).expect("root cx");
-        let compiled = compile_build_script_native(&cx, &store_dir, &graph, &lock, &checkout, &members, &producers, heap, DepScriptProbes::default(), UnitId(0), 0)
+        let compiled = compile_build_script_native(&cx, &store_dir, &graph, &lock, &checkout, &members, &producers, heap, SelfCompileShared::without_probes(&crate::sysroot_records::SysrootRecords::new(None)), UnitId(0), 0)
             .unwrap_or_else(|why| panic!("the build script compiles for the host: {why}"));
         bstd::test::assert_eq!(compiled.image.get(..4), Some(&b"\x7fELF"[..]), "the image is an ELF");
         bstd::test::assert_eq!(compiled.image.get(18..20), Some(&62u16.to_le_bytes()[..]), "e_machine is EM_X86_64");
@@ -5342,7 +5337,7 @@ fn main() {\n\
         let cx = io
             .cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME)
             .expect("root cx");
-        let compiled = compile_unit_to_wasm64(&cx, &store_dir, &graph, None, &lock, &checkout, &members, &producers, heap, DepScriptProbes::default(), UnitId(0), CompileMode::ProcMacro, 0)
+        let compiled = compile_unit_to_wasm64(&cx, &store_dir, &graph, None, &lock, &checkout, &members, &producers, heap, SelfCompileShared::without_probes(&crate::sysroot_records::SysrootRecords::new(None)), UnitId(0), CompileMode::ProcMacro, 0)
             .expect("the derive self-compiles to wasm64");
         assert!(
             imports_func(&compiled.image, "blaze_proc_macro_64", "env_var").expect("import section reads"),
@@ -5618,61 +5613,79 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         );
     }
 
-    /// The `<store>/wasm64-sysroot-v2/` cache (rule 3): an entry that is not there is a miss;
-    /// one whose file is missing, or whose expansions table is damaged, is the typed error
-    /// naming its path, never a miss that compiles the crate again in its place. CONTROL: the
-    /// whole entry, as `publish_sysroot_crate` writes it, opens and its table decodes.
+    /// A set's sysroot records (rule 3): a crate none of whose records is found is a miss; one
+    /// with some records but not all, or whose expansions table is damaged, is the typed error
+    /// naming the set, the crate and the record, never a miss that compiles the crate again in
+    /// its place. CONTROL: a whole crate, as `keep_sysroot_crate` hands it over, opens and its
+    /// table decodes; the driver's take holds each made record once, and names the set.
     #[test]
-    fn a_damaged_sysroot_cache_entry_is_an_error_and_a_missing_one_a_miss() {
-        let tmp = std::env::temp_dir().join(std::format!("blaze-wasm64-sysroot-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let sysroot_dir = tmp.join("wasm64-sysroot-v2").join("dir");
+    fn a_damaged_sysroot_crate_is_an_error_and_a_missing_one_a_miss() {
+        use crate::sysroot_records::{Record, SysrootRecords, SysrootSet, record_key};
+        let records = SysrootRecords::new(None);
+        let set = SysrootSet { id: ContentId([9; 32]) };
         let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let alloc = erased.handle();
+        let krate = |n: u8| ContentId([n; 32]);
 
         // Missing: a miss.
-        let missing = Wasm64SysrootKept::open_entry(sysroot_dir.join("absent"), false, bump).expect("a missing entry is no error");
-        assert!(missing.is_none(), "a missing entry is a miss");
+        let missing = Wasm64SysrootKept::open_entry(&records, set, krate(1), false, bump).expect("a missing crate is no error");
+        assert!(missing.is_none(), "a missing crate is a miss");
 
-        // CONTROL: a whole entry opens, and its expansions table decodes.
+        // CONTROL: a whole crate opens, and its expansions table decodes.
         let mut e_map = blaze_own::BTreeMap::new_in(alloc);
         let mut o_map = blaze_own::BTreeMap::new_in(alloc);
         e_map.insert(LibKey(ContentId([7; 32])), "fn x() {}");
         o_map.insert(LibKey(ContentId([7; 32])), &b"or"[..]);
         let table = encode_expansions_table(&e_map, &o_map);
         let fresh = FreshSysrootCrate { exports: std::vec![1], inner: std::vec![2], read: std::vec![3], names: std::vec![4], items: std::vec![5] };
-        publish_sysroot_crate(&sysroot_dir, "whole", &fresh, &table, None).expect("publish");
-        let whole = Wasm64SysrootKept::open_entry(sysroot_dir.join("whole"), false, bump).expect("a whole entry opens").expect("present");
+        keep_sysroot_crate(&records, set, krate(2), &fresh, &table, None).expect("keep");
+        let whole = Wasm64SysrootKept::open_entry(&records, set, krate(2), false, bump).expect("a whole crate opens").expect("present");
         let mut e_back = blaze_own::BTreeMap::new_in(alloc);
         let mut o_back = blaze_own::BTreeMap::new_in(alloc);
         decode_expansions_table(whole.expansions, &mut e_back, &mut o_back).expect("the table decodes");
         assert_eq!(e_back.get(&LibKey(ContentId([7; 32]))).copied(), Some("fn x() {}"));
-        bstd::test::assert_eq!(whole.links, None, "a wasm64 entry keeps no link table");
+        bstd::test::assert_eq!(whole.links, None, "a wasm64 crate keeps no link table");
+        bstd::test::assert_eq!(whole.read, &[3][..], "each record is its own");
 
-        // A host entry keeps its link table; a host read of an entry without one is damage,
-        // named by its file, never an empty table.
-        publish_sysroot_crate(&sysroot_dir, "linked", &fresh, &table, Some(b"BZLK")).expect("publish");
-        let linked = Wasm64SysrootKept::open_entry(sysroot_dir.join("linked"), true, bump).expect("a host entry opens").expect("present");
-        bstd::test::assert_eq!(linked.links, Some(&b"BZLK"[..]), "a host entry keeps its link table");
-        match Wasm64SysrootKept::open_entry(sysroot_dir.join("whole"), true, bump) {
-            Err(SysrootCacheError { path, why: SysrootCacheWhy::Read(_) }) => bstd::test::assert_eq!(path, sysroot_dir.join("whole").join("links.bin"), "the error names links.bin"),
-            Err(other) => panic!("an entry without links.bin read for the host: expected the read error, got {other}"),
-            Ok(_) => panic!("an entry without links.bin was read for the host"),
+        // The driver's take: each made record once, under the set.
+        let taken = records.take_owed();
+        bstd::test::assert_eq!(taken.made.len(), 6, "a wasm64 crate's six records");
+        bstd::test::assert_eq!(taken.sets.len(), 1, "one set");
+        bstd::test::assert_eq!(taken.sets[0].0, set, "the set made");
+        bstd::test::assert_eq!(taken.sets[0].1.len(), 6, "named by its six keys");
+        // Kept again (a second compile of the command): nothing more is owed.
+        keep_sysroot_crate(&records, set, krate(2), &fresh, &table, None).expect("keep again");
+        bstd::test::assert_eq!(records.take_owed().made.len(), 0, "a record is made once a command");
+        // Read whole: the set is owed a renewal and no record.
+        records.read(set);
+        let renewed = records.take_owed();
+        bstd::test::assert_eq!((renewed.made.len(), renewed.sets.len(), renewed.sets[0].1.len()), (0, 1, 0), "a read renews the set alone");
+
+        // A host crate keeps its link table; a host read of a crate without one is damage,
+        // named by the record, never an empty table.
+        keep_sysroot_crate(&records, set, krate(3), &fresh, &table, Some(b"BZLK")).expect("keep");
+        let linked = Wasm64SysrootKept::open_entry(&records, set, krate(3), true, bump).expect("a host crate opens").expect("present");
+        bstd::test::assert_eq!(linked.links, Some(&b"BZLK"[..]), "a host crate keeps its link table");
+        match Wasm64SysrootKept::open_entry(&records, set, krate(2), true, bump) {
+            Err(SysrootCacheError { why: SysrootCacheWhy::Partial { missing: Record::Links }, krate: k, .. }) => bstd::test::assert_eq!(k, krate(2), "the error names the crate"),
+            Err(other) => panic!("a crate without links read for the host: expected Partial links, got {other}"),
+            Ok(_) => panic!("a crate without links was read for the host"),
         }
 
-        // A file missing from an entry that is there: the typed error naming that file.
-        publish_sysroot_crate(&sysroot_dir, "torn", &fresh, &table, None).expect("publish");
-        std::fs::remove_file(sysroot_dir.join("torn").join("read.bin")).expect("tear the entry");
-        match Wasm64SysrootKept::open_entry(sysroot_dir.join("torn"), false, bump) {
-            Err(SysrootCacheError { path, why: SysrootCacheWhy::Read(error) }) => {
-                assert_eq!(path, sysroot_dir.join("torn").join("read.bin"), "the error names the missing file");
-                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-            }
-            Err(other) => panic!("a torn entry: expected the read error, got {other}"),
-            Ok(found) => panic!("a torn entry read as {}", if found.is_some() { "a hit" } else { "a miss" }),
+        // A crate with some records but not `read`: the typed error naming that record.
+        for record in [Record::Exports, Record::Inner, Record::Names, Record::Items, Record::Expansions] {
+            records.made(set, record_key(set, &krate(4), record), &[1]);
         }
+        match Wasm64SysrootKept::open_entry(&records, set, krate(4), false, bump) {
+            Err(SysrootCacheError { why: SysrootCacheWhy::Partial { missing: Record::Read }, .. }) => {}
+            Err(other) => panic!("a torn crate: expected Partial read, got {other}"),
+            Ok(found) => panic!("a torn crate read as {}", if found.is_some() { "a hit" } else { "a miss" }),
+        }
+        // Another set's records are not this set's.
+        let other = SysrootSet { id: ContentId([8; 32]) };
+        assert!(Wasm64SysrootKept::open_entry(&records, other, krate(2), false, bump).expect("no error").is_none(), "a set's records are its own");
 
         // A damaged expansions table: the typed refusal at its byte.
         let mut cut = table.clone();
@@ -5686,13 +5699,13 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let mut o_long = blaze_own::BTreeMap::new_in(alloc);
         assert_eq!(decode_expansions_table(&long, &mut e_long, &mut o_long), Err(ExpansionsRefused::Trailing { at: table.len() }));
 
-        // An incomplete solve is refused by name, never left unpublished in silence.
+        // An incomplete solve is refused by name, never left unkept in silence.
         let empty = FreshSysrootCrate { exports: std::vec![1], items: std::vec![5], ..FreshSysrootCrate::default() };
-        match publish_sysroot_crate(&sysroot_dir, "incomplete", &empty, &table, None) {
+        match keep_sysroot_crate(&records, set, krate(5), &empty, &table, None) {
             Err(SysrootCacheError { why: SysrootCacheWhy::Incomplete { what: "names" }, .. }) => {}
             other => panic!("an incomplete solve: expected Incomplete names, got {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(Wasm64SysrootKept::open_entry(&records, set, krate(5), false, bump).expect("no error").is_none(), "an incomplete solve keeps nothing");
     }
 
     /// RAII scratch directory for unit tests in this module; removes its tree on drop.
@@ -5782,6 +5795,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             "SharedCommandProbes::new must defer spawn_setting initialization"
         );
 
+        let sysroot = crate::sysroot_records::SysrootRecords::new(None);
         let inputs = CompileInputs {
             graph: &[],
             wasm_graph: &[],
@@ -5791,8 +5805,9 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             producers: Producers::for_tests(b"wasm64-compile-test"),
             heap: blaze_own::testing::heap(),
             probes: Some(probes),
+            sysroot: &sysroot,
         };
-        let from_inputs = DepScriptProbes::from_inputs(inputs);
+        let from_inputs = SelfCompileShared::from_inputs(inputs);
         assert!(!probes.c_probes_initialized());
         assert!(!probes.spawn_setting_initialized());
 
@@ -5918,7 +5933,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
 
         // Negative control 2: CompileInputs with probes=None keeps SpawnSetting::off().
         let empty_inputs = CompileInputs { probes: None, ..inputs };
-        assert!(DepScriptProbes::from_inputs(empty_inputs).shared.is_none());
+        assert!(SelfCompileShared::from_inputs(empty_inputs).shared.is_none());
         let empty_spawn = dep_script_spawn_setting(None);
         assert!(empty_spawn.pins.is_none());
         assert!(!empty_spawn.hvbox_allowed);
@@ -7754,7 +7769,7 @@ dependencies = [
             &[],
             &producers,
             heap,
-            DepScriptProbes { shared: Some(probes), expected_probes: Some(planned_a) },
+            SelfCompileShared { shared: Some(probes), expected_probes: Some(planned_a), sysroot: &crate::sysroot_records::SysrootRecords::new(None) },
             UnitId(2),
             0,
         )
@@ -7835,7 +7850,7 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
             &members,
             &producers,
             heap,
-            DepScriptProbes::default(),
+            SelfCompileShared::without_probes(&crate::sysroot_records::SysrootRecords::new(None)),
             UnitId(0),
             CompileMode::ProcMacro,
             0,

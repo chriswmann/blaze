@@ -86,6 +86,9 @@ impl<'m> Store<'m> for Empty {
     fn keep_with_toolchain(&mut self, _key: Key) -> Result<(), CliError> {
         Ok(())
     }
+    fn keep_sysroot(&mut self, _set: ContentId, _made: &[Key]) -> Result<(), CliError> {
+        Ok(())
+    }
     fn index_beside(&mut self, _cx: &Cx, _owner: Key, _keys: &[Key]) -> Result<(), CliError> {
         Ok(())
     }
@@ -492,6 +495,9 @@ fn a_table_is_put_at_its_certificate_and_absent_is_none() {
         fn public_crates(&mut self, _subjects: &[ContentId]) {}
         fn toolchain_crates(&mut self, _subjects: &[ContentId]) {}
         fn keep_with_toolchain(&mut self, _key: Key) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn keep_sysroot(&mut self, _set: ContentId, _made: &[Key]) -> Result<(), CliError> {
             Ok(())
         }
         fn index_beside(&mut self, _cx: &Cx, _owner: Key, _keys: &[Key]) -> Result<(), CliError> {

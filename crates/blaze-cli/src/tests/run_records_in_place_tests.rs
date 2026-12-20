@@ -174,6 +174,9 @@ impl<'m> Store<'m> for Placed<'m> {
     fn keep_with_toolchain(&mut self, _key: Key) -> Result<(), CliError> {
         Ok(())
     }
+    fn keep_sysroot(&mut self, _set: ContentId, _made: &[Key]) -> Result<(), CliError> {
+        Ok(())
+    }
     fn index_beside(&mut self, _cx: &Cx, owner: Key, keys: &[Key]) -> Result<(), CliError> {
         self.place.index_beside(owner, keys)?;
         Ok(())

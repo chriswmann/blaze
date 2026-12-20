@@ -408,3 +408,72 @@ fn keep_toolchain_with_empty_puts_renews_in_o1_and_keeps_std_alive() {
     let (_sim, _fresh, std_made) = run_with(sim, n, Checkout { which: 3, program: 48..56 }, keep, STD);
     assert_eq!(std_made, 0, "renewed toolchain root must keep all 8 std records alive");
 }
+
+/// A self-compile's sysroot set (store/roots.rs `keep_sysroot`, sysroot_records.rs): a set a
+/// command renews keeps every record it was ever named with past a sweep beyond the toolchain
+/// root's life, the records an earlier command named included (a keep unions, never replaces);
+/// a set no command renews goes. The second set is the control (rule 23): the same history
+/// with no renewal, so its records gone shows the sweep ran and the renewal is what kept the
+/// first.
+#[test]
+fn a_renewed_sysroot_set_lives_and_an_unrenewed_one_goes() {
+    use super::roots::{TOOLCHAIN_LIFE_NS, keep_sysroot};
+    let set = |name: &[u8]| ContentId::of("reach test sysroot set", name);
+    let record = |set: u8, n: u8| CasKey(ContentId::of("reach test sysroot record", &[set, n]));
+    let bytes = |set: u8, n: u8| std::vec![set; 64 + usize::from(n)];
+    let put = |lent: &Lent<Sim, StoreAlloc>, set: u8, n: u8| {
+        lent.put(&record(set, n), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), &bytes(set, n)).expect("a record put");
+        record(set, n)
+    };
+    let (kept_set, gone_set) = (set(b"kept"), set(b"gone"));
+    let mut sim = Sim::new(71, Faults::default());
+    // The cold command: three records of each set, each named by its set's root.
+    {
+        let lent = process(sim, 1);
+        let kept: std::vec::Vec<CasKey> = (0..3).map(|n| put(&lent, 1, n)).collect();
+        let gone: std::vec::Vec<CasKey> = (0..3).map(|n| put(&lent, 2, n)).collect();
+        assert!(keep_sysroot(&lent, &kept_set, &kept).expect("the kept set's root").is_some());
+        assert!(keep_sysroot(&lent, &gone_set, &gone).expect("the gone set's root").is_some());
+        after_answer(&test_cx(), &lent, 0).expect("the cold commit");
+        sim = back(lent);
+    }
+    // A day on, a command makes one more record of the kept set: the root names all four.
+    sim.advance(DAY);
+    {
+        let lent = process(sim, 2);
+        let more = std::vec![put(&lent, 1, 3)];
+        assert!(keep_sysroot(&lent, &kept_set, &more).expect("the kept set's root").is_some());
+        after_answer(&test_cx(), &lent, 0).expect("the second commit");
+        sim = back(lent);
+    }
+    // Every ten days a command reads the kept set whole and renews its root; none reads the
+    // other. Past the toolchain root's life from the cold command, the other's root expires.
+    let mut n = 3u64;
+    let mut waited = Duration::ZERO;
+    while waited <= Duration::from_nanos(TOOLCHAIN_LIFE_NS) + DAY {
+        sim.advance(10 * DAY);
+        waited += 10 * DAY;
+        let lent = process(sim, n);
+        n += 1;
+        assert!(keep_sysroot(&lent, &kept_set, &[]).expect("a renewal").is_some(), "the kept set's root is there to renew");
+        after_answer(&test_cx(), &lent, 0).expect("a renewal's commit");
+        sim = back(lent);
+    }
+    for _ in 0..2 {
+        for _ in 0..4 {
+            sim = idle(sim, n);
+            n += 1;
+            sim.advance(Duration::from_secs(1));
+        }
+        sim.advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + MINUTE);
+    }
+    let lent = process(sim, n);
+    for i in 0..4 {
+        let held = lent.get(&record(1, i)).expect("a read");
+        assert_eq!(held.map(|h| h.bytes.to_vec()), Some(bytes(1, i)), "the renewed set's record {i} is kept");
+    }
+    for i in 0..3 {
+        assert!(lent.get(&record(2, i)).expect("a read").is_none(), "the unrenewed set's record {i} is gone");
+    }
+    assert!(keep_sysroot(&lent, &gone_set, &[]).expect("a renewal").is_none(), "the unrenewed set's root has expired");
+}

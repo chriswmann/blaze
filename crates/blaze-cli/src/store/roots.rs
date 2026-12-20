@@ -21,6 +21,9 @@
 //!   ([`keep_toolchain`]): std's compiled code (`CodeClass::Toolchain` writes), and from the
 //!   engine's answer std's names records with the expansion records beside them; renewed by
 //!   every command that reaches them, let go of after [`TOOLCHAIN_LIFE_NS`] unrenewed.
+//! - [`Sysroot`]: a self-compile's solved sysroot crates for one (toolchain, target, tools)
+//!   set, by the root `sysr.<set>` ([`keep_sysroot`]); renewed by every command that reads the
+//!   set, let go of after [`TOOLCHAIN_LIFE_NS`] unrenewed, so a set only an old blaze read goes.
 //!
 //! The ENGINE path's records, each with the root that reaches it (the census):
 //! - each standing row's task record (names, tree, outlines, heads, body results, lint
@@ -92,6 +95,16 @@ impl Class for Toolchain {
     const WHAT: &'static str = "the toolchain's code";
 }
 
+/// A self-compile's solved sysroot crates for one (toolchain, target, tools) set
+/// (sysroot_records.rs), kept by the set's own root ([`keep_sysroot`]): not the toolchain's,
+/// which carries every tools' keys forward, so a set no blaze reads any more goes.
+#[derive(Debug)]
+pub(crate) enum Sysroot {}
+
+impl Class for Sysroot {
+    const WHAT: &'static str = "a self-compile's sysroot set";
+}
+
 /// A test suite's kept incremental results, head, postings and state (test_cache.rs).
 #[derive(Debug)]
 pub(crate) enum TestSuite {}
@@ -149,6 +162,12 @@ impl RootName {
     /// A test suite's kept results root: `test.` and the 64 hex of the suite's id.
     pub(crate) fn test_suite(suite: &blaze_ids::ContentId) -> RootName {
         RootName::of(b"test.", &suite.0)
+    }
+
+    /// The root of a self-compile's sysroot set `set` (sysroot_records.rs `SysrootSet`):
+    /// `sysr.` and the 64 hex of the set's id, which folds the toolchain, target and tools.
+    pub(crate) fn sysroot(set: &blaze_ids::ContentId) -> RootName {
+        RootName::of(b"sysr.", &set.0)
     }
 
     fn of(word: &[u8; 5], id: &[u8; 32]) -> RootName {
@@ -229,6 +248,48 @@ pub(crate) fn renew_program<D: Driver>(lent: &Lent<D, StoreAlloc>, name: &start_
     // Harmless: `Renewed` is no failure; `Missing` (no `blaze run` rooted it yet, or it expired)
     // has nothing to renew, and the next run roots it anew.
     let _ = lent.renew_root(root.as_str(), ROOT_LIFE_NS);
+}
+
+/// A self-compile's sysroot set kept for every later command with the same tools: the root
+/// `sysr.<set>` ([`RootName::sysroot`]) names one index of the keys it named before and `made`,
+/// this command's new records of the set, for [`TOOLCHAIN_LIFE_NS`]. With nothing made it is
+/// renewed in O(1) (a command that read the set). Answers `None` when there is nothing to name:
+/// no earlier root and nothing made. A set's tools are one blaze's, so the root of a blaze no
+/// longer run expires, and the gc frees the set.
+pub(crate) fn keep_sysroot<D: Driver>(lent: &Lent<D, StoreAlloc>, set: &blaze_ids::ContentId, made: &[CasKey]) -> Result<Option<Rooted<Sysroot>>, RootError> {
+    let root = RootName::sysroot(set);
+    if made.is_empty() {
+        return Ok(match lent.renew_root(root.as_str(), TOOLCHAIN_LIFE_NS) {
+            blaze_cas::plain::Renewed::Fresh(key) | blaze_cas::plain::Renewed::Extended(key) => Some(Rooted::new(key)),
+            blaze_cas::plain::Renewed::Missing => None,
+        });
+    }
+    let store = |why| RootError::Store { class: Sysroot::WHAT, root, why };
+    let not_indexed = |key| RootError::NotIndexed { class: Sysroot::WHAT, root, key };
+    let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
+    if let Some(key) = lent.root_named(root.as_str()) {
+        let Some(held) = lent.get(&key).map_err(store)? else { return Err(not_indexed(key)) };
+        if reach_of(held.tag) != TagReach::Indexes {
+            return Err(not_indexed(key));
+        }
+        let indexes: std::vec::Vec<CasKey, StoreAlloc> = {
+            let mut v = std::vec::Vec::new_in(*lent.alloc());
+            v.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
+            v
+        };
+        for index in &indexes {
+            let Some(held) = lent.get(index).map_err(store)? else { return Err(not_indexed(*index)) };
+            if reach_of(held.tag) != TagReach::IndexKeys {
+                return Err(not_indexed(*index));
+            }
+            keys.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
+        }
+    }
+    keys.extend_from_slice(made);
+    // The index sorts and dedups (blaze-cas `Plain::index`): an equal set is an equal index.
+    let index = lent.index(&keys).map_err(store)?;
+    let at = lent.root_through(root.as_str(), &[index], TOOLCHAIN_LIFE_NS).map_err(store)?;
+    Ok(Some(Rooted::new(at)))
 }
 
 /// Pins a test suite's kept incremental state (pointer, state record, head, postings, result

@@ -93,6 +93,7 @@ mod signature;
 mod single_file;
 mod store;
 mod sweep;
+mod sysroot_records;
 // The sweep's change detection from the system's journal of changes (plan row S1).
 mod journal_sweep;
 // The journal's checkpoint: a certificate's places, so a no-op replays only what came since (D150).

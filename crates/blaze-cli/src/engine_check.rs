@@ -3287,8 +3287,8 @@ impl<'f> Place<'f> {
 pub(crate) struct Opts<'f> {
     /// Each kind's tool in the engine's form (engine_store.rs `tools`): in every task's key.
     pub(crate) tools: blaze_engine::Tools,
-    /// This binary's per-row producer identities (Rule 21, Rule 52): keys on-disk caches such as
-    /// `<store>/wasm64-sysroot-v2/<dir>/` so format bumps miss cleanly.
+    /// This binary's per-row producer identities (Rule 21, Rule 52): keys records such as the
+    /// self-compile's sysroot sets (sysroot_records.rs) so format bumps miss cleanly.
     pub(crate) producers: blaze_ids::producer::Producers,
     pub(crate) place: Place<'f>,
     /// At most this many tasks at once.

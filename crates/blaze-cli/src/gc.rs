@@ -706,8 +706,10 @@ const PROC_MACRO_COMPILED_DIR: &str = "v2/proc-macro/compiled";
 /// Proc-macro expansion record cache beneath `<HOME>/.blaze`.
 const PROC_MACRO_EXPANSIONS_DIR: &str = "v2/proc-macro/expansions";
 /// Retired legacy directories beneath `<HOME>/.blaze` that this blaze never reads or writes
-/// (layout.rs `Scope::All` retired rows; store.rs `OLD_HOME`).
-const LEGACY_RETIRED_DIRS: [&str; 3] = ["v2/shared", "v2/own", "v2/daemon"];
+/// (layout.rs `Scope::All` retired rows; store.rs `OLD_HOME`). The two sysroot folders held
+/// the self-compile's solved sysroot crates, one folder per blaze binary, never removed; their
+/// records are the store's now (sysroot_records.rs).
+const LEGACY_RETIRED_DIRS: [&str; 5] = ["v2/shared", "v2/own", "v2/daemon", "v2/wasm64-sysroot-v2", "v2/native-sysroot-v1"];
 /// Scratch temporary directory root (`~/.blaze/t/`) holding `bd-*` / `*-<pid>-*` scratch dirs.
 const SCRATCH_TMP_DIR: &str = "t";
 /// Toolchain shelf root beneath `<HOME>/.blaze`.
@@ -1722,7 +1724,7 @@ fn sweep_scratch_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
     }
 }
 
-/// Sweeps retired legacy directories (`v2/shared`, `v2/own`, `v2/daemon`) that this blaze never
+/// Sweeps retired legacy directories ([`LEGACY_RETIRED_DIRS`]) that this blaze never
 /// reads or writes, checking `EntryKind::Dir` so symlinks are never followed.
 fn sweep_legacy_dirs(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx) {
     use bstd::fs::EntryKind;
