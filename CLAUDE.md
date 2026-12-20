@@ -147,7 +147,9 @@ Known gaps, as found in the tree:
   born closed and nothing merges them, and the detached gc waits out `GRACE_NS` and unlinks
   what it retired before it exits. Run `grow4`: store 16.9 GB before, 32.3 GB at its peak
   (11 GB of it the new answer's pages beside the old), 15.2 GB about 70 s after the command;
-  Bodies 8.81 GB anonymous, the save 8.30 GB. Still
+  Bodies 8.81 GB anonymous, the save 8.30 GB. Five more full runs over `45b00d20` (`stop1`–
+  `stop5`): no kill, Bodies at most 9.22 GB, the save at most 8.35 GB, the store 15.2–15.4 GB
+  90 s after each. Still
   unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).

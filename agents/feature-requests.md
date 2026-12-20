@@ -956,6 +956,12 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     256 MiB. `PAGE_COMMIT_BYTES >= CLOSED_FROM_BYTES` is a compile-time assertion (planted
     control: 256 MiB fails to build). My first account here, a whole layout copy of up to
     1 GiB beside the arena, was wrong; I had not read `commit_stream_on`.
+    **Stopping rule met over the final tree (2026-12-20, `45b00d20`, runs `stop1`–`stop5`
+    with `grow4`):** five more full checks, alternating two builds that differ only in build
+    id. Each ended with blaze's own 120 errors (exit 1), none killed. Anonymous peaks: Bodies
+    8.71–9.22 GB, the save (Lints) 8.05–8.35 GB, 4.7 GB under the kill line at its least;
+    69–72 commits and 0 bytes merged in each command; the store 15.21–15.35 GB 90 s after
+    each run, steady across the five; time in main 842–968 s.
   - **A change to the tree during a check fails it (2026-12-20, run `base2`):** editing
     `agents/feature-requests.md` while a check ran stopped it with "changed while the command
     ran", because blaze-cli's build script reads that file. This is correct, but an agent that
