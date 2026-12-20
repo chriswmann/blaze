@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "How the self-compile's solved sysroot records (`native-sysroot-v1`, `wasm64-sysroot-v2` under the home) become store records under the toolchain's root, so the gc collects them: a module job reads them through the committed snapshot and hands the ones it made back to the driver, which puts them and keeps them with the toolchain. Measured: one folder of 135-209 MB (host) or about 95 MB (wasm64) per blaze binary, never removed; 13 GB in a session that built blaze 76 times. Not built."
+summary: "How the self-compile's solved sysroot records (`native-sysroot-v1`, `wasm64-sysroot-v2` under the home) become store records under a root per (toolchain, target, tools), so the gc collects a set its tools no longer use: a module job reads them through the committed snapshot and hands the ones it made back to the driver, which puts them and renews the set's root. Measured: one folder of 135-209 MB (host) or about 95 MB (wasm64) per blaze binary, never removed; 13 GB in a session that built blaze 76 times. Not built."
 date: 2026-12-20
 ---
 # Sysroot records in the store
@@ -22,9 +22,15 @@ folders of 135-209 MB (13 GB) after a day of rebuilding blaze, and 41 wasm64 fol
 The host cache filled the session's disk during a full check's save (run `base1`).
 
 The cause is the class, not the two caches: a record that outlives its command outside the
-store breaks rule 51, and so has no root and no lifetime. The records are of the store's
-`Toolchain` class (`store/roots.rs`): one set per (toolchain, tools), read by every project on
-the toolchain, renewed by each command that reads them.
+store breaks rule 51, and so has no root and no lifetime. The records are one set per (toolchain, target, tools),
+read by every project on the toolchain, and dead once no blaze with those tools runs.
+
+They cannot go under the toolchain's root `tool.<id>` (`store/roots.rs` `keep_toolchain`):
+that root is per toolchain, not per tools, and each keep carries every earlier index forward
+(folded past 64), renewed by every command. A set kept there would live as long as the
+toolchain is used, whatever blaze reads it: the leak moved into the store. The same holds for
+what the root names now, if any of it is keyed by tools (std's names records, toolchain code):
+not checked, `agents/feature-requests.md`.
 
 ## Why the folder exists
 
@@ -42,12 +48,14 @@ self-compile was given the home's path in its place, and wrote its own store the
    not all is damage, named as the folder's missing file is now.
 2. **Made records handed back.** A job that solved a sysroot crate returns its records in the
    module answer (`ModuleAnswer::Found` gains a list of `(Key, bytes)` in the job's shared
-   allocation). The driver, which holds the command's store, puts each and calls
-   `Store::keep_with_toolchain(key)` (the mechanism `engine_bodies.rs` `DepFilePin::Toolchain`
-   and `scripts.rs` use). `keep_toolchain` at the answer names them under `tool.<id>`, renewed
-   by each command that keeps them, let go of after `TOOLCHAIN_LIFE_NS` unrenewed.
-3. **Renewal on a hit.** A job that found its crates returns their keys (no bytes), and the
-   driver keeps them with the toolchain as well, so a set in use is renewed.
+   allocation). The driver, which holds the command's store, puts each and names them by the
+   set's own root, `sysroot.<tc>.<triple>.<tools>` (one index of the set's keys, as
+   `tool-base.<PINNED>.<TRIPLE>.<tools>` is per tools: `engine_answer.rs`), for
+   `TOOLCHAIN_LIFE_NS`. A new `roots.rs` class, `Sysroot`, and its one function hand back the
+   proof.
+3. **Renewal on a hit.** A job that found its set renews the set's root (O(1),
+   `Lent::renew_root`), so a set in use lives and one no blaze uses goes after
+   `TOOLCHAIN_LIFE_NS` (28 days).
 4. **One solve per command.** `SYSROOT_INIT_LOCK` stays the single flight within a process:
    the second job waits, then finds the first job's records in a set the lock guards (the
    snapshot does not hold them until the driver commits). Two commands may solve the same set;
@@ -61,9 +69,9 @@ self-compile was given the home's path in its place, and wrote its own store the
 - Whether the records' 135-209 MB per set fit the request's store arena when a cold command
   puts them all at once. The driver puts them as each job answers, so at most one set's
   records are copied at a time.
-- Whether a command that only runs (`blaze run`, no answer) reaches `keep_toolchain`. If it does
-  not, its sysroot records live only until the next gc. Check `own_process.rs`'s
-  `keep_toolchain` call first.
+- Disk: the store keeps an unused set for 28 days, where the folder kept it for ever. Sets made
+  by many builds of blaze within 28 days (a day's rebuilding made 76) still sum to GBs; the gc's
+  budget evicts by root age only past its budget. Not measured.
 - The same class may hold `build-script/modules` and `proc-macro/modules` (220 and 30 folders
   on 2026-12-20, growing by day). A native script's module is run as a file, so it cannot be
   read in place from a segment; that store needs its own design.

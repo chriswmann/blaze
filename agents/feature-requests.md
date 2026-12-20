@@ -933,7 +933,14 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     under a toolchain root. Not done yet, because `self_compile` takes only the store's path,
     not the command's `Lent`, so the records' writer would have to be passed through the
     task. Design: `docs/v2/plan/design/sysroot-records-in-store.md` (module jobs read through
-    the snapshot, hand made records to the driver, which keeps them with the toolchain).
+    the snapshot, hand made records to the driver, which names them by a root per tools).
+  - **The toolchain root may keep every tools' records (2026-12-20, read, not measured):**
+    `store/roots.rs` `keep_toolchain` carries the root `tool.<id>`'s earlier indexes into each
+    new one and is renewed by every command, so whatever it names lives while the toolchain is
+    used. If any record it names is keyed by blaze's tools (std's names records, toolchain
+    code), each rebuild of blaze adds one set the gc never frees. A census of `tool.<id>`'s
+    keys by producer would settle it; the store holding 13.6-13.8 GiB after gc against a
+    12 GiB budget fits it.
   - **`blaze clean` refuses blaze's own temp files (2026-12-17):** three runs that filled the disk
     each left an empty `.blaze/v2/.profile.txt.<hex>.<pid>.bstd-new`, from bstd's atomic write
     (the temp file was made, the write failed, and nothing removed it). `blaze clean . --store`
