@@ -1388,9 +1388,12 @@ fn owed_writes<'a>(last: &Root<'_>, work: &Work<'_>, delta: &mut Changed<'a>) {
     }
 }
 
-/// How many pages' entries [`encode_changes_radix`] makes and runs at once: a sixteenth of a root
-/// of [`MOST_BITS`](blaze_drive::answers::MOST_BITS).
-pub(crate) const DELTA_RANGE_PAGES: u32 = 4096;
+/// How many pages' entries [`encode_changes_radix`] makes and runs at once: a sixty-fourth of a
+/// root of [`MOST_BITS`](blaze_drive::answers::MOST_BITS). At 4096 a full check of blaze's save
+/// held 1.65 GB live in its own arena while one range's pages were built, and carved 3.09 GB
+/// (run `base3`, the profile's "stored answer's own arena" line), which was the part of the peak the
+/// save makes (docs/v2/plan/design/spill-answer-by-phase.md, step 1).
+pub(crate) const DELTA_RANGE_PAGES: u32 = 1024;
 
 /// The rows', records', causes' and cells' entries of `delta`'s range.
 fn row_writes<'a>(kept: &Kept<'_>, work: &Work<'_>, source: &dyn StoredPages, delta: &mut Changed<'a>) -> Result<(), PagesError> {
