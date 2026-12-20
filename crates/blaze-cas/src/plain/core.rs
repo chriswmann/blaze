@@ -1285,6 +1285,11 @@ pub(crate) enum Plant {
     /// 2026-12-19: an answer alone over the low watermark is evicted by a gc that did not
     /// touch it (tests, budget_tests.rs `the_last_written_answer_survives_a_detached_gc`).
     LruEvictsLastWritten,
+    /// A root-writing flip carries only its own edits, as before 2026-12-20: a root this
+    /// process set in an earlier flip is not in its last one, so a detached gc over budget
+    /// evicts it (a self-compile's `sysr.` set, set mid-command; budget_tests.rs
+    /// `a_root_set_before_the_last_flip_survives_a_detached_gc`).
+    LastFlipCarriesOnlyItsEdits,
     /// Root-LRU eviction treats the active toolchain root as a regular root instead of
     /// preserving it last (DST control).
     LruEvictsToolchainFirst,
@@ -3228,6 +3233,49 @@ impl<A: Allocator + Clone> Plain<A> {
         self.invalidate_reach();
     }
 
+    /// Adds to a root-writing commit's `edits` a renewal, with no change of key or expiry, of
+    /// each live root this process set or renewed before (`touched_roots`) whose fate group
+    /// ([`fate_head`]) has no member in `edits`, so the process's last root-writing flip keeps
+    /// every root it set from a detached gc's eviction ([`KEEP_TIER_PROTECTED`]'s `newest`; a
+    /// group takes its tier from any member). A group with a member in `edits` needs none, and
+    /// gets none: a renewal stamps the flip's generation, and a root's generation is a reader's
+    /// first guess at the segment of its record (probe.rs, pass 2; bloom_tests.rs
+    /// `bloom_skips_non_matching_segments_and_root_hint_maps_two_without_bloom`). A commit with
+    /// no root set or renewed adds nothing: it is not the last written.
+    /// O(edits x roots + touched roots x (roots + edits)).
+    fn carry_touched_roots(&self, edits: &mut Vec<RootEdit, A>, now_ns: u64) {
+        if self.plant() == Plant::LastFlipCarriesOnlyItsEdits || !edits.iter().any(|it| matches!(it, RootEdit::Set { .. })) {
+            return;
+        }
+        let Some(buf) = &self.touched_roots else { return };
+        let live = |name: &str| self.manifest.roots.iter().any(|it| it.name == name && it.expires_ns > now_ns);
+        let mut heads: Vec<&str, A> = self.alloc_vec();
+        for edit in edits.iter() {
+            if let RootEdit::Set { name, .. } | RootEdit::Unset(name) = edit {
+                heads.push(fate_head(name, live));
+            }
+        }
+        let mut carried: Vec<RootEdit, A> = self.alloc_vec();
+        let mut at = 0usize;
+        while let Some(head) = buf.get(at..at + 2) {
+            let Ok(raw) = <[u8; 2]>::try_from(head) else { break };
+            let end = at + 2 + usize::from(u16::from_le_bytes(raw));
+            let Some(entry) = buf.get(at + 2..end) else { break };
+            at = end;
+            let Ok(name) = core::str::from_utf8(entry) else { continue };
+            let head = fate_head(name, live);
+            if heads.iter().any(|it| *it == head) {
+                continue;
+            }
+            let Some(root) = self.manifest.roots.iter().find(|it| it.name == name && it.expires_ns > now_ns) else { continue };
+            // Life 0: the flip keeps `max(expiry, now)`, the root's own expiry, and stamps the
+            // flip's generation.
+            carried.push(RootEdit::Set { name: name.to_owned(), key: Key(root.key), life_ns: 0, renew_only: true });
+        }
+        drop(heads);
+        edits.append(&mut carried);
+    }
+
     /// Whether `name` was set or renewed by this process (including fresh no-op renewals).
     fn is_touched_root(&self, name: &str) -> bool {
         let Some(buf) = &self.touched_roots else { return false };
@@ -4832,6 +4880,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // The roots this commit's records were put with: one set after it started is the next's.
         let empty_roots = self.alloc_vec();
         let mut roots = core::mem::replace(&mut self.roots_pending, empty_roots);
+        self.carry_touched_roots(&mut roots, now_ns);
         // The segments of records this commit's roots name but did not write, dead in this
         // view: computed here, before the lock; the flip marks them touched.
         let new_root_blooms = match self.cfg.liveness {

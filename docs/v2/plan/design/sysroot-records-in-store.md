@@ -1,6 +1,6 @@
 ---
-status: plan
-summary: "How the self-compile's solved sysroot records (`native-sysroot-v1`, `wasm64-sysroot-v2` under the home) become store records under a root per (toolchain, target, tools), so the gc collects a set its tools no longer use: a module job reads them through the committed snapshot and hands the ones it made back to the driver, which puts them and renews the set's root. Measured: one folder of 135-209 MB (host) or about 95 MB (wasm64) per blaze binary, never removed; 13 GB in a session that built blaze 76 times. Not built."
+status: record
+summary: "How the self-compile's solved sysroot records (`native-sysroot-v1`, `wasm64-sysroot-v2` under the home) became store records under a root per (toolchain, target, tools), so the gc collects a set its tools no longer use: a module job reads them through the committed snapshot and hands the ones it made back to the driver, which puts them and renews the set's root. Measured: one folder of 135-209 MB (host) or about 95 MB (wasm64) per blaze binary, never removed; 13 GB in a session that built blaze 76 times. Built 2026-12-20 (`sysroot_records.rs`, `d7de3178`), with a store fix the proof found: a root set before a command's last root-writing flip was evicted by the detached gc (blaze-cas `carry_touched_roots`)."
 date: 2026-12-20
 ---
 # Sysroot records in the store
@@ -90,3 +90,26 @@ self-compile was given the home's path in its place, and wrote its own store the
 
 `[██████░░░░]` One port across `wasm64_compile.rs`, `engine_scripts.rs`, `macros.rs` and
 `script_modules.rs`, plus the clean entry.
+
+## Built (2026-12-20)
+
+- As designed, except the root's name: `sysr.<set>`, the set hashing the toolchain, the triple
+  and the producers (`RootName::sysroot`, `roots::keep_sysroot`). The gc removes the two old
+  folders (`gc.rs` `LEGACY_RETIRED_DIRS`).
+- Tests: `wasm64_compile.rs` (a missing crate is a miss, a torn one an error, a made one put
+  once) and `store/reach_tests.rs` `a_renewed_sysroot_set_lives_and_an_unrenewed_one_goes`.
+- **The cross-command read failed at first.** A compile's records were put and rooted, but the
+  next command found none and solved again (runs `sys9`–`sys13`: 154 records put, 0 of 462
+  found). The detached gc evicted the root: the store was over its budget (13.2 GiB of 12),
+  and the gc keeps only the roots of the last flip that set a root (`newest`, `e3567820`).
+  The `sysr.` root is set mid-command, before the answer's flips. Traced by a flip log in
+  blaze-cas (run `sys14`: `compact … evict true`, sysr roots 1 → 0). The class is any root a
+  command sets before its last root-writing flip. Fixed at the store: that flip renews each
+  root this process set whose fate group has no member in it (blaze-cas
+  `carry_touched_roots`; budget_tests.rs
+  `a_root_set_before_the_last_flip_survives_a_detached_gc`, control
+  `Plant::LastFlipCarriesOnlyItsEdits`). A group with a member there is left alone, because
+  a renewal moves the root's generation, a reader's guess at its record's segment (bloom_tests.rs).
+- Measured after the fix: a full check (run `sys16`) solved once. After its gc, an edit that
+  forced three compiles (run `sys17`) solved none: "every sysroot crate found" ×3. No folder
+  is written under the home. The store keeps 280 roots after gc (275 before), 13.9 GiB.

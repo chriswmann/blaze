@@ -934,6 +934,26 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     not the command's `Lent`, so the records' writer would have to be passed through the
     task. Design: `docs/v2/plan/design/sysroot-records-in-store.md` (module jobs read through
     the snapshot, hand made records to the driver, which names them by a root per tools).
+    Built 2026-12-20 (`d7de3178`; the spec's "Built"): no folder is written, and a command
+    after a gc finds the set (run `sys17`: three compiles, none solved).
+  - **A root set before a command's last root-writing flip was evicted by the detached gc
+    (2026-12-20, fixed):** over its budget, the gc keeps only the last flip's roots as
+    `newest` (`e3567820`). The self-compile's `sysr.` root, set mid-command, went every time,
+    so each command solved its sysroot again. Nothing said so: the records were on disk, the
+    root in older manifests, and only a flip log in blaze-cas showed the cleanup slice drop it.
+    Fixed at the cause (blaze-cas `carry_touched_roots`): the last root-writing flip renews
+    each root the process set whose fate group has no member in that flip. A stricter check
+    would have caught it: a store test of every root class surviving a detached gc after a
+    multi-flip command. The new test covers two flips. Still missing: a profile line naming
+    the roots the gc evicted. The `cleanup` line counts roots but names none.
+  - **A blaze-cli test fails on main (2026-12-20, not in `harness/known-failures.toml`):**
+    `toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_change` fails
+    with `Pages(Reach{… "a names record its page lists is not a drive record"})`, identically
+    with the sysroot port stashed, so it predates it. Not traced.
+  - **Rust edited by a script, twice (2026-12-20, rule 72):** a Python script rewrote a
+    `wasm64_compile.rs` span, and `sed` inserted a temporary trace into `sysroot_records.rs`.
+    Both were small and correct, and both broke the rule. Nothing stops it: a hook refusing
+    `sed -i`/`python` writes to `*.rs` would.
   - **The toolchain root may keep every tools' records (2026-12-20, read, not measured):**
     `store/roots.rs` `keep_toolchain` carries the root `tool.<id>`'s earlier indexes into each
     new one and is renewed by every command, so whatever it names lives while the toolchain is

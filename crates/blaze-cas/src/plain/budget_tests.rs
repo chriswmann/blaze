@@ -422,6 +422,53 @@ fn the_last_written_answer_survives_a_detached_gc() {
     assert!(!p_answer, "control LruEvictsLastWritten must evict the last-written answer");
 }
 
+/// Whether `early` (set by the last command in a flip before its last) and `old` (an earlier
+/// command's) survive a detached gc over budget, as blaze-cli's self-compile's `sysr.` root,
+/// set mid-command before the answer's flips.
+fn run_set_before_last_flip_scenario(plant: Plant, root: &Frame) -> (bool, bool, bool) {
+    const CAP: u64 = 24 << 10;
+    let mut sim = Sim::new(204, Faults::default());
+    sim.advance(HOUR);
+    let mut first = open_whole(&mut sim, 1, 1, CAP, false, Plant::None, root);
+    let old = key(30);
+    first.put(old, Namespace::LOCAL, TAG, &value(30, 3200, root)).expect("put");
+    first.root_for("old", &[old], ROOT_LIFE_NS).expect("root");
+    first.release_lease();
+    commit_ok(&mut sim, &mut first);
+    sim.advance(HOUR);
+    let mut last = open_whole(&mut sim, 2, 1, CAP, false, plant, root);
+    let early = key(31);
+    last.put(early, Namespace::LOCAL, TAG, &value(31, 3200, root)).expect("put");
+    last.root_for("early", &[early], ROOT_LIFE_NS).expect("root");
+    commit_ok(&mut sim, &mut last);
+    let answer = key(32);
+    last.put(answer, Namespace::LOCAL, TAG, &value(32, 20 << 10, root)).expect("put");
+    last.root_for("answer", &[answer], ROOT_LIFE_NS).expect("root");
+    last.release_lease();
+    commit_ok(&mut sim, &mut last);
+    let mut gc = open_whole(&mut sim, 99, 1, CAP, false, Plant::None, root);
+    let (_, evicted) = compact_until_clean(&mut sim, &mut gc, 16);
+    assert!(evicted > 0, "over budget, a root is evicted under {plant:?}");
+    (gc.root_named("early").is_some(), gc.root_named("answer").is_some(), gc.root_named("old").is_some())
+}
+
+/// Every root the last command set survives a detached gc over budget, not only those of its
+/// last flip: its last root-writing flip renews the earlier ones (`carry_touched_roots`).
+/// Before, a self-compile's `sysr.` root, set mid-command, was evicted by each background gc
+/// (blaze's own workspace, 2026-12-20), so every next command solved its sysroot again.
+#[test]
+fn a_root_set_before_the_last_flip_survives_a_detached_gc() {
+    let root = test_root();
+    let (early, answer, old) = run_set_before_last_flip_scenario(Plant::None, &root);
+    assert!(early, "a root the last command set in an earlier flip must survive");
+    assert!(answer, "the last flip's root must survive");
+    assert!(!old, "the older command's root is evicted");
+    // Control: the last flip carries only its own edits -> the earlier root is evicted.
+    let (p_early, p_answer, _) = run_set_before_last_flip_scenario(Plant::LastFlipCarriesOnlyItsEdits, &root);
+    assert!(!p_early, "control LastFlipCarriesOnlyItsEdits must evict the root set before the last flip");
+    assert!(p_answer, "control keeps the last flip's root");
+}
+
 /// Indexed roots sharing common records charge shared bytes to the newest surviving root:
 /// evicting the older indexed root drops its exclusive records while keeping every shared
 /// record intact for the newer root.
