@@ -940,11 +940,18 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     `a_background_gc_unlinks_what_it_retired_before_it_exits`, control: a foreground gc
     leaves them waiting). Run `grow3`: 94 commits, 0 bytes merged; store 16.8 GB before,
     40.8 GB at the gc's merge, 15.1 GB 84 s after the command ended, with no second gc;
-    Bodies 9.02 GB anonymous (heap included), the save below it. Still not built: the gc's
-    merge doubles the store for about a minute (11 GB transient), because the save's 256 MiB
-    segments are copied once into the closed tier. A save that streams its pages straight
-    into closed-size segments (a commit written to a temporary segment, as a merge's copy
-    is) would remove that copy.
+    Bodies 9.02 GB anonymous (heap included), the save below it. The gc's merge still
+    copied the save's 256 MiB segments once into the closed tier (11 GB more on disk for a
+    minute). Third fix: `PAGE_COMMIT_BYTES` is 1 GiB, so the save's segments but the last are
+    born closed (`Tiers::closed_from`) and no merge copies them. Run `grow4`: store 16.9 GB
+    before, 32.3 GB at its peak (from 40.8), 15.2 GB about 70 s after the command; 72
+    commits in the command (most are the earlier phases' 30 s checkpoints), 0 bytes merged;
+    Bodies 8.81 GB anonymous and the save 8.30 GB, still below Bodies. Of the peak's 15.4 GB
+    over the base, 11 GB is the new answer's pages, which stand beside the old answer until
+    its root flips; the rest is the ordinary tier merging of the phases' checkpoint segments.
+    A save that streamed its pages to a temporary segment, as a merge's copy is, would also
+    drop the arena's layout copy (up to 1 GiB during the save). Not built: the save is below
+    Bodies' peak, which is the command's.
   - **A change to the tree during a check fails it (2026-12-20, run `base2`):** editing
     `agents/feature-requests.md` while a check ran stopped it with "changed while the command
     ran", because blaze-cli's build script reads that file. This is correct, but an agent that

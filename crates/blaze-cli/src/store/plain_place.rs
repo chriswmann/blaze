@@ -106,14 +106,16 @@ const STORE_TAGS: u64 = 1 << 50;
 /// while incremental edits (a few KB to a few MB) still commit once after the answer.
 pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
 
-/// Past this many uncommitted bytes, a put of an answer's page commits first: 256 MiB, a
-/// segment of blaze-cas's tier 4 (256 MiB to 1 GiB), one merge under the closed tier
-/// (`Tiers::closed_from`, 1 GiB). At [`COMMIT_BYTES`], a full save of blaze (11.0 GB) wrote 331
+/// Past this many uncommitted bytes, a put of an answer's page commits first: 1 GiB, so each
+/// segment but the last is born in blaze-cas's closed tier (`Tiers::closed_from`, 1 GiB) and
+/// no merge copies it again. At [`COMMIT_BYTES`], a full save of blaze (11.0 GB) wrote 331
 /// segments of 33 MB. Past 128 open segments, each commit also folded a tiered merge
 /// (blaze-cas `AUTO_TIER_MERGE_FG`), which copied 8.2 GB during the save (run `grow1`,
-/// 2026-12-20; agents/feature-requests.md). The arena and the commit's layout copy hold up to
-/// twice this, about 0.5 GB, during the save, whose peak is below Bodies'.
-pub(crate) const PAGE_COMMIT_BYTES: u64 = 256 << 20;
+/// 2026-12-20; agents/feature-requests.md). At 256 MiB nothing merged in the command, but the
+/// detached gc copied the 256 MiB segments into closed ones, about 11 GB more on disk for a
+/// minute (run `grow3`). The arena and the commit's layout copy hold up to twice this, about
+/// 2 GiB, during the save.
+pub(crate) const PAGE_COMMIT_BYTES: u64 = 1 << 30;
 
 /// How many uncommitted bytes a put lets the arena hold before it commits first: a bound on
 /// the arena and on the commit's layout copy (rule 50), named at each put site.
