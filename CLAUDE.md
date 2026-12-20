@@ -140,7 +140,10 @@ Known gaps, as found in the tree:
   (runs `step1a`, `alt1B`–`alt5B`, `docs/v2/plan/design/spill-answer-by-phase.md`), so the
   spec's steps 2 and 3 are not built. A full save also
   grows the store by about 20 GB to write 10 GB of pages; the gc frees the old answer over
-  two runs. Still unchecked: cranelift's,
+  two runs. Traced (run `grow1`): 11.0 GB are the command's records, put in 331 commits of
+  32 MiB. Past 128 open segments, each foreground commit also runs a tiered merge
+  (`AUTO_TIER_MERGE_FG`), which copied 8.2 GB during the save (feature-requests). Still
+  unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
   GitHub Actions must be enabled on the

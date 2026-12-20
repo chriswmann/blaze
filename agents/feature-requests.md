@@ -913,8 +913,23 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     that forces a full check) would make this explicit.
   - **A full save writes about twice its pages to the store (2026-12-20, run `base3`):** the
     store grew from 13.8 to 34.3 GB to save 10.2 GB of new task pages ("changed pages
-    written"). Not traced: which records make the other 10 GB (the reach pages, the headers,
-    the segments' fill). It is what fills the session's disk during a full check.
+    written"). It is what fills the session's disk during a full check.
+    **Traced (2026-12-20, run `grow1`, store files sampled every 5 s):** the other half is
+    the store's emergency tiered merge, not more records. The command put 11.0 GB (753,643
+    records, 8.7 GB of them changed task pages) in 331 commits of about 33 MB each
+    (`COMMIT_BYTES`, 32 MiB, which bounds the put arena). At about 972 s the store passed 128
+    open segments (`AUTO_TIER_MERGE_FG`). From then on, each foreground commit first folded a
+    tiered merge (blaze-cas driven.rs `commit_records_par`, `needs_auto_tier_merge`). That
+    copied 8,196,440,304 bytes during the save ("store put … bytes merged") and took 20 s of
+    its commits. The count still reached 350 by the end. The merges' inputs stay until the gc
+    unlinks them past `GRACE_NS`. The store peaked at 42.6 GB on disk, 4.7 GB of the disk
+    free, and fell to 14 GB after two gc runs. My first reading of the samples, that merges
+    wrote segments twice, was wrong: a merge streams to `seg-<temp id>` and renames it to
+    `seg-<digest id>`, one file under two names. The class is a command whose commits are
+    small next to what it puts. A 10 GB save in 32 MiB segments climbs the tiers by copying,
+    up to the 1 GiB closed tier, and that copying is the write amplification. Not built: a
+    save that writes its pages into segments near the closed size, without growing the
+    arena (a commit streamed to a temporary segment, as a merge's copy is).
   - **A change to the tree during a check fails it (2026-12-20, run `base2`):** editing
     `agents/feature-requests.md` while a check ran stopped it with "changed while the command
     ran", because blaze-cli's build script reads that file. This is correct, but an agent that
