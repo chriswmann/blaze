@@ -6972,6 +6972,9 @@ where
     rq.times.coordinator(Coordinator::Planning, ns(planning.since_start()), ns(began.since_start()));
     // The Bodies phase's run facts, in this phase's arena: made by `run_phase`, copied into the
     // put below, dropped with the phase's other buffers.
+    for buffer in rq.buffers.iter_mut() {
+        buffer.share(engine.shared_pool());
+    }
     let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snap, heads_lazy, heads_once)?;
     *ran_stage = Some(phase.stage);
     *rq.active = Some(phase);
@@ -8925,6 +8928,9 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // entered bodies' files, is taken from the members record, unvisited.
     rq.bodies.stand_members(names, plant, heap.alloc());
     let prepared = rq.bodies.prepare(cx, &mut *store, &mut *read, &handles, &body_tasks, &engine.view(), &mut decided, request_heads.as_ref(), listings, alloc, frame)?;
+    // The sink reads each decided row's cells again through its host (engine_ready_check.rs
+    // `Sink::decided`): listed, a few rows of one edit.
+    decided.list_interned();
     // 5. The drive, on the command's workers.
     let mut pool = crate::engine_ready_check::Workers { cx, clock, start: clock.now(), workers: rq.workers };
     // The runs read the setup's `Sync` part and the stage's view, never the stage (its

@@ -48,7 +48,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_core::SharedSet;
-use blaze_engine::{Buffer, CellDigests, CellId, Done, Phase, Planned, SVec, Stage, Stands, Task, View, read_pool::SharedPool};
+use blaze_engine::{Buffer, CellDigests, CellId, Done, Phase, Planned, SVec, Stage, Stands, Task, View, read_pool::{ReadId, SharedPool}};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet};
@@ -5081,7 +5081,7 @@ impl<'f> BodiesStage<'f> {
                             }
                             // No finding: the file's note is the plan's, in the lines record
                             // (engine_body_plan.rs `Outside::lines`), so the row keeps the certificate.
-                            buffer.done.push(Outcome::made(task, crate::engine_body_plan::outside_out(name), SVec::new_in(alloc), reads, 0, false));
+                            buffer.push_interned(Outcome::made(task, crate::engine_body_plan::outside_out(name), SVec::new_in(alloc), reads, 0, false), Stands::ByReads);
                             if let Some(is) = found.holders.outside(row.base, task.planned.file, reach.ranks(task.planned.file).len()) {
                                 self.outside.push(row.base, file, is);
                             }
@@ -5103,7 +5103,7 @@ impl<'f> BodiesStage<'f> {
                                 reads.push((id, view.cell(&id)));
                             }
                             let out = ContentId::of(OWNERLESS_DOMAIN, &name.subject.0);
-                            buffer.done.push(Outcome::made(task, out, SVec::new_in(alloc), reads, 0, false));
+                            buffer.push_interned(Outcome::made(task, out, SVec::new_in(alloc), reads, 0, false), Stands::ByReads);
                             self.clean += 1;
                             self.ran.push(Ran::without_check(name, "", file));
                             continue;
@@ -5116,7 +5116,9 @@ impl<'f> BodiesStage<'f> {
                 reads.push((*id, view.cell(id)));
             }
             let (done, stands) = Outcome::failed(task, reads, alloc);
-            buffer.push(done, stands);
+            // Interned at once, as every plan-time row is: these wait for the merge through the
+            // whole stage (as pairs, 346 MB on blaze's own check).
+            buffer.push_interned(done, stands);
             // A body refused before any records named it is printed by the label a checked body
             // prints (its outline item's name, `groups`), never an empty name (rule 19). A row at
             // a view (D191) is labelled by its BASE name, the one its file's outline gives the
@@ -5483,7 +5485,7 @@ impl<'f> BodiesStage<'f> {
                 let label = SliceLabel { name, entry: whole.label, from, to: from + part.items.len() as u32, whole: whole.items.len() as u32 };
                 self.slices.get_or_insert_with(|| Vec::new_in(frame)).push(label);
             }
-            buffers.push(join_slices(whole, &mut group, heap.alloc(), alloc, at_phase)?);
+            buffers.push(join_slices(whole, &mut group, view.shared_pool(), heap.alloc(), alloc, at_phase)?);
         }
         buffers.extend(slices_done);
         let mut entry_runs: SVec<'p, &[One<'f>]> = SVec::with_capacity_in(buffers.len(), at_phase);
@@ -7745,7 +7747,7 @@ pub(crate) struct Outcome;
 impl Outcome {
     /// The row the check made: its verdict `out`, the cells it defines, what it read and its
     /// findings; `failed` when the body failed by a read (a head with no frozen head).
-    pub(crate) fn made<'a>(task: &Task, out: ContentId, defines: SVec<'a, (Cell, ContentId)>, reads: SVec<'a, (CellId, ContentId)>, findings: u32, failed: bool) -> Done<'a> {
+    pub(crate) fn made<'a, R>(task: &Task, out: ContentId, defines: SVec<'a, (Cell, ContentId)>, reads: SVec<'a, R>, findings: u32, failed: bool) -> Done<'a, R> {
         Done { name: task.planned.name, key: task.key, out, defines, reads, findings, failed }
     }
 
@@ -8011,8 +8013,7 @@ impl<'a, 'b, 'f> ItemDone<'a, 'b, 'f> {
         // Filing a refusal must work even when the allocation for the successful row failed.
         // Each body consumes at most one slot in each of these four lists.
         let mut out = buffer_in(pool, alloc);
-        out.done.reserve_exact(len);
-        out.owed.reserve_exact(len);
+        out.reserve_results(len);
         let ran = SVec::with_capacity_in(len, at_phase);
         let mut run_out = RunOut::new(at_phase);
         run_out.notes.reserve_exact(len);
@@ -8418,8 +8419,7 @@ fn run_bodies_with_frames<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     let mut body_mem = MergeBodyMem::new(&shared.board.bodies_mem);
     // Filing a refusal must work even when the allocation for the successful row failed.
     // Each body consumes at most one slot in each of these four lists.
-    out.done.reserve_exact(run.len());
-    out.owed.reserve_exact(run.len());
+    out.reserve_results(run.len());
     ran.reserve_exact(run.len());
     run_out.notes.reserve_exact(run.len());
     let mut at = 0;
@@ -8488,14 +8488,14 @@ fn refuse<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             mem.count_scope(&done);
             mem.count_done(&done);
             local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
-            out.push(done, Stands::ByReads);
+            out.push_interned(done, Stands::ByReads);
             run_out.notes.push((ran.len(), Said::Refused(why), None));
             ran.push(Ran::without_check(one.task.planned.name, one.label, one.file));
         }
     } else {
         for one in rest {
             let (done, stands) = Outcome::owed(&one.task, alloc);
-            out.push(done, stands);
+            out.push_interned(done, stands);
             run_out.notes.push((ran.len(), Said::Refused(why), None));
             ran.push(Ran::without_check(one.task.planned.name, one.label, one.file));
         }
@@ -8514,27 +8514,29 @@ fn refuse<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
 /// entry's are). The first slice that was not checked (a refusal, a panic, a frame used up)
 /// decides as the first body that stopped decides an entry: its result and note, the reads of
 /// the slices before it beside its own, none of their findings.
+///
+/// The reads are joined as ids of `pool`, the request's, which every slice's run interned into
+/// ([`buffer_in`]): never as pairs, whose lists of every slice at once are twenty times the ids'.
 fn join_slices<'a, 'b, 'f>(
     entry: &One<'f>,
     slices: &mut SVec<'b, (Buffer<'a>, SVec<'b, Ran<'f>>, RunOut<'b>)>,
+    pool: &SharedPool<'a>,
     g: blaze_own::Alloc<'static>,
     alloc: SharedAlloc<'a>,
     at_phase: SharedAlloc<'b>,
 ) -> Result<(Buffer<'a>, SVec<'b, Ran<'f>>, RunOut<'b>), EngineCheckError> {
     let name = entry.task.planned.name;
-    let mut buffer = Buffer::new_in(alloc);
+    let mut buffer = Buffer::sharing_in(pool.clone(), alloc);
     let mut joined = RunOut::new(at_phase);
-    let mut reads: SVec<'a, (CellId, ContentId)> = SVec::new_in(alloc);
+    let mut union: SVec<'b, ReadId> = SVec::new_in(at_phase);
     let (mut ns, mut bytes, mut stretch) = (0u64, 0u64, InStretch::No);
     let mut stopped = None;
-    // Each slice's row listed again (its run interned it, `run_stretch`): the join reads and
-    // rewrites its reads.
-    for (out, _, _) in slices.iter_mut() {
-        out.list_interned();
-    }
     for (at, (out, ran, run_out)) in slices.iter_mut().enumerate() {
-        if ran.len() != 1 || out.done.len() != 1 {
+        if ran.len() != 1 || out.interned.len() != 1 || !out.done.is_empty() {
             return Err(EngineCheckError::Sliced { body: name, what: "a slice's run did not file exactly one row" });
+        }
+        if !out.pool.as_ref().is_some_and(|of| blaze_own::Arc::ptr_eq(of, pool)) {
+            return Err(EngineCheckError::Sliced { body: name, what: "a slice's reads are ids of another pool than the request's" });
         }
         ns = ns.saturating_add(ran[0].ns);
         bytes = bytes.max(ran[0].bytes);
@@ -8543,7 +8545,7 @@ fn join_slices<'a, 'b, 'f>(
         }
         joined.scratch_most = joined.scratch_most.max(run_out.scratch_most);
         joined.frames.fold(run_out.frames);
-        reads.extend_from_slice(&out.done[0].reads);
+        union.extend_from_slice(&out.interned[0].reads);
         joined.locals.extend(run_out.locals.iter().map(|local| (0, local.1)));
         // Each slice's bodies' typed records are their own (keyed by each body's check name and
         // verdict digest): the join keeps every one, a stopped slice's earlier bodies' too.
@@ -8568,13 +8570,19 @@ fn join_slices<'a, 'b, 'f>(
             joined.setup.add(run_out.setup);
         }
     }
-    reads.sort_unstable_by_key(|read| read.0);
-    reads.dedup_by_key(|read| read.0);
+    // Equal pairs are one id, so the first dedup leaves each cell's reads once; the second holds
+    // each cell once whatever digests it was seen with, in cell order.
+    union.sort_unstable();
+    union.dedup();
+    union.sort_unstable_by_key(|id| pool.get(*id).0);
+    union.dedup_by_key(|id| pool.get(*id).0);
+    let mut reads: SVec<'a, ReadId> = SVec::with_capacity_in(union.len(), alloc);
+    reads.extend_from_slice(&union);
     let mut ran: SVec<'b, Ran<'f>> = SVec::with_capacity_in(1, at_phase);
     ran.push(Ran { name, label: entry.label, ns, bytes, chain: entry.place.chain, note: None, found: FindingRange::default(), file: entry.file, stretch });
     if let Some(at) = stopped {
         let (out, _, run_out) = &mut slices[at];
-        let Some(mut done) = out.done.pop() else {
+        let Some(mut done) = out.interned.pop() else {
             return Err(EngineCheckError::Sliced { body: name, what: "its stopped slice filed no row" });
         };
         if out.owed.is_empty() {
@@ -8584,7 +8592,7 @@ fn join_slices<'a, 'b, 'f>(
             buffer.owed.push(name);
         }
         joined.notes.extend(run_out.notes.drain(..).map(|(_, said, head_failed)| (0, said, head_failed)));
-        buffer.done.push(done);
+        buffer.interned.push(done);
         return Ok((buffer, ran, joined));
     }
     let mut whole = Hasher::new(ENTRY_DOMAIN);
@@ -8594,7 +8602,7 @@ fn join_slices<'a, 'b, 'f>(
     let mut calls: Vec<&'static str, blaze_own::Alloc<'static>> = Vec::new_in(g);
     let (mut noted, mut types_short) = (false, false);
     for (out, _, run_out) in slices.iter() {
-        let done = &out.done[0];
+        let done = &out.interned[0];
         for out in run_out.outs.iter() {
             whole.update(&out.0);
         }
@@ -8655,7 +8663,7 @@ fn join_slices<'a, 'b, 'f>(
         joined.messages.extend_from_slice(message);
         joined.found.push((0, rule, at, joined.messages.len()));
     }
-    buffer.push(Outcome::made(&entry.task, out, defines, reads, findings, failed), Stands::ByReads);
+    buffer.interned.push(Outcome::made(&entry.task, out, defines, reads, findings, failed));
     Ok((buffer, ran, joined))
 }
 

@@ -491,6 +491,30 @@ impl<'a> Buffer<'a> {
         Buffer { pool: Some(pool), ..Buffer::new_in(alloc) }
     }
 
+    /// Interns into `pool` from now on ([`Buffer::sharing_in`], for a buffer kept across phases,
+    /// whose pool each merge takes): what a driver calls before a phase fills the buffer, so no
+    /// stage makes the buffer a pool of its own, whose every pair the merge would copy.
+    ///
+    /// # Panics
+    ///
+    /// When it holds interned results of another pool: they were made before the call.
+    pub fn share(&mut self, pool: &SharedPool<'a>) {
+        assert!(
+            self.interned.is_empty() || self.pool.as_ref().is_some_and(|held| Arc::ptr_eq(held, pool)),
+            "a buffer with {} results interned in another pool cannot share this one",
+            self.interned.len(),
+        );
+        self.pool = Some(pool.clone());
+    }
+
+    /// Room for `results` more interned results, each owed or not, and its pool: filing that
+    /// many results of no read then allocates nothing (a refusal filed because memory ran out).
+    pub fn reserve_results(&mut self, results: usize) {
+        self.interned.reserve_exact(results);
+        self.owed.reserve_exact(results);
+        self.pool_in();
+    }
+
     /// The pool its interned results' ids are of, made (its own) if it has none yet.
     fn pool_in(&mut self) -> &SharedPool<'a> {
         let alloc = *self.owed.allocator();
