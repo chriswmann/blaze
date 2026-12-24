@@ -306,6 +306,27 @@ impl Region {
         self.grow(len)
     }
 
+    /// [`Region::ensure`] for a large block its owner may never fill (a doubled buffer): the
+    /// pages it adds are made as each is first touched, not all at once, and no more than `len`
+    /// asks (to its huge page). Where a reservation must be committed before a touch (macOS,
+    /// Windows), or its pages are taken otherwise (the reserved pool, a sparse region), and for
+    /// a region's first huge page, whose pages are base pages while it is small, it is `ensure`.
+    pub fn ensure_by_touch(&self, len: usize) -> Result<(), MemError> {
+        let from = self.committed.load(Ordering::Acquire);
+        if len <= from {
+            return Ok(());
+        }
+        if !os::RESERVATION_WRITABLE || self.sparse || self.pages == Pages::Reserved || from < huge_unit() {
+            return self.grow(len);
+        }
+        if len > self.reserved {
+            return Err(MemError::Exhausted { tag: self.tag, reserved: self.reserved, wanted: len });
+        }
+        // Readable and writable already (`os::reserve`): only the count moves.
+        self.publish(crate::align::checked_align_up(len, self.unit(len)).unwrap_or(self.reserved).min(self.reserved));
+        Ok(())
+    }
+
     /// What [`Region::ensure`]`(len)` would leave committed, by the same geometric rule, as
     /// the region stands now: for an owner that reserves the growth from a limit first.
     pub fn committed_after(&self, len: usize) -> Result<usize, MemError> {

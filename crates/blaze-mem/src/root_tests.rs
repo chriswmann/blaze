@@ -3,7 +3,7 @@
 //! eight threads on one shared handle, a leak caught at the root's drop, a full reservation
 //! refused by name, and the same offsets for the same calls on two roots.
 //!
-//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 13 passed (12 in a release build,
+//! Expected (`cargo test -p blaze-mem --lib -- root_tests`): 14 passed (13 in a release build,
 //! which has no leak check).
 
 use core::{
@@ -159,6 +159,54 @@ fn a_large_given_block_gives_its_pages_back_and_is_taken_again() {
             alloc.deallocate(fence, after);
             alloc.deallocate(again, layout);
         }
+    }
+}
+
+/// How many of the pages of `[at, at + len)` are resident.
+#[cfg(target_os = "linux")]
+fn resident_pages(at: core::ptr::NonNull<u8>, len: usize) -> usize {
+    let page = page_size();
+    let start = crate::align::align_up(at.addr().get(), page);
+    let len = crate::align::align_down(at.addr().get() + len, page) - start;
+    let mut held = std::vec![0u8; len / page];
+    let from = at.map_addr(|_| core::num::NonZeroUsize::new(start).expect("a mapped address"));
+    // SAFETY: whole pages inside the caller's live block; `held` has a byte for each.
+    unsafe { blaze_sys::linux::fdctl::mincore(from, len, &mut held) }.expect("a mapped range");
+    held.iter().filter(|page| **page & 1 == 1).count()
+}
+
+/// A fresh block of `PURGE_FROM` or more has only the pages its owner touches, so a doubled
+/// buffer costs what is in it, in place or moved; a smaller one comes with its pages (the
+/// control: the size is the cause).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_fresh_block_has_the_pages_its_owner_touches() {
+    let root = root();
+    let alloc = root.alloc();
+    // Past the region's first huge page, which is committed whole.
+    let first = Layout::from_size_align(4 << 20, 16).expect("a layout");
+    let head = alloc.allocate(first).expect("a block").cast::<u8>();
+    let small = Layout::from_size_align(512 << 10, 16).expect("a layout");
+    let made = alloc.allocate(small).expect("a block").cast::<u8>();
+    assert_eq!(resident_pages(made, small.size()), small.size() / page_size(), "a small block's pages are made with it");
+    // Past what the small block's growth committed ahead.
+    let large = Layout::from_size_align(64 << 20, 16).expect("a layout");
+    let block = alloc.allocate(large).expect("a block").cast::<u8>();
+    let most = large.size() / page_size() / 4;
+    assert!(resident_pages(block, large.size()) < most, "a 64 MiB block came with its pages");
+    fill(block, 1 << 20, 5);
+    assert!(holds(block, 1 << 20, 5));
+    assert!(resident_pages(block, large.size()) < most, "touching 1 MiB made the block's pages");
+    let larger = Layout::from_size_align(128 << 20, 16).expect("a layout");
+    // SAFETY: live, made with `large`, grown to a larger layout of the same alignment.
+    let grown = unsafe { alloc.grow(block, large, larger) }.expect("a block").cast::<u8>();
+    assert!(holds(grown, 1 << 20, 5));
+    assert!(resident_pages(grown, larger.size()) < 2 * most, "growing the block made its pages");
+    // SAFETY: all live, made with their layouts.
+    unsafe {
+        alloc.deallocate(grown, larger);
+        alloc.deallocate(made, small);
+        alloc.deallocate(head, first);
     }
 }
 

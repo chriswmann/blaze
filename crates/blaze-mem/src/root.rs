@@ -308,8 +308,9 @@ struct Padded<T>(T);
 /// contention with zero TLS destructor races or dangling pointers on `Root::drop`.
 const SHARDS: usize = 128;
 
-/// The smallest class whose free blocks give their pages back ([`Root::give_large`]): 1 MiB,
-/// so a give of one costs one `madvise` against at least 256 pages.
+/// The smallest class whose free blocks give their pages back ([`Root::give_large`]), and whose
+/// fresh blocks have only the pages their owner touches ([`Root::back`]): 1 MiB, so a give of
+/// one costs one `madvise` against at least 256 pages.
 const PURGE_FROM: usize = 1 << 20;
 
 /// Small size classes (`16B..=512B`, classes `0..16`) cached in each shard's local magazine.
@@ -863,6 +864,14 @@ impl Root {
         self.carve_batch(class, 1).map(|(start, _)| start)
     }
 
+    /// Backs the reservation to `end`, a carve's or an in-place growth's new end, for a block
+    /// of `size`: with its pages made at once, or, from [`PURGE_FROM`] up, each at its first
+    /// touch. A large block is most often a doubled buffer, filled over time or never: the 16
+    /// shards of blaze's read pool took 390 MB resident in one step, a quarter of it ever used.
+    fn back(&self, size: usize, end: usize) -> Result<(), MemError> {
+        if size >= PURGE_FROM { self.region.ensure_by_touch(end) } else { self.region.ensure(end) }
+    }
+
     /// Carves up to `want` contiguous blocks of `class` in one `carved` CAS + one `ensure`.
     fn carve_batch(&self, class: usize, want: usize) -> Result<(usize, usize), Refused> {
         let (size, align) = (class_size(class), class_align(class));
@@ -880,7 +889,7 @@ impl Root {
             let count = want.min(fit).max(1);
             let end = start + count * size;
             // Committed before the end is published, so every block is backed once it is anyone's.
-            self.region.ensure(end).map_err(|error| Refused::of_mem(&error, end))?;
+            self.back(size, end).map_err(|error| Refused::of_mem(&error, end))?;
             match self.carved.0.compare_exchange_weak(from, end, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Ok((start, count)),
                 Err(now) => from = now,
@@ -1126,7 +1135,7 @@ impl Root {
         if new_end > self.region.reserved() || self.carved.0.load(Ordering::Acquire) != old_end {
             return false;
         }
-        if self.region.ensure(new_end).is_err() {
+        if self.back(new, new_end).is_err() {
             // Not refused here: the move that follows takes its own block, and names a refusal.
             return false;
         }
