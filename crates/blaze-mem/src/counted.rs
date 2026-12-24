@@ -97,8 +97,8 @@ fn committed_said() {
 }
 
 /// Gives the pages of the system allocator's free blocks back to the kernel, in every arena.
-/// Called where a phase's workers have ended and their churn is free (blaze-cli engine_check.rs,
-/// before a phase's merge), never by the allocator. On glibc, `malloc_trim(0)`.
+/// Called where a phase's workers have ended and their churn is free, and where a phase's records
+/// are put (blaze-cli engine_phase_mem.rs), never by the allocator. On glibc, `malloc_trim(0)`.
 ///
 /// Why: glibc returns a thread arena's free pages only from the top of its heap, so a free run
 /// below a live block stays resident. Measured on `blaze check .` of blaze, 2026-12-15 (4 cores,

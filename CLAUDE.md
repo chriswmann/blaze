@@ -149,7 +149,10 @@ Known gaps, as found in the tree:
   (11 GB of it the new answer's pages beside the old), 15.2 GB about 70 s after the command;
   Bodies 8.81 GB anonymous, the save 8.30 GB. Five more full runs over `45b00d20` (`stop1`–
   `stop5`): no kill, Bodies at most 9.22 GB, the save at most 8.35 GB, the store 15.2–15.4 GB
-  90 s after each. Still
+  90 s after each. Since 2026-12-24 every waiting result's reads are pool ids, fresh arena
+  blocks from 1 MiB up are resident by touch, and the heap is trimmed at each phase's end:
+  Bodies peaks at 6.88–7.23 GB and the save, now the highest, at 7.59–7.75 GB (runs `ids1`–
+  `ids3`). Still
   unchecked: cranelift's,
   zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
   a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).

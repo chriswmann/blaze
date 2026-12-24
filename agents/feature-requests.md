@@ -962,6 +962,35 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     8.71–9.22 GB, the save (Lints) 8.05–8.35 GB, 4.7 GB under the kill line at its least;
     69–72 commits and 0 bytes merged in each command; the store 15.21–15.35 GB 90 s after
     each run, steady across the five; time in main 842–968 s.
+  - **Bodies is no longer the peak (2026-12-24, `6291b3a0`, `18b593a3`, `428dcefc`):** three
+    full checks (`ids1`–`ids3`) peak in Bodies at 7.23, 6.94 and 6.88 GB anonymous, against
+    8.71–9.22 in `stop1`–`stop5`; Heads at 6.25–6.78 (7.95–8.39); the save, now the highest
+    stage, at 7.59–7.75 (8.05–8.35). Same answer (120 errors, 260 warnings), none killed.
+    Three causes, each found by a trace:
+    - *glibc kept what Heads freed.* Its records are put after the trim at the pool's join,
+      so 1.9 GB of freed heap stayed resident through Bodies. `malloc_trim(0)` from gdb mid
+      Bodies (run `trim1`) took 1.2 GB off, not regrown 30 s later. `PhaseMem::end` now trims
+      once the live heap has fallen by 64 MiB. Alone it moved the peak only to 8.55 GB (run
+      `peak1`), because the next two set it.
+    - *Results waited for the merge as pairs.* A temporary sampler (one stack a MiB
+      allocated, live bytes dumped every 15 s, run `sites1`) showed 1,379 MB of 81-byte pairs
+      in Heads' results at its end, which the merge turned into 82 MB of ids, and 346 MB in
+      Bodies' plan-time refusals from its start. The rise of 0.5 GB at Bodies' end fits the
+      sliced entries' joins, which listed ids back to pairs; no dump caught it in the act.
+      All are ids of the request's pool from the moment they are filed.
+    - *A fresh large block came resident whole.* `Region::ensure` prefaults, so the read
+      pool's 16 shards, passing a segment boundary together at about 160,000 bodies, took
+      390 MB at once; the pool ends 24% into those segments. Blocks from 1 MiB up are now
+      made resident by touch (`Root::back`; its test failed before the change).
+    The last two were measured together (`ids1`), not one at a time. Next, if wanted: the
+    save's peak holds a 1 GB put arena (`PAGE_COMMIT_BYTES`) beside a 3.1 GB request arena.
+    Stricter checks: `Buffer::done` is public and takes pairs, so a stage can still file them;
+    a phase-path buffer with only `push_interned` would refuse it by type.
+  - **12 blaze-cli `engine_` tests fail on x86_64 before and after that change (2026-12-24):**
+    465 pass, 12 fail, and the same 12 fail with it stashed. By module: `engine_ready_edit_tests`
+    5, `engine_check_tests` 2, and one each in `path_text_tests`, `engine_bases_worktrees_tests`,
+    `engine_head_notes_tests`, `engine_heads_once_tests`, `engine_scope_reads_tests`. Not traced;
+    several say a Scripts and a Heads task stay owed after a no-edit rerun.
   - **A change to the tree during a check fails it (2026-12-20, run `base2`):** editing
     `agents/feature-requests.md` while a check ran stopped it with "changed while the command
     ran", because blaze-cli's build script reads that file. This is correct, but an agent that
