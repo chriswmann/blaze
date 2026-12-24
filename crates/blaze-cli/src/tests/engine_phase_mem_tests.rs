@@ -86,6 +86,20 @@ fn a_phase_arena_is_made_and_dropped() {
     assert_eq!((second.phases, second.arena_most, second.returned), (2, row.arena_most, 2 * row.returned));
 }
 
+/// The heap is trimmed at a phase's end only once its live bytes fell 64 MiB below their most
+/// since the last trim: a fall under that, or the same fall seen twice, trims nothing.
+#[test]
+fn the_heap_is_trimmed_once_a_fall() {
+    let request = RequestMem::new().expect("the request's arena");
+    const MIB: u64 = 1 << 20;
+    assert_eq!(request.trim_heap(300 * MIB), 0, "the first edge only notes the heap");
+    assert_eq!(request.trim_heap(237 * MIB), 0, "63 MiB down: not yet");
+    assert_eq!(request.trim_heap(236 * MIB), 64 * MIB, "64 MiB down: trimmed");
+    assert_eq!(request.trim_heap(236 * MIB), 0, "the same fall is not trimmed twice");
+    assert_eq!(request.trim_heap(400 * MIB), 0, "a rise only moves the most");
+    assert_eq!(request.trim_heap(100 * MIB), 300 * MIB, "the fall is from the most since the last trim");
+}
+
 /// (b) A check: each phase run had its arena made and dropped (as many as the phases the engine
 /// ran), the stages' phases sum to them, and the request's drop saw the same; the profile has
 /// one memory line a stage that ran a phase, each with its three numbers.

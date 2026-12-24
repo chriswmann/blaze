@@ -139,6 +139,9 @@ pub(crate) struct RequestMem {
     /// since ([`RequestMem::trim`]).
     trim_committed: AtomicU64,
     trim_live_most: AtomicU64,
+    /// The process heap's most at a phase's edge since the heap was last trimmed
+    /// ([`RequestMem::trim_heap`]).
+    heap_live_most: AtomicU64,
 }
 
 /// What a request's phases did with their arenas ([`RequestMem::counts`]).
@@ -163,6 +166,7 @@ impl RequestMem {
             returned: AtomicU64::new(0),
             trim_committed: AtomicU64::new(0),
             trim_live_most: AtomicU64::new(0),
+            heap_live_most: AtomicU64::new(0),
         })
     }
 
@@ -232,6 +236,27 @@ impl RequestMem {
         given
     }
 
+    /// Gives the process heap's free pages back to the kernel at a phase's end, where the heap
+    /// holds `now` bytes live, once that is [`TRIM_AFTER`] below its most since the last trim
+    /// (`malloc_trim` walks every arena, so a small edit's phases pay nothing). How far it fell
+    /// when it trimmed, else 0.
+    ///
+    /// Why at the end and not only where the phase's pool joined ([`PhaseMem::pool_joined`]):
+    /// Heads holds its made records on the heap until they are put, after the join. On `blaze
+    /// check .` of blaze its live heap fell from 3.1 to 1.2 GB there, and glibc kept the pages
+    /// through the whole of Bodies, the command's peak: `malloc_trim` called from gdb in the
+    /// middle of Bodies took 1.2 GB off the anonymous resident bytes, and 30 s later they had
+    /// not come back (2026-12-24, run `trim1`, 4 cores, 15 GB).
+    pub(crate) fn trim_heap(&self, now: u64) -> u64 {
+        let fell = self.heap_live_most.fetch_max(now, Ordering::AcqRel).max(now).saturating_sub(now);
+        if fell < TRIM_AFTER {
+            return 0;
+        }
+        blaze_mem::counted::give_back_free_heap();
+        self.heap_live_most.store(now, Ordering::Release);
+        fell
+    }
+
     /// Its live bytes noted at a phase's start, for [`RequestMem::trim`]'s most.
     fn note_live(&self) -> u64 {
         let live = self.live();
@@ -241,7 +266,8 @@ impl RequestMem {
 }
 
 /// What the request's arena must carve, or its live bytes fall, before [`RequestMem::trim`]
-/// walks its free lists again.
+/// walks its free lists again; and what the process heap's must fall before
+/// [`RequestMem::trim_heap`] walks malloc's arenas.
 const TRIM_AFTER: u64 = 64 << 20;
 
 /// The request's arena committed past which a phase's end takes its free blocks' census.
@@ -317,6 +343,15 @@ impl PhaseMem<'_> {
         self.root().alloc()
     }
 
+    /// A whole phase's pool has joined, its results not merged yet: its workers' heap churn is
+    /// free, so its pages go back before the merge (blaze-mem counted.rs
+    /// `give_back_free_heap`). The heap's live bytes are noted here, where the results still
+    /// lie on it, for [`RequestMem::trim_heap`]'s most.
+    pub(crate) fn pool_joined(&self) {
+        self.request.heap_live_most.fetch_max(heap_now(), Ordering::AcqRel);
+        blaze_mem::counted::give_back_free_heap();
+    }
+
     /// The phase is over, its records committed: what its arena held and gave back, and what the
     /// heap kept across it; then the arena is dropped, its pages back to the kernel at once.
     /// Taken by value: a value made over the arena's handle and still alive is a compile error
@@ -336,6 +371,7 @@ impl PhaseMem<'_> {
             request_free: self.request.free_largest(),
             // After the census, which so names what the trim faced.
             request_trimmed: self.request.trim(),
+            heap_fell_trimmed: self.request.trim_heap(heap),
         };
         drop(self);
         // Trigger trim when either the phase arena or the warm chunk cache crossed its threshold:
@@ -398,6 +434,9 @@ pub(crate) struct PhaseRow {
     /// The bytes of the request arena's free blocks given back to the kernel at the phase's end
     /// ([`RequestMem::trim`]).
     pub(crate) request_trimmed: u64,
+    /// How far the process heap's live bytes had fallen when its free pages were given back at
+    /// the phase's end; 0 when they were not ([`RequestMem::trim_heap`]).
+    pub(crate) heap_fell_trimmed: u64,
 }
 
 /// A stage's phases' memory, summed ([`PhaseLedger::add`]): the arena's most is the most of any
@@ -414,6 +453,7 @@ pub(crate) struct StageMem {
     /// The request arena's free blocks at its last phase's end that took a census.
     pub(crate) request_free: Option<FreeLargest>,
     pub(crate) request_trimmed: u64,
+    pub(crate) heap_fell_trimmed: u64,
 }
 
 /// Every stage's [`StageMem`] of one request, and its phases' arenas made and dropped.
@@ -443,6 +483,7 @@ impl PhaseLedger {
             at.request_free = row.request_free;
         }
         at.request_trimmed = at.request_trimmed.saturating_add(row.request_trimmed);
+        at.heap_fell_trimmed = at.heap_fell_trimmed.saturating_add(row.heap_fell_trimmed);
         *at
     }
 }
@@ -474,6 +515,9 @@ pub(crate) fn row(stage: Stage, at: &StageMem, into: &mut impl fmt::Write) -> fm
     }
     if at.request_trimmed > 0 {
         write!(into, " · its free blocks' pages given back at its phases' ends {} bytes", at.request_trimmed)?;
+    }
+    if at.heap_fell_trimmed > 0 {
+        write!(into, " · the heap's free pages given back at its phases' ends, its live bytes fallen by {} bytes", at.heap_fell_trimmed)?;
     }
     Ok(())
 }
