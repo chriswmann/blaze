@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{compare, iconst_value, mask, sext, wide_value},
+    arith::{compare, iconst_value, iconst_word, mask, sext, wide_value},
     op::{Field, Layout},
     verify,
 };
@@ -384,10 +384,8 @@ fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, dat
 }
 
 fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    if ty.bits(64) <= 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val))
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned())
+    if let Some(word) = iconst_word(val, ty.bits(64)) {
+        push_inst(func, Op::Iconst, Flags::NONE, ty, word)
     } else {
         let at = to_u32(func.extra.len());
         func.extra.push(trunc_u32(val));
@@ -3653,6 +3651,38 @@ mod tests {
                     eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
                     eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
                 );
+            }
+        }
+    }
+
+    /// `if c { acc &= x }` on a narrow integer becomes `acc & select(c, x, all ones)`: the all
+    /// ones of the integer's width, not of 64 bits.
+    #[test]
+    fn a_narrow_and_reduction_has_an_identity_of_its_width() {
+        for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(ty), Param::of(ty)], &[Param::of(ty)]);
+            b.set_signature(sig);
+            let [entry, then, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let (n, acc, x) = (b.param(Ty::I64), b.param(ty), b.param(ty));
+            let zero = b.iconst(Ty::I64, 0);
+            let c = b.icmp(IntCond::Ne, n, zero);
+            b.br(Flags::NONE, c, (then, &[]), (join, &[acc]));
+            b.begin(then);
+            let both = b.binary(Op::And, Flags::NONE, acc, x);
+            b.jump((join, &[both]));
+            b.begin(join);
+            let res = b.param(ty);
+            b.ret(&[res]);
+            let func = b.finish_checked().unwrap();
+            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            assert_eq!(out.stats.branches_converted, 1);
+            assert!(verify(out.func.view()).is_ok(), "{ty:?}: {:?}", verify(out.func.view()).err());
+            for n in [0, 1] {
+                let args = [Val::Int(n), Val::Int(0x75), Val::Int(0x2e)];
+                let run = |view| eval::run_in(view, &args, 10_000, TestHeap).unwrap();
+                assert_eq!(run(func.view()), run(out.func.view()), "{ty:?}, {n}");
             }
         }
     }

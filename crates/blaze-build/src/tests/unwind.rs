@@ -62,13 +62,7 @@ fn a_call_that_may_unwind_drops_both_locals_in_reverse_order() {
     let text = two_locals_and_a_call(crate::Panic::Unwind);
     // f()'s, and b's drop at the block's end (its ladder lands dropping a: tests/unwind_ladder.rs).
     assert_eq!(text.lines().filter(|l| l.contains("invoke")).count(), 2, "two invokes, f() and b's drop:\n{text}");
-    let mut lines = text.lines().skip_while(|l| !l.ends_with(" cleanup:"));
-    assert!(lines.next().is_some(), "no cleanup block:\n{text}");
-    let body: Vec<&str, Global> = {
-        let mut v = Vec::new_in(Global);
-        v.extend(lines.take_while(|l| l.starts_with("  ")));
-        v
-    };
+    let body = cleanup_lines(&text).into_iter().next().unwrap_or_else(|| panic!("no cleanup block:\n{text}"));
     assert_eq!(body.iter().filter(|l| l.contains("call")).count(), 2, "two drops in the cleanup:\n{text}");
     assert!(body.last().is_some_and(|l| l.contains("resume")), "the cleanup ends in resume:\n{text}");
     // Each drop's argument (`call refN, sN, (vK)`) traced to its `vK = slot_addr ssM` line,
@@ -135,13 +129,7 @@ fn an_index_out_of_range_drops_the_live_values_when_it_unwinds() {
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     let text = blaze_lir::print(built.func.view());
     assert_eq!(text.lines().filter(|l| l.contains("invoke")).count(), 1, "one invoke, for panic_bounds_check:\n{text}");
-    let mut lines = text.lines().skip_while(|l| !l.ends_with(" cleanup:"));
-    assert!(lines.next().is_some(), "no cleanup block:\n{text}");
-    let body: Vec<&str, Global> = {
-        let mut v = Vec::new_in(Global);
-        v.extend(lines.take_while(|l| l.starts_with("  ")));
-        v
-    };
+    let body = cleanup_lines(&text).into_iter().next().unwrap_or_else(|| panic!("no cleanup block:\n{text}"));
     let drops = body.iter().filter(|l| l.contains("call")).count();
     assert_eq!(drops, 1, "the cleanup drops `g`:\n{text}");
     assert!(body.last().is_some_and(|l| l.contains("resume")), "the cleanup ends in resume:\n{text}");

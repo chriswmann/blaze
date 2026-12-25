@@ -288,3 +288,43 @@ fn if_let_and_let_else_destructure_a_dereferenced_slice() {
     assert_eq!(run_native(&[(MAIN, &built)]) as u32, 34_734);
     let _ = built;
 }
+
+/// A temporary in the tail of a `let`-`else` block, edition 2021 (polars' `Schema::try_index_of`
+/// ends its block with `return Err(.. &self.iter_names().collect::<Vec<_>>() ..)`): the block is a
+/// temporary scope of its own, so the `break` drops it.
+/// ```text
+/// loop {
+///     let A(d, _) = C else { match (&G { x: 5 }).x { _ => break } };
+/// }
+/// let k = G { x: 9 };
+/// ```
+#[test]
+fn a_let_else_block_s_tail_temporary_drops_as_it_leaves() {
+    let mut w = TestWorld::new();
+    let (g, n, e) = match_world(&mut w);
+    let mut b = BodyBuf::new();
+    b.edition = Edition::E2021;
+    let g5 = g_lit(&mut b, 5);
+    let ref_g = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: g5 });
+    let x = b.field(ref_g, "x");
+    let lp = b.e(Expr::Missing);
+    let leave = b.e(Expr::Break { value: None, target: lp });
+    let any = b.pat(Pat::Wild);
+    let start = b.arms.len() as u32;
+    b.arms.push(Arm { pat: any, guard: None, body: leave });
+    let tail = b.e(Expr::Match { scrutinee: x, arms: List { start, len: 1 } });
+    let els = b.block(&[], Some(tail));
+    let c_path = b.path("C");
+    let init = b.e(Expr::Path(c_path));
+    let (d, rest) = (b.bind("d"), b.pat(Pat::Wild));
+    let pat = variant_pat(&mut b, "A", &[d, rest]);
+    let inside = b.block(&[Stmt::Let { pat, ty: None, init: Some(init), else_: Some(els) }], None);
+    b.set(lp, Expr::Loop { body: inside });
+    let k = b.bind("k");
+    let g9 = g_lit(&mut b, 9);
+    let root = b.block(&[Stmt::Expr { expr: lp, semi: true }, Stmt::Let { pat: k, ty: None, init: Some(g9), else_: None }], None);
+    let seen = g_drops(&w, &b, root, [g, n, e]).unwrap_or_else(|e| panic!("{e}"));
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(seen.as_slice(), &[5, 9]);
+    }
+}

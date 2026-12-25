@@ -977,6 +977,76 @@ fn i128_umul_overflow_matches_rust() {
     }
 }
 
+/// 128-bit `smul_overflow` gives Rust's `overflowing_mul` for every pair of signs, the least
+/// value and products at each bound included.
+#[test]
+fn i128_smul_overflow_matches_rust() {
+    let exec = placed(&wide_overflow_select(&[Op::SmulOverflow]));
+    // SAFETY: an emitted System V function of two 128-bit integers and a pointer.
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(i128, i128, *mut u128)>(exec.code_address() as usize) };
+    let values: [i128; 14] = [0, 1, -1, 2, -2, i128::MIN, i128::MAX, i128::MIN + 1, 1 << 63, -(1 << 63), 1 << 64, -(1 << 64), i128::MIN / 2, 0x0123_4567_89ab_cdef_0123];
+    for &a in &values {
+        for &bv in &values {
+            let mut out = [0u128; 3];
+            f(a, bv, out.as_mut_ptr());
+            let (r, o) = a.overflowing_mul(bv);
+            bstd::test::assert_eq!((out[0], out[1] as u64), (r as u128, u64::from(o)), show_with(|o| _ = o.str("0x").hex(a as u128).str(" * ").str("0x").hex(bv as u128)));
+        }
+    }
+}
+
+/// `f(x: i128, y: i128, out: ptr)`: each of `unary` over `x`, then each of `binary` over both,
+/// 16 bytes apart.
+fn wide_bit_ops(unary: &[Op], binary: &[Op]) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I128), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y, out) = (b.param(Ty::I128), b.param(Ty::I128), b.param(Ty::PTR));
+    for (k, &op) in unary.iter().enumerate() {
+        let r = b.unary(op, Flags::NONE, x);
+        b.store(Flags::NONE, r, out, 16 * k as i32, MemAttrs::default());
+    }
+    for (k, &op) in binary.iter().enumerate() {
+        let r = b.binary(op, Flags::NONE, x, y);
+        b.store(Flags::NONE, r, out, 16 * (unary.len() + k) as i32, MemAttrs::default());
+    }
+    b.ret(&[]);
+    b.finish_checked().expect("builds")
+}
+
+/// 128-bit bit counts, `reverse_bits` and saturating sums and differences give Rust's.
+#[test]
+fn i128_bit_counts_and_saturating_sums_match_rust() {
+    let unary = [Op::Popcnt, Op::Clz, Op::Ctz, Op::Bitrev];
+    let binary = [Op::UaddSat, Op::UsubSat, Op::SaddSat, Op::SsubSat];
+    let exec = placed(&wide_bit_ops(&unary, &binary));
+    // SAFETY: an emitted System V function of two 128-bit integers and a pointer.
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
+    let values: [u128; 11] = [0, 1, 2, u128::MAX, 1 << 63, 1 << 64, 1 << 127, (1 << 127) - 1, (1 << 64) - 1, 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978, 0x00f0 << 80];
+    for &a in &values {
+        for &bv in &values {
+            let mut out = [0u128; 8];
+            f(a, bv, out.as_mut_ptr());
+            let (sa, sb) = (a as i128, bv as i128);
+            let want = [
+                u128::from(a.count_ones()),
+                u128::from(a.leading_zeros()),
+                u128::from(a.trailing_zeros()),
+                a.reverse_bits(),
+                a.saturating_add(bv),
+                a.saturating_sub(bv),
+                sa.saturating_add(sb) as u128,
+                sa.saturating_sub(sb) as u128,
+            ];
+            for (k, op) in unary.iter().chain(&binary).enumerate() {
+                bstd::test::assert_eq!(out[k], want[k], show_with(|o| _ = o.str(op.name()).str(" ").str("0x").hex(a).str(" ").str("0x").hex(bv)));
+            }
+        }
+    }
+}
+
 /// `f(x: ty) -> fty`: one conversion or `fneg`.
 fn to_float(op: Op, from: Ty, to: Ty) -> Func<A> {
     let mut b = Builder::<A, Full>::new_in(64, heap());

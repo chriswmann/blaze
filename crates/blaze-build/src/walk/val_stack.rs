@@ -33,15 +33,21 @@
 //! literal itself), and the inner one is built while the outer waits, so the recorded parts are
 //! one LIFO list, `lit_parts`, each literal's from its `from` up to the next literal's.
 //!
-//! What is refused ([`BuildError::NoCleanup`] when a call that may unwind meets it): an owned
+//! An early exit (`return`, `?`, `break`, `continue`) drops the values waiting inside what it
+//! leaves, as an unwind drops them all: both take them from [`Walk::next_owed`], among the
+//! drop scopes' entries by the scopes each value stands in.
+//!
+//! What is refused ([`BuildError::NoCleanup`] when a call that may unwind, or an exit, meets it): an owned
 //! waiting value whose type has no layout row, and one not held in memory (drop glue takes its
 //! address).
 
 use core::alloc::Allocator;
 
+use blaze_own::Vec;
 use blaze_typeck::PTy;
 
-use super::{Repr, V, Walk, malformed};
+use super::unwind_ladder::DropStep;
+use super::{Held, Repr, V, Walk, malformed};
 use crate::BuildError;
 
 /// What the walk owns of a value waiting on the stack, beside it in `Walk::val_tys`.
@@ -54,6 +60,41 @@ pub(super) enum Owns {
     /// An aggregate literal being built: its parts stored so far that need drop are
     /// `Walk::lit_parts[from..]`, up to the next literal's `from` above it.
     Parts { from: u32 },
+}
+
+/// A point in what the frame holds: so many drop-scope entries (`scope_pats`) and so many
+/// waiting values (`vals`), counted from the outermost.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct Level {
+    pub(super) held: usize,
+    pub(super) vals: usize,
+}
+
+/// Where a walk of what the frame owes stands ([`Walk::next_owed`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct OwedAt {
+    held: usize,
+    val: usize,
+    /// How much of value `val` was given: a literal's parts one by one.
+    part: usize,
+}
+
+/// One thing a frame owes a drop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwedDrop {
+    /// A drop-scope entry.
+    Held(Held),
+    /// A waiting value, or a stored part of a literal being built, of ground type `g`.
+    Value { g: PTy, at: (blaze_lir::Value, i32) },
+}
+
+impl OwedDrop {
+    pub(super) fn step(self) -> DropStep {
+        match self {
+            Self::Held(held) => DropStep::Held(held),
+            Self::Value { g, at } => DropStep::Field { g, at },
+        }
+    }
 }
 
 /// The refusal for an owned waiting value whose type the walk has no layout row of.
@@ -78,6 +119,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     fn push_owned(&mut self, v: V, owns: Owns) {
         self.vals.push(v);
         self.val_tys.push(owns);
+        self.val_scopes.push((self.temp_marks.len() as u32, self.scope_marks.len() as u32));
         self.note_push();
         debug_assert_eq!(self.vals.len(), self.val_tys.len(), "the value stack and its types out of step");
     }
@@ -90,6 +132,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let len = self.vals.len().saturating_sub(1);
         self.forget_parts(len);
         self.val_tys.pop();
+        self.val_scopes.pop();
         let v = self.vals.pop().unwrap_or(V::None);
         self.note_stack(self.vals.len(), None);
         debug_assert_eq!(self.vals.len(), self.val_tys.len(), "the value stack and its types out of step");
@@ -101,6 +144,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.forget_parts(len);
         self.vals.truncate(len);
         self.val_tys.truncate(len);
+        self.val_scopes.truncate(len);
         self.note_stack(self.vals.len(), None);
         debug_assert_eq!(self.vals.len(), self.val_tys.len(), "the value stack and its types out of step");
     }
@@ -122,6 +166,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
         }
         self.val_tys.remove(at);
+        self.val_scopes.remove(at);
         let v = self.vals.remove(at);
         self.note_stack(self.vals.len(), Some(at));
         debug_assert_eq!(self.vals.len(), self.val_tys.len(), "the value stack and its types out of step");
@@ -195,72 +240,80 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
     /// Whether a value waiting on the stack must be dropped if a call made now unwinds: an
     /// owned whole value whose type needs drop, or a literal with a part stored that does.
+    /// Refuses what [`Self::next_owed`] refuses.
+    pub(super) fn waiting_owned(&self) -> Result<bool, BuildError> {
+        let held = self.scope_pats.len();
+        let mut at = OwedAt { held, ..OwedAt::default() };
+        Ok(self.next_owed(&mut at, Level { held, vals: self.vals.len() })?.is_some())
+    }
+
+    /// Everything open now: every drop-scope entry and every waiting value.
+    pub(super) fn level(&self) -> Level {
+        Level { held: self.scope_pats.len(), vals: self.vals.len() }
+    }
+
+    /// The next thing the frame owes from `at` on, below `to`, first made first; a frame's drops
+    /// run in the reverse of this order.
+    ///
+    /// A waiting value belongs to its expression, which stands inside the drop and temporary
+    /// scopes open when it was pushed: it comes after every entry of those (one a later operand
+    /// adds too), and before the entries of any scope opened since. rustc's MIR has the same:
+    /// each expression is a scope, and an operand is dropped by the scope of its expression.
+    ///
     /// Refuses by name an owned value whose type has no layout row, and one that is not held in
     /// memory (drop glue takes its address).
-    pub(super) fn waiting_owned(&self) -> Result<bool, BuildError> {
-        let mut any = false;
-        let mut end = self.lit_parts.len();
-        for i in (0..self.vals.len()).rev() {
-            let owes = match self.val_tys[i] {
-                Owns::Nothing => false,
+    pub(super) fn next_owed(&self, at: &mut OwedAt, to: Level) -> Result<Option<OwedDrop>, BuildError> {
+        while at.val < to.vals {
+            let i = at.val;
+            let (Some(&owns), Some(&(temps, depth))) = (self.val_tys.get(i), self.val_scopes.get(i)) else {
+                return Err(malformed("a waiting value past the value stack"));
+            };
+            let opened = [self.temp_marks.get(temps as usize), self.scope_marks.get(depth as usize)];
+            let inside = opened.into_iter().flatten().map(|&m| m as usize).fold(to.held, usize::min);
+            if at.held < inside {
+                at.held += 1;
+                return Ok(self.scope_pats.get(at.held - 1).copied().map(OwedDrop::Held));
+            }
+            let part = match owns {
+                Owns::Nothing => None,
                 Owns::Whole(g) => {
                     let Some(l) = self.find_layout(g) else { return Err(NOT_GROUNDED) };
-                    self.layouts[l as usize].needs_drop
+                    (self.layouts[l as usize].needs_drop && at.part == 0).then_some((0, g))
                 }
                 Owns::Parts { from } => {
-                    let some = (from as usize) < end;
-                    end = from as usize;
-                    some
+                    let k = from as usize + at.part;
+                    if k < self.parts_end(i) { self.lit_parts.get(k).copied() } else { None }
                 }
             };
-            if !owes {
+            let Some((off, g)) = part else {
+                at.val += 1;
+                at.part = 0;
                 continue;
-            }
-            if !matches!(self.vals[i], V::Place(..)) {
+            };
+            at.part += 1;
+            let V::Place(p, base) = self.vals[i] else {
                 return Err(BuildError::NoCleanup {
                     what: "an owned operand whose type needs drop waits on the value stack not as a place, so its drop glue has no address to take",
                 });
-            }
-            any = true;
+            };
+            let off = i32::try_from(off).map_err(|_| malformed("a literal's part past an `i32` offset"))?;
+            return Ok(Some(OwedDrop::Value { g, at: (p, base + off) }));
         }
-        Ok(any)
+        if at.held < to.held {
+            at.held += 1;
+            return Ok(self.scope_pats.get(at.held - 1).copied().map(OwedDrop::Held));
+        }
+        Ok(None)
     }
 
-    /// The cleanup's first part: every owned waiting value whose type needs drop, top of the
-    /// stack first (the later operand first: the Reference's tuple example), each by its drop
-    /// glue; of a literal being built, each part stored that needs drop, the last stored
-    /// first. [`Walk::waiting_owned`] has refused every other form before the `invoke` is made.
-    pub(super) fn drop_waiting(&mut self) -> Result<(), BuildError> {
-        let mut end = self.lit_parts.len();
-        for i in (0..self.vals.len()).rev() {
-            match self.val_tys[i] {
-                Owns::Nothing => {}
-                Owns::Whole(g) => {
-                    let Some(l) = self.find_layout(g) else { return Err(NOT_GROUNDED) };
-                    if !self.layouts[l as usize].needs_drop {
-                        continue;
-                    }
-                    let V::Place(p, off) = self.vals[i] else {
-                        return Err(BuildError::NoCleanup { what: "an owned operand whose type needs drop waits on the value stack not as a place" });
-                    };
-                    self.drop_at(g, (p, off))?;
-                }
-                Owns::Parts { from } => {
-                    let parts = from as usize..end;
-                    end = from as usize;
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    let V::Place(p, base) = self.vals[i] else {
-                        return Err(BuildError::NoCleanup { what: "an aggregate literal being built waits on the value stack not as a place" });
-                    };
-                    for k in parts.rev() {
-                        let (off, g) = self.lit_parts[k];
-                        self.drop_at(g, (p, base + off as i32))?;
-                    }
-                }
-            }
+    /// What the frame owes between `from` and `to`, as steps in drop order: last made first.
+    pub(super) fn owed_steps(&self, from: Level, to: Level) -> Result<Vec<DropStep, A>, BuildError> {
+        let mut steps = Vec::new_in(self.alloc);
+        let mut at = OwedAt { held: from.held, val: from.vals, part: 0 };
+        while let Some(owed) = self.next_owed(&mut at, to)? {
+            steps.push(owed.step());
         }
-        Ok(())
+        steps.reverse();
+        Ok(steps)
     }
 }

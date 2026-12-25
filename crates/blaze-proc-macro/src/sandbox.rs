@@ -760,6 +760,8 @@ impl Sandbox {
 
         let mut hops: u8 = 0;
         let mut last_link: Option<PathBuf> = None;
+        // The walk has just climbed out of the served tree's own folder.
+        let mut beside = false;
         while let Some(seg) = pending.pop() {
             if seg.is_empty() || seg.as_os_str() == OsStr::new(".") {
                 continue;
@@ -772,11 +774,19 @@ impl Sandbox {
                     };
                     return Err(self.refuse(why));
                 }
-                if parts.pop().is_none() {
-                    return Err(self.refuse(format!("named {raw_shown:?}, which leaves the root")));
+                match parts.pop() {
+                    None => return Err(self.refuse(format!("named {raw_shown:?}, which leaves the root"))),
+                    Some(left) => beside = parts.is_empty() && left.as_os_str() == mount_name,
                 }
                 continue;
             }
+            // A fetched package's folder has only other packages' beside it, `<name>-<version>`
+            // each (Cargo's `registry/src/<index>/`): any other name there (`../xml`, which
+            // zbus-lockstep looks for, a workspace's `../Cargo.toml`) is not found on any machine.
+            if beside && matches!(self.package.files, Files::Listed(_)) && seg.as_os_str() != mount_name && !names_a_version(&seg) {
+                return Ok(Err(Errno::NOENT));
+            }
+            beside = false;
             parts.push(seg);
             let is_intermediate = !pending.is_empty() || has_trailing_slash;
             if is_intermediate && parts.len() > 1 && parts.first().map(OsString::as_os_str) == Some(mount_name) {
@@ -864,6 +874,11 @@ impl Sandbox {
         fd.checked_sub(ROOT_FD + 1).and_then(|at| self.files.get_mut(at as usize)).and_then(Option::as_mut)
     }
 
+}
+
+/// Whether `name` has the form of a fetched package's folder: a `-` and then a digit.
+fn names_a_version(name: &OsStr) -> bool {
+    name.as_bytes().windows(2).any(|w| w[0] == b'-' && w[1].is_ascii_digit())
 }
 
 fn filestat(filetype: Filetype, size: u64) -> Filestat {

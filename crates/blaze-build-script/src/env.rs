@@ -189,9 +189,10 @@ pub enum Server<'s> {
 }
 
 /// Where a run finds the jobserver open to read, and to write ([`Server::Open`]): two numbers,
-/// because the `jobserver` crate closes each; just below the first script slot
-/// ([`blaze_expand::seen::ScriptSlot::FIRST_DESCRIPTOR`]).
-pub const JOBS_READ: u16 = blaze_expand::seen::ScriptSlot::FIRST_DESCRIPTOR - 2;
+/// because the `jobserver` crate closes each. Below `FD_SETSIZE` (1024): GNU make waits for a
+/// token with `pselect`, and glibc ends a program that puts a higher number in an `fd_set`
+/// ("bit out of range 0 - FD_SETSIZE on fd_set"). Far above what a shell or a script opens itself.
+pub const JOBS_READ: u16 = 1000;
 pub const JOBS_WRITE: u16 = JOBS_READ + 1;
 
 /// `CARGO_MAKEFLAGS`' value for `server`, as cargo writes it (the `jobserver` crate's

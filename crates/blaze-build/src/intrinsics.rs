@@ -91,6 +91,17 @@ pub enum Which {
     UncheckedDiv,
     UncheckedRem,
     ExactDiv,
+    // The float operations the optimizer may rewrite.
+    FaddAlgebraic,
+    FaddFast,
+    FdivAlgebraic,
+    FdivFast,
+    FmulAlgebraic,
+    FmulFast,
+    FremAlgebraic,
+    FremFast,
+    FsubAlgebraic,
+    FsubFast,
     UncheckedShl,
     UncheckedShr,
     Ctpop,
@@ -312,11 +323,21 @@ pub const TABLE: &[Entry] = &[
     e("cttz_nonzero", Which::CttzNonzero, "Like `cttz`, but extra-unsafe as it returns `undef` when given an `x` with value `0`.", "`ctz nonzero`, to `u32`"),
     e("discriminant_value", Which::DiscriminantValue, "Returns the value of the discriminant for the variant in 'v'; if `T` has no discriminant, returns `0`.", "the tag loaded and decoded by the layout's encoding, mapped to the discriminant"),
     e("exact_div", Which::ExactDiv, "Performs an exact division, resulting in undefined behavior where `x % y != 0` or `y == 0` or `x == T::MIN && y == -1`", "`sdiv`/`udiv exact`"),
+    e("fadd_algebraic", Which::FaddAlgebraic, "Float addition that allows optimizations based on algebraic rules.", "`fadd`: the exact operation, one of the results allowed; no pass is told it may rewrite it"),
+    e("fadd_fast", Which::FaddFast, "Float addition that allows optimizations based on algebraic rules. Requires that inputs and output of the operation are finite, causing UB otherwise.", "`fadd`: the exact operation, as for `fadd_algebraic`"),
+    e("fdiv_algebraic", Which::FdivAlgebraic, "Float division that allows optimizations based on algebraic rules.", "`fdiv`: the exact operation, one of the results allowed; no pass is told it may rewrite it"),
+    e("fdiv_fast", Which::FdivFast, "Float division that allows optimizations based on algebraic rules. Requires that inputs and output of the operation are finite, causing UB otherwise.", "`fdiv`: the exact operation, as for `fdiv_algebraic`"),
     e("field_representing_type_actual_type_id", Which::FieldRepresentingTypeActualTypeId, "Gets the `TypeId` of the actual field type represented by a `FieldRepresentingType`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the field's `TypeId`"),
     e("field_representing_type_name", Which::FieldRepresentingTypeName, "Gets the name of the field represented by the `FieldRepresentingType`'s `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the field's identifier (a tuple field's index)"),
     e("field_representing_type_offset", Which::FieldRepresentingTypeOffset, "Gets the byte offset of the field represented by a `FieldRepresentingType`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the layout field offset"),
     e("float_to_int_unchecked", Which::FloatToIntUnchecked, "Converts with LLVM’s fptoui/fptosi, which may return undef for values out of range (<https://github.com/rust-lang/rust/issues/10184>). Stabilized as [`f32::to_int_unchecked`] and [`f64::to_int_unchecked`]: the value must not be `NaN` or infinite, and must be representable in the return type once truncated, else the behavior is undefined.", "`fptosi`/`fptoui` by the integer's signedness (saturating: a defined value where Rust's is undefined)"),
+    e("fmul_algebraic", Which::FmulAlgebraic, "Float multiplication that allows optimizations based on algebraic rules.", "`fmul`: the exact operation, one of the results allowed; no pass is told it may rewrite it"),
+    e("fmul_fast", Which::FmulFast, "Float multiplication that allows optimizations based on algebraic rules. Requires that inputs and output of the operation are finite, causing UB otherwise.", "`fmul`: the exact operation, as for `fmul_algebraic`"),
     e("forget", Which::Forget, "Moves a value out of scope without running drop glue.", "nothing"),
+    e("frem_algebraic", Which::FremAlgebraic, "Float remainder that allows optimizations based on algebraic rules.", "`frem`: the exact operation, one of the results allowed; no pass is told it may rewrite it"),
+    e("frem_fast", Which::FremFast, "Float remainder that allows optimizations based on algebraic rules. Requires that inputs and output of the operation are finite, causing UB otherwise.", "`frem`: the exact operation, as for `frem_algebraic`"),
+    e("fsub_algebraic", Which::FsubAlgebraic, "Float subtraction that allows optimizations based on algebraic rules.", "`fsub`: the exact operation, one of the results allowed; no pass is told it may rewrite it"),
+    e("fsub_fast", Which::FsubFast, "Float subtraction that allows optimizations based on algebraic rules. Requires that inputs and output of the operation are finite, causing UB otherwise.", "`fsub`: the exact operation, as for `fsub_algebraic`"),
     e("likely", Which::Likely, "Hints to the compiler that branch condition is likely to be true. Returns the value passed to it.", "its argument"),
     e("mul_with_overflow", Which::MulWithOverflow, "Performs checked integer multiplication", "`umul_overflow`/`smul_overflow`"),
     e("needs_drop", Which::NeedsDrop, "Returns `true` if the actual type given as `T` requires drop glue; returns `false` if the actual type provided for `T` implements `Copy`.", "a constant from the drop facts"),
@@ -870,6 +891,17 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
                 _ => (if signed { Op::Sdiv } else { Op::Udiv }, Flags::EXACT),
             };
             Out::Scalar(s.b.binary(op, flags, x, y))
+        }
+        W::FaddAlgebraic | W::FaddFast | W::FdivAlgebraic | W::FdivFast | W::FmulAlgebraic | W::FmulFast | W::FremAlgebraic | W::FremFast | W::FsubAlgebraic | W::FsubFast => {
+            let (Some(x), Some(y)) = (scalar(0), scalar(1)) else { return Err(shape()) };
+            let op = match c.which {
+                W::FaddAlgebraic | W::FaddFast => Op::Fadd,
+                W::FsubAlgebraic | W::FsubFast => Op::Fsub,
+                W::FmulAlgebraic | W::FmulFast => Op::Fmul,
+                W::FdivAlgebraic | W::FdivFast => Op::Fdiv,
+                _ => Op::Frem,
+            };
+            Out::Scalar(s.b.binary(op, Flags::NONE, x, y))
         }
         W::AddWithOverflow | W::SubWithOverflow | W::MulWithOverflow => {
             let (_, signed) = s.scalar(t0.ok_or_else(need_t)?)?;

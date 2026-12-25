@@ -31,6 +31,7 @@ use blaze_lir::{Flags, Ty, Value};
 use blaze_own::Vec;
 use blaze_typeck::{CtorKind, Def, Expr, ExprId, PNode};
 
+use super::val_stack::Level;
 use super::{Callee, Pass, Repr, Task, V, Walk, malformed, pointer_abi, unsupported};
 use crate::{Abi, BecomeRefusal, BuildError, Instance};
 
@@ -336,8 +337,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
         }
         // Drop all active locals and parameters BEFORE transferring control (RFC 3407).
-        self.drop_from(0)?;
+        // The arguments are the callee's: owed only where one of these drops unwinds.
+        let args = self.owed_steps(Level { held: self.scope_pats.len(), vals: base }, self.level())?;
+        let owed = self.owed.len();
+        self.owed.extend(args.iter().rev().map(|&step| (step, None)));
         self.truncate_vals(base);
+        let dropped = self.drop_from(Level::default());
+        self.owed.truncate(owed);
+        dropped?;
         for (repr, src, dst_ptr) in ref_copies {
             self.copy(repr, src, (dst_ptr, 0))?;
         }

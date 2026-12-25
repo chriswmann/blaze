@@ -105,7 +105,7 @@ fn glue_args(ground: &mut PortableTys<'static>, t: PNode) -> List {
 }
 
 /// [`build_main`], which must build and verify.
-fn built(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Built<Global> {
+pub(super) fn built(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Built<Global> {
     let built = build_main(w, b, root).unwrap_or_else(|e| panic!("the build failed: {e}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     built
@@ -164,13 +164,13 @@ fn edges(built: &Built<Global>) -> Edges {
     let mut landings: Vec<Landing, Global> = Vec::new_in(Global);
     let mut normal_drops: Vec<u32, Global> = Vec::new_in(Global);
     let mut callees: Vec<ItemKey, Global> = Vec::new_in(Global);
+    let cleanup = cleanup_blocks(&view);
     for n in 0..view.blocks() {
         let block = Block(n as u32);
-        let kind = view.block_kind(block);
         for at in view.block(block) {
             match view.op(at) {
                 Op::Invoke => {
-                    assert!(!kind.is_landing(), "an invoke in landing block {block} (a drop there is a plain call: walk/unwind.rs):\n{text}");
+                    assert!(!cleanup[n], "an invoke in landing block {block} (a drop there is a plain call: walk/unwind.rs):\n{text}");
                     let mut o = view.operands(at);
                     let item = callee(built, &view, o.reference(), &text);
                     let _sig = o.sig();
@@ -192,11 +192,11 @@ fn edges(built: &Built<Global>) -> Edges {
                         let p = o.values().get(0);
                         let slot = slot_of(&view, p, &text);
                         // A landing block's drops are read below, from its invoke.
-                        if !kind.is_landing() {
+                        if !cleanup[n] {
                             normal_drops.push(slot);
                         }
                     } else {
-                        assert!(!kind.is_landing(), "landing block {block} calls {item:?}, not drop glue:\n{text}");
+                        assert!(!cleanup[n], "landing block {block} calls {item:?}, not drop glue:\n{text}");
                         callees.push(item);
                     }
                 }
@@ -207,13 +207,20 @@ fn edges(built: &Built<Global>) -> Edges {
     }
     for l in landings.iter_mut() {
         assert_eq!(view.block_kind(l.pad), BlockKind::Cleanup, "the invoke of {:?} lands in {}, not a cleanup block:\n{text}", l.callee, l.pad);
-        let range = view.block(l.pad);
-        assert!(
-            range.end > range.start && view.op(range.end - 1) == Op::Resume,
-            "cleanup {} does not end in `resume` (a branching cleanup is not what these statically live values need):\n{text}",
-            l.pad
-        );
-        for at in range {
+        // The landing, then the links it goes on to (walk/cleanup_chain.rs).
+        let mut todo: Vec<usize, Global> = Vec::new_in(Global);
+        let mut on = Some(l.pad);
+        while let Some(block) = on {
+            let range = view.block(block);
+            assert!(range.end > range.start, "{block} of cleanup {} is empty:\n{text}", l.pad);
+            on = match view.op(range.end - 1) {
+                Op::Resume => None,
+                Op::Jump => Some(view.operands(range.end - 1).block()),
+                op => panic!("cleanup {} goes on by {op:?} (a branching cleanup is not what these statically live values need):\n{text}", l.pad),
+            };
+            todo.extend(range);
+        }
+        for at in todo {
             if view.op(at) == Op::Call {
                 let mut o = view.operands(at);
                 let Instance { item, args } = instance(built, &view, o.reference(), &text);
@@ -234,6 +241,26 @@ fn edges(built: &Built<Global>) -> Edges {
         }
     }
     Edges { landings, normal_drops, callees, text }
+}
+
+/// Per block: whether a landing block reaches it.
+fn cleanup_blocks(view: &blaze_lir::View<'_>) -> Vec<bool, Global> {
+    let mut cleanup: Vec<bool, Global> = Vec::new_in(Global);
+    cleanup.extend((0..view.blocks()).map(|n| view.block_kind(Block(n as u32)).is_landing()));
+    // These cleanups branch nowhere: each block goes on by a `jump` or ends.
+    loop {
+        let mut grew = false;
+        for n in 0..view.blocks() {
+            let last = view.block(Block(n as u32)).end - 1;
+            if cleanup[n] && view.op(last) == Op::Jump {
+                let to = view.operands(last).block().index();
+                grew |= !core::mem::replace(&mut cleanup[to], true);
+            }
+        }
+        if !grew {
+            return cleanup;
+        }
+    }
 }
 
 /// Whether `built` has any unwind edge: an invoke or a landing block.

@@ -105,6 +105,7 @@ mod rules;
 mod scope_record;
 mod statement_origins;
 mod tests_record;
+mod traits_seen;
 mod waits_on;
 
 pub(crate) type N = &'static str;

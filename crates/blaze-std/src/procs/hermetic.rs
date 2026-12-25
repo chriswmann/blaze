@@ -1054,7 +1054,7 @@ pub enum OpenKind {
 /// The lowest number an [`OpenAt`] takes: past what any program picks for itself (the
 /// lowest free ones; a shell keeps its own from 10 to 255).
 #[cfg(target_os = "linux")]
-pub const LEAST_OPEN_AT: u16 = 1024;
+pub const LEAST_OPEN_AT: u16 = 256;
 
 /// The fields of a [`HermeticSpec`], every one required.
 pub struct HermeticOpts<'a> {

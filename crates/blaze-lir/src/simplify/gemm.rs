@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
+    arith::{iconst_value, iconst_word, wide_value},
     func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
     op::{Field, Layout},
     verify,
@@ -461,19 +461,13 @@ fn push_param<A: Allocator>(func: &mut Func<A>, ty: Ty) -> u32 {
 }
 
 fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    let bits = ty.bits(64);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked, 0)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val), 0)
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned(), 0)
+    if let Some(word) = iconst_word(val, ty.bits(64)) {
+        push_inst(func, Op::Iconst, Flags::NONE, ty, word, 0)
     } else {
-        let pos = to_u32(func.extra.len());
+        let at = to_u32(func.extra.len());
         func.extra.push(trunc_u32(val));
         func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, pos, 0)
+        push_inst(func, Op::IconstWide, Flags::NONE, ty, at, 0)
     }
 }
 

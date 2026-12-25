@@ -12,22 +12,9 @@
 
 use super::*;
 
-/// The landing blocks of `text` (a printed LIR function) of kind `cleanup`: each block's lines.
+/// Each `cleanup` block's lines ([`cleanup_lines`]).
 fn cleanups(text: &str) -> Vec<Vec<&str, Global>, Global> {
-    let mut out: Vec<Vec<&str, Global>, Global> = Vec::new_in(Global);
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if !line.ends_with(" cleanup:") {
-            continue;
-        }
-        let mut body = Vec::new_in(Global);
-        while let Some(l) = lines.peek().copied().filter(|l| l.starts_with("  ")) {
-            body.push(l);
-            lines.next();
-        }
-        out.push(body);
-    }
-    out
+    cleanup_lines(text)
 }
 
 /// The value a call or invoke line passes last (`... (vK)`).
@@ -175,4 +162,116 @@ fn unwind_ladder_drop_glue_drops_the_remaining_fields_when_one_panics() {
     let abort = glue_of_p(crate::Panic::Abort, true);
     assert!(!abort.contains("invoke") && !abort.contains(" cleanup:"), "no landing block under abort:\n{abort}");
     println!("unwind_ladder: a panicking drop still drops the rest (glue: field 0 lands dropping field 1; P's Drop lands dropping both)");
+}
+
+/// `fn main() { let g0 = G { x: 0 }; ..; let gn = G { x: n }; f(); ..; f(); }`, `n` of each,
+/// under `Unwind`: how many instructions it lowers to.
+fn locals_and_calls(n: u32) -> usize {
+    let mut w = TestWorld::new();
+    w.panic = crate::Panic::Unwind;
+    w.func(1, "main", &[], UNIT);
+    g_world(&mut w);
+    w.func(33, "f", &[], I32);
+    let mut b = BodyBuf::new();
+    let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
+    for k in 0..n {
+        let pat = b.bind(&format!("g{k}"));
+        let init = g_lit(&mut b, u128::from(k));
+        stmts.push(Stmt::Let { pat, ty: None, init: Some(init), else_: None });
+    }
+    for _ in 0..n {
+        let expr = b.call("f", &[]);
+        stmts.push(Stmt::Expr { expr, semi: true });
+    }
+    let root = b.block(&stmts, None);
+    super::operand_cleanup_edges::built(&w, &b, root).func.view().len()
+}
+
+/// The landings of n calls and of n drops at the scope's end, each owing up to n drops, share
+/// them (walk/cleanup_chain.rs): twice as many of each is about twice the code. A copy of the
+/// drops per landing is four times (x11rb's `atom_manager!`, whose `?`s each exit through a
+/// ladder, was eight).
+#[test]
+fn landings_share_the_drops_they_owe() {
+    let (small, large) = (locals_and_calls(24), locals_and_calls(48));
+    assert!(large * 10 <= small * 22, "24 locals and calls: {small} instructions; 48: {large}");
+}
+
+/// `fn main() { f(match f0() { B(g) => g.x, _ => return }, ..) }`, `n` arguments, each match
+/// as a `?`: how many instructions it lowers to.
+fn exits_in_one_statement(n: u32) -> usize {
+    let mut w = TestWorld::new();
+    w.panic = crate::Panic::Unwind;
+    let (_, _, e) = match_world(&mut w);
+    w.func(33, "make", &[], e);
+    let params: Vec<PNode, Global> = {
+        let mut v = Vec::new_in(Global);
+        v.extend((0..n).map(|_| I32));
+        v
+    };
+    w.func(34, "take", &params, UNIT);
+    let mut b = BodyBuf::new();
+    let mut args: Vec<ExprId, Global> = Vec::new_in(Global);
+    for k in 0..n {
+        let scrutinee = b.call("make", &[]);
+        let bound = b.bind(&format!("g{k}"));
+        let pat = variant_pat(&mut b, "B", &[bound]);
+        let g = b.local(bound);
+        let body = b.field(g, "x");
+        let rest = b.pat(Pat::Wild);
+        let leave = b.e(Expr::Return { value: None });
+        let start = b.arms.len() as u32;
+        b.arms.push(Arm { pat, guard: None, body });
+        b.arms.push(Arm { pat: rest, guard: None, body: leave });
+        args.push(b.e(Expr::Match { scrutinee, arms: List { start, len: 2 } }));
+    }
+    let expr = b.call("take", &args);
+    let root = b.block(&[Stmt::Expr { expr, semi: true }], None);
+    super::operand_cleanup_edges::built(&w, &b, root).func.view().len()
+}
+
+/// A match whose every arm that goes on moved out all there was to drop leaves nothing to its
+/// statement's end (walk/matches.rs `release_emptied`): twice as many `?` in one statement is
+/// about twice the code. Held to the end, each exit tests and drops every earlier scrutinee,
+/// four times the code (x11-dl's `x11_link!` has 767 in one struct literal).
+#[test]
+fn an_emptied_scrutinee_is_not_owed_by_later_exits() {
+    let (small, large) = (exits_in_one_statement(24), exits_in_one_statement(48));
+    assert!(large * 10 <= small * 22, "24 exits: {small} instructions; 48: {large}");
+}
+
+/// `fn main() { take([G { x: 1 },] match make() { B(g) => g, _ => return }) }`, the first
+/// argument when `waits`, under `Abort`: how many calls it makes.
+fn calls_of_an_exit(waits: bool) -> usize {
+    let mut w = TestWorld::new();
+    let (g, _, e) = match_world(&mut w);
+    w.func(33, "make", &[], e);
+    w.func(34, "take", &[g, g][usize::from(!waits)..], UNIT);
+    let mut b = BodyBuf::new();
+    let mut args: Vec<ExprId, Global> = Vec::new_in(Global);
+    if waits {
+        args.push(g_lit(&mut b, 1));
+    }
+    let scrutinee = b.call("make", &[]);
+    let bound = b.bind("g");
+    let pat = variant_pat(&mut b, "B", &[bound]);
+    let body = b.local(bound);
+    let rest = b.pat(Pat::Wild);
+    let leave = b.e(Expr::Return { value: None });
+    let start = b.arms.len() as u32;
+    b.arms.push(Arm { pat, guard: None, body });
+    b.arms.push(Arm { pat: rest, guard: None, body: leave });
+    args.push(b.e(Expr::Match { scrutinee, arms: List { start, len: 2 } }));
+    let expr = b.call("take", &args);
+    let root = b.block(&[Stmt::Expr { expr, semi: true }], None);
+    let text = blaze_lir::print(super::operand_cleanup_edges::built(&w, &b, root).func.view());
+    text.lines().filter(|l| l.contains("call ")).count()
+}
+
+/// An operand already made is dropped by an exit that leaves its expression, not only by an
+/// unwind (the Reference, "Destructors": "unless one of the operands to an expression breaks
+/// out of the expression, returns, or panics"): one call more, on the `return`'s path.
+#[test]
+fn an_early_exit_drops_the_operands_that_wait() {
+    assert_eq!(calls_of_an_exit(true), calls_of_an_exit(false) + 1);
 }

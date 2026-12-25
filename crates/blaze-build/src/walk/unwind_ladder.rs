@@ -12,7 +12,7 @@
 //! each call made while step k is performed (a drop glue, a user `Drop::drop`, a trait object's
 //! glue: every drop call goes through [`Walk::drop_call`]) is an `invoke` whose landing block
 //! (kind `Cleanup`, ONE per step, shared by the step's calls) performs what is OWED after step
-//! k, as plain calls (`self.cleanup` set: the emitter gives a call in cleanup code no row, so
+//! k, by links the landings share (walk/cleanup_chain.rs), as plain calls (`self.cleanup` set: the emitter gives a call in cleanup code no row, so
 //! a destructor that panics there ends the process, as Rust's `panic_in_cleanup` does), then
 //! `resume`s. What is owed is a stack, [`Walk::owed`], performed top first: the steps after k,
 //! then whatever an enclosing sequence owes after the step that holds this one (a `Box`'s free
@@ -57,6 +57,7 @@ use blaze_lir::{Block, Flags, IntCond, Op, Ty, Value};
 use blaze_own::Vec;
 use blaze_typeck::{List, PTy};
 
+use super::val_stack::{Level, OwedAt, OwedDrop};
 use super::{Callee, Held, Owned, Repr, Shape, Walk, malformed};
 use crate::{BuildError, Instance, Panic};
 
@@ -82,9 +83,10 @@ pub(super) enum DropStep {
     BoxFree { g: PTy, p: Value },
     /// Elements `from..len` of type `elem` at `data`, `stride` bytes apart, first to last.
     Elements { elem: PTy, data: Value, from: Value, len: Value, stride: u32 },
-    /// What the frame owes below a scope exit's entries: the waiting operands (top first), then
-    /// the drop-scope entries `below - 1 ..= 0`. Owed only, never performed on a normal path.
-    Frame { below: usize },
+    /// What the frame owes below a scope exit's drops: the waiting operands and drop-scope
+    /// entries under `below` (walk/val_stack.rs `next_owed`), last made first. Owed only, never
+    /// performed on a normal path.
+    Frame { below: Level },
 }
 
 /// Where a drop call made now goes ([`Walk::drop_call`]).
@@ -120,7 +122,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let base = self.owed.len();
         // Top first: steps[0] on top, then steps[1], ..., the last step deepest.
         for &step in steps.iter().rev() {
-            self.owed.push(step);
+            self.owed.push((step, None));
         }
         let mut result = Ok(());
         for &step in steps {
@@ -142,7 +144,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return self.perform(step, false);
         }
         let base = self.owed.len();
-        self.owed.push(after);
+        self.owed.push((after, None));
         let result = self.ladder_step(step, false);
         self.owed.truncate(base);
         result
@@ -157,7 +159,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     }
 
     /// Performs `step` at the builder's current block.
-    fn perform(&mut self, step: DropStep, kill: bool) -> Result<(), BuildError> {
+    pub(super) fn perform(&mut self, step: DropStep, kill: bool) -> Result<(), BuildError> {
         match step {
             DropStep::Held(h) => self.drop_held(h, kill),
             DropStep::Field { g, at } => self.drop_at(g, at),
@@ -171,13 +173,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 if !self.cleanup {
                     return Err(malformed("a frame's owed drops performed outside a landing block (a build bug)"));
                 }
-                if below > self.scope_pats.len() {
-                    return Err(malformed("a frame's owed drops past the open drop scopes"));
-                }
-                self.drop_waiting()?;
-                for j in (0..below).rev() {
-                    let h = self.scope_pats[j];
-                    self.drop_held(h, false)?;
+                for step in self.owed_steps(Level::default(), below)? {
+                    match step {
+                        DropStep::Held(h) => self.drop_held(h, false)?,
+                        DropStep::Field { g, at } => self.drop_at(g, at)?,
+                        _ => return Err(malformed("a frame's owed drop of neither an entry nor a value")),
+                    }
                 }
                 Ok(())
             }
@@ -219,25 +220,35 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Ok(true);
         }
         for i in 0..self.owed.len() {
-            let owes = match self.owed[i] {
-                DropStep::Held(h) => self.held_pending(h),
-                DropStep::Parts { l, .. } => self.parts_need_drop(l as usize),
-                DropStep::Frame { below } => {
-                    let below = self.scope_pats.get(..below).ok_or(malformed("a frame's owed drops past the open drop scopes"))?;
-                    self.waiting_owned()? || below.iter().any(|&h| self.held_pending(h))
-                }
-                DropStep::Field { .. }
-                | DropStep::Impl { .. }
-                | DropStep::BoxContents { .. }
-                | DropStep::DynGlue { .. }
-                | DropStep::BoxFree { .. }
-                | DropStep::Elements { .. } => true,
-            };
-            if owes {
+            if self.step_owes(self.owed[i].0)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Whether owed `step` drops anything.
+    pub(super) fn step_owes(&self, step: DropStep) -> Result<bool, BuildError> {
+        Ok(match step {
+            DropStep::Held(h) => self.held_pending(h),
+            DropStep::Parts { l, .. } => self.parts_need_drop(l as usize),
+            DropStep::Frame { below } => {
+                let mut at = OwedAt::default();
+                loop {
+                    match self.next_owed(&mut at, below)? {
+                        None => break false,
+                        Some(OwedDrop::Held(h)) if !self.held_pending(h) => {}
+                        Some(_) => break true,
+                    }
+                }
+            }
+            DropStep::Field { .. }
+            | DropStep::Impl { .. }
+            | DropStep::BoxContents { .. }
+            | DropStep::DynGlue { .. }
+            | DropStep::BoxFree { .. }
+            | DropStep::Elements { .. } => true,
+        })
     }
 
     /// A drop call (a fn of one pointer parameter and no result): an `invoke` to the current
@@ -284,50 +295,32 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(())
     }
 
-    /// Fills landing block `pad`: its exception, every owed step top first as cleanup code
-    /// (plain calls, state left as it was), then `resume`. The builder's current block must
-    /// have its terminator.
+    /// Fills landing block `pad`: its exception, then every owed step top first, by the links
+    /// it shares with the ladder's other landings (walk/cleanup_chain.rs). The builder's
+    /// current block must have its terminator.
     fn fill_ladder_pad(&mut self, pad: Block) -> Result<(), BuildError> {
+        let link = self.owed_link()?;
         self.begin(pad);
         let exception = self.b.param(Ty::PTR);
-        self.cleanup = true;
-        let mut result = Ok(());
-        // Cleanup code builds no ladder, so nothing pushes onto `owed` while it is read.
-        for i in (0..self.owed.len()).rev() {
-            let step = self.owed[i];
-            result = self.perform(step, false);
-            if result.is_err() {
-                break;
-            }
-        }
-        self.cleanup = false;
-        result?;
-        self.b.resume(exception);
+        self.go_on(link, exception);
         Ok(())
     }
 
-    /// The exit of the drop scopes from `start` of `scope_pats` on: each entry, last declared
-    /// first, a step of a ladder whose bottom is [`DropStep::Frame`] (the frame below `start`).
+    /// The exit to `start`: each drop-scope entry and waiting value past it, last made first,
+    /// a step of a ladder whose bottom is [`DropStep::Frame`] (the frame below `start`).
     /// `kill`: the scopes end (a block's end); `false` for an early exit (`break`, `continue`,
     /// `return`), which leaves the state of the code after it as it was.
-    pub(super) fn drop_scope(&mut self, start: usize, kill: bool) -> Result<(), BuildError> {
-        let n = self.scope_pats.len();
-        if start > n {
+    pub(super) fn drop_scope(&mut self, start: Level, kill: bool) -> Result<(), BuildError> {
+        let top = self.level();
+        if start.held > top.held || start.vals > top.vals {
             return Err(malformed("a scope exit past the open drop scopes"));
         }
+        let steps = self.owed_steps(start, top)?;
         if !self.ladder_applies() {
-            for i in (start..n).rev() {
-                let h = self.scope_pats[i];
-                self.drop_held(h, kill)?;
-            }
-            return Ok(());
-        }
-        let mut steps = Vec::with_capacity_in(n - start, self.alloc);
-        for i in (start..n).rev() {
-            steps.push(DropStep::Held(self.scope_pats[i]));
+            return self.drops_with_ladder(&steps, kill);
         }
         let base = self.owed.len();
-        self.owed.push(DropStep::Frame { below: start });
+        self.owed.push((DropStep::Frame { below: start }, None));
         let result = self.drops_with_ladder(&steps, kill);
         self.owed.truncate(base);
         result

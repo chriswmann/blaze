@@ -316,6 +316,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(Some((p, off, g)))
     }
 
+    /// The word of match `m`'s whole temporary scrutinee and its entry in `scope_pats`, if the
+    /// match owns one.
+    pub(super) fn emptied_temp(&self, m: u32) -> Option<(SlotId, usize)> {
+        let root = self.moves.roots.iter().rev().find(|r| r.m == m)?;
+        let (Owner::Temp, Some(mask), None) = (root.owner, root.mask, root.field) else { return None };
+        let held = self.scope_pats.iter().rposition(|h| matches!(*h, Held::Moved { mask: word, .. } if word == mask))?;
+        Some((mask, held))
+    }
+
     /// `own_scrutinee`, for an in-place scrutinee reached through `Box` dereferences (and
     /// fields) from a temporary (`*make_box()`, `(*make_box()).f`, `**make_nested()`,
     /// `*(make_struct().bx)`): locates the temporary's `Held` entry via `temp_spills`,
@@ -1129,6 +1138,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn moves_take(&mut self, g: PTy, slot: SlotId) -> Result<bool, BuildError> {
         let l = self.layout(g).map_err(|_| malformed("a binding with field flags and no layout"))?;
         Ok(!matches!(self.layouts[l as usize].shape, Shape::Enum { .. }) || self.moves.parts.iter().any(|q| q.mask == slot))
+    }
+
+    /// How many parts of the value whose word is `mask` a move has named so far: what
+    /// [`Self::drop_moved`] written now would test.
+    pub(super) fn parts_moved(&self, mask: SlotId) -> usize {
+        self.moves.parts.iter().filter(|q| q.mask == mask).count()
     }
 
     /// Drops the value of type `g` at `at` minus the parts moved out of it (word `mask`, a bit

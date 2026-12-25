@@ -1304,6 +1304,16 @@ impl IntrinsicClass {
             | Which::UncheckedDiv
             | Which::UncheckedRem
             | Which::ExactDiv
+            | Which::FaddAlgebraic
+            | Which::FaddFast
+            | Which::FdivAlgebraic
+            | Which::FdivFast
+            | Which::FmulAlgebraic
+            | Which::FmulFast
+            | Which::FremAlgebraic
+            | Which::FremFast
+            | Which::FsubAlgebraic
+            | Which::FsubFast
             | Which::UncheckedShl
             | Which::UncheckedShr
             | Which::Ctpop

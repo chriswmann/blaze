@@ -10,8 +10,9 @@
 //!
 //! So a call made while anything of this frame needs drop is an `invoke` whose landing block
 //! (a `cleanup` block) drops exactly what a `return` at that point would drop, by the same code:
-//! `drop_from(0)`, every open scope's entries last declared first, parameters last, each by its
-//! static state or its drop flag, leaving the state as it was (`kill` false); then `resume`s.
+//! every open scope's entries last declared first, parameters last, each by its static state or
+//! its drop flag, leaving the state as it was (`kill` false); then `resume`s. The entries' drops
+//! are one chain of blocks all landings share (walk/cleanup_chain.rs).
 //! A call with nothing to drop stays a plain `call` (the emitter gives it a row that lets the
 //! unwind go on). Under [`crate::Panic::Abort`] nothing here is built.
 //!
@@ -25,8 +26,8 @@
 //!   are evaluated ... dropping them has no effect unless one of the operands to an expression
 //!   breaks out of the expression, returns, or panics." Beside each waiting value the walk keeps
 //!   its ground type when it owns it (walk/val_stack.rs): an owned one that needs drop
-//!   (`g(s, f())`: the caller's copy of `s`) is dropped by the cleanup first, top of the stack
-//!   first, before `drop_from(0)`; a borrow (`v.push(f())`), a scalar or a binding's place is
+//!   (`g(s, f())`: the caller's copy of `s`) is dropped by the cleanup before the entries of the
+//!   scopes its expression stands in, top of the stack first; a borrow (`v.push(f())`), a scalar or a binding's place is
 //!   not owned and passes. An aggregate literal being built (`S { a: String::new(), b: f() }`)
 //!   is owned part by part: the cleanup drops each part stored so far, the last stored first.
 //!   Refused: an owned waiting value whose type has no layout row, or not held in memory.
@@ -99,15 +100,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             Callee::Direct(reference) => self.b.invoke(Flags::NONE, reference, sig, values, normal, pad),
             Callee::Pointer(p) => self.b.invoke_indirect(Flags::NONE, p, sig, values, normal, pad),
         };
+        // The waiting operands (walk/val_stack.rs) and every open scope's entries, by the links
+        // the frame's landings share.
+        let owed = self.frame_link(self.level())?;
         self.begin(pad);
         let exception = self.b.param(Ty::PTR);
-        self.cleanup = true;
-        // The waiting operands first (the innermost temporary scope), top of the stack first,
-        // then every open scope (walk/val_stack.rs).
-        let dropped = self.drop_waiting().and_then(|()| self.drop_from(0));
-        self.cleanup = false;
-        dropped?;
-        self.b.resume(exception);
+        self.go_on(owed, exception);
         self.begin(normal);
         Ok(r)
     }

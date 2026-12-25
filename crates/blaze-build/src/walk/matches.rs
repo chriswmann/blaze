@@ -44,7 +44,7 @@ mod forms;
 mod irrefutable;
 mod ref_bind;
 
-use super::{Home, MatchState, Owner, PTR_BITS, Repr, Shape, Task, V, Walk, malformed, mask, unsupported};
+use super::{Held, Home, MatchState, Owner, PTR_BITS, Repr, Shape, Task, V, Walk, malformed, mask, unsupported};
 use crate::BuildError;
 use crate::layout::Variants;
 
@@ -299,6 +299,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             by_ref: None,
             owner: Owner::None,
             tested,
+            owing: false,
         });
         self.du_match_enter();
         let m = (self.matches.len() - 1) as u32;
@@ -406,7 +407,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         {
             self.end_temp_slot(slot);
         }
-        self.work.push(Task::ArmEnd { m });
+        let empties = arm.guard.is_none() && self.arm_empties(arm.pat, at)?;
+        self.work.push(Task::ArmEnd { m, empties });
         self.work.push(Task::ScopeEnd { expr: arm.body, adjusted: true });
         // An `if let` guard (walk/lets.rs `let_guard`): its links, each failure to
         // `let_guard_fail` (either the next expansion of an or-pattern or `next` arm).
@@ -653,6 +655,80 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a match of `p` at `at` moves out all of the value there that needs drop: `p` binds
+    /// the whole by value, or it is a struct, tuple or variant pattern that binds by value each
+    /// field of its variant that needs drop. `false` where that is not plain from the pattern
+    /// (a nested pattern, an alternative, a union's).
+    fn arm_empties(&mut self, p: PatId, at: At) -> Result<bool, BuildError> {
+        if at.no_read || at.by_ref {
+            return Ok(false);
+        }
+        let moves = |pat: Pat| matches!(pat, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none());
+        let pat = self.pat(p)?;
+        if moves(pat) {
+            return Ok(self.checked.union_pat_of(p).is_none());
+        }
+        if !matches!(pat, Pat::Tuple { .. } | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Record { .. }) {
+            return Ok(false);
+        }
+        if !matches!(self.repr(at.g).map_err(|error| Self::pat_ty_err(p, error))?, Repr::Agg(_)) {
+            return Ok(false);
+        }
+        let l = self.layout(at.g).map_err(|error| Self::pat_ty_err(p, error))?;
+        // A type with a `Drop` impl is dropped whole (E0509: no part of it moves out).
+        if self.layouts[l as usize].drop_fn.is_some() || self.layouts[l as usize].is_union {
+            return Ok(false);
+        }
+        let variant = match pat {
+            Pat::TupleStruct { .. } | Pat::Struct { .. } => match Self::def_variant(self.pat_def(p)) {
+                Some(variant) => variant,
+                None => return Ok(false),
+            },
+            _ => 0,
+        };
+        let (first, len, _) = self.variant_rows(l, variant)?;
+        let mut owed = 0_usize;
+        for row in first..first + len {
+            let g = self.layout_field_tys[row as usize];
+            owed += usize::from(self.needs_drop(g).map_err(|error| Self::pat_ty_err(p, error))?);
+        }
+        let mut parts: Vec<(PatId, At), A> = Vec::new_in(self.alloc);
+        self.parts(p, at, &mut parts)?;
+        let mut moved = 0_usize;
+        for &(q, part) in parts.iter() {
+            if moves(self.pat(q)?) && self.checked.union_pat_of(q).is_none() {
+                moved += usize::from(self.needs_drop(part.g).map_err(|error| Self::pat_ty_err(q, error))?);
+            }
+        }
+        Ok(moved == owed)
+    }
+
+    /// Match `m` is at its join, and every arm that reaches it emptied the scrutinee
+    /// ([`Self::arm_empties`]): a temporary held for the match leaves its temporary scope, as
+    /// nothing of it is left to drop. Kept, each later call's landing and each later early exit
+    /// of the statement would test and drop it: with n `?` in one struct literal (x11-dl's
+    /// `x11_link!`, 767 of them) that is n^2 drops of nothing.
+    ///
+    /// Not in a coroutine: its state's fields are named by the flow (walk/state_names.rs), which
+    /// keeps the temporary to its scope's end.
+    pub(super) fn release_emptied(&mut self, m: u32) {
+        if self.co.is_some() {
+            return;
+        }
+        let Some((mask, held)) = self.emptied_temp(m) else { return };
+        let Held::Moved { at, .. } = self.scope_pats.remove(held) else { return };
+        for mark in self.temp_marks.iter_mut().chain(self.scope_marks.iter_mut()) {
+            if *mark as usize > held {
+                *mark -= 1;
+            }
+        }
+        self.b.slot_dead(mask);
+        self.release_dead_slot(mask);
+        if let Some(slot) = self.whole_slot(at) {
+            self.end_temp_slot(slot);
+        }
     }
 
     /// The bindings of pattern `root` (which matched) at `at`: each by its binding mode, a

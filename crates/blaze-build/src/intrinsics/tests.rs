@@ -183,6 +183,32 @@ fn counting_and_reversing_bits() {
     }
 }
 
+/// "Float addition that allows optimizations based on algebraic rules", and the rest: the exact
+/// operation, with no promise a pass could rewrite it by.
+#[test]
+fn algebraic_float_intrinsics_are_the_exact_operation() {
+    for (which, op) in [
+        (Which::FaddAlgebraic, Op::Fadd),
+        (Which::FaddFast, Op::Fadd),
+        (Which::FsubAlgebraic, Op::Fsub),
+        (Which::FsubFast, Op::Fsub),
+        (Which::FmulAlgebraic, Op::Fmul),
+        (Which::FmulFast, Op::Fmul),
+        (Which::FdivAlgebraic, Op::Fdiv),
+        (Which::FdivFast, Op::Fdiv),
+        (Which::FremAlgebraic, Op::Frem),
+        (Which::FremFast, Op::Frem),
+    ] {
+        let mut env = Env::new();
+        let tp = env.g.n(PNode::Float(blaze_typeck::FloatTy::F64));
+        let f = func(&[Ty::F64, Ty::F64], &[Ty::F64], |b, a| {
+            let c = Call { which, generics: &[GenericArg::Ty(tp)], args: &[Arg::Scalar(a[0]), Arg::Scalar(a[1])], ret: tp, site: None };
+            vec![scalar(env.call(b, &c).expect("builds"))]
+        });
+        assert!(ops(&f).contains(&(op, Flags::NONE)), "{which:?}: {:?}", ops(&f));
+    }
+}
+
 /// The promises an `unchecked_*` intrinsic may make are made as flags, the rest computed as
 /// the wrapping operation would.
 #[test]
@@ -681,7 +707,7 @@ fn type_id_is_the_one_hash_at_run_time() {
 #[test]
 fn float_to_int_unchecked_truncates_toward_zero() {
     use blaze_typeck::FloatTy;
-    let (f32_, f64_) = (PNode::Float(FloatTy::F32), PNode::Float(FloatTy::F64));
+    let (f32_, f64_) = (PNode::Float(FloatTy::F32), PNode::Float(blaze_typeck::FloatTy::F64));
     let i16_ = PNode::Int(IntTy::I16);
     let (i64_, i128_, u128_) = (PNode::Int(IntTy::I64), PNode::Int(IntTy::I128), PNode::Uint(UintTy::U128));
     let f = |x: f32| u128::from(x.to_bits());

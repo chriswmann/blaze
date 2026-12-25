@@ -203,6 +203,15 @@ pub(crate) fn iconst_value(word: u32, width: u32) -> u128 {
     value & mask(width)
 }
 
+/// The word an `iconst` of a `width`-bit type holds for `value`'s low `width` bits: the inverse of
+/// [`iconst_value`]. `None` when only `iconst_wide` can hold them.
+pub(crate) fn iconst_word(value: u64, width: u32) -> Option<u32> {
+    match width {
+        ..=32 => u32::try_from(u128::from(value) & mask(width)).ok(),
+        _ => i32::try_from(value.cast_signed()).ok().map(i32::cast_unsigned),
+    }
+}
+
 /// The value of `iconst_wide` with the little-endian words `words`, of a `width`-bit type.
 pub(crate) fn wide_value(words: &[u32], width: u32) -> u128 {
     let value = words.iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word));

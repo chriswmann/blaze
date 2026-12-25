@@ -414,6 +414,9 @@ pub(crate) enum LirWorkerFault {
     Task(bstd::task::TaskError),
     /// The proc-macro runner answer for worker `worker` was not taken within `EXPORT_HAND_WAIT`.
     ProcsAnswer { worker: usize, stopped: bstd::Stopped },
+    /// A worker refused the row of `symbol` with `said`, and the coordinator then built it: the
+    /// two makers held different facts, a bug of blaze's.
+    Differs { symbol: [u8; 32], said: String<SharedAlloc<'static>> },
 }
 
 impl fmt::Display for LirWorkerFault {
@@ -423,6 +426,7 @@ impl fmt::Display for LirWorkerFault {
             LirWorkerFault::Frame { worker, what, why } => write!(f, "LTO LIR worker {worker} could not reserve its {what}: {why}"),
             LirWorkerFault::Task(why) => write!(f, "an LTO LIR worker ended without its rows: {why}"),
             LirWorkerFault::ProcsAnswer { worker, stopped } => write!(f, "the proc-macro runner answer for LTO LIR worker {worker} was not taken: {stopped}"),
+            LirWorkerFault::Differs { symbol, said } => write!(f, "an LTO LIR worker could not build {}, which the coordinator then built: the worker said: {}", Hex(symbol), said.as_str()),
         }
     }
 }
@@ -1886,7 +1890,8 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
 
         enum WorkerLirErr {
             Verify { symbol: [u8; 32], error: blaze_lir::VerifyError },
-            BuildFailedRow(usize),
+            /// The worker could not build the row; what it said.
+            BuildFailedRow { row: usize, said: String<SharedAlloc<'static>> },
             /// The worker built nothing more (its names records, a frame, its task, or a proc
             /// answer it was owed): the export returns this cause.
             Fault(LirWorkerFault),
@@ -2064,10 +2069,12 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                         }
                                     }
                                     // The `RunError` is not `Send`: the coordinator replays this
-                                    // row to return it (below).
+                                    // row to return it (below), and says this text if the replay
+                                    // does not fail.
                                     Err(why) => {
+                                        let said = export_err_string(format_args!("{why}"), shared);
                                         bstd::error::ignored(why, Ignore::ReplayedOnCoordinator);
-                                        local.push(Err(WorkerLirErr::BuildFailedRow(job.row)));
+                                        local.push(Err(WorkerLirErr::BuildFailedRow { row: job.row, said }));
                                     }
                                 }
                                 let (live_bodies, store_tys) =
@@ -2164,7 +2171,7 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                     }
                     Err(ExportLtoError::BadRef { symbol: worker_lost, what: "a parallel LTO LIR worker failed; engine_export.rs returns its cause", ref_id: 0 })
                 }
-                WorkerLirErr::BuildFailedRow(bad_row) => {
+                WorkerLirErr::BuildFailedRow { row: bad_row, said } => {
                     // Replay the single failing row on the coordinator maker to return the exact
                     // structured `RunError` without sending non-`Send` errors across threads.
                     let mut seq = blaze_ladder::run::make_one::export_lto::MakerLirBuilder::new(
@@ -2173,9 +2180,13 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                         |tabled| self.ids.runnable(tabled).ok(),
                     );
                     let _ = seq.build_lir_batch(&[bad_row], machine, shared, alloc)?;
+                    let symbol = self.walk.symbol(bad_row).0;
+                    if let Some(earlier) = self.worker_fault.replace(LirWorkerFault::Differs { symbol, said }) {
+                        bstd::error::ignored(earlier, Ignore::AfterFailure);
+                    }
                     Err(ExportLtoError::BadRef {
-                        symbol: self.walk.symbol(bad_row).0,
-                        what: "parallel LTO LIR build failed on worker but succeeded on coordinator",
+                        symbol,
+                        what: "a parallel LTO LIR worker failed; engine_export.rs returns its cause",
                         ref_id: u32::try_from(bad_row).unwrap_or(u32::MAX),
                     })
                 }

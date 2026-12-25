@@ -521,8 +521,9 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
     assert_eq!(wasm.vars.len(), keyed.vars.len() + 1);
 
     // The two numbers are cargo's own form; no script slot is one of them.
-    assert_eq!(makeflags(Server::Open, alloc).as_str(), "-j --jobserver-fds=2998,2999 --jobserver-auth=2998,2999");
-    assert!(JOBS_READ < JOBS_WRITE && JOBS_WRITE < blaze_expand::seen::ScriptSlot::OWN.descriptor());
+    assert_eq!(makeflags(Server::Open, alloc).as_str(), "-j --jobserver-fds=1000,1001 --jobserver-auth=1000,1001");
+    // `FD_SETSIZE`, 1024, is the least of what may hold them (make's `pselect`).
+    assert!(JOBS_READ < JOBS_WRITE && JOBS_WRITE < 1024 && 1024 < blaze_expand::seen::ScriptSlot::OWN.descriptor());
     let fifo = Server::Fifo("/h/.blaze/v2/native-work/blaze/jobs/4242");
     assert_eq!(makeflags(fifo, alloc).as_str(), "-j --jobserver-fds=fifo:/h/.blaze/v2/native-work/blaze/jobs/4242 --jobserver-auth=fifo:/h/.blaze/v2/native-work/blaze/jobs/4242");
     let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).expect("a count"), server: fifo };

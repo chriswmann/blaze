@@ -749,7 +749,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.write_tag(id, co.items.ready, to);
         }
         self.run_defers_leaving(0)?;
-        self.drop_from(0)?;
+        self.drop_from(crate::walk::val_stack::Level::default())?;
         if self.live {
             self.b.ret(&[]);
         } else {
@@ -978,7 +978,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let defer_res = self.run_defers_leaving(0);
         self.in_cancel = prev_cancel;
         defer_res?;
-        self.drop_from(0)?;
+        self.drop_from(crate::walk::val_stack::Level::default())?;
         self.b.cancelled();
 
         // Step 6: the value, then `tmp` is dropped.
@@ -1120,7 +1120,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let defer_res = self.run_defers_leaving(0);
         self.in_cancel = prev_cancel;
         defer_res?;
-        self.drop_from(0)?;
+        self.drop_from(crate::walk::val_stack::Level::default())?;
         self.b.cancelled();
 
         self.begin(resume);
@@ -1150,7 +1150,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.end_temp_val(v);
         }
         self.run_defers_leaving(0)?;
-        self.drop_from(0)?;
+        self.drop_from(crate::walk::val_stack::Level::default())?;
         if self.live {
             let done_tag = self.b.iconst(Ty::I64, u128::from(DO_STATUS_DONE));
             let zero = self.b.iconst(Ty::I64, 0);

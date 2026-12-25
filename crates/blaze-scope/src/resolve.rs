@@ -1133,8 +1133,8 @@ impl<'a> Names<'a> {
     }
 
     /// [`crate::names::traits_exported`] over these names (without `module`'s implicit prelude).
-    pub fn traits_exported<'b>(&self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
-        crate::names::traits_exported::<&'a str, _>(self, module, alloc)
+    pub fn traits_exported<'b>(&self, module: ItemKey, from: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+        crate::names::traits_exported::<&'a str, _>(self, module, from, alloc)
     }
 
     /// A trait's or an impl's members on under its crate's cfg, in declaration order; `None`

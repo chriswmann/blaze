@@ -53,6 +53,10 @@ use bstd::procs::hermetic::{OpenAt, OpenKind};
 #[cfg(target_os = "linux")]
 use blaze_build_script::env::{JOBS_READ, JOBS_WRITE};
 
+// The runner takes the jobserver's numbers and, above them, every slot's.
+#[cfg(target_os = "linux")]
+const _: () = assert!(bstd::procs::hermetic::LEAST_OPEN_AT <= JOBS_READ && JOBS_READ < JOBS_WRITE && JOBS_WRITE < ScriptSlot::FIRST_DESCRIPTOR);
+
 use crate::record::native_world;
 
 /// A confined workspace file list for certifying a native build script's reads: instead of
@@ -839,28 +843,32 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     // tracer sees every header clang opens (and `cc -E` would write its `.d` into the
     // read-only package folder).
     let no_depfiles = runs_out_dir || Hermetic::traces();
-    let mut cleaned_flags: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-    if no_depfiles {
-        for (name, value) in toolchain.iter() {
-            if matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") && value.as_str().contains(" -MD") {
-                let mut s = String::new_in(alloc);
-                for part in value.as_str().split(" -MD") {
-                    s.push_str(part);
-                }
-                cleaned_flags.push(s);
-            }
-        }
-    }
-    let mut cleaned_idx = 0usize;
+    // Clang on Linux looks for `ld` on `PATH` and in the machine's folders: a run that links is
+    // told the pinned one beside it (the macOS shelf's clang.cfg says the same).
+    let links_with = (runs_out_dir && Hermetic::traces()).then(|| {
+        let mut flag: AString<'a> = String::from_str_in(" -fuse-ld=", alloc);
+        flag.push_str(c.shelf.dir);
+        flag.push_str("/bin/ld.lld");
+        flag
+    });
+    let mut flags: AVec<'a, (&str, AString<'a>)> = Vec::new_in(alloc);
     for (name, value) in toolchain.iter() {
-        let val = if no_depfiles && matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") && value.as_str().contains(" -MD") {
-            let s = cleaned_flags[cleaned_idx].as_str();
-            cleaned_idx += 1;
-            s
+        let mut held: AString<'a> = String::new_in(alloc);
+        if matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") {
+            match no_depfiles {
+                true => value.as_str().split(" -MD").for_each(|part| held.push_str(part)),
+                false => held.push_str(value.as_str()),
+            }
+            if let Some(flag) = &links_with {
+                held.push_str(flag.as_str());
+            }
         } else {
-            value.as_str()
-        };
-        vars.push((name.as_str(), val));
+            held.push_str(value.as_str());
+        }
+        flags.push((name.as_str(), held));
+    }
+    for (name, value) in flags.iter() {
+        vars.push((name, value.as_str()));
     }
     // nm-row: each granted tool the table names by a variable, at its real path (tikv-jemalloc-
     // sys's configure: `NM=<shelf>/bin/llvm-nm`, never the machine's /usr/bin/nm shim).

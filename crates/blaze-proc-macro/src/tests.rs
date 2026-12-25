@@ -1776,7 +1776,8 @@ fn forged_proc_macro_output_is_refused_by_the_expander() {
 /// documentation of the variable: "The directory containing the manifest of your package";
 /// proc-macro-crate, as jsonrpsee's `#[rpc]` calls it, reads `$CARGO_MANIFEST_DIR/Cargo.toml`).
 /// Reduced from reth-rpc-api: its `#[rpc(server)]` emitted `compile_error!` when the manifest
-/// was absent. A path that leaves the package by `..` is a refusal naming it.
+/// was absent. A path beside the package is not found, and another package's is a refusal
+/// naming it.
 #[test]
 fn a_fetched_package_s_macro_reads_its_own_manifest_and_nothing_above_it() {
     use blaze_wasi::{Open, ROOT_FD, System};
@@ -1796,8 +1797,16 @@ fn a_fetched_package_s_macro_reads_its_own_manifest_and_nothing_above_it() {
     assert_eq!(&bytes[..n], MANIFEST);
     let src = sandbox.open(ROOT_FD, format!("{dir}/src").as_bytes(), how).expect("not stopped").expect("the folder opens");
     assert_eq!(sandbox.fd_filetype(src).expect("not stopped"), Ok(blaze_wasi::Filetype::Directory));
-    let above = sandbox.open(ROOT_FD, format!("{dir}/../Cargo.toml").as_bytes(), how);
-    let Err(stop) = above else { panic!("a path above the package was served") };
-    assert!(stop.0.contains("/package/../Cargo.toml") && stop.0.contains("outside /package"), "{}", stop.0);
+    // Cargo unpacks it among other packages' `<name>-<version>` folders and nothing else.
+    for absent in ["../Cargo.toml", "../xml", "../xml/a.xml"] {
+        assert_eq!(sandbox.open(ROOT_FD, format!("{dir}/{absent}").as_bytes(), how).expect("not stopped"), Err(blaze_wasi::Errno::NOENT), "{absent}");
+        assert_eq!(sandbox.path_stat(ROOT_FD, format!("{dir}/{absent}").as_bytes(), true).expect("not stopped"), Err(blaze_wasi::Errno::NOENT), "{absent}");
+    }
+    assert!(sandbox.refused.is_none(), "{:?}", sandbox.refused);
+    // Another package, the folder of packages, what is above it, and the machine's own.
+    for refused in [format!("{dir}/../serde-1.0.0/Cargo.toml"), format!("{dir}/.."), format!("{dir}/../../x"), "/etc/passwd".to_owned(), "/xml".to_owned()] {
+        let Err(stop) = sandbox.open(ROOT_FD, refused.as_bytes(), how) else { panic!("{refused} was answered") };
+        assert!(stop.0.contains(&refused), "{}", stop.0);
+    }
     assert!(matches!(&sandbox.refused, Some((ProcLimit::Paths, _))), "{:?}", sandbox.refused);
 }

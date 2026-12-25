@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
+    arith::{iconst_value, iconst_word, wide_value},
     func::BlockKind,
     op::{Field, Layout},
     verify,
@@ -1330,15 +1330,13 @@ fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, dat
 }
 
 fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    if ty.bits(64) <= 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val))
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned())
+    if let Some(word) = iconst_word(val, ty.bits(64)) {
+        push_inst(func, Op::Iconst, Flags::NONE, ty, word)
     } else {
-        let idx = to_u32(func.extra.len());
+        let at = to_u32(func.extra.len());
         func.extra.push(trunc_u32(val));
         func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, idx)
+        push_inst(func, Op::IconstWide, Flags::NONE, ty, at)
     }
 }
 

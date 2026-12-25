@@ -14,6 +14,7 @@ use blaze_typeck::{
     Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Stmt, StmtId, UintTy, UnOp,
 };
 
+use self::val_stack::Level;
 use crate::abi::Pass;
 use crate::cabi::{self, CAbiError, Class};
 use crate::data::DataRead;
@@ -35,6 +36,7 @@ mod asm;
 mod c_variadic;
 mod tail_call;
 mod casts;
+mod cleanup_chain;
 mod const_scalar;
 mod fmt;
 #[cfg(test)]
@@ -228,7 +230,7 @@ struct Layout {
 /// A binding whose type needs drop: its ground type, its drop flag if it has one, and its
 /// field flags if a `match` may move fields out of it (codegen.md, "A `match` by value on an
 /// enum that needs drop"): a 64-bit word, bit `field_bit` set while that field is held.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Owned {
     ty: PTy,
     flag: Option<SlotId>,
@@ -239,7 +241,7 @@ struct Owned {
 /// non-dropping owned bindings (`!needs_drop`, e.g. `ManuallyDrop<T>`) never drop at scope end
 /// yet own their place and may hold a field-flags word for `assign_over` when a dropping part
 /// moves out (`partial`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalOwn {
     /// Not owned by this body (not yet bound, or a borrowed / non-`FnOnce` capture).
     None,
@@ -263,7 +265,7 @@ impl LocalOwn {
 /// An entry of a drop scope: a binding, or what an arm of a `match` by value on a temporary
 /// left of it (`variant` the arm's, `moved` the `field_bit`s it moved out; `None`: nothing
 /// moved, the whole value), dropped at the arm's end, after the arm's bindings.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     Pat(PatId),
     Rest { at: (Value, i32), l: u32, variant: Option<u32>, moved: moves::FieldBits },
@@ -306,7 +308,7 @@ enum Shape {
 
 /// Where a binding lives: its own slot, or memory it was given (a caller's copy of an
 /// aggregate argument, the temporary an aggregate expression was built in).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Home {
     Slot(SlotId),
     At(Value, i32),
@@ -342,6 +344,8 @@ struct Target {
     /// The temporary scopes open outside it: leaving it also drops every temporary scope
     /// opened inside it (a `loop` body's temporary scope opens before its block's drop scope).
     temp_depth: u32,
+    /// The values waiting outside it: leaving it drops those pushed since.
+    vals: usize,
 }
 
 /// A match being built: its arms' blocks are `arm_blocks[first..first + arms + 1]`, the last
@@ -373,6 +377,9 @@ struct MatchState {
     owner: Owner,
     /// A match by tests (walk/matches.rs): the scrutinee's place each arm tests and binds from.
     tested: Option<matches::At>,
+    /// An arm that may reach the join left a part of the scrutinee to drop, or may have
+    /// (walk/matches.rs `arm_empties`).
+    owing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -447,7 +454,9 @@ enum Task {
     /// A guarded arm's guard passed: the moves its bindings held from `from` on are made
     /// (walk/moves.rs `Pending`); with `alts`, per-expansion moves are dispatched by `alts.word`.
     ArmMoves { from: u32, alts: Option<moves::AltMoves> },
-    ArmEnd { m: u32 },
+    /// The arm's value on top goes to the join. `empties`: it moved out all of the scrutinee
+    /// that needs drop (walk/matches.rs `arm_empties`).
+    ArmEnd { m: u32, empties: bool },
     MatchEnd,
     Call(ExprId),
     /// `become <call_expr>` (RFC 3407): emits `Op::TailCall` / `Op::TailCallIndirect` when
@@ -586,6 +595,9 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// Beside each of `vals`, pushed and popped with it (walk/val_stack.rs): what the walk owns
     /// of it that needs drop.
     val_tys: Vec<val_stack::Owns, A>,
+    /// Beside each of `vals`: how many temporary scopes and drop scopes were open when it was
+    /// pushed (walk/val_stack.rs `next_owed`).
+    val_scopes: Vec<(u32, u32), A>,
     /// The parts stored so far that need drop of the aggregate literals being built, each
     /// `(offset in the literal, ground type)`, one LIFO list for all (walk/val_stack.rs).
     lit_parts: Vec<(u32, PTy), A>,
@@ -701,7 +713,10 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     terminate: Option<Block>,
     /// The drops a ladder's landing built now owes after the current step, performed last
     /// pushed first (walk/unwind_ladder.rs).
-    owed: Vec<unwind_ladder::DropStep, A>,
+    /// Beside each, its link once a landing asked for it (walk/cleanup_chain.rs).
+    owed: Vec<(unwind_ladder::DropStep, Option<cleanup_chain::Link>), A>,
+    /// The links of the drop-scope entries, outermost first (walk/cleanup_chain.rs).
+    rungs: Vec<cleanup_chain::Rung, A>,
     /// Where a drop call made now goes (walk/unwind_ladder.rs `drop_call`).
     rung: unwind_ladder::Rung,
     /// What the body was given of its caller's place (walk/track_caller.rs).
@@ -982,6 +997,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         work: Vec::new_in(alloc),
         vals: Vec::new_in(alloc),
         val_tys: Vec::new_in(alloc),
+        val_scopes: Vec::new_in(alloc),
         lit_parts: Vec::new_in(alloc),
         targets: Vec::new_in(alloc),
         matches: Vec::new_in(alloc),
@@ -1040,6 +1056,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         nounwind: false,
         terminate: None,
         owed: Vec::new_in(alloc),
+        rungs: Vec::new_in(alloc),
         rung: unwind_ladder::Rung::Off,
         track: track_caller::Track::No,
     }
@@ -3185,10 +3202,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         result
     }
 
-    /// Drops the entries from `start` of `scope_pats` on, last declared first, for an exit
-    /// that leaves their scopes (`break`, `continue`, `return`), each with its unwind ladder
+    /// Drops the drop-scope entries and the waiting operands past `start`, last made first, for
+    /// an exit that leaves them (`break`, `continue`, `return`), each with its unwind ladder
     /// (walk/unwind_ladder.rs `drop_scope`).
-    fn drop_from(&mut self, start: usize) -> Result<(), BuildError> {
+    fn drop_from(&mut self, start: Level) -> Result<(), BuildError> {
         self.drop_scope(start, false)
     }
 
@@ -4357,7 +4374,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
         }
         self.run_defers_leaving(0)?;
-        self.drop_from(0)?;
+        self.drop_from(Level::default())?;
         if self.live {
             self.b.ret(&xs);
         } else {
@@ -4503,7 +4520,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.scope_marks.pop().ok_or(malformed("a block's drop scope out of order"))?;
                 // Last declared first, each with its unwind ladder (walk/unwind_ladder.rs); each
                 // binding's own drop reads only its own `owned`, so they are cleared after.
-                self.drop_scope(mark, true)?;
+                self.drop_scope(Level { held: mark, vals: self.vals.len() }, true)?;
                 self.end_scope_slots(mark, depth, v);
                 for i in mark..self.scope_pats.len() {
                     if let Held::Pat(p) = self.scope_pats[i] {
@@ -4746,7 +4763,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         self.store(v, t.repr, to)?;
                         self.end_temp_val(v);
                         self.run_defers_leaving(scope_depth)?;
-                        self.drop_from(start)?;
+                        self.drop_from(Level { held: start, vals: t.vals })?;
                         self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), Some(slot));
                         if self.live {
                             self.jump(t.exit, &[]);
@@ -4759,7 +4776,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         let arg = self.arg(v, t.repr)?;
                         let kept = arg.and_then(|p| self.value_slot(p));
                         self.run_defers_leaving(scope_depth)?;
-                        self.drop_from(start)?;
+                        self.drop_from(Level { held: start, vals: t.vals })?;
                         self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), kept);
                         if self.live {
                             self.jump(t.exit, arg.as_slice());
@@ -4825,8 +4842,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.guard_alts(word, chains, n)?;
             }
             Task::ArmMoves { from, alts } => self.arm_moves(from, alts)?,
-            Task::ArmEnd { m } => {
+            Task::ArmEnd { m, empties } => {
                 let v = self.pop()?;
+                if self.live && !empties {
+                    self.matches[m as usize].owing = true;
+                }
                 let st = self.matches[m as usize];
                 if self.live
                     && let Some(top) = self.match_du.last_mut()
@@ -4860,6 +4880,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 let v = self.join_value(st.repr, st.res);
                 self.push_val(v, None);
+                // With the join's value made (a parameter comes first in its block) and on the
+                // stack (a slot it is read from is kept).
+                if self.live && !st.owing {
+                    self.release_emptied(self.matches.len() as u32);
+                }
             }
             Task::Call(e) => self.call(e)?,
             Task::BecomeCall(e) => self.become_call(e)?,
@@ -6956,7 +6981,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     let repr = self.expr_repr(e)?;
                     let res = self.join_slot(repr);
                     let exit = self.create();
-                    self.targets.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth });
+                    self.targets.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth, vals: self.vals.len() });
                     self.target_du.push(None);
                     self.work.push(Task::BlockExit(e));
                 }
@@ -7074,7 +7099,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 let depth = self.scope_marks.len() as u32;
                 let temp_depth = u32::try_from(self.temp_marks.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
-                self.targets.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth });
+                self.targets.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth, vals: self.vals.len() });
                 self.target_du.push(None);
                 self.work.push(Task::LoopEnd(e));
                 self.work.push(Task::Discard);
@@ -7098,7 +7123,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let scope_depth = usize::try_from(t.depth).map_err(|_| malformed("a target depth past `usize`"))?.saturating_add(1);
                 let temp_depth = usize::try_from(t.temp_depth).map_err(|_| malformed("a target temporary depth past `usize`"))?;
                 self.run_defers_leaving(scope_depth)?;
-                self.drop_from(start)?;
+                self.drop_from(Level { held: start, vals: t.vals })?;
                 self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), None);
                 if self.live {
                     self.jump(header, &[]);
@@ -8338,7 +8363,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             self.switch(x, default, &cases);
         }
         let res = self.join_slot(repr);
-        self.matches.push(MatchState { expr: e, scrutinee: x, width, of_enum, join, repr, res, first, arms: n, guarded, by_ref, owner, tested: None });
+        self.matches.push(MatchState { expr: e, scrutinee: x, width, of_enum, join, repr, res, first, arms: n, guarded, by_ref, owner, tested: None, owing: false });
         self.du_match_enter();
         let m = (self.matches.len() - 1) as u32;
         self.work.push(Task::MatchEnd);
@@ -8461,7 +8486,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         {
             self.end_temp_slot(slot);
         }
-        self.work.push(Task::ArmEnd { m });
+        self.work.push(Task::ArmEnd { m, empties: false });
         self.work.push(Task::ScopeEnd { expr: arm.body, adjusted: true });
         // An `if let` guard (walk/lets.rs `let_guard`): its links, each failure to `next`.
         if let Some(g) = arm.guard

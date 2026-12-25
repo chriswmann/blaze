@@ -149,6 +149,15 @@
       "names": ""
     },
     "x86_64-unknown-linux-gnu": {
+      "lld": {
+        "shelf": "lld",
+        "env": "LD",
+        "reads": "",
+        "runs": "",
+        "needed_by": "aws-lc-sys",
+        "runs_out_dir": "yes",
+        "interim": "D112 interim: aws-lc-sys's script compiles, links and runs one C program (memcmp_invalid_stripped_check) to learn whether the compiler miscompiles memcmp; its records stay local. clang is told the linker by `-fuse-ld` (native_script.rs)."
+      },
       "pkg-config": {
         "path": "/usr/bin/pkg-config",
         "links": "followed",
@@ -190,7 +199,7 @@
         "runs_out_dir": "no",
         "interim": "D240: pyo3-build-config's script asks the interpreter for its version and its library. `question` imports what that script's own question imports, so it reads what that reads."
       },
-      "names": "make perl pkg-config python3"
+      "names": "lld make perl pkg-config python3"
     }
   }
 }

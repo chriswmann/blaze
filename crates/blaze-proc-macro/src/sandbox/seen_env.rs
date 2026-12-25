@@ -223,9 +223,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    /// A fetched package is served at `/package` and nothing above it exists: its macro's
-    /// `$CARGO_MANIFEST_DIR/../x` is refused, naming the path. Expected line:
-    /// `test sandbox::seen_env::tests::a_fetched_package_s_climb_is_refused_by_name ... ok`.
+    /// A fetched package is served at `/package`: its macro's `$CARGO_MANIFEST_DIR/../x` is not
+    /// found, as nothing but other packages is beside it, and another package is refused, naming
+    /// the path.
     #[test]
     fn a_fetched_package_s_climb_is_refused_by_name() {
         let files: Vec<(String, crate::sandbox::ListedBytes)> = vec![
@@ -235,8 +235,9 @@ mod tests {
         let package = Package::new(Files::Listed(Arc::from(files)), env_of(&[("CARGO_MANIFEST_DIR", "/package")])).unwrap_or_else(|e| panic!("a fetched package: {e}"));
         let mut sandbox = Sandbox::new(Arc::new(package));
         assert_eq!(read_joined(&mut sandbox, "x").as_deref(), Ok(&b"inside"[..]));
-        let why = read_joined(&mut sandbox, "../x").expect_err("a read above /package is refused");
-        assert!(why.contains("../x") && why.contains("outside /package"), "the refusal names the path and the tree: {why}");
+        assert!(read_joined(&mut sandbox, "../x").is_err() && sandbox.refused.is_none(), "not found, not refused");
+        let why = read_joined(&mut sandbox, "../x-1.0.0").expect_err("a read of another package is refused");
+        assert!(why.contains("../x-1.0.0") && why.contains("outside /package"), "the refusal names the path and the tree: {why}");
         assert!(matches!(sandbox.refused, Some((ProcLimit::Paths, _))), "the run stops on the path limit");
     }
 

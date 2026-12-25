@@ -166,10 +166,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             if cond {
                 // Every branch the walk builds starts a temporary scope (`scan_temp_scopes`);
-                // what is left (a `let`-`else` block, an async block) is not built here.
+                // what is left (an async block) is not built here.
                 return Err(unsupported(
                     e,
-                    "a borrowed temporary whose type needs drop under a branch that is not a temporary scope (a `let`-`else` block, an async block)",
+                    "a borrowed temporary whose type needs drop under a branch that is not a temporary scope (an async block)",
                 ));
             }
             c = up;
@@ -370,6 +370,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 }
                 Expr::Block { tail: Some(t), .. } if body.edition >= Edition::E2024 => self.scope_at(t)?,
                 _ => {}
+            }
+        }
+        // rustc's region tree makes a `let`-`else` block a terminating scope in every edition.
+        for stmt in body.stmts.iter() {
+            if let Stmt::Let { else_: Some(els), .. } = *stmt {
+                self.scope_at(els)?;
             }
         }
         Ok(())

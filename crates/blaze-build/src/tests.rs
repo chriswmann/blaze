@@ -2009,6 +2009,26 @@ fn g_world(w: &mut TestWorld) -> PNode {
     g
 }
 
+/// Each `cleanup` block of `text` (a printed LIR function): its lines, then those of the links
+/// it goes on to (walk/cleanup_chain.rs), without the `jump`s between them.
+fn cleanup_lines(text: &str) -> Vec<Vec<&str, Global>, Global> {
+    fn body<'t>(text: &'t str, head: &str, into: &mut Vec<&'t str, Global>) {
+        into.extend(text.lines().skip_while(|l| !l.starts_with(head)).skip(1).take_while(|l| l.starts_with("  ")));
+    }
+    let mut out: Vec<Vec<&str, Global>, Global> = Vec::new_in(Global);
+    for head in text.lines().filter(|l| l.ends_with(" cleanup:")) {
+        let mut lines: Vec<&str, Global> = Vec::new_in(Global);
+        body(text, head, &mut lines);
+        while let Some(to) = lines.last().and_then(|l| l.trim().strip_prefix("jump ")) {
+            let to = format!("{} ", to.split('(').next().unwrap_or(to));
+            lines.pop();
+            body(text, &to, &mut lines);
+        }
+        out.push(lines);
+    }
+    out
+}
+
 /// `G { x: v }`.
 fn g_lit(b: &mut BodyBuf, v: u128) -> ExprId {
     let path = b.path("G");

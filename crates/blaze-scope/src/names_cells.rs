@@ -54,7 +54,7 @@ use crate::cell_key::{BindingKey, BindingKeys, CellKey, cell_key};
 use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
 use crate::items_record::{ItemsRecord, ItemsRecordError, TextOf, TextSpan};
-use crate::names::{RootRead, ScopeRead, Upto, VariantHit, World};
+use crate::names::{BoundTrait, RootRead, ScopeRead, Upto, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
 use crate::resolve::{CrateNames, aligned};
 
@@ -63,7 +63,8 @@ use crate::resolve::{CrateNames, aligned};
 pub const KEY_DOMAIN: &str = "blaze v2 crate names cell key 1";
 /// The domain of a cell's digest. "1": a `Module` cell that held the module's textual macros
 /// and marks, now the `Textual` cell's. "4": 128-bit cell digests in `TABLE_ROW` (32 B rows).
-pub const DIGEST_DOMAIN: &str = "blaze v2 crate names cell digest 5";
+/// "6": a `Module` cell holds the name and the visibility of each trait bound.
+pub const DIGEST_DOMAIN: &str = "blaze v2 crate names cell digest 6";
 
 static KEYS: Domain = Domain::new(KEY_DOMAIN);
 static DIGESTS: Domain = Domain::new(DIGEST_DOMAIN);
@@ -879,7 +880,7 @@ fn module_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId>
             h.update(&[0xfb]);
             for entry in view.bindings() {
                 if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                    h.id(&entry.binding.def.key.0);
+                    h.id(&entry.binding.def.key.0).part(entry.name.as_bytes()).std(&entry.binding.vis);
                 }
             }
         }
@@ -1262,7 +1263,7 @@ impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
         self.scope.marked(child)
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(BoundTrait<'w>)) {
         self.scope.each_trait(each)
     }
 }

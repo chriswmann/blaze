@@ -1332,3 +1332,50 @@ crate that showed it.
 - **Red before this work too (compared with `0e4f5ca1`):** blaze-typeck's
   `a_defaults_literal_with_no_record_type_is_a_finding` and `repeats_that_need_no_copy_are_accepted`,
   blaze-body-lower's `a_become_of_no_call_is_refused_by_shape`, and the blaze-lir one above.
+- **Fixed: traits of another crate's `pub(crate)` or private imports were candidates of a method call.**
+  The walk of a module's globs for the traits in scope never asked an import's visibility, so
+  polars-plan's `usize::from(..)` was ambiguous with `NumCast::from` (E0034). It also let a glob's
+  trait stand beside a module's own of the same name. The `Module` name cell now holds each bound
+  trait's name and visibility (without them the key would have missed both).
+- **Fixed: GNU make aborted under a build script ("bit out of range 0 - FD_SETSIZE").** The command's
+  jobserver was open at 2998/2999, and make waits on it with `pselect`, which takes numbers below 1024.
+- **Fixed: `clang` found no linker in a build script's sandbox** (aws-lc-sys links and runs one test
+  program): a run that may link is given the pinned `ld.lld` by `-fuse-ld`.
+- **Fixed: a registry package's macro asking for `$CARGO_MANIFEST_DIR/../xml` was refused**
+  (zbus-lockstep-macros' `#[validate]`). Cargo unpacks a package beside `<name>-<version>` folders
+  only, so any other name there is not found, on every machine.
+- **Missing: a dependency's failed macro call is never shown.** The note about a path behind it says "the
+  crate's notes say why", and nothing prints them; its names record holds the reason
+  (`names_record::refused_row`). The note should quote it. Finding the `#[validate]` refusal took a
+  copy of the package checked as a project of its own.
+- **Fixed: a parallel LTO worker's refusal was dropped** when the coordinator's replay of the row
+  succeeded; the error now holds the worker's words (`LirWorkerFault::Differs`).
+- **Fixed: an early exit's drops grew as the cube of a struct literal's `?`s** (x11rb's `atom_manager!`, 90
+  cookies: 1,053,404 LIR instructions in one function). Landings share the drops they owe as one chain
+  of blocks (`blaze-build` `walk/cleanup_chain.rs`), as rustc's drop tree does.
+  **Missing**: the exits' ordinary paths still each write their own copy (n^2; rustc shares those too).
+- **Fixed: a `match` temporary emptied by every arm that goes on stayed owed to its statement's end**, so
+  each later `?` tested and dropped it (x11-dl's `x11_link!`, 767 `?` in one literal, filled a 4 GiB
+  frame). It leaves its scope at the match's join (`release_emptied`).
+  **Missing**: not in a coroutine, whose state's fields the flow names.
+- **Fixed: a temporary in the tail of a `let`-`else` block, and 128-bit `ctpop`, `ctlz`, `cttz`,
+  `bitreverse`, saturating and overflowing arithmetic on x86-64, and the `f*_algebraic` and `f*_fast`
+  intrinsics.** Each was an unbuilt stub.
+- **Mistake: the jobserver's new numbers were below the runner's floor (`LEAST_OPEN_AT`)**, so every
+  build script failed at run time. The numbers' order is now asserted when blaze is compiled.
+- **Missing: a code worker's panic names its item by key only** ("compiling item ItemKey(..)"). Finding
+  the function took a backtrace and reading the crate.
+- **Fixed, wrong behaviour on every target: an early exit out of a half-built value leaked what was built**
+  (`T { a: f()?, b: g()? }`, `h(f()?, g()?)`, tuples, arrays, `vec![..]`, and a future dropped while
+  suspended there). Only the unwind path dropped waiting operands. Exits and unwinds now take the
+  same list (`blaze-build` `walk/val_stack.rs` `next_owed`), ordered by the scopes each value stands in.
+- **Mistake: nothing ran a drop log through every kind of exit.** Tests looked at unwinds and at locals;
+  the leak was seen only because a size test printed its drops. **Missing**: such a program in the
+  smoke, run on every target.
+- **Fixed: `if c { acc &= x }` on a narrow integer stopped a release build** ("a constant with bits past its
+  width"): `if_convert` wrote `and`'s identity as 64 ones. Five passes had their own copy of the function;
+  the width rule is now `arith::iconst_word`.
+- **Missing: a build started just after another fails when the first's background gc replaces a segment it
+  read** ("another process's cleanup slice replaced since"). Running it again works.
+- **Seen once, not traced: with the disk full (0 bytes free), a build of giverny was still running at
+  1400 s, where 954 s is its whole time otherwise. A failed write should stop it by name.

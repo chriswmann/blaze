@@ -27,7 +27,7 @@ use crate::builtin::builtin_type_in;
 use crate::facts::Name;
 
 mod seam;
-pub use seam::{RootRead, ScopeRead, Upto, VariantHit, variant_in};
+pub use seam::{BoundTrait, RootRead, ScopeRead, Upto, VariantHit, variant_in};
 
 /// The finished records a path is read through: the working forms of a fresh solve
 /// (`&ScopeBuilder`, `&CrateRootBuilder`) or a names record's views of its own bytes
@@ -398,50 +398,134 @@ pub fn macro_path<N: Name, W: World<N>>(world: &W, module: ItemKey, written: Wri
 }
 
 /// The traits method resolution may use in `module`: its own trait bindings and `use .. as _`
-/// imports, the traits its globs reach (each glob source once), and the standard prelude's;
-/// sorted, without repeats.
+/// imports, the traits its globs reach, and the standard prelude's; sorted, without repeats.
 pub fn traits_in_scope<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
-    traits_from(world, module, true, alloc)
-}
-
-/// The traits reachable from `module` through a glob import `use module::*;` in another scope:
-/// its own trait bindings, `use .. as _` imports, and the traits its globs reach, WITHOUT
-/// `module`'s crate's implicit standard prelude (which a glob import never re-exports).
-pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
-    traits_from(world, module, false, alloc)
-}
-
-fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
+    let unread = PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } };
+    let scope = world.scope(module).ok_or(unread)?;
     let mut out: AVec<'a, ItemKey> = AVec::new_in(alloc);
-    let mut seen: AVec<'a, ItemKey> = AVec::new_in(alloc);
-    let mut stack: AVec<'a, ItemKey> = AVec::new_in(alloc);
-    stack.push(module);
-    if include_prelude && !world.no_implicit_prelude(module) {
-        if let Some(prelude) = world.root_of(module).and_then(|r| r.head().prelude) {
-            stack.push(prelude);
-        }
-    }
-    while let Some(m) = stack.pop() {
-        if seen.contains(&m) {
-            continue;
-        }
-        seen.push(m);
-        let Some(scope) = world.scope(m) else {
-            if m == module {
-                return Err(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } });
-            }
-            continue;
-        };
-        scope.each_trait(&mut |key| out.push(key));
-        for edge in scope.globs().iter() {
-            if edge.source.kind == DefKind::Module {
-                stack.push(edge.source.key);
-            }
-        }
+    scope.each_trait(&mut |t| out.push(t.key));
+    let mut reach = Reach::new(world, module, alloc).ok_or(unread)?;
+    reach.expand(module, scope, &mut out);
+    reach.run(&mut out);
+    if !world.no_implicit_prelude(module)
+        && let Some(prelude) = world.root_of(module).and_then(|r| r.head().prelude)
+    {
+        // The prelude is a scope of its own around the module: nothing of the module's hides
+        // its traits from a method call, so its walk starts anew.
+        let mut reach = Reach::new(world, module, alloc).ok_or(unread)?;
+        reach.import(module, prelude, &[], &mut out);
+        reach.run(&mut out);
     }
     out.sort_unstable();
     out.dedup();
     Ok(out)
+}
+
+/// The traits a block's glob import `use module::*;` in a body of `from` brings into scope: what
+/// `module` binds and reaches by its globs that `from` can see, WITHOUT `module`'s crate's
+/// implicit standard prelude (which a glob import never re-exports).
+pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, from: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
+    let unread = PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } };
+    if world.scope(module).is_none() {
+        return Err(unread);
+    }
+    let mut out: AVec<'a, ItemKey> = AVec::new_in(alloc);
+    let mut reach = Reach::new(world, from, alloc).ok_or(PathError { module: from, at: 0, why: Why::NotRead { module: from, layer: Unheld::Step } })?;
+    reach.import(from, module, &[], &mut out);
+    reach.run(&mut out);
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// The walk of the glob imports the module `asker` reaches, for the traits they bring it.
+///
+/// A glob imports what its module can see and passes it on no wider than itself, and a name its
+/// module binds hides the glob's (the Reference, "Use declarations", "Glob imports"; "Visibility
+/// and privacy"): a dependency's `pub(crate) use num_traits::NumCast;` is no trait of a crate that
+/// globs its prelude, and `NumCast::from` no second candidate for `usize::from` there. So each
+/// glob is read once, for what its own module AND `asker` can see and neither names itself. (The
+/// modules between the two are not asked: a trait both ends see through one that cannot is kept.)
+struct Reach<'w, 'a, W> {
+    world: &'w W,
+    asker: ItemKey,
+    chain: &'w [ItemKey],
+    /// The names `asker` gives its own traits, sorted.
+    named: AVec<'a, &'w str>,
+    /// The modules whose globs were read, and those whose globs wait.
+    seen: AVec<'a, ItemKey>,
+    wait: AVec<'a, ItemKey>,
+    alloc: Alloc<'a>,
+}
+
+impl<'w, 'a, W> Reach<'w, 'a, W> {
+    fn new<N: Name>(world: &'w W, asker: ItemKey, alloc: Alloc<'a>) -> Option<Self>
+    where
+        W: World<N>,
+    {
+        let chain = world.chain(asker)?;
+        Some(Self { world, asker, chain, named: AVec::new_in(alloc), seen: AVec::new_in(alloc), wait: AVec::new_in(alloc), alloc })
+    }
+
+    /// Every waiting module's globs; a module not held brings nothing.
+    fn run<N: Name + 'w>(&mut self, out: &mut AVec<'a, ItemKey>)
+    where
+        W: World<N>,
+    {
+        while let Some(m) = self.wait.pop() {
+            if !self.seen.contains(&m)
+                && let Some(scope) = self.world.scope(m)
+            {
+                self.expand(m, scope, out);
+            }
+        }
+    }
+
+    /// The globs of `module`.
+    fn expand<N: Name + 'w>(&mut self, module: ItemKey, scope: W::Scope<'w>, out: &mut AVec<'a, ItemKey>)
+    where
+        W: World<N>,
+    {
+        self.seen.push(module);
+        if scope.globs().is_empty() {
+            return;
+        }
+        let mut named: AVec<'a, &'w str> = AVec::new_in(self.alloc);
+        scope.each_trait(&mut |t| named.extend(t.name));
+        named.sort_unstable();
+        if module == self.asker {
+            self.named.extend(named.iter().copied());
+        }
+        for edge in scope.globs().iter() {
+            if edge.source.kind == DefKind::Module && (module == self.asker || seen_from(edge.vis, self.asker, self.chain)) {
+                self.import(module, edge.source.key, &named, out);
+            }
+        }
+    }
+
+    /// What `importer`, whose own traits are `named`, gets of `source`'s own by a glob.
+    fn import<N: Name + 'w>(&mut self, importer: ItemKey, source: ItemKey, named: &[&str], out: &mut AVec<'a, ItemKey>)
+    where
+        W: World<N>,
+    {
+        let (Some(scope), Some(importer_chain)) = (self.world.scope(source), self.world.chain(importer)) else { return };
+        scope.each_trait(&mut |t| {
+            let hidden = t.name.is_some_and(|n| named.binary_search(&n).is_ok() || self.named.binary_search(&n).is_ok());
+            if !hidden && seen_from(t.vis, self.asker, self.chain) && seen_from(t.vis, importer, importer_chain) {
+                out.push(t.key);
+            }
+        });
+        self.wait.push(source);
+    }
+}
+
+/// [`visible`] from `module`, whose chain is `chain`: its crate by its key, so no root is read.
+fn seen_from(vis: Visibility, module: ItemKey, chain: &[ItemKey]) -> bool {
+    match vis {
+        Visibility::Public => true,
+        Visibility::Crate(k) => k.prefix() == module.crate_prefix(),
+        Visibility::Restricted(m) => chain.contains(&m),
+    }
 }
 
 /// The first segment of a plain path: the lexical layers, in order.

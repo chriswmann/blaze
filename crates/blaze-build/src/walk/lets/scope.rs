@@ -52,6 +52,7 @@ use core::alloc::Allocator;
 use blaze_lir::Block;
 use blaze_typeck::{BinOp, Edition, Expr, ExprId};
 
+use super::super::val_stack::Level;
 use super::super::{NO_EXPR, Walk, malformed, unsupported};
 use crate::BuildError;
 
@@ -139,7 +140,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let depth = self.scope_marks.len();
         let mark = *self.scope_marks.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
         self.begin(undo);
-        self.drop_from(mark)?;
+        self.drop_from(Level { held: mark, vals: self.vals.len() })?;
         self.end_scope_slots_peek(mark, depth);
         if let Some(slot) = extra_slot {
             self.end_temp_slot(slot);
