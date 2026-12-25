@@ -16,8 +16,14 @@
 //! `xgetbv`), and over 32- or 64-bit general registers `mov`, `xchg`, `add`, `or`, `adc`,
 //! `sbb`, `and`, `sub`, `xor`, `cmp`, `test`, `shl`, `shr`, `sar`, `not`, `neg`, `bswap`,
 //! `push`, `pop` (64-bit), with a register or an immediate where the instruction has one.
+//! `mov`, the `add` family, `not` and `neg` take a memory operand too, `[reg]` of a 64-bit
+//! register, sized by `dword ptr`/`qword ptr` or by the other operand, and all of them but
+//! `mov` and `cmp` a `lock` prefix when it is the destination. Over `xmm` registers: the scalar
+//! `sqrt`, `add`, `mul`, `sub`, `min`, `div` and `max` (`ss`, `sd`), and libm's fused
+//! multiply-adds `vfmadd213` and `vfmadd` (FMA4), `ss` and `sd`.
 //! Everything else is refused by name: AT&T syntax (`options(att_syntax)`), a directive, a
-//! label, a prefix, a memory operand, an 8- or 16-bit register, an unknown mnemonic.
+//! label, another prefix, an address past one register, an 8- or 16-bit operand, an unknown
+//! mnemonic.
 
 use core::alloc::Allocator;
 
@@ -75,11 +81,32 @@ pub(crate) fn render(num: XReg, modifier: u32) -> Result<&'static str, &'static 
     names.get(usize::from(num)).copied().ok_or("a general register past r15")
 }
 
+/// The `xmm` names, by register number.
+const NAMES_XMM: [&str; 16] =
+    ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"];
+
+/// The `xmm` register `name` names (any case).
+pub(crate) fn xmm_named(name: &[u8]) -> Option<XReg> {
+    NAMES_XMM.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)).map(|i| i as XReg)
+}
+
+/// Register `num`'s name under `modifier` of the `xmm_reg` class (the Reference, "Template
+/// modifiers": none and `x` are `xmm0`; `y` and `z`, the wider names, are refused here).
+pub(crate) fn render_xmm(num: XReg, modifier: u32) -> Result<&'static str, &'static str> {
+    match char::from_u32(modifier) {
+        Some('\0' | 'x') => NAMES_XMM.get(usize::from(num)).copied().ok_or("an xmm register past xmm15"),
+        _ => Err("a template modifier the x86-64 `xmm_reg` class has not here (`x`)"),
+    }
+}
+
 /// One operand of a statement.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arg {
     Reg(Gpr),
     Imm(i64),
+    Xmm(XReg),
+    /// `[base]`, with the width in bits its `ptr` gives, if written.
+    Mem { base: XReg, bits: Option<u32> },
 }
 
 /// Assembles `text` (rendered, Intel syntax) onto `code`. `Err` names what is refused.
@@ -141,20 +168,34 @@ fn statement<A: Allocator>(stmt: &[u8], code: &mut Vec<u8, A>) -> Result<(), &'s
     if stmt.last() == Some(&b':') {
         return Err("a label in an x86-64 `asm!` template");
     }
-    let split = stmt.iter().position(|b| b.is_ascii_whitespace()).unwrap_or(stmt.len());
-    let (mnemonic, rest) = stmt.split_at(split);
-    let mut args = [Arg::Imm(0); 2];
+    let word_end = |s: &[u8]| s.iter().position(|b| b.is_ascii_whitespace()).unwrap_or(s.len());
+    let (mut mnemonic, mut rest) = stmt.split_at(word_end(stmt));
+    let locked = mnemonic.eq_ignore_ascii_case(b"lock");
+    if locked {
+        let after = rest.trim_ascii();
+        (mnemonic, rest) = after.split_at(word_end(after));
+    }
+    let mut args = [Arg::Imm(0); 4];
     let mut argc = 0usize;
     let rest = rest.trim_ascii();
     if !rest.is_empty() {
         for part in rest.split(|&b| b == b',') {
-            let slot = args.get_mut(argc).ok_or("an x86-64 `asm!` instruction of more than two operands")?;
+            let slot = args.get_mut(argc).ok_or("an x86-64 `asm!` instruction of more than four operands")?;
             *slot = operand(part.trim_ascii())?;
             argc += 1;
         }
     }
     let args = args.get(..argc).ok_or("an x86-64 `asm!` operand list past its buffer")?;
     let is = |m: &str| mnemonic.eq_ignore_ascii_case(m.as_bytes());
+
+    if locked {
+        // The prefix is defined for a read-modify-write of memory alone; elsewhere it faults.
+        const LOCKED: [&str; 9] = ["add", "or", "adc", "sbb", "and", "sub", "xor", "not", "neg"];
+        if !LOCKED.iter().any(|m| is(m)) || !matches!(args.first(), Some(Arg::Mem { .. })) {
+            return Err("a `lock` prefix in an x86-64 `asm!` template on other than arithmetic whose destination is memory");
+        }
+        code.push(0xf0);
+    }
 
     // No operand.
     let bare: Option<&[u8]> = [
@@ -197,7 +238,21 @@ fn statement<A: Allocator>(stmt: &[u8], code: &mut Vec<u8, A>) -> Result<(), &'s
                 x64::alu_ri(code, w, ext, d.num, imm32(v, w)?);
                 Ok(())
             }
-            _ => Err("an x86-64 `asm!` arithmetic instruction of other than `reg, reg` or `reg, imm`"),
+            [Arg::Mem { base, bits }, Arg::Reg(s)] => {
+                x64::reg_mem(code, mem_width(bits, Some(s))?, op, s.num, base);
+                Ok(())
+            }
+            // `r, r/m` is the `r/m, r` opcode and two.
+            [Arg::Reg(d), Arg::Mem { base, bits }] => {
+                x64::reg_mem(code, mem_width(bits, Some(d))?, op + 2, d.num, base);
+                Ok(())
+            }
+            [Arg::Mem { base, bits }, Arg::Imm(v)] => {
+                let w = mem_width(bits, None)?;
+                x64::alu_mem_imm(code, w, ext, base, imm32(v, w)?);
+                Ok(())
+            }
+            _ => Err("an x86-64 `asm!` arithmetic instruction of operands this assembler has no form for"),
         };
     }
     if is("mov") {
@@ -215,7 +270,15 @@ fn statement<A: Allocator>(stmt: &[u8], code: &mut Vec<u8, A>) -> Result<(), &'s
                 x64::mov_ri_exact(code, w, d.num, v as u64);
                 Ok(())
             }
-            _ => Err("an x86-64 `asm!` `mov` of other than `reg, reg` or `reg, imm`"),
+            [Arg::Mem { base, bits }, Arg::Reg(s)] => {
+                x64::reg_mem(code, mem_width(bits, Some(s))?, 0x89, s.num, base);
+                Ok(())
+            }
+            [Arg::Reg(d), Arg::Mem { base, bits }] => {
+                x64::reg_mem(code, mem_width(bits, Some(d))?, 0x8b, d.num, base);
+                Ok(())
+            }
+            _ => Err("an x86-64 `asm!` `mov` of other than a register and a register, an immediate or `[reg]`"),
         };
     }
     if is("xchg") {
@@ -246,6 +309,10 @@ fn statement<A: Allocator>(stmt: &[u8], code: &mut Vec<u8, A>) -> Result<(), &'s
         [Arg::Reg(r)] => Ok(r),
         _ => Err("an x86-64 `asm!` one-operand instruction of other than one register"),
     };
+    if let ([Arg::Mem { base, bits }], true) = (args, is("not") || is("neg")) {
+        x64::unary_mem(code, mem_width(*bits, None)?, 0xf7, if is("not") { 2 } else { 3 }, *base);
+        return Ok(());
+    }
     if is("not") {
         let r = one(args)?;
         x64::not_r(code, word(r)?, r.num);
@@ -272,7 +339,33 @@ fn statement<A: Allocator>(stmt: &[u8], code: &mut Vec<u8, A>) -> Result<(), &'s
         }
         return Ok(());
     }
-    if [b"lock".as_slice(), b"rep", b"repe", b"repz", b"repne", b"repnz"].iter().any(|p| mnemonic.eq_ignore_ascii_case(p)) {
+    const SCALAR: [(&str, &str, u8); 7] = [
+        ("sqrtss", "sqrtsd", 0x51),
+        ("addss", "addsd", 0x58),
+        ("mulss", "mulsd", 0x59),
+        ("subss", "subsd", 0x5c),
+        ("minss", "minsd", 0x5d),
+        ("divss", "divsd", 0x5e),
+        ("maxss", "maxsd", 0x5f),
+    ];
+    if let Some(&(_, double, op)) = SCALAR.iter().find(|(s, d, _)| is(s) || is(d)) {
+        let [Arg::Xmm(d), Arg::Xmm(s)] = *args else { return Err("a scalar x86-64 `asm!` instruction of other than two xmm registers") };
+        x64::fp_bin(code, is(double), op, d, s);
+        return Ok(());
+    }
+    if is("vfmadd213ss") || is("vfmadd213sd") {
+        let [Arg::Xmm(d), Arg::Xmm(a), Arg::Xmm(b)] = *args else { return Err("an x86-64 `asm!` `vfmadd213` of other than three xmm registers") };
+        x64::fma3_vfmadd213(code, is("vfmadd213sd"), false, d, a, b);
+        return Ok(());
+    }
+    if is("vfmaddss") || is("vfmaddsd") {
+        let [Arg::Xmm(d), Arg::Xmm(a), Arg::Xmm(b), Arg::Xmm(c)] = *args else {
+            return Err("an x86-64 `asm!` `vfmadd` of other than four xmm registers");
+        };
+        x64::fma4_vfmadd(code, is("vfmaddsd"), d, a, b, c);
+        return Ok(());
+    }
+    if [b"rep".as_slice(), b"repe", b"repz", b"repne", b"repnz"].iter().any(|p| mnemonic.eq_ignore_ascii_case(p)) {
         return Err("an instruction prefix in an x86-64 `asm!` template");
     }
     Err("an x86-64 `asm!` mnemonic this assembler has not")
@@ -283,14 +376,20 @@ fn operand(text: &[u8]) -> Result<Arg, &'static str> {
     if text.is_empty() {
         return Err("an empty operand in an x86-64 `asm!` statement");
     }
-    if text.contains(&b'[') || text.contains(&b':') {
-        return Err("a memory operand in an x86-64 `asm!` template");
+    if text.contains(&b':') {
+        return Err("a memory operand of a segment in an x86-64 `asm!` template");
+    }
+    if let Some(open) = text.iter().position(|&b| b == b'[') {
+        return memory(text.get(..open).unwrap_or(&[]), text.get(open + 1..).unwrap_or(&[]));
     }
     if is_high_byte(text) {
         return Err("a high byte register (`ah`..`bh`) in an x86-64 `asm!` template");
     }
     if let Some(r) = gpr_named(text) {
         return Ok(Arg::Reg(r));
+    }
+    if let Some(x) = xmm_named(text) {
+        return Ok(Arg::Xmm(x));
     }
     let (negative, digits) = match text.split_first() {
         Some((b'-', rest)) => (true, rest.trim_ascii_start()),
@@ -306,6 +405,36 @@ fn operand(text: &[u8]) -> Result<Arg, &'static str> {
         false => Ok(magnitude.cast_signed()),
     };
     value.map(Arg::Imm).map_err(|_| "an x86-64 `asm!` immediate past 64 bits")
+}
+
+/// A memory operand: `size` is what is before its `[`, `rest` what is after.
+fn memory(size: &[u8], rest: &[u8]) -> Result<Arg, &'static str> {
+    let mut words = size.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty());
+    let bits = match (words.next(), words.next(), words.next()) {
+        (None, ..) => None,
+        (Some(w), Some(p), None) if p.eq_ignore_ascii_case(b"ptr") => match w {
+            w if w.eq_ignore_ascii_case(b"dword") => Some(32),
+            w if w.eq_ignore_ascii_case(b"qword") => Some(64),
+            _ => return Err("a memory operand of other than `dword ptr` or `qword ptr` in an x86-64 `asm!` template"),
+        },
+        _ => return Err("a memory operand's size in an x86-64 `asm!` template that is not `<size> ptr`"),
+    };
+    let base = rest.strip_suffix(b"]").map(<[u8]>::trim_ascii).and_then(gpr_named);
+    match base {
+        Some(Gpr { num, bits: 64 }) => Ok(Arg::Mem { base: num, bits }),
+        _ => Err("a memory operand of other than one 64-bit register in an x86-64 `asm!` template"),
+    }
+}
+
+/// Whether an instruction on memory is 64 bits wide (`true`) or 32: what its `ptr` says and
+/// what its register is, which must agree.
+fn mem_width(bits: Option<u32>, reg: Option<Gpr>) -> Result<bool, &'static str> {
+    match (bits, reg) {
+        (None, None) => Err("an x86-64 `asm!` memory operand whose width nothing gives"),
+        (Some(m), Some(r)) if m != r.bits => Err("a memory operand and a register of different widths in one x86-64 `asm!` instruction"),
+        (_, Some(r)) => word(r),
+        (Some(m), None) => Ok(m == 64),
+    }
 }
 
 /// `digits` in `radix`, at most 64 bits.
@@ -365,10 +494,43 @@ mod tests {
         assert_eq!(bytes("mov r10, rcx"), Ok(vec![0x49, 0x89, 0xca]));
     }
 
+    /// Memory operands, `lock` and `xmm` registers, each row's bytes GNU as's: event-listener's
+    /// fence (`lock not qword ptr [{0}]`), the bases that need a SIB byte (rsp, r12) or a
+    /// displacement (rbp, r13), and libm's `sqrt` and fused multiply-adds.
+    #[test]
+    fn memory_and_xmm_forms_encode_as_gnu_as_does() {
+        let rows: [(&str, &[u8]); 14] = [
+            ("lock not qword ptr [rax]", &[0xf0, 0x48, 0xf7, 0x10]),
+            ("lock or dword ptr [rsp], 0", &[0xf0, 0x83, 0x0c, 0x24, 0x00]),
+            ("lock add qword ptr [r13], r9", &[0xf0, 0x4d, 0x01, 0x4d, 0x00]),
+            ("neg dword ptr [r12]", &[0x41, 0xf7, 0x1c, 0x24]),
+            ("sub rdx, [rbp]", &[0x48, 0x2b, 0x55, 0x00]),
+            ("cmp qword ptr [r8], 300", &[0x49, 0x81, 0x38, 0x2c, 0x01, 0x00, 0x00]),
+            ("mov [rdi], r10d", &[0x44, 0x89, 0x17]),
+            ("mov r11, qword ptr [rsi]", &[0x4c, 0x8b, 0x1e]),
+            ("sqrtsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x51, 0xc9]),
+            ("sqrtss xmm0, xmm0", &[0xf3, 0x0f, 0x51, 0xc0]),
+            ("vfmadd213sd xmm1, xmm10, xmm3", &[0xc4, 0xe2, 0xa9, 0xa9, 0xcb]),
+            ("vfmadd213ss xmm9, xmm2, xmm11", &[0xc4, 0x42, 0x69, 0xa9, 0xcb]),
+            ("vfmaddsd xmm1, xmm1, xmm10, xmm3", &[0xc4, 0xe3, 0xf1, 0x6b, 0xcb, 0xa0]),
+            ("vfmaddss xmm9, xmm2, xmm11, xmm12", &[0xc4, 0x43, 0xe9, 0x6a, 0xcc, 0xb0]),
+        ];
+        for (text, want) in rows {
+            assert_eq!(bytes(text).as_deref(), Ok(want), "{text}");
+        }
+    }
+
     /// What the reader does not read is refused by name, never guessed.
     #[test]
     fn unread_forms_are_refused() {
-        assert_eq!(bytes("mov rax, qword ptr fs:[0]"), Err("a memory operand in an x86-64 `asm!` template"));
+        assert_eq!(bytes("mov rax, qword ptr fs:[0]"), Err("a memory operand of a segment in an x86-64 `asm!` template"));
+        assert_eq!(bytes("mov rax, [rcx + 8]"), Err("a memory operand of other than one 64-bit register in an x86-64 `asm!` template"));
+        assert_eq!(bytes("not [rcx]"), Err("an x86-64 `asm!` memory operand whose width nothing gives"));
+        assert_eq!(bytes("mov eax, qword ptr [rcx]"), Err("a memory operand and a register of different widths in one x86-64 `asm!` instruction"));
+        let lock = Err("a `lock` prefix in an x86-64 `asm!` template on other than arithmetic whose destination is memory");
+        assert_eq!(bytes("lock not rcx"), lock);
+        assert_eq!(bytes("lock add rcx, [rdx]"), lock);
+        assert_eq!(bytes("lock mov [rdx], rcx"), lock);
         assert_eq!(bytes("2:"), Err("a label in an x86-64 `asm!` template"));
         assert_eq!(bytes(".byte 0x90"), Err("an assembler directive in an x86-64 `asm!` template"));
         assert_eq!(bytes("mov eax, rbx"), Err("two registers of different widths in one x86-64 `asm!` instruction"));

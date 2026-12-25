@@ -92,13 +92,24 @@ it is evaluated again with the new result as provisional, at most `FIXPOINT_STEP
 times, then `fixpoint_overflow_result`. A result that depends on a head still on the stack goes
 to the **provisional cache** (input, heads, path from the head, result), valid while those heads
 stay and their provisional results do not change; on a hit the use is re-propagated with the
-path re-extended (`lookup_provisional_cache`). Everything else goes to the task cache.
+path re-extended (`lookup_provisional_cache`). When a head pops, the answers that depend on it
+move onto the heads it depends on itself, unless a cycle through them would change its kind
+(`rebase_provisional_cache_entries`); without this a component of nested cycles is solved again
+under every path to each goal, which wgpu's types ran past the step limit. A head whose answer
+is a maybe with no constraints is not run again (`is_ambiguous_result`). Everything else goes to
+the task cache.
 
-Not ported (named): rebasing provisional entries when a nested head pops
-(`rebase_provisional_cache_entries`): entries are dropped instead, which is less reuse and the
-same answers; `candidate_usages` (ignoring head usages of discarded candidates): every usage
-counts, which can rerun a fixpoint the reference skips; the doubled-limit overflow retry and its
-future-compat lint (`maybe_evaluate_root_goal_for_proof_tree_with_higher_recursion_limit`).
+A projection learns what proves its trait goal by a nested goal (`via_only`) where the reference
+computes it inline (`probe(compute_trait_goal)`). When that goal is on the stack already, it runs
+inline here too, as part of the projection and in no cache: as a cycle it would answer with no
+proof, and the projection would stop there.
+
+Not ported (named): keeping, when a head runs again, the provisional answers that met it but do
+not depend on its result: all that met it are dropped, which is less reuse and the same answers;
+`candidate_usages` (ignoring head usages of discarded candidates): every usage
+counts, which can rerun a fixpoint the reference skips; the future-compat lint of the
+doubled-limit rerun. The rerun itself is ported: a root goal that overflows is asked once more at
+twice the depth, and that answer stands unless it overflows too (`Solver::evaluate_root`).
 
 ## Candidates and how they merge (src/assembly.rs, src/trait_goals.rs)
 

@@ -116,3 +116,20 @@ fn no_impl_is_the_roots_own_no() {
     assert_eq!(leaf, Leaf::NoImpl, "no candidate");
     assert_holds("case c = why_no.rs\ntrait Tr\nimpl Tr for u8\ngoal u8: Tr => yes\n");
 }
+
+/// `R: Send` for `struct R(A0, Rc<u8>)`, `A0` at the top of a ladder whose every level names
+/// both structs of the next: 2^40 paths reach the last one, each goal is framed once, and the
+/// chain is still field 1 of `R`. Before, the explanation solved each goal again under every
+/// path and stopped at the solver's step limit, so a body with one unmet goal was not checked
+/// at all. TWIN without the `Rc` holds.
+#[test]
+fn a_field_beside_a_shared_ladder() {
+    let mut ladder = String::from("case c = why_no.rs\nstruct A40(u8)\nstruct B40(u16)\n");
+    for k in (0..40).rev() {
+        ladder.push_str(&format!("struct A{k}(A{n}, B{n})\nstruct B{k}(B{n}, A{n})\n", n = k + 1));
+    }
+    let (steps, leaf) = chain(&format!("{ladder}struct R(A0, Rc<u8>)\ngoal R: Send => no\n"));
+    assert_eq!(steps, [Reached::Root, Reached::Field { adt: def_of("adt", "R"), field: 1 }], "field 1 of `R`");
+    assert!(matches!(leaf, Leaf::NegativeImpl { .. }), "refused by `impl<T> !Send for Rc<T>`: {leaf:?}");
+    assert_holds(&format!("{ladder}struct R(A0, u8)\ngoal R: Send => yes\n"));
+}

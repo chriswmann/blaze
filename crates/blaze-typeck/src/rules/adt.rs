@@ -509,6 +509,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             f.a = 0;
             match self.struct_path(At::Expr(e), path)? {
                 Some((k, variant, args)) => {
+                    // The type's own bounds hold of a literal of it, and are what gives a
+                    // closure written for a field its signature (arrayvec's `ScopeExitGuard<T,
+                    // Data, F> where F: FnMut(&Data, &mut T)`), so before any field.
+                    self.register_predicates(k, args, crate::ty::Cause::Expr(e))?;
                     let adt_ty = self.mk(TyView::Adt(k, args))?;
                     if let Some(hint) = f.expect.only_has_type() {
                         self.commit_if(|m| -> Result<Option<()>, Stop> {

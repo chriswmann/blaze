@@ -218,6 +218,32 @@ where
     Ok(!exact(crate::resolve::Ns::Value)? && exact(crate::resolve::Ns::Type)?)
 }
 
+/// The innermost item or `use` of a block that binds `first` as a type or a module. A `use`
+/// that binds a value only is passed over: "Names introduced via use declarations in an outer
+/// scope are shadowed by candidates in the same namespace" (the Reference, "Name resolution").
+/// After `use rustix::net::recvmsg;`, a fn, `recvmsg::flags()` is still the module `recvmsg`
+/// of x11rb's file. A `use` the names library cannot answer for is taken: the path is then
+/// read through it, and fails by its name.
+pub(super) fn type_row<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
+    paths: &crate::resolve::Paths<S>,
+    locals: &super::locals::Locals<'l>,
+    owner: blaze_typeck::ItemKey,
+    module: LibKey,
+    scope: Option<u32>,
+    first: &str,
+    alloc: Alloc<'a>,
+) -> Option<super::locals::Row<'l>> {
+    use crate::resolve::Ns;
+    locals.find_matching(owner, scope, first, super::locals::LocalNs::Type, |r| {
+        if r.kind != super::locals::LocalKind::Use {
+            return true;
+        }
+        let Ok(to) = super::world_paths::expand_local_use(paths.names, locals, owner, module, *r, &[], alloc) else { return true };
+        let exact = |ns| paths.resolves_exact(to.module, to.dollar, to.abs, &to.segments, ns);
+        !(matches!(exact(Ns::Type), Ok(false)) && matches!(exact(Ns::Value), Ok(true)))
+    })
+}
+
 /// [`value_prefix`]'s refusal of a block `use` whose namespaces the names library could not
 /// tell ([`use_is_type_only`]'s `Err`): a scope not read yet (`NotRead`, `Unbounded`), or a
 /// refused macro call, kept apart from a binding error (private, ambiguous, a crate key).
@@ -277,7 +303,7 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
         }
         found
     } else {
-        locals.find(owner, scope, first, ns)
+        type_row(paths, locals, owner, module, scope, first, alloc)
     };
     if row.is_none() && in_value {
         row = locals.find(owner, scope, first, LocalNs::Type)

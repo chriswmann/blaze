@@ -125,6 +125,7 @@ mod unsized_arg_hint;
 mod deref_open_target;
 mod op_peeled_ref;
 mod panic_hook_closure;
+mod use_site_types;
 mod why_maybe;
 mod suggest;
 mod where_const;

@@ -1154,10 +1154,10 @@ fn check_x64_compound(view: &View<'_>, inst: usize) -> Result<(), TierError> {
             true => Ok(()),
             false => refuse("a compound x86-64 overflow or cmpxchg result past a word"),
         },
-        // An `asm!` block's outputs, each in a general register (x64_asm_plan).
-        Op::Asm => match members.len() <= COMPOUND_MOST && members.iter().all(|&m| word(Ty(m))) {
+        // An `asm!` block's outputs, each in a general or an xmm register (x64_asm_plan).
+        Op::Asm => match members.len() <= COMPOUND_MOST && members.iter().all(|&m| word(Ty(m)) || is_fp_ty(Ty(m)).is_some()) {
             true => Ok(()),
-            false => refuse("an x86-64 `asm!` block of more than eight outputs, or an output past a general register's word"),
+            false => refuse("an x86-64 `asm!` block of more than eight outputs, or an output that is no integer word, `f32` or `f64`"),
         },
         _ => refuse("a compound x86-64 value"),
     }
@@ -1170,10 +1170,15 @@ const ASM_CLASS_POOL: [XReg; 9] = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11];
 /// The most operands of one x86-64 `asm!` block (each takes its own register).
 const ASM_OPERANDS_MOST: usize = ASM_CLASS_POOL.len();
 
+/// The `xmm` registers an `xmm_reg` class operand takes, in order: every one is caller-saved.
+const ASM_XMM_COUNT: XReg = 16;
+
 /// One register operand of an x86-64 `asm!` block, placed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct AsmPlaced {
     reg: XReg,
+    /// An `xmm` register holding an `f64` (`true`) or an `f32`; `None`: a general register.
+    fp: Option<bool>,
     /// A class operand: a placeholder may name it (an explicit one may not, as rustc says).
     class: bool,
     /// The value it takes in (`in`, `inout`, `inlateout`).
@@ -1210,19 +1215,33 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
     let members = view.members(result);
     let compound = matches!(result.form(), blaze_lir::ty::Form::Compound);
     let mut placed = [None; ASM_OPERANDS_MOST];
-    let mut used = 0u16;
+    let (mut used, mut used_xmm) = (0u16, 0u16);
     let (mut next_input, mut next_member) = (0usize, 0u32);
     for (i, op) in operands.iter().enumerate() {
         let kind = AsmOperandKind::from_byte(op.kind).ok_or("an x86-64 `asm!` operand of no known kind")?;
         if matches!(kind, AsmOperandKind::Sym | AsmOperandKind::Label) {
             return Err("a `sym` or `label` operand of an x86-64 `asm!` block");
         }
+        let name = view.asm_str(op.reg_first, op.reg_len);
+        let xmm = match op.class {
+            0 => super::asm_x64::xmm_named(name),
+            _ => (name == b"xmm_reg").then_some(XReg::MAX),
+        };
+        // The operand's scalar type, of its input and of its output (which are one type).
+        let mut fp = None;
+        let mut fits = |t: Ty| match xmm {
+            Some(_) => {
+                fp = is_fp_ty(t);
+                fp.is_some()
+            }
+            None => word(t),
+        };
         let input = match kind.takes() {
             true => {
                 let v = inputs.get(next_input);
                 next_input += 1;
-                if !word(ty_at(view.tys, v.index())) {
-                    return Err("an x86-64 `asm!` input that is not one general register's word");
+                if !fits(ty_at(view.tys, v.index())) {
+                    return Err("an x86-64 `asm!` input that is not a general register's word or an xmm register's `f32` or `f64`");
                 }
                 Some(v.0)
             }
@@ -1234,16 +1253,24 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
                     true => members.get(next_member as usize).map(|&m| Ty(m)),
                     false => (next_member == 0).then_some(result),
                 };
-                if !ty.is_some_and(word) {
-                    return Err("an x86-64 `asm!` output that is not one general register's word");
+                if !ty.is_some_and(&mut fits) {
+                    return Err("an x86-64 `asm!` output that is not a general register's word or an xmm register's `f32` or `f64`");
                 }
                 next_member += 1;
                 Some(next_member - 1)
             }
             false => None,
         };
-        let name = view.asm_str(op.reg_first, op.reg_len);
+        // An operand with neither (`out(reg) _`): only its register matters.
+        let fp = xmm.map(|_| fp.unwrap_or(true));
         let placed_reg = match op.class {
+            0 if let Some(x) = xmm => {
+                if used_xmm & (1 << x) != 0 {
+                    return Err("two x86-64 `asm!` operands in one explicit register");
+                }
+                used_xmm |= 1 << x;
+                AsmPlaced { reg: x, fp, class: false, input, member }
+            }
             0 => {
                 let r = super::asm_x64::gpr_named(name).ok_or("an x86-64 `asm!` explicit register that is not a general register")?;
                 if !ASM_CLASS_POOL.contains(&r.num) {
@@ -1253,14 +1280,14 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
                     return Err("two x86-64 `asm!` operands in one explicit register");
                 }
                 used |= 1 << r.num;
-                AsmPlaced { reg: r.num, class: false, input, member }
+                AsmPlaced { reg: r.num, fp, class: false, input, member }
             }
             _ => {
-                if name != b"reg" && name != b"reg_abcd" {
-                    return Err("an x86-64 `asm!` register class other than `reg` and `reg_abcd`");
+                if xmm.is_none() && name != b"reg" && name != b"reg_abcd" {
+                    return Err("an x86-64 `asm!` register class other than `reg`, `reg_abcd` and `xmm_reg`");
                 }
                 // Placed below, once every explicit register is known.
-                AsmPlaced { reg: u8::MAX, class: true, input, member }
+                AsmPlaced { reg: u8::MAX, fp, class: true, input, member }
             }
         };
         *placed.get_mut(i).ok_or("an x86-64 `asm!` operand past its table")? = Some(placed_reg);
@@ -1268,6 +1295,12 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
     for (i, op) in operands.iter().enumerate() {
         let Some(p) = placed.get_mut(i).and_then(|p| p.as_mut()) else { continue };
         if !p.class {
+            continue;
+        }
+        if p.fp.is_some() {
+            let x = (0..ASM_XMM_COUNT).find(|&x| used_xmm & (1 << x) == 0).ok_or("an x86-64 `asm!` block of more `xmm_reg` operands than registers")?;
+            used_xmm |= 1 << x;
+            p.reg = x;
             continue;
         }
         // `reg_abcd`: rax, rbx, rcx, rdx; rbx is not the block's to own.
@@ -1310,7 +1343,11 @@ fn assemble_x64_asm<A: Allocator>(
                 if !p.class {
                     return Err("an x86-64 `asm!` placeholder naming an explicit register operand");
                 }
-                text.extend_from_slice(super::asm_x64::render(p.reg, piece.b)?.as_bytes());
+                let name = match p.fp {
+                    Some(_) => super::asm_x64::render_xmm(p.reg, piece.b)?,
+                    None => super::asm_x64::render(p.reg, piece.b)?,
+                };
+                text.extend_from_slice(name.as_bytes());
             }
             _ => return Err("an x86-64 `asm!` template piece of no known kind"),
         }
@@ -6953,8 +6990,12 @@ pub(crate) fn emit_sota_x64<'a>(
                         let Some(v) = p.input else { continue };
                         let src = match at_loc(&loc_of, to_idx(v)) {
                             X64Loc::Gpr(r) => r,
-                            X64Loc::GprSpill(s) => {
+                            X64Loc::GprSpill(s) | X64Loc::XmmSpill(s) => {
                                 x64::load_disp(&mut code, 8, R11, RSP, spill_off(spill_base, s) + 8 * pushed);
+                                R11
+                            }
+                            X64Loc::Xmm(r) => {
+                                x64::mov_xmm_to_gpr(&mut code, true, R11, r);
                                 R11
                             }
                             X64Loc::None => {
@@ -6962,23 +7003,28 @@ pub(crate) fn emit_sota_x64<'a>(
                                 x64::mov_imm64(&mut code, R11, c);
                                 R11
                             }
-                            _ => return Err(refuse("an x86-64 `asm!` input not in a general register")),
+                            _ => return Err(refuse("an x86-64 `asm!` input not in a scalar's register")),
                         };
                         x64::push_r64(&mut code, src);
                         pushed += 1;
                     }
                     for p in placed.iter().rev().flatten() {
-                        if p.input.is_some() {
-                            x64::pop_r64(&mut code, p.reg);
+                        match (p.input, p.fp) {
+                            (None, _) => {}
+                            (Some(_), None) => x64::pop_r64(&mut code, p.reg),
+                            (Some(_), Some(double)) => {
+                                x64::load_fp_disp(&mut code, double, p.reg, RSP, 0);
+                                x64::lea_base_disp(&mut code, true, RSP, RSP, 8);
+                            }
                         }
                     }
                     assemble_x64_asm(&view, inst, placed, &mut code, alloc).map_err(refuse)?;
-                    // Outputs: (register, destination value, width).
+                    // Outputs: (the operand, destination value, width).
                     let result = ty_at(view.tys, inst);
                     let compound = matches!(result.form(), blaze_lir::ty::Form::Compound);
                     let members = view.members(result);
                     let parts_here = parts_at(&parts, inst);
-                    let mut outs: Vec<(XReg, u32, u32), Alloc<'a>> = Vec::with_capacity_in(placed.len(), alloc);
+                    let mut outs: Vec<(AsmPlaced, u32, u32), Alloc<'a>> = Vec::with_capacity_in(placed.len(), alloc);
                     for p in placed.iter().flatten() {
                         let Some(m) = p.member else { continue };
                         let (dest, ty) = match compound {
@@ -6988,13 +7034,28 @@ pub(crate) fn emit_sota_x64<'a>(
                         if dest == u32::MAX || at_loc(&loc_of, to_idx(dest)) == X64Loc::None {
                             continue;
                         }
-                        outs.push((p.reg, dest, ty.bits(64)));
+                        outs.push((*p, dest, ty.bits(64)));
                     }
-                    for &(r, _, _) in outs.iter() {
-                        x64::push_r64(&mut code, r);
+                    for (p, _, _) in outs.iter() {
+                        match p.fp {
+                            None => x64::push_r64(&mut code, p.reg),
+                            // R11 may hold another output still.
+                            Some(double) => {
+                                x64::lea_base_disp(&mut code, true, RSP, RSP, -8);
+                                x64::store_fp_disp(&mut code, double, p.reg, RSP, 0);
+                            }
+                        }
                     }
-                    for (k, &(_, dest, bits)) in outs.iter().enumerate().rev() {
+                    for (k, &(p, dest, bits)) in outs.iter().enumerate().rev() {
                         x64::pop_r64(&mut code, R11);
+                        if let Some(double) = p.fp {
+                            match at_loc(&loc_of, to_idx(dest)) {
+                                X64Loc::Xmm(d) => x64::mov_gpr_to_xmm(&mut code, double, d, R11),
+                                X64Loc::XmmSpill(s) => x64::store_disp(&mut code, 8, R11, RSP, spill_off(spill_base, s) + 8 * i32_of(k)),
+                                _ => return Err(refuse("an x86-64 `asm!` output not homed in an xmm register")),
+                            }
+                            continue;
+                        }
                         narrow_x64(&mut code, R11, bits);
                         match at_loc(&loc_of, to_idx(dest)) {
                             X64Loc::Gpr(d) => x64::mov_rr(&mut code, true, d, R11),

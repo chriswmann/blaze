@@ -1383,21 +1383,12 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         })
     }
 
-    /// Whether the constant expression `text`, written in block `scope` of this body, names an
-    /// item declared in the body ([`super::locals::Locals::find`] in either namespace, from
-    /// that block outwards). Each identifier is asked (a number's digits and suffix are one
-    /// token, never an identifier); one that only a block's glob `use` gives is not seen.
-    fn names_body_item(&self, text: &str, scope: u32) -> bool {
-        use super::locals::LocalNs;
-        identifiers(text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
-    }
-
     /// File a constant with its enclosing scope when it refers to a block item or carries
     /// expansion marks. The marks start relative to `source`, including its whitespace.
     fn body_anon(&self, source: &str, mut marks: blaze_own::AVec<'static, (u32, blaze_lower::mark_site::TextMark)>, scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
-        let local = scope.is_some_and(|scope| self.names_body_item(inner, scope.0));
+        let local = scope.is_some_and(|scope| self.locals.binds_a_word_of(self.owner, scope.0, inner));
         if !local && marks.is_empty() {
             return None;
         }

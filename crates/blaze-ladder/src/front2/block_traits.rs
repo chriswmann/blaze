@@ -196,7 +196,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
             };
             let Some(local) = self.locals.find(owner, Some(row.scope), first, LocalNs::Type) else { break };
             // The row's own statement binds the name (`use log::log;`): read at the module.
-            if local.kind == LocalKind::Use && local.scope == row.scope && local.range == row.range {
+            if row.is_use_beside(&local) {
                 break;
             }
             match local.kind {

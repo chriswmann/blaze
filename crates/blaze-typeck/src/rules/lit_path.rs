@@ -24,6 +24,18 @@ use crate::world::{AssocKind, CtorKind, Def, FnSig, PathRes, Shape, World};
 /// The segment `Self` (`Name::of`, as the world spells every name).
 const SELF_NAME: Name = Name::of("Self");
 
+/// The inherent items of a path's name that apply and are not counted, and why
+/// ([`Machine::inherent_value`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct LeftOut {
+    /// One is unstable under a feature this crate does not turn on.
+    unstable: bool,
+    /// One is private to a module the body is not in.
+    private: bool,
+    /// The first impl whose where-clause is decided false.
+    unmet: Option<ItemKey>,
+}
+
 /// Whether an inherent impl applies to a type-relative path's self type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InherentMatch {
@@ -784,6 +796,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let written = segs.iter().rev().find(|s| s.has_args).copied();
                 let args = self.explicit_args(at, written, adt, 0, info.generics)?;
                 let vkey = info.variants.get(variant as usize).map(|v| v.key);
+                self.register_predicates(adt, args, cause)?;
                 self.ctor_ty(at, adt, vkey, kind, args, name)
             }
             // A const parameter is a value of its declared type (the Reference, "Const
@@ -865,10 +878,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // turso's `DynVec::try_with_capacity_in(n, alloc)` (`DynVec<T> = Vec<T>`): std's
         // `#[unstable(feature = "allocator_ext", implied_by = "allocator_api")]` inherent fn is
         // left out, and the in-scope `TursoVecInExt::try_with_capacity_in` is the pick.
-        let mut left_out = false;
-        let mut first_unmet: Option<ItemKey> = None;
+        let mut left_out = LeftOut::default();
         if let Some(shape) = nominal
-            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, true, &mut left_out, &mut first_unmet)?
+            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, true, &mut left_out)?
         {
             return Ok(t);
         }
@@ -920,13 +932,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         // The second pass ("consider unstable candidates if not found"): only the inherent
         // items change, and only when the first left one out.
-        if left_out
+        if left_out.unstable
             && let Some(shape) = nominal
-            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, false, &mut left_out, &mut first_unmet)?
+            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, false, &mut left_out)?
         {
             return Ok(t);
         }
-        if let Some(imp) = first_unmet
+        if let Some(imp) = left_out.unmet
             && let Some(args) = self.impl_args(imp, self_ty, Cause::Body)?
             && let Some(goal) = self.first_unmet_impl_clause(imp, args)?
         {
@@ -934,18 +946,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(self_ty), goal, None).with_name(Some(seg.name)));
             return Ok(self.common.err);
         }
-        self.diag(DiagCode::NoMethod, at, About::found_named(self_ty, seg.name));
+        let code = if left_out.private { DiagCode::PrivateMethod } else { DiagCode::NoMethod };
+        self.diag(code, at, About::found_named(self_ty, seg.name));
         Ok(self.common.err)
     }
 
     /// `T::name`'s inherent items (of the nominal `shape`): the one that applies, its type;
     /// two is E0034 (the error, then `Some`); none, `None`. With `stable_only`, an applicable
     /// item unstable under a feature this crate does not turn on ([`World::member_unstable`])
-    /// is not counted, and `left_out` is set (rustc's first pass, `consider_candidates`).
+    /// is not counted (rustc's first pass, `consider_candidates`). Each item not counted is
+    /// noted in `left_out`; one the body may not name ([`World::member_visible`]) never counts,
+    /// so a trait's of the name is found instead (toml calls toml_edit's `de::Error::custom`,
+    /// beside a `pub(crate) fn custom`).
     /// An inherent impl whose where-clause is decided false is dropped (matching rustc's
     /// `probe_for_name` in `Mode::Path` and [`Machine::impl_clauses_may_hold`]) so other inherent
     /// impls or in-scope trait items (e.g. `SyncP::<T>::YES` over `NoSync::YES`) can apply; the
-    /// first dropped impl is recorded in `first_unmet` for E0599's bound diagnostic if nothing
+    /// first dropped impl is recorded in `left_out.unmet` for E0599's bound diagnostic if nothing
     /// else matches.
     #[allow(clippy::too_many_arguments)]
     fn inherent_value(
@@ -956,8 +972,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         seg: Segment,
         shape: Shape,
         stable_only: bool,
-        left_out: &mut bool,
-        first_unmet: &mut Option<ItemKey>,
+        left_out: &mut LeftOut,
     ) -> Result<Option<Ty>, Stop> {
         let cands = self.reads.inherent(shape, seg.name)?;
         let mut found: Option<(ItemKey, ItemKey, AssocKind)> = None;
@@ -970,12 +985,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             match self.impl_applies_clauses(cand.container, self_ty)? {
                 InherentMatch::NoMatch => continue,
                 InherentMatch::UnmetClause => {
-                    first_unmet.get_or_insert(cand.container);
+                    left_out.unmet.get_or_insert(cand.container);
                     continue;
                 }
                 InherentMatch::Match => {
+                    if !self.reads.member_visible(cand.container, seg.name)? {
+                        left_out.private = true;
+                        continue;
+                    }
                     if stable_only && self.reads.member_unstable(cand.container, seg.name)? {
-                        *left_out = true;
+                        left_out.unstable = true;
                         continue;
                     }
                     count += 1;

@@ -1,0 +1,17 @@
+only tail: only 
+only slice: o1 o2 
+8 dyn tail: a t 
+8 aligned dyn tail: a big 
+slice tail: a 0 1 2 
+own dyn: own(a) a t 
+nested slice: b own(a) a 0 1 
+nested dyn: b own(a) a big 
+7 arc mutex: m 
+box mutex: bm 
+rc refcell: x y 
+box refcell: x y 
+true boom tail: a boom 
+empty: b own(a) a 
+3 packed: al p1 al p2 
+packed part: | al p1 
+read_unaligned: al raw 

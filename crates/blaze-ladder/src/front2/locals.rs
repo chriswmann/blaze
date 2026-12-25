@@ -221,6 +221,21 @@ pub struct Row<'n> {
     pub module: Option<LibKey>,
 }
 
+impl Row<'_> {
+    /// Whether `other` is a `use` of this row's own statement, whose binding its path does not
+    /// go through: `use log::{log, Level};` reads both `log`s outside the block. The range
+    /// alone does not tell: every row a macro wrote has its call's, and naga's `regular!`
+    /// writes `use $crate::proc::overloads; use overloads::regular::Regular;`. The leaves of
+    /// one statement start at one segment too.
+    pub fn is_use_beside(&self, other: &Row<'_>) -> bool {
+        other.kind == LocalKind::Use
+            && self.scope == other.scope
+            && self.range == other.range
+            && self.abs == other.abs
+            && self.path.first() == other.path.first()
+    }
+}
+
 /// A block of a body that is a module of the names library (blaze-scope blocks.rs): where
 /// its braces are in the body's text, and the module's key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1134,6 +1149,14 @@ impl<'n> Locals<'n> {
     /// a local item's, then the blocks around its declaration. `None`: the module's names.
     pub fn find(&self, owner: ItemKey, scope: Option<u32>, name: &str, ns: LocalNs) -> Option<Row<'n>> {
         self.find_matching(owner, scope, name, ns, |_| true)
+    }
+
+    /// Whether a word of the constant expression `text`, written in block `scope` of the body
+    /// `owner`, is a name one of its blocks binds: the expression is then the block's to read
+    /// ([`super::anon::Ask::in_body`]), never the module's, where the name means another item.
+    pub(super) fn binds_a_word_of(&self, owner: ItemKey, scope: u32, text: &str) -> bool {
+        super::body::identifiers(text)
+            .any(|word| [LocalNs::Value, LocalNs::Type].into_iter().any(|ns| self.find(owner, Some(scope), word, ns).is_some()))
     }
 
     /// Like [`Self::find`], returning the innermost matching row for which `accept` returns `true`.

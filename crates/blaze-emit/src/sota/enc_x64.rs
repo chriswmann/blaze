@@ -290,6 +290,33 @@ pub(crate) fn imul_rr<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, 
     buf.push(modrm(3, dst, src));
 }
 
+/// The operation of a one-operand instruction or an immediate form on `[base]`: `opcode /ext`,
+/// 4 or 8 bytes wide.
+pub(crate) fn unary_mem<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, opcode: u8, ext: u8, base: XReg) {
+    emit_rex(buf, w64, 0, 0, base);
+    buf.push(opcode);
+    emit_mem_base_disp(buf, ext, base, 0);
+}
+
+/// `add`-family immediate form on `[base]`: `83 /ext ib` or `81 /ext id`.
+pub(crate) fn alu_mem_imm<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, base: XReg, imm: i32) {
+    if let Ok(d8) = i8::try_from(imm) {
+        unary_mem(buf, w64, 0x83, ext, base);
+        buf.push(d8.cast_unsigned());
+    } else {
+        unary_mem(buf, w64, 0x81, ext, base);
+        buf.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+/// `opcode` between register `reg` and `[base]`, 4 or 8 bytes wide: which is the destination is
+/// the opcode's (`01 /r` adds the register to memory, `03 /r` memory to the register).
+pub(crate) fn reg_mem<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, opcode: u8, reg: XReg, base: XReg) {
+    emit_rex(buf, w64, reg, 0, base);
+    buf.push(opcode);
+    emit_mem_base_disp(buf, reg, base, 0);
+}
+
 /// 3-operand `imul dst, src, imm32`!
 pub(crate) fn imul_rri<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, src: XReg, imm: i32) {
     emit_rex(buf, w64, dst, 0, src);
@@ -1171,6 +1198,13 @@ pub(crate) fn fma3_vfmadd231<A: Allocator>(
     src2: XReg,
 ) {
     fma3_vfmadd231_w(buf, false, double, packed, dst, src1, src2);
+}
+
+/// FMA4 `vfmaddss`/`vfmaddsd dst, a, b, c`: `dst = a * b + c` (AMD's four-operand form, VEX
+/// map 3, `W1`: `c` in ModRM.rm, `b` in the top half of the immediate, as GNU as writes it).
+pub(crate) fn fma4_vfmadd<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst: XReg, a: XReg, b: XReg, c: XReg) {
+    emit_vex3(buf, true, dst, 0, c, 3, a, false, 1);
+    buf.extend_from_slice(&[if double { 0x6b } else { 0x6a }, modrm(3, dst, c), b << 4]);
 }
 
 /// FMA3 `vfmadd231` supporting both 128-bit (`l256=false`) and 256-bit YMM (`l256=true`).

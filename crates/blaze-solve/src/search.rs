@@ -42,52 +42,106 @@ pub const FIXPOINT_STEP_LIMIT: u32 = 8;
 /// 18). A recursion limit above it is clamped to it.
 pub const MAX_DEPTH: u32 = 512;
 
-/// A set of stack indices: the cycle heads an entry depends on (`CycleHeads`).
+const HEAD_WORDS: usize = (MAX_DEPTH / 64) as usize;
+
+/// The cycle heads a goal depends on (`CycleHeads`), each a stack index with the kinds of the
+/// paths from the goal to it (`CycleHead::paths_to_head`): bit `i` of plane `k` says a path of
+/// kind `k` leads to head `i`. A head is in the set when any plane holds it.
+///
+/// The reference also counts how a head's result was used (`HeadUsages`), so that a discarded
+/// candidate's uses can be taken off again. No use is taken off here (solve.md, "Not ported"),
+/// so every head in the set was used, and `Frame::used` holds the kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct Heads(pub [u64; (MAX_DEPTH / 64) as usize]);
+pub struct Heads([[u64; HEAD_WORDS]; PathKind::ALL.len()]);
 
 impl Heads {
-    pub fn is_empty(&self) -> bool {
-        self.0.iter().all(|&w| w == 0)
+    /// Word `w` of the set of heads, whatever the kinds of their paths.
+    fn word(&self, w: usize) -> u64 {
+        self.0.iter().fold(0, |all, plane| all | plane[w])
     }
 
-    pub fn insert(&mut self, i: u32) {
-        self.0[(i / 64) as usize] |= 1 << (i % 64);
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|plane| plane.iter().all(|&w| w == 0))
+    }
+
+    /// Adds a path of kind `path` to the head `i`.
+    pub fn insert(&mut self, i: u32, path: PathKind) {
+        self.0[path as usize][(i / 64) as usize] |= 1 << (i % 64);
     }
 
     pub fn remove(&mut self, i: u32) {
-        self.0[(i / 64) as usize] &= !(1 << (i % 64));
+        for plane in &mut self.0 {
+            plane[(i / 64) as usize] &= !(1 << (i % 64));
+        }
     }
 
     pub fn union(&mut self, o: &Heads) {
-        for (a, b) in self.0.iter_mut().zip(o.0.iter()) {
-            *a |= *b;
+        for (plane, from) in self.0.iter_mut().zip(o.0.iter()) {
+            for (a, b) in plane.iter_mut().zip(from.iter()) {
+                *a |= *b;
+            }
         }
+    }
+
+    /// The same heads seen from one step of kind `step` further up
+    /// (`PathsToNested::extend_with`): every path of a lesser kind takes the step's.
+    pub fn extended(&self, step: PathKind) -> Heads {
+        let mut out = *self;
+        for k in 0..step as usize {
+            for w in 0..HEAD_WORDS {
+                out.0[step as usize][w] |= out.0[k][w];
+                out.0[k][w] = 0;
+            }
+        }
+        out
+    }
+
+    /// The kinds of the paths to the head `i`.
+    pub fn paths_to(&self, i: u32) -> impl Iterator<Item = PathKind> + Clone + use<> {
+        let planes = self.0;
+        PathKind::ALL.into_iter().filter(move |&k| planes[k as usize][(i / 64) as usize] >> (i % 64) & 1 != 0)
     }
 
     /// The highest index in the set.
     pub fn highest(&self) -> Option<u32> {
-        for (w, &bits) in self.0.iter().enumerate().rev() {
-            if bits != 0 {
-                return Some(w as u32 * 64 + 63 - bits.leading_zeros());
-            }
-        }
-        None
+        (0..HEAD_WORDS).rev().find_map(|w| {
+            let bits = self.word(w);
+            (bits != 0).then(|| w as u32 * 64 + 63 - bits.leading_zeros())
+        })
     }
 
-    /// The set without every index at or above `n` (heads deeper than a stack of `n`).
-    pub fn below(&self, n: u32) -> Heads {
-        let mut h = *self;
-        for i in 0..MAX_DEPTH / 64 {
-            let lo = i * 64;
-            if lo >= n {
-                h.0[i as usize] = 0;
-            } else if lo + 64 > n {
-                h.0[i as usize] &= (1u64 << (n - lo)) - 1;
-            }
-        }
-        h
+    /// The lowest index in the set.
+    pub fn lowest(&self) -> Option<u32> {
+        (0..HEAD_WORDS).find_map(|w| {
+            let bits = self.word(w);
+            (bits != 0).then(|| w as u32 * 64 + bits.trailing_zeros())
+        })
     }
+
+    /// Every index in the set, lowest first.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..HEAD_WORDS).flat_map(move |w| {
+            let mut bits = self.word(w);
+            core::iter::from_fn(move || {
+                let at = (bits != 0).then(|| bits.trailing_zeros())?;
+                bits &= bits - 1;
+                Some(w as u32 * 64 + at)
+            })
+        })
+    }
+}
+
+/// A cycle head whose frame has just been popped, as [`Inputs::rebase_provisional`] needs it.
+pub struct Popped<'h> {
+    /// Its stack index: the length of the stack now.
+    pub at: u32,
+    /// The heads it depends on itself, all below it.
+    pub heads: &'h Heads,
+    /// The kind of the path from each stack index to it (`cycle_path_kind`): `at` entries.
+    pub path_from: &'h [PathKind],
+    /// Set when it ended without reaching a fixpoint (`RebaseReason::Ambiguity`): an answer
+    /// that depends on it is kept only if this holds of it.
+    pub only: Option<&'h dyn Fn(Ans) -> bool>,
 }
 
 /// An answer: a response, or no solution.
@@ -234,13 +288,16 @@ impl<'a> Inputs<'a> {
 
     /// The global cache's answer for `input` at `depth` available, if applicable
     /// (`GlobalCache::get` with `candidate_is_applicable`).
-    pub fn lookup(&self, input: u32, depth: u32, stack_empty: bool) -> Option<Entry> {
+    ///
+    /// `met` says whether a nested goal would be answered by a provisional entry if it were
+    /// asked from here: the entry was computed without it, so it does not apply.
+    pub fn lookup(&self, input: u32, depth: u32, stack_empty: bool, met: impl Fn(u32) -> bool) -> Option<Entry> {
         let applicable = |e: &Entry| -> bool {
             if e.nested.1 == u32::MAX {
                 return stack_empty;
             }
             let (s, l) = e.nested;
-            self.nested_pool[s as usize..(s + l) as usize].iter().all(|&n| self.on_stack[n as usize] == NONE)
+            self.nested_pool[s as usize..(s + l) as usize].iter().all(|&n| self.on_stack[n as usize] == NONE && !met(n))
         };
         if let Some(e) = self.success[input as usize]
             && depth >= e.required_depth
@@ -344,9 +401,52 @@ impl<'a> Inputs<'a> {
         self.prov_max_highest = 0;
     }
 
-    /// Drops the provisional entries that depend on the stack entry `head` (the reference
-    /// rebases them when a head finishes; solve.md, "Not ported").
+    /// Drops the provisional entries that depend on the stack entry `head`, which is to be run
+    /// again with another provisional answer (`clear_dependent_provisional_results_for_rerun`).
     pub fn drop_provisional(&mut self, head: u32) {
+        self.retain_provisional(head, |_| false);
+    }
+
+    /// Moves every provisional entry that depends on the popped cycle head `p` onto `p`'s own
+    /// heads (`rebase_provisional_cache_entries`), as if `p` were evaluated again as a nested
+    /// goal of the entry's. That gives `p` the same answer only if each cycle met on the way
+    /// keeps its kind; an entry for which one would not, or with no head left, is dropped.
+    /// Dropping them all is correct too, but solves a goal again under every path to it:
+    /// exponential in nested cycles (tests/cost.rs `cost_nested_cycles_keep_their_provisional_answers`).
+    pub fn rebase_provisional(&mut self, p: Popped<'_>) {
+        let Some(new_highest) = p.heads.highest() else {
+            return self.drop_provisional(p.at);
+        };
+        self.retain_provisional(p.at, |e| {
+            if p.only.is_some_and(|keeps| !keeps(e.ans)) {
+                return false;
+            }
+            // `e`: the entry, `p`: the popped head, `h`: a head of `p`. Before, the cycle was
+            // `h..p..h`; through the entry it is `h..p..e..p..h`.
+            let from_entry = e.heads.paths_to(p.at);
+            e.heads.remove(p.at);
+            for h in p.heads.iter() {
+                let hp = p.path_from[h as usize];
+                for ph in p.heads.paths_to(h) {
+                    let before = hp.extend(ph);
+                    for ep in from_entry.clone() {
+                        if hp.extend(e.path).extend(ep).extend(ph) != before {
+                            return false;
+                        }
+                        e.heads.insert(h, ep.extend(ph));
+                    }
+                }
+            }
+            // The entry's heads were `p` and heads of `p` (what it met below `p`, `p` met too).
+            e.highest = new_highest;
+            e.path = p.path_from[new_highest as usize].extend(e.path);
+            true
+        });
+    }
+
+    /// Keeps the provisional entries whose highest head is below `head`, and of the others those
+    /// `keep` answers `true` for, as it leaves them.
+    fn retain_provisional(&mut self, head: u32, mut keep: impl FnMut(&mut Prov) -> bool) {
         if self.prov.is_empty() || self.prov_max_highest < head {
             return;
         }
@@ -356,12 +456,10 @@ impl<'a> Inputs<'a> {
         let mut write = 0usize;
         let mut max_h = 0u32;
         for read in 0..self.prov.len() {
-            let p = self.prov[read];
-            if p.highest < head {
+            let mut p = self.prov[read];
+            if p.highest < head || keep(&mut p) {
                 self.prov[write] = p;
-                if write == 0 || p.highest > max_h {
-                    max_h = p.highest;
-                }
+                max_h = max_h.max(p.highest);
                 write += 1;
             }
         }

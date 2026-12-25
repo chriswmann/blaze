@@ -30,7 +30,7 @@
 
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, Safety, UintTy};
+use crate::ids::{ExprId, Mutbl, Safety, UintTy};
 use crate::machine::{CastCheck, Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PTy;
 use crate::rules::target_feature::Gate;
@@ -158,7 +158,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 (Kind::Int(false), Kind::Char) => Err(DiagCode::CharCast),
                 (Kind::Ptr | Kind::FnPtr, Kind::Ptr | Kind::Int(_)) => Ok(()),
                 (Kind::Int(_), Kind::Ptr) => Ok(()),
-                (Kind::RefArray, Kind::Ptr) => Ok(()),
+                (Kind::RefArray, Kind::Ptr) => match self.array_ptr_cast(from, to)? {
+                    true => Ok(()),
+                    false => Err(DiagCode::InvalidCast),
+                },
                 (Kind::Other, _) | (_, Kind::Other) => Err(DiagCode::NonPrimitiveCast),
                 // A fn pointer is no cast target past a coercion (rustc's `do_check`,
                 // `(_, Int(CEnum) | FnPtr) => NonScalar`).
@@ -170,5 +173,19 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
         }
         Ok(())
+    }
+
+    /// The Reference, "Type cast expressions", "Array to pointer cast": `&m1 [T; n]` to `*m2 T`,
+    /// where `m1` is `mut` or `m2` is `const`. The two `T` are one type (rustc's
+    /// `check_ref_cast`), so the pointee gives an empty array its element: signal-hook's
+    /// `libc::send(fd, &[] as *const _, 0, flags)`.
+    fn array_ptr_cast(&mut self, from: Ty, to: Ty) -> Result<bool, Stop> {
+        let (TyView::Ref(mf, array), TyView::Ptr(mt, pointee)) = (self.view(from), self.view(to)) else { return Ok(false) };
+        let array = self.ty.shallow_resolve(array);
+        let TyView::Array(elem, _) = self.view(array) else { return Ok(false) };
+        if mf == Mutbl::Not && mt == Mutbl::Mut {
+            return Ok(false);
+        }
+        self.unify(elem, pointee)
     }
 }

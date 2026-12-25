@@ -237,6 +237,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 }
                 Some(Unsizing::Adjust)
             }
+            (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), TyView::Dynamic(_)) if self.bound_without_sized(pointee_a)? => return Ok(None),
             (_, TyView::Dynamic(_)) => self.unsize_to_dyn(pointee_a, pointee_b, cause)?,
             (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), _)
             | (_, TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })) => return Ok(None),
@@ -262,6 +263,32 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         self.adj_scratch.push((AdjustKind::Borrow { mutbl: mb, two_phase: false, raw }, borrowed));
         self.adj_scratch.push((AdjustKind::Unsize, b));
         Ok(unsizing)
+    }
+
+    /// Whether a pending trait clause names the variable `v` as an argument of its trait and
+    /// none says `v: Sized`: `v` stands for a `?Sized` parameter. As the pointee of a coercion to `&dyn Tr` it is then
+    /// `dyn Tr` itself, not a type to unsize (rustc's `coerce_unsized`: `$0: Unsize<dyn Tr>` is
+    /// owed only when `type_var_is_sized($0)`). wgpu-core's `raw.as_ref().borrow()` of a
+    /// `&dyn DynSurfaceTexture`, a `Borrow<dyn DynTexture>`, where `&dyn DynTexture` is expected.
+    /// A variable no clause names so says nothing of its size: `false`. As the `Self` of
+    /// `Pointee` alone it is decided by its metadata (`resolve_dyn_metadata_unsized`).
+    fn bound_without_sized(&mut self, v: Ty) -> Result<bool, Stop> {
+        let sized = self.lang(LangItem::Sized)?;
+        let mut goals = blaze_own::Vec::new_in(self.alloc);
+        self.ty.pending_goals(&mut goals);
+        let mut named = false;
+        for &goal in goals.iter() {
+            let Goal::Trait { trait_, args } = goal else { continue };
+            for i in 0..self.ty.list_len(args) {
+                if self.ty.shallow_resolve(self.ty.list_get(args, i)) == v {
+                    if Some(trait_) == sized {
+                        return Ok(false);
+                    }
+                    named |= i > 0;
+                }
+            }
+        }
+        Ok(named)
     }
 
     /// The pointee `a` unsizes to the object `b` (`a: Unsize<b>`), as [`Self::unsize_pointee`].

@@ -571,6 +571,9 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// Row for row with `layout_fields`: each field's ground type at the aggregate's arguments
     /// (walk/matches.rs follows a pattern into a field by it).
     layout_field_tys: Vec<PTy, A>,
+    /// The types that need drop and stand below their alignment in some `repr(packed)` type this
+    /// function lays out: [`Walk::drop_at`] moves such a value to an aligned place first.
+    underaligned: Vec<PTy, A>,
     /// Per enum variant laid out: its fields' range of `layout_fields` (first, len).
     layout_variants: Vec<(u32, u32), A>,
     /// The rows of `layouts` that are a struct or tuple whose last field is unsized (a slice
@@ -738,7 +741,8 @@ fn pointer_abi(abi: blaze_typeck::Abi) -> Option<Abi> {
         | blaze_typeck::Abi::RustCold
         | blaze_typeck::Abi::RustPreserveNone
         | blaze_typeck::Abi::RustTail => Some(Abi::Rust),
-        blaze_typeck::Abi::C | blaze_typeck::Abi::CUnwind => Some(Abi::C),
+        // "system" is "C" on every target but 32-bit Windows, which blaze has none of.
+        blaze_typeck::Abi::C | blaze_typeck::Abi::CUnwind | blaze_typeck::Abi::System | blaze_typeck::Abi::SystemUnwind => Some(Abi::C),
         blaze_typeck::Abi::RustCall => Some(Abi::RustCall),
         _ => None,
     }
@@ -986,6 +990,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         layouts: Vec::new_in(alloc),
         layout_fields: Vec::new_in(alloc),
         layout_field_tys: Vec::new_in(alloc),
+        underaligned: Vec::new_in(alloc),
         layout_variants: Vec::new_in(alloc),
         unsized_tails: Vec::new_in(alloc),
         slots,
@@ -1565,7 +1570,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // A pattern type is held as its base (`repr`): a wide pointer under one
                 // (core's `NonNull<dyn T>` holds `pattern_type!(*const dyn T is !null)`) is laid
                 // out first too, so no row is made between this row's fields below.
-                let held = self.pattern_base(pt)?;
+                let mut held = self.pattern_base(pt)?;
+                // A slice tail: whether it needs drop is its elements' answer, below.
+                if let PNode::Slice(elem) = self.ground_node(held)? {
+                    held = self.pattern_base(elem)?;
+                }
                 // Every part whose `repr` makes a layout row is laid out first: an aggregate,
                 // and a closure that captures nothing (not an aggregate, but `repr` lays it out
                 // to see it is zero-sized). One laid out below, between this row's fields, would
@@ -1592,6 +1601,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             // A union's fields are never dropped (the reference, "Unions"): only its own
             // `Drop` impl runs. Nor are `ManuallyDrop`'s.
             for &(_, pt) in parts.iter().filter(|_| !is_union && !keeps_fields) {
+                // An unsized tail (drop_facts.rs has the rule): a trait object's concrete
+                // destructor is known at run time only, and a slice needs what its elements do.
+                let pt = match self.ground_node(pt)? {
+                    PNode::Dynamic(_) => {
+                        needs_drop = true;
+                        continue;
+                    }
+                    PNode::Slice(elem) => elem,
+                    _ => pt,
+                };
                 if !self.is_agg(pt)? {
                     continue;
                 }
@@ -1624,15 +1643,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     let align = if self.is_agg(pt)? {
                         let at = self.find_layout(pt).ok_or(TyErr::Malformed("a part whose layout was not made"))?;
                         let part = &self.layouts[at as usize];
-                        // Its drop takes `&mut` to the part (the Reference, "Destructors"), a
-                        // reference that must be aligned: rustc moves such a part to an aligned
-                        // place first; the walk does not yet.
-                        if part.needs_drop && part.align > cap && !is_union {
-                            return Err(TyErr::Unsupported(
-                                "a `repr(packed)` struct with a part that needs drop above the packed alignment",
-                            ));
+                        let (needs, align) = (part.needs_drop, part.align);
+                        if needs && align > cap && !is_union && !self.underaligned.contains(&pt) {
+                            self.underaligned.push(pt);
                         }
-                        part.align
+                        align
                     } else {
                         if matches!(self.ground_node(pt)?, PNode::Slice(_) | PNode::Str | PNode::Dynamic(_)) {
                             return Err(TyErr::Unsupported("a `repr(packed)` struct with an unsized tail"));
@@ -2714,8 +2729,35 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn drop_at(&mut self, g: PTy, at: (Value, i32)) -> Result<(), BuildError> {
         let item = self.adts.lang_fn(DROP_FN).ok_or(BuildError::NoLangFn { expr: None, name: DROP_FN })?;
         let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
-        let p = self.address(at);
+        let mut p = self.address(at);
+        if self.underaligned.contains(&g) {
+            p = self.aligned_for_drop(g, p)?;
+        }
         self.call_ptr(Instance { item, args }, p)
+    }
+
+    /// `p`, or, when it is not aligned for `g`, a copy of the `g` at `p` in an aligned slot: a
+    /// destructor takes `&mut` to its value, which must be aligned, and a part of a
+    /// `repr(packed)` value may not be ("Type layout", `[layout.repr.alignment.packed-fields]`;
+    /// rustc's `AddMovesForPackedDrops` moves it so). Asked of the address, because another value
+    /// of the type in this function may be pinned, and must be dropped where it is.
+    fn aligned_for_drop(&mut self, g: PTy, p: Value) -> Result<Value, BuildError> {
+        let repr = self.repr(g).map_err(slice_glue::ty_error)?;
+        let (size, align) = self.size_align(repr);
+        let addr = self.b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, p);
+        let mask = self.b.iconst(Ty::I64, (1u128 << align) - 1);
+        let low = self.b.binary(Op::And, Flags::NONE, addr, mask);
+        let zero = self.b.iconst(Ty::I64, 0);
+        let off = self.b.icmp(IntCond::Ne, low, zero);
+        let slot = self.temp_slot(size.max(1), align);
+        let moved = self.b.slot_addr(slot);
+        let (mv, next) = (self.create(), self.create());
+        self.br(off, (mv, &[]), (next, &[p]));
+        self.begin(mv);
+        self.copy(repr, (p, 0), (moved, 0))?;
+        self.jump(next, &[moved]);
+        self.begin(next);
+        Ok(self.b.param(Ty::PTR))
     }
 
     /// A drop-glue call of `instance` (`drop_in_place::<T>`), always one pointer parameter and
@@ -2730,20 +2772,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Calls a type's `Drop::drop` impl (`instance`) on `p`, appending the hidden
     /// `&'static Location<'static>` parameter last when `instance` is `#[track_caller]`.
-    fn call_drop_impl(&mut self, instance: Instance, p: Value) -> Result<(), BuildError> {
+    ///
+    /// `meta` is the second word of the `&mut self` of an unsized type, and its LIR type.
+    fn call_drop_impl(&mut self, instance: Instance, p: Value, meta: Option<(Value, Ty)>) -> Result<(), BuildError> {
         let loc = self.drop_caller_arg(instance)?;
         let place = self.ref_place(instance);
         let reference = self.b.reference(RefKind::Func, place);
-        match loc {
-            Some(loc) => {
-                let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
-                self.drop_call(Callee::Direct(reference), sig, &[p, loc])
-            }
-            None => {
-                let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
-                self.drop_call(Callee::Direct(reference), sig, &[p])
-            }
+        let mut params = Vec::with_capacity_in(3, self.alloc);
+        let mut values = Vec::with_capacity_in(3, self.alloc);
+        for (value, ty) in [Some((p, Ty::PTR)), meta, loc.map(|loc| (loc, Ty::PTR))].into_iter().flatten() {
+            params.push(Param::of(ty));
+            values.push(value);
         }
+        let sig = self.b.sig(Conv::C, Variadic::No, &params, &[]);
+        self.drop_call(Callee::Direct(reference), sig, &values)
     }
 
     /// Binding `p`, just bound (`init`) or declared without a value, joins the innermost drop
@@ -3765,6 +3807,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.dyn_glue(data, vt)?;
             }
             PNode::Slice(_) | PNode::Str => self.slice_glue(t, p)?,
+            _ if self.is_unsized(t).map_err(sig_err)? => self.unsized_glue(t, p)?,
             _ => {
                 if self.needs_drop(t).map_err(sig_err)? {
                     let data = self.b.load(Ty::PTR, Flags::NONE, p, 0, MemAttrs::aligned(3));
@@ -3894,11 +3937,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     if !self.has_unsized_tail(l) {
                         return Err(malformed("a wide drop-glue parameter without an unsized pointee"));
                     }
-                    if self.needs_drop(g).map_err(sig_err)? {
-                        return Err(BuildError::UnsupportedSig {
-                            what: "the drop glue of a struct or tuple with an unsized tail that needs drop (its prefix fields, then its slice tail's elements or its `dyn` tail at the vtable's alignment)",
-                        });
-                    }
+                    self.unsized_glue(g, q)?;
                 }
                 self.b.ret(&[]);
                 if let Some(error) = self.b.error() {
@@ -7965,18 +8004,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let node = match self.ground_node(g).map_err(|error| Self::ty_err(a, error))? {
             PNode::Ref(m, _) => PNode::Ref(m, unit),
             PNode::Ptr(m, _) => PNode::Ptr(m, unit),
-            PNode::Adt(k, l) if self.adts.lang_adt(LangItem::OwnedBox) == Some(k) => {
+            // `Box`, `Rc`, `Arc` (each `Pin` of one is its field by `call_ty`): the same type at
+            // a sized pointee, as the method that takes `Rc<Self>` of a sized `Self` reads it.
+            PNode::Adt(k, l) => {
                 let view = self.ground.view();
                 let mut args = Vec::new_in(self.alloc);
+                let mut objects = 0usize;
                 for &t in view.list(l).map_err(|_| malformed("a type's arguments past the ground table"))? {
                     args.push(match view.node(t) {
-                        Ok(PNode::Dynamic(_)) => unit,
+                        Ok(PNode::Dynamic(_)) => {
+                            objects += 1;
+                            unit
+                        }
                         _ => t,
                     });
                 }
-                PNode::Adt(k, self.ground.intern_list(&args).map_err(full)?)
+                if objects != 1 {
+                    return Err(unsupported(a, "a dynamic receiver that does not name its trait object once"));
+                }
+                let thin = PNode::Adt(k, self.ground.intern_list(&args).map_err(full)?);
+                let thin = self.ground.intern(thin).map_err(full)?;
+                // `dyn_call` rewrites the pointer alone.
+                let id = self.ls_of(thin).map_err(|error| Self::ty_err(a, error))?;
+                if self.ls.get(id).size != 8 {
+                    return Err(unsupported(a, "a dynamic receiver that holds more than its pointer (a smart pointer with an allocator of its own)"));
+                }
+                return Ok(thin);
             }
-            _ => return Err(unsupported(a, "a dynamic receiver whose ABI field is neither a pointer nor the owned box")),
+            _ => return Err(unsupported(a, "a dynamic receiver whose ABI field is neither a pointer nor a smart pointer")),
         };
         self.ground.intern(node).map_err(full)
     }

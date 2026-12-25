@@ -2558,7 +2558,14 @@ fn consts_are_built_from_their_records() {
 /// Table, host: *mut u8, n: usize) -> u32 { (table.write)(host, 1, 0, n).code }` is a
 /// `call_indirect` of the C signature, its result two `i64`s stored at 0 and 8.
 #[test]
-fn a_c_fn_pointer_returns_16_bytes_in_two_registers() {
+fn a_c_family_fn_pointer_returns_16_bytes_in_two_registers() {
+    use blaze_typeck::Abi::{C, CUnwind, System, SystemUnwind};
+    for abi in [C, CUnwind, System, SystemUnwind] {
+        c_family_pointer(abi);
+    }
+}
+
+fn c_family_pointer(abi: blaze_typeck::Abi) {
     let mut w = TestWorld::new();
     let u64_ = PNode::Uint(UintTy::U64);
     w.strukt(9, "Answer", &[("code", U32), ("value", u64_)]);
@@ -2571,7 +2578,7 @@ fn a_c_fn_pointer_returns_16_bytes_in_two_registers() {
         sig.push(w.ty(n));
     }
     let list = w.types.intern_list(&sig).expect("a list interns");
-    let header = blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::C, safety: blaze_typeck::Safety::Safe, c_variadic: false };
+    let header = blaze_typeck::FnPtrHeader { abi, safety: blaze_typeck::Safety::Safe, c_variadic: false };
     let write = PNode::FnPtr(list, header);
     w.strukt(11, "Table", &[("write", write)]);
     let table = PNode::Adt(ItemKey(11), List::EMPTY);

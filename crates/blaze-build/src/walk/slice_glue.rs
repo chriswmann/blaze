@@ -29,7 +29,7 @@ use super::{TyErr, Walk, malformed};
 use crate::BuildError;
 
 /// A grounding or layout refusal as the build's error, as `run` maps a signature's.
-fn ty_error(error: TyErr) -> BuildError {
+pub(super) fn ty_error(error: TyErr) -> BuildError {
     match error {
         TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
         TyErr::Malformed(what) => malformed(what),

@@ -6150,10 +6150,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::OpenScope);
             }
             Expr::Let { .. } => return self.refuse(Form::LetOutsideCondition, e),
-            Expr::Match { scrutinee, .. } => {
+            Expr::Match { scrutinee, arms } => {
                 let dest = self.dest_for(e)?;
                 self.tasks.push(Task::MatchDispatch(e, dest));
-                self.tasks.push(Task::Eval(scrutinee, false));
+                if self.is_unread_uncaptured(scrutinee, arms)? {
+                    // `match name { _ => .. }` (zbus's `Interface::set_mut`): the closure or
+                    // `async` block has no `name`. A constant stands for it, in a local no
+                    // scope drops, read by nothing after the switch.
+                    let sty = TyD::of(self.expr_ty(scrutinee)?);
+                    let l = self.new_local_with(sty, false, None, scrutinee)?;
+                    let place = self.place_of(l);
+                    self.b.stmt(StmtKind::StorageLive(l), self.span(scrutinee));
+                    self.b.assign(place, Operand::Const, self.span(scrutinee));
+                    self.push_place(place, sty);
+                } else {
+                    self.tasks.push(Task::Eval(scrutinee, false));
+                }
             }
             Expr::Loop { body: lb } => {
                 let dest = self.dest_for(e)?;
@@ -12221,6 +12233,21 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
         }
         Ok(())
+    }
+
+    /// Whether a match in a nested flow is on a place its closure does not capture: no arm
+    /// binds, so none reads it (a pattern that tests it makes it a capture, which
+    /// [`Self::is_uncaptured_place_no_deref`] sees).
+    fn is_unread_uncaptured(&self, scrutinee: ExprId, arms: blaze_typeck::List) -> Result<bool, Refusal> {
+        if !self.in_nested || !self.is_uncaptured_place_no_deref(scrutinee)? {
+            return Ok(false);
+        }
+        for arm in self.body.arms.get(arms.range()).unwrap_or(&[]) {
+            if !self.binds_nothing(arm.pat)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether `e` is a side-effect-free place chain (`Local`, `Paren`, `Field`, `TupleField`, no

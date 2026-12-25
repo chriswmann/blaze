@@ -69,8 +69,9 @@ pub(super) enum DropStep {
     Held(Held),
     /// The drop glue of ground type `g` on the value at `at`: walk.rs `drop_at`.
     Field { g: PTy, at: (Value, i32) },
-    /// A type's own `Drop::drop` (`instance`) on the value at `p`.
-    Impl { instance: Instance, p: Value },
+    /// A type's own `Drop::drop` (`instance`) on the value at `p`; an unsized type's with the
+    /// second word of its `&mut self` and that word's LIR type.
+    Impl { instance: Instance, p: Value, meta: Option<(Value, Ty)> },
     /// The fields, live variant's fields or elements of the value of layout `l` at `p`: its
     /// glue after its own `Drop` ([`Walk::parts`]).
     Parts { l: u32, p: Value },
@@ -163,7 +164,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         match step {
             DropStep::Held(h) => self.drop_held(h, kill),
             DropStep::Field { g, at } => self.drop_at(g, at),
-            DropStep::Impl { instance, p } => self.call_drop_impl(instance, p),
+            DropStep::Impl { instance, p, meta } => self.call_drop_impl(instance, p, meta),
             DropStep::Parts { l, p } => self.drop_parts(l as usize, p),
             DropStep::BoxContents { list, p } => self.drop_box_contents(list, p),
             DropStep::DynGlue { data, vt } => self.dyn_glue(data, vt),
@@ -332,7 +333,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let mut steps = Vec::with_capacity_in(2, self.alloc);
         if let Some(item) = self.layouts[l].drop_fn {
             let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
-            steps.push(DropStep::Impl { instance: Instance { item, args }, p });
+            steps.push(DropStep::Impl { instance: Instance { item, args }, p, meta: None });
         }
         let l = u32::try_from(l).map_err(|_| malformed("a layout index past u32"))?;
         steps.push(DropStep::Parts { l, p });

@@ -130,7 +130,7 @@ pub fn through_use<'n, S: NamesSource<'n>>(
     if abs || matches!(first, "self" | "super" | "crate" | "Self" | "<qualified>") || first.starts_with('$') {
         return Ok(None);
     }
-    let Some(row) = body.locals.find(body.owner, Some(scope), first, LocalNs::Type) else { return Ok(None) };
+    let Some(row) = super::scope_table::type_row(resolver, body.locals, body.owner, body.module, Some(scope), first, body.alloc) else { return Ok(None) };
     if row.kind != LocalKind::Use {
         return Ok(None);
     }

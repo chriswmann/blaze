@@ -30,7 +30,7 @@ use crate::facts::{Ask, Facts, Question, Read, Source as FactSource, Stopping, T
 use crate::share::{self, Audit, GoalHit, GoalKey, NewGoal, Taken, Refuse, ShareError, ShareOpts, ShareRefused, SharedAns, SharedGoal};
 use crate::fold::{self, Inst, Scratch};
 use crate::readlog::{ReadLog, SegLog};
-use crate::search::{Ans, FIXPOINT_STEP_LIMIT, Heads, Inputs, MAX_DEPTH, PathKind, Prov};
+use crate::search::{Ans, FIXPOINT_STEP_LIMIT, Heads, Inputs, MAX_DEPTH, PathKind, Popped, Prov};
 use crate::term::{Certainty, Def, Flags, GoalSource, Lang, MarkerTrait, Polarity, Pred, Ty, TyKind, TypingMode, VarKind};
 use crate::trait_goals;
 use crate::tys::Tys;
@@ -167,6 +167,9 @@ struct Frame {
     /// The goal being evaluated by the frame above, and where its original values are.
     call_orig_lo: u32,
     call_via_only: bool,
+    /// Part of the goal above, not a goal of its own: a projection's trait goal met while the
+    /// same goal is on the stack ([`Solver::start_goal`]). It is on no stack and in no cache.
+    inline: bool,
     // The search graph.
     depth: u32,
     required_depth: u32,
@@ -234,6 +237,8 @@ pub struct Solver<'a, E = NoDerivation> {
     langs: Langs,
     universe: u32,
     limit: u32,
+    /// The depth an overflowed root goal is asked at again ([`Solver::evaluate_root`]).
+    rerun_limit: u32,
     /// The ground fast path's reads, by (term, marker trait) (solve.md (c)).
     marker_reads: Map<(u32, u8), (u32, u32), FixedState, Alloc<'a>>,
     marker_pool: Vec<u32, Alloc<'a>>,
@@ -626,6 +631,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             langs: Langs::new(),
             universe: 0,
             limit: RECURSION_LIMIT,
+            rerun_limit: 2 * RECURSION_LIMIT,
             marker_reads: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
             marker_pool: Vec::new_in(alloc),
             root_keys: None,
@@ -700,9 +706,11 @@ impl<'a, E: Emit> Solver<'a, E> {
         Stats { distinct_goals: self.inputs.len() as u64, ..self.scratch.stats }
     }
 
-    /// Sets the recursion limit (clamped to the stack's bound, `MAX_DEPTH`).
-    pub fn set_recursion_limit(&mut self, n: u32) {
+    /// Sets the recursion limit, and the limit a root goal that overflows it is asked again at
+    /// (`rerun` equal to `n`: never again), each clamped to the stack's bound, `MAX_DEPTH`.
+    pub fn set_recursion_limits(&mut self, n: u32, rerun: u32) {
         self.limit = n.clamp(1, MAX_DEPTH);
+        self.rerun_limit = rerun.clamp(self.limit, MAX_DEPTH);
     }
 
     /// The clauses of `env`.
@@ -1233,7 +1241,40 @@ impl<'a, E: Emit> Solver<'a, E> {
 
     /// Runs the root goal to its answer; the root's original values are left on `origs` from
     /// the returned index.
+    ///
+    /// A goal that overflows is asked once more at twice the depth, and that answer stands
+    /// unless it overflows too (`maybe_evaluate_root_goal_with_higher_recursion_limit`): a cached
+    /// answer needs its own depth under the goal that meets it, so this solver runs out of depth
+    /// on programs the pinned nightly builds (wgpu's boxed adapter future is `Send` through its
+    /// whole hub). The deeper search may be wide enough to reach the step cap: that is no answer
+    /// either, and the overflow stands.
     fn evaluate_root<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal) -> Result<(Ans, u32), Stop> {
+        let (ans, orig_lo) = self.evaluate_root_once(tys, src, mode, goal)?;
+        let overflowed = |solver: &Self, ans: Ans| ans.is_some_and(|resp| solver.resps.certainty(resp).is_overflow());
+        let limit = self.limit;
+        if !overflowed(self, ans) || self.rerun_limit == limit {
+            return Ok((ans, orig_lo));
+        }
+        self.limit = self.rerun_limit;
+        let first = self.origs.len();
+        let again = self.evaluate_root_once(tys, src, mode, goal);
+        self.limit = limit;
+        match again {
+            Ok((found, found_lo)) if !overflowed(self, found) => {
+                // The same goal's original values: the first run's go.
+                self.origs.drain(orig_lo as usize..found_lo as usize);
+                Ok((found, orig_lo))
+            }
+            Ok(_) | Err(Stop::Error(SolveError::Steps { .. })) => {
+                self.origs.truncate(first);
+                Ok((ans, orig_lo))
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// One run of the root goal at the solver's depth limit ([`Solver::evaluate_root`]).
+    fn evaluate_root_once<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal) -> Result<(Ans, u32), Stop> {
         let input = self.input_of(&*tys, mode, goal)?;
         if self.root_keys.is_some() && self.canon.orig.is_empty() {
             let mut ground = true;
@@ -1258,7 +1299,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.origs.extend_from_slice(&self.canon.orig);
         // `why_no` frames the goal again, so each goal under it is seen (why_no.rs).
         if !self.why_on
-            && let Some(e) = self.inputs.lookup(input, self.limit, true)
+            && let Some(e) = self.inputs.lookup(input, self.limit, true, |_| false)
         {
             self.scratch.stats.cache_hits += 1;
             let lo = self.reads.lo;
@@ -1290,7 +1331,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.steps_at = self.steps_now();
         let mut snaps: Vec<T::Snapshot, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut probes: Vec<Option<T::Snapshot>, Alloc<'a>> = Vec::new_in(self.alloc);
-        self.push_frame(tys, &mut snaps, &mut probes, input, mode, self.limit, PathKind::Inductive);
+        self.push_frame(tys, &mut snaps, &mut probes, input, mode, self.limit, PathKind::Inductive, false);
         let r = self.drive(tys, src, &mut snaps, &mut probes);
         self.sharing = false;
         let r = match r {
@@ -1706,10 +1747,13 @@ impl<'a, E: Emit> Solver<'a, E> {
         mode: TypingMode,
         depth: u32,
         from_parent: PathKind,
+        inline: bool,
     ) {
         self.scratch.stats.frames += 1;
         let at = self.frames.len() as u32;
-        self.inputs.on_stack[input as usize] = at;
+        if !inline {
+            self.inputs.on_stack[input as usize] = at;
+        }
         snaps.push(tys.snapshot());
         probes.push(None);
         let goals_lo = self.goals.len() as u32;
@@ -1737,6 +1781,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             via: Via::None,
             call_orig_lo: 0,
             call_via_only: false,
+            inline,
             depth,
             required_depth: 0,
             heads: Heads::default(),
@@ -1964,7 +2009,8 @@ impl<'a, E: Emit> Solver<'a, E> {
         };
         let f = &mut self.frames[top];
         f.goal = goal;
-        f.to_nested = to_nested;
+        // An inlined goal's nested goals are the projection's own steps.
+        f.to_nested = if f.inline { f.from_parent } else { to_nested };
         f.phase = Phase::Assemble(0);
         Ok(())
     }
@@ -2416,6 +2462,39 @@ impl<'a, E: Emit> Solver<'a, E> {
         p
     }
 
+    /// The provisional entry that answers `input`, asked by the frame `top` over a step of kind
+    /// `step` (`lookup_provisional_cache`): its path from its highest head is this one's.
+    fn provisional_hit(&self, top: usize, input: u32, step: PathKind) -> Option<Prov> {
+        let mut at = self.inputs.prov_head(input);
+        while at != u32::MAX {
+            let p = self.inputs.prov[at as usize];
+            // An entry that met overflow applies only once the asking goal is part of the same
+            // cycle: a global entry names no nested goal it would have to be checked against.
+            let part = !p.overflow || self.frames[top].heads.lowest().is_some_and(|l| l != top as u32 && l <= p.highest);
+            if part && self.path_from(p.highest as usize, step) == p.path {
+                return Some(p);
+            }
+            at = self.inputs.prov_next(at);
+        }
+        None
+    }
+
+    /// Whether a provisional entry could answer the nested goal `n` of a global entry used from
+    /// the top frame over a step of kind `step` (`candidate_is_applicable`). The kind of the path
+    /// from the global entry's goal to `n` is not kept, so any it could be counts: at worst the
+    /// goal is solved again.
+    fn provisional_may_hit(&self, n: u32, step: PathKind) -> bool {
+        let mut at = self.inputs.prov_head(n);
+        while at != u32::MAX {
+            let p = self.inputs.prov[at as usize];
+            if !p.overflow && self.path_from(p.highest as usize, step) <= p.path {
+                return true;
+            }
+            at = self.inputs.prov_next(at);
+        }
+        false
+    }
+
     /// Starts evaluating the pending goal `g` of the top frame: an answer now (a cycle, a
     /// cache hit, overflow), or a pushed frame.
     fn start_goal<T: Tys>(
@@ -2435,13 +2514,30 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.frames[top].call_via_only = g.via_only;
         let vars = self.canon.orig.len() as u32;
         let step = f.to_nested;
+        // The provisional cache, before the stack (`evaluate_goal`): a goal on the stack may
+        // have an entry too, which applies on another path than the one it was pushed on.
+        if let Some(p) = self.provisional_hit(top, input, step) {
+            // rustc `lookup_provisional_cache` -> `update_parent_goal`: the entry's overflow
+            // is the parent's too. Each of its heads was marked used when the entry was made.
+            self.frames[top].overflow |= p.overflow;
+            self.frames[top].heads.union(&p.heads.extended(step));
+            // An answer that depends on a cycle (`ProvisionalCacheHit`): kept as a nested goal.
+            self.nested_ids.push(f.nested_lo, input)?;
+            return Ok(Got::Now(p.ans));
+        }
         // A cycle (`lookup_cycle` / `cycle_on_stack`).
         let h = self.inputs.on_stack[input as usize];
-        if h != u32::MAX {
+        // A projection proves its trait goal inside itself (`probe(compute_trait_goal)`), only to
+        // learn what proves it, so that goal is never a cycle there: the cycle's initial answer
+        // names no proof, and the projection would stop at it. `D { next: AtomicPtr<D> }: Sync`
+        // asks `*mut D: AtomicPrimitive`, `D: Sized`, then the atomic's storage, a projection of
+        // that same trait goal.
+        let inline = h != u32::MAX && g.via_only;
+        if h != u32::MAX && !inline {
             let h = h as usize;
             let path = self.path_from(h, step);
             self.frames[h].used |= path.bit();
-            self.frames[top].heads.insert(h as u32);
+            self.frames[top].heads.insert(h as u32, step);
             // The head met is a nested goal of every goal between (`CycleOnStack(head)`): an
             // entry holding it does not apply while it is on the stack again.
             self.nested_ids.push(f.nested_lo, self.frames[h].input)?;
@@ -2452,34 +2548,11 @@ impl<'a, E: Emit> Solver<'a, E> {
             };
             return Ok(Got::Now(ans));
         }
-        // The provisional cache.
-        let mut hit = None;
-        if !self.inputs.prov.is_empty() {
-            let mut at = self.inputs.prov_head(input);
-            while at != u32::MAX {
-                let p = self.inputs.prov[at as usize];
-                if (p.highest as usize) < self.frames.len() && self.path_from(p.highest as usize, step) == p.path {
-                    hit = Some(p);
-                    break;
-                }
-                at = self.inputs.prov_next(at);
-            }
-        }
-        if let Some(p) = hit {
-            // rustc `lookup_provisional_cache` -> `update_parent_goal`: the entry's overflow
-            // is the parent's too.
-            self.frames[top].overflow |= p.overflow;
-            self.frames[top].heads.union(&p.heads);
-            self.frames[p.highest as usize].used |= p.path.bit();
-            // An answer that depends on a cycle (`ProvisionalCacheHit`): kept as a nested goal.
-            self.nested_ids.push(f.nested_lo, input)?;
-            return Ok(Got::Now(p.ans));
-        }
         // The global cache.
         let avail = f.depth.saturating_sub(1);
-        // `why_no` frames every goal under its root (why_no.rs): no global cache.
-        if !self.why_on
-            && let Some(e) = self.inputs.lookup(input, avail, false)
+        // `why_no` frames every goal under its root once (why_no.rs): no answer from before it.
+        if (!self.why_on || self.why.was_framed(input))
+            && let Some(e) = self.inputs.lookup(input, avail, false, |n| self.provisional_may_hit(n, step))
         {
             self.scratch.stats.cache_hits += 1;
             self.reads.seg.extend(f.reads_lo, self.inputs.reads_of(&e))?;
@@ -2519,7 +2592,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             self.frames[top].overflow = true;
             return Ok(Got::Now(Some(self.resps.no_constraints(vars, Certainty::OverflowLimit, Via::None)?)));
         }
-        self.push_frame(tys, snaps, probes, input, f.mode, avail, step);
+        self.push_frame(tys, snaps, probes, input, f.mode, avail, step, inline);
         Ok(Got::Pushed)
     }
 
@@ -2623,6 +2696,9 @@ impl<'a, E: Emit> Solver<'a, E> {
             None => None,
         };
         let f = self.frames[top];
+        // Set when a used head ends without a fixpoint (`RebaseReason::Ambiguity`): the certainty
+        // of its answer, which has no constraints.
+        let mut gave_up = None;
         if f.used != 0 {
             let mut reached = true;
             for k in PathKind::ALL {
@@ -2644,21 +2720,26 @@ impl<'a, E: Emit> Solver<'a, E> {
                 }
             }
             if !reached {
-                if f.iterations + 1 < FIXPOINT_STEP_LIMIT {
+                // `is_ambiguous_result`: an answer that decides nothing is not improved by
+                // another run, and running every such head again is exponential in nested cycles.
+                gave_up = ans.and_then(|r| self.undecided(r));
+                if gave_up.is_none() && f.iterations + 1 < FIXPOINT_STEP_LIMIT {
                     self.scratch.stats.reruns += 1;
                     self.inputs.drop_provisional(top as u32);
                     self.rerun(tys, snaps, probes, top, ans);
                     return Ok(None);
                 }
-                // `fixpoint_overflow_result`.
-                if self.maybe_on {
-                    self.maybe.verdict(f.input, Verdict::Limit(LimitHit::Fixpoint { reruns: FIXPOINT_STEP_LIMIT }));
+                if gave_up.is_none() {
+                    // `fixpoint_overflow_result`.
+                    if self.maybe_on {
+                        self.maybe.verdict(f.input, Verdict::Limit(LimitHit::Fixpoint { reruns: FIXPOINT_STEP_LIMIT }));
+                    }
+                    let r = self.resps_no_constraints(f.vars, OVERFLOW)?;
+                    ans = Some(self.resps.keep(r)?);
+                    gave_up = Some(OVERFLOW);
                 }
-                let r = self.resps_no_constraints(f.vars, OVERFLOW)?;
-                ans = Some(self.resps.keep(r)?);
             }
         }
-        self.inputs.drop_provisional(top as u32);
         // Whether the goal may be shared (share.rs, "WHAT IS SHARED"): asked of its decoded
         // goal while its terms are still in the arena, before the pop rolls them back.
         let share_why = if self.sharing { Some(self.share_refusal(&*tys, f.goal.pred, f.vars)?) } else { None };
@@ -2672,7 +2753,9 @@ impl<'a, E: Emit> Solver<'a, E> {
         probes.pop();
         let f = self.frames[top];
         self.frames.pop();
-        self.inputs.on_stack[f.input as usize] = u32::MAX;
+        if !f.inline {
+            self.inputs.on_stack[f.input as usize] = u32::MAX;
+        }
         self.cands.truncate(f.cands_lo as usize);
         self.dones.truncate(f.dones_lo as usize);
         self.goals.truncate(f.goals_lo as usize);
@@ -2684,7 +2767,12 @@ impl<'a, E: Emit> Solver<'a, E> {
         let nl = f.nested_lo as usize;
         let mut heads = f.heads;
         heads.remove(top as u32);
-        if heads.is_empty() {
+        if f.used != 0 {
+            self.rebase_provisional(top, &heads, f.from_parent, gave_up);
+        }
+        if f.inline {
+            // Its answer is the projection's working, on a path no other goal takes.
+        } else if heads.is_empty() {
             let (inputs, nested, reads) = (&mut self.inputs, self.nested_ids.from(nl), self.reads.seg.from(rl));
             let entry = inputs.insert(f.input, f.depth, f.overflow, ans, f.required_depth, nested, f.big, reads)?;
             // A FINAL result (no cycle head below it): put when the root ends. A cycle's
@@ -2747,12 +2835,38 @@ impl<'a, E: Emit> Solver<'a, E> {
             pf.required_depth = pf.required_depth.max(f.required_depth + 1);
             pf.overflow |= f.overflow;
             pf.big |= f.big;
-            pf.heads.union(&heads);
+            pf.heads.union(&heads.extended(f.from_parent));
         }
         if !self.receive(tys, p, ans)? {
             self.nested_failed(tys, probes, p)?;
         }
         Ok(None)
+    }
+
+    /// The certainty of an answer that decides nothing: a maybe with no constraints
+    /// (`is_ambiguous_result`).
+    fn undecided(&self, r: RespId) -> Option<Certainty> {
+        let c = self.resps.certainty(r);
+        (c != Certainty::Yes && self.resps.is_identity(r)).then_some(c)
+    }
+
+    /// Moves the provisional entries that depend on the popped cycle head `at` onto its own
+    /// heads (`Inputs::rebase_provisional`); `step` is the step that led to it.
+    fn rebase_provisional(&mut self, at: usize, heads: &Heads, step: PathKind, gave_up: Option<Certainty>) {
+        let mut path_from = [step; MAX_DEPTH as usize];
+        for i in (1..at).rev() {
+            path_from[i - 1] = path_from[i].extend(self.frames[i].from_parent);
+        }
+        let resps = &self.resps;
+        let same = |ans: Ans| {
+            ans.is_some_and(|r| resps.is_identity(r) && Some(resps.certainty(r)) == gave_up)
+        };
+        self.inputs.rebase_provisional(Popped {
+            at: at as u32,
+            heads,
+            path_from: &path_from[..at],
+            only: gave_up.is_some().then_some(&same),
+        });
     }
 
     fn resps_no_constraints(&mut self, vars: u32, c: Certainty) -> Result<RespId, SolveError> {

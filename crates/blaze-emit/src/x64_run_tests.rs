@@ -1337,6 +1337,51 @@ fn cpuid_template_answers_as_the_processor() {
     }
 }
 
+/// `f(x, p, k)`: `x`'s bits as an `f64` (or its low half as an `f32`) through libm's `sqrt`
+/// template (`x = inout(xmm_reg)`), then event-listener's fence, which flips every bit of `*p`;
+/// returns the root's bits plus `k`, which lives across both blocks.
+fn sqrt_then_locked_not(double: bool) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 3], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, p, k) = (b.param(Ty::I64), b.param(Ty::I64), b.param(Ty::I64));
+    let (word, float) = if double { (Ty::I64, Ty::F64) } else { (Ty::I32, Ty::F32) };
+    let x = if double { x } else { b.convert(Op::Trunc, Flags::NONE, word, x) };
+    let x = b.convert(Op::Bitcast, Flags::NONE, float, x);
+    let place = AsmPiece::Operand { index: 0, modifier: None };
+    let pieces = [AsmPiece::Text(if double { "sqrtsd " } else { "sqrtss " }), place, AsmPiece::Text(", "), place];
+    let ops = [AsmOperand { kind: AsmOperandKind::InOut, reg: "xmm_reg", reg_kind: RegKind::Class, aux: 0 }];
+    let id = b.asm_block(&pieces, &ops, AsmRec::NOSTACK | AsmRec::NOMEM | AsmRec::PURE, "");
+    let root = b.asm(id, float, &[x]);
+    let pieces = [AsmPiece::Text("lock not qword ptr ["), place, AsmPiece::Text("]")];
+    let ops = [AsmOperand { kind: AsmOperandKind::In, reg: "reg", reg_kind: RegKind::Class, aux: 0 }];
+    let id = b.asm_block(&pieces, &ops, AsmRec::NOSTACK | AsmRec::PRESERVES_FLAGS, "");
+    b.asm(id, Ty::NONE, &[p]);
+    let bits = b.convert(Op::Bitcast, Flags::NONE, word, root);
+    let bits = if double { bits } else { b.convert(Op::Zext, Flags::NONE, Ty::I64, bits) };
+    let y = b.binary(Op::Add, Flags::NONE, bits, k);
+    b.ret(&[y]);
+    b.finish_checked().expect("builds")
+}
+
+/// libm's `sqrt` and event-listener's fence run: the root is the processor's own, the word in
+/// memory is flipped, and `k` and the root survive the second block.
+#[test]
+fn xmm_and_locked_memory_operands_run() {
+    for (double, x, root) in [
+        (true, 2.0f64.to_bits(), 2.0f64.sqrt().to_bits()),
+        (false, u64::from(2.0f32.to_bits()), u64::from(2.0f32.sqrt().to_bits())),
+    ] {
+        let exec = placed(&sqrt_then_locked_not(double));
+        let mut word = 0x00ff_1234_5678_9abcu64;
+        let got = call3(&exec, x, (&raw mut word) as u64, 7);
+        bstd::test::assert_eq!(got, root + 7);
+        bstd::test::assert_eq!(word, !0x00ff_1234_5678_9abcu64);
+    }
+}
+
 /// `f(nr, k, _) = syscall(nr) + k`: blaze-sys's `raw_asm!` with no argument (`"syscall"`,
 /// `inlateout("rax") nr => r`, `lateout("rcx") _`, `lateout("r11") _`), `k` live across it.
 fn syscall0_plus() -> Func<A> {

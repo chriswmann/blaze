@@ -18,6 +18,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_own::Alloc;
+use blaze_sim::{Broke, Config, Tape};
 
 use crate::assembly::{Clause, Goal};
 use crate::eval::{Answer, Off, Solver, Stats};
@@ -738,4 +739,98 @@ fn cost_shared_wide_subtree_is_solved_once() {
     assert!(r.stats.frames <= r.stats.distinct_goals + 8, "wide: a goal was solved more than once\n{line}");
     // The same answers and read sets with a fresh solver per goal and with every shortcut off.
     same_reads("wide", &text);
+}
+
+/// REDUCED from wgpu's `Instance::new` (`dyn InstanceInterface`'s auto traits over wgpu-core's
+/// device, queue and resource types, which name each other through `Arc` and `Weak`). The
+/// Reference ("Auto traits"): each `N{k}` is `Send` when its fields are, and a cycle through
+/// their own fields holds (coinduction). Every `N{k}` names the next two and, through `Box`,
+/// two earlier ones, so the graph is one component whose cycles nest: each node is a cycle
+/// head inside other cycles.
+///
+/// Before, a head's pop dropped every provisional answer that depended on it (search.rs
+/// `drop_provisional`), so each node was solved again under each path to it: `Steps`. Now the
+/// answers are rebased onto the popped head's own heads (`rebase_provisional`). TWIN, decided:
+/// the same graph whose last node holds an `Rc<u8>` is NOT `Send`.
+fn nested_cycles_text() -> String {
+    const N: usize = 40;
+    let mut s = String::new();
+    for (p, last) in [("N", "u8"), ("M", "Rc<u8>")] {
+        for k in 0..N {
+            let mut fields = Vec::new();
+            for to in [k + 1, k + 2] {
+                if to < N {
+                    fields.push(format!("{p}{to}"));
+                }
+            }
+            for back in [1, 3] {
+                if k >= back {
+                    fields.push(format!("Option<Box<{p}{}>>", k - back));
+                }
+            }
+            if k == N - 1 {
+                fields.push(String::from(last));
+            }
+            s.push_str(&format!("struct {p}{k}({})\n", fields.join(", ")));
+        }
+    }
+    s.push_str("case nested = fixture (cost.rs)\nparams T\nenv T: Send\n");
+    s.push_str("goal N0: Send => yes\ngoal N7: Send => yes\ngoal M0: Send => no\ngoal M7: Send => no\n");
+    s
+}
+
+/// On failure panics naming the counters (or the solver's stop: before, `Steps`).
+#[test]
+fn cost_nested_cycles_keep_their_provisional_answers() {
+    let text = nested_cycles_text();
+    let r = match run(&text) {
+        Ok(r) => r,
+        Err(e) => panic!("nested: {e}"),
+    };
+    let line = show("nested", &r);
+    std::println!("NESTED {line}");
+    assert_eq!(r.answers, [Answer::Yes, Answer::Yes, Answer::No, Answer::No], "nested: `N` is Send, `M` (an `Rc<u8>` field) is not\n{line}");
+    assert!(r.stats.frames <= 40 * r.stats.distinct_goals, "nested: goals were solved again under each path to them\n{line}");
+    same_reads("nested", &text);
+}
+
+/// One random graph of structs and the goals asked of it: a goal holds exactly when no struct
+/// reachable from its own holds an `Rc<u8>` (`Send` is coinductive), whatever order the goals
+/// are asked in and whichever answers the earlier ones left in the caches.
+fn cyclic_graph_case(t: &Tape) -> Result<(), Broke> {
+    let n = 2 + t.below(12, "structs") as usize;
+    let most = 1 + t.below(4, "most fields");
+    let edges: Vec<Vec<usize>> = (0..n).map(|_| (0..t.below(most + 1, "fields")).map(|_| t.below(n as u64, "field") as usize).collect()).collect();
+    let leak = t.coin("a leak").then(|| t.below(n as u64, "leaking struct") as usize);
+    let mut text = String::new();
+    for (k, to) in edges.iter().enumerate() {
+        let mut fields: Vec<String> = to.iter().map(|to| format!("Option<Box<N{to}>>")).collect();
+        fields.push(String::from(if leak == Some(k) { "Rc<u8>" } else { "u8" }));
+        text.push_str(&format!("struct N{k}({})\n", fields.join(", ")));
+    }
+    text.push_str("case graph = fixture (cost.rs)\nparams T\nenv T: Send\n");
+    let mut want = Vec::new();
+    for _ in 0..1 + t.below(5, "goals") {
+        let from = t.below(n as u64, "goal") as usize;
+        let mut seen = std::vec![false; n];
+        let mut todo = std::vec![from];
+        while let Some(k) = todo.pop() {
+            if !core::mem::replace(&mut seen[k], true) {
+                todo.extend(&edges[k]);
+            }
+        }
+        let holds = leak.is_none_or(|k| !seen[k]);
+        text.push_str(&format!("goal N{from}: Send => {}\n", if holds { "yes" } else { "no" }));
+        want.push(if holds { Answer::Yes } else { Answer::No });
+    }
+    let r = run(&text).map_err(Broke::Harness)?;
+    if r.answers != want {
+        return Err(Broke::Oracle(format!("answered {:?}, reachability says {want:?}\n{text}", r.answers)));
+    }
+    Ok(())
+}
+
+#[test]
+fn cyclic_graphs_answer_by_reachability() {
+    blaze_sim::check(Config::cases(3000), cyclic_graph_case);
 }

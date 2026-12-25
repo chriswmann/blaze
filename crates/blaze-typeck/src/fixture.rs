@@ -143,6 +143,7 @@ pub struct Fx {
     /// The members (a struct's field, an inherent impl's fn) the checked body may not name
     /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
     hidden_members: Vec<(ItemKey, Name)>,
+    adt_clauses: Vec<(ItemKey, Vec<PClause>)>,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -217,6 +218,7 @@ impl Fx {
             attrs: Vec::new(),
             legacy: Vec::new(),
             hidden_members: Vec::new(),
+            adt_clauses: Vec::new(),
         }
     }
 
@@ -239,6 +241,11 @@ impl Fx {
     /// private to a module the checked body is not in: `member_visible` answers `false`.
     pub fn hide_member(&mut self, container: ItemKey, name: &str) {
         self.hidden_members.push((container, Name::of(name)));
+    }
+
+    /// The where-clauses of the struct or enum `k`, over its generics.
+    pub fn set_adt_clauses(&mut self, k: ItemKey, clauses: Vec<PClause>) {
+        self.adt_clauses.push((k, clauses));
     }
 
     /// Answers `q` with `Missing` (only `Question::Attrs` and `Question::Predicates` read
@@ -1023,6 +1030,8 @@ impl World for Fx {
             o
         } else if let Some(t) = self.traits.iter().find(|t| t.key == item) {
             &t.supers
+        } else if let Some((_, c)) = self.adt_clauses.iter().find(|(k, _)| *k == item) {
+            c
         } else {
             &[]
         };

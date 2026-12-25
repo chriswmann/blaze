@@ -283,6 +283,55 @@ const ROWS: &[Row] = &[
     C.n
 }",
     },
+    // A block's `use` of a name that is only a value there (`v::Slice` is a fn) does not hide the
+    // type an outer block imports under the same name.
+    Row {
+        name: "value_only_import_leaves_the_type",
+        items: "mod v {
+    #[allow(non_snake_case)]
+    pub fn Slice() -> i32 {
+        1
+    }
+}
+fn f() -> i32 {
+    use self::m::Slice;
+    {
+        use v::Slice;
+        let s: Slice = m::Slice { n: 3 };
+        s.n
+    }
+}",
+    },
+    // `use inner::{inner, ..}`: the import binds the name of its own first segment, which the
+    // import itself reads at the module.
+    Row {
+        name: "import_of_its_own_first_segment",
+        items: "mod inner {
+    pub fn inner() -> i32 {
+        3
+    }
+    pub fn other() -> i32 {
+        4
+    }
+}
+fn f() -> i32 {
+    use inner::{inner, other};
+    inner();
+    other()
+}",
+    },
+    // naga's `cache_expression_value`: a written array length that is an expression over a
+    // constant of the block (front2 types.rs `block_const`); the module's `LEN` is another.
+    Row {
+        name: "array_length_over_a_block_constant",
+        items: "const LEN: u8 = 9;
+fn f() -> i32 {
+    const LEN: u8 = 2;
+    let a: [i32; LEN as usize] = [3, 4];
+    let [b, _] = a;
+    b
+}",
+    },
 ];
 
 /// The twin of row `local_fn_signature_sees_the_block_import`: the same program with the

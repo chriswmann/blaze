@@ -864,8 +864,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         };
         let (ins, outs): (InPart<'_>, OutPart<'_>) = match from {
             SigFrom::Clause { expr, nth, output, output_trait } => {
-                in_env = self.callee_of(expr).map(|(_, g)| g);
-                let item = self.clause_owner(expr, nth, e)?;
+                let item;
+                (item, in_env) = self.clause_owner(expr, nth, e)?;
                 let clauses = match facts.regions().clauses(item) {
                     Ok(c) => c,
                     Err(u) => return self.refuse(Form::RegionsUnread { item: u.item, why: u.why }, e),
@@ -2496,12 +2496,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// The head whose clause `nth` expected a closure's signature, by the use the type check
     /// filed the clause at (`Cause::Clause { expr, .. }`): a method call's own callee row, else
     /// the fn a value path names.
-    fn clause_owner(&self, expr: ExprId, nth: u32, e: ExprId) -> Result<ItemKey, Refusal> {
-        if let Some((k, _)) = self.callee_of(expr) {
-            return Ok(k);
+    fn clause_owner(&self, expr: ExprId, nth: u32, e: ExprId) -> Result<(ItemKey, Option<blaze_typeck::List>), Refusal> {
+        if let Some((k, args)) = self.callee_of(expr) {
+            return Ok((k, Some(args)));
         }
-        match self.expr_def(expr) {
-            Some(blaze_typeck::Def::Fn(k)) => Ok(k),
+        // A struct literal's clauses are its type's, at the type's arguments; so are a tuple
+        // struct's or variant's constructor's.
+        match (self.expr(expr)?, self.expr_def(expr)) {
+            (Expr::Struct { .. }, _) => match self.node(self.expr_ty(expr)?, e)? {
+                PNode::Adt(k, args) => Ok((k, Some(args))),
+                _ => self.refuse(Form::ClosureClauseUnread { nth }, e),
+            },
+            (_, Some(blaze_typeck::Def::Fn(k))) => Ok((k, None)),
+            (_, Some(blaze_typeck::Def::Ctor { adt, .. })) => match self.node(self.expr_ty(expr)?, e)? {
+                PNode::FnDef(_, args) => Ok((adt, Some(args))),
+                _ => self.refuse(Form::ClosureClauseUnread { nth }, e),
+            },
             _ => self.refuse(Form::ClosureClauseUnread { nth }, e),
         }
     }

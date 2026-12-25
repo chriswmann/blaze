@@ -166,6 +166,13 @@ jobs:
           timeout -k 30 1800 cargo "+$tc" build --locked --release -p scripts --bin smoke
           timeout -k 30 1200 target/release/smoke "{\"blaze\": \"$PWD/target/release/blaze\", \"work\": \"$RUNNER_TEMP/smoke\"}" | tee "$RUNNER_TEMP/quote.txt"
           { echo '```'; cat "$RUNNER_TEMP/quote.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # Shapes real projects needed (harness/programs), each compared with its expected output.
+      - name: the programs of harness/programs
+        run: |
+          set -euo pipefail
+          tc=$(cat pins/toolchain)
+          timeout -k 30 1200 cargo "+$tc" build --locked --release -p scripts --bin programs
+          timeout -k 30 2400 target/release/programs "{\"blaze\": \"$PWD/target/release/blaze\", \"work\": \"$RUNNER_TEMP/programs\"}"
       - name: the x86-64 port's tests (cargo, the interim exception)
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"

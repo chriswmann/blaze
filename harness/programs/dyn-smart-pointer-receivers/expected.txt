@@ -1,0 +1,12 @@
+5
+drop arc
+15
+drop pin
+10
+drop box
+13
+drop cell
+41
+drop disp
+4 8
+drop rc

@@ -32,12 +32,16 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::Vec;
 use blaze_lir::{Flags, Ty, Value};
 use blaze_lir::builder::MemAttrs;
-use blaze_typeck::{Expr, ExprId, PTy};
+use blaze_typeck::{Expr, ExprId, PNode, PTy};
 
+use super::slice_glue::ty_error;
+use super::unwind_ladder::DropStep;
 use super::{Shape, TyErr, V, Walk, malformed, unsupported};
 use crate::BuildError;
+use crate::instance::Instance;
 use crate::layout::Tail;
 
 /// The refusal of a struct or tuple with an unsized tail used by value.
@@ -146,5 +150,72 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         };
         self.push_val(v, None);
         Ok(())
+    }
+
+    /// The drop glue of the struct or tuple of ground type `g` with an unsized tail, `w` the
+    /// address of the wide pointer to it (the Reference, "Destructors"): its own `Drop::drop`,
+    /// its sized fields in order, then its tail, which may be such a struct again: that one's
+    /// `Drop`, fields and tail follow in the same list, so each step's landing owes all after it.
+    pub(super) fn unsized_glue(&mut self, g: PTy, w: Value) -> Result<(), BuildError> {
+        let mut steps = Vec::with_capacity_in(4, self.alloc);
+        let (mut g, mut w) = (g, w);
+        loop {
+            match self.ground_node(g).map_err(ty_error)? {
+                PNode::Dynamic(_) => {
+                    let data = self.b.load(Ty::PTR, Flags::NONE, w, 0, MemAttrs::aligned(3));
+                    let vt = self.b.load(Ty::PTR, Flags::NONE, w, 8, MemAttrs::aligned(3));
+                    steps.push(DropStep::DynGlue { data, vt });
+                    break;
+                }
+                PNode::Str => break,
+                PNode::Slice(elem) => {
+                    if self.needs_drop(elem).map_err(ty_error)? {
+                        let repr = self.repr(elem).map_err(ty_error)?;
+                        let (stride, _) = self.size_align(repr);
+                        let data = self.b.load(Ty::PTR, Flags::NONE, w, 0, MemAttrs::aligned(3));
+                        let len = self.b.load(Ty::I64, Flags::NONE, w, 8, MemAttrs::aligned(3));
+                        let from = self.b.iconst(Ty::I64, 0);
+                        steps.push(DropStep::Elements { elem, data, from, len, stride });
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            let l = self.layout(g).map_err(ty_error)?;
+            if !self.has_unsized_tail(l) {
+                return Err(malformed("the unsized glue asked of a sized type"));
+            }
+            let layout = &self.layouts[l as usize];
+            let (needs_drop, shape, drop_fn) = (layout.needs_drop, layout.shape, layout.drop_fn);
+            // Nothing below drops: `ManuallyDrop` keeps its field, whatever its tail needs.
+            if !needs_drop {
+                break;
+            }
+            let Shape::Fields { first, len } = shape else {
+                return Err(malformed("an unsized aggregate that is not a struct or a tuple"));
+            };
+            let last = first.checked_add(len).and_then(|end| end.checked_sub(1)).ok_or(malformed("an unsized aggregate with no field"))?;
+            let addr = self.b.load(Ty::PTR, Flags::NONE, w, 0, MemAttrs::aligned(3));
+            if let Some(item) = drop_fn {
+                let id = self.ls_of(g).map_err(ty_error)?;
+                let ty = if self.ls.dyn_chain(id).is_some() { Ty::PTR } else { Ty::I64 };
+                let meta = self.b.load(ty, Flags::NONE, w, 8, MemAttrs::aligned(3));
+                let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
+                steps.push(DropStep::Impl { instance: Instance { item, args }, p: addr, meta: Some((meta, ty)) });
+            }
+            for row in first..last {
+                let (_, off, repr) = self.layout_fields[row as usize];
+                if self.repr_needs_drop(repr) {
+                    let off = i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?;
+                    steps.push(DropStep::Field { g: self.layout_field_tys[row as usize], at: (addr, off) });
+                }
+            }
+            let off = i32::try_from(self.layout_fields[last as usize].1).map_err(|_| malformed("a field offset past i32"))?;
+            let tail = self.layout_field_tys[last as usize];
+            let (to, to_off) = self.unsized_part(g, (w, 0), off, true).map_err(ty_error)?;
+            g = tail;
+            w = self.address((to, to_off));
+        }
+        self.drops_with_ladder(&steps, false)
     }
 }

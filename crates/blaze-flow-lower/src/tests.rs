@@ -2017,6 +2017,28 @@ fn closure_let_wild_uncaptured_outer_local_is_no_op_but_deref_checks_borrow() {
         assert!(rep.moves.is_empty() && rep.borrows.is_empty(), "POSITIVE: clean: {:?}", rep.borrows);
     }
 
+    // POSITIVE: `fn dlopen_ok(path: &S) { let c = move || { match path { _ => {} } }; }`
+    {
+        let mut b = Bb::new();
+        let p_path = b.param("path");
+        let l_path = b.local(p_path);
+        let w = b.wild();
+        let arm = b.block(&[], None);
+        let c_body = b.match_(l_path, &[(w, arm)]);
+        let cl = b.move_closure(&[], c_body);
+        let pc = b.bind("c");
+        let st_c = b.let_(pc, None, cl);
+        let root = b.block(&[st_c], None);
+        let view = b.view(f_ok, root);
+        let mut ck = crate::region_fixture::checked(&fx, &view);
+        let regions = world.sigs.decls.lay(fx.t.view(), &mut ck.types);
+        let with = crate::region_fixture::WithRegions { base: &world, regions: &regions };
+        let cf = crate::lower_closure_external(&view, &ck, cl, &with, crate::region_fixture::alloc())
+            .expect("POSITIVE: `match path { _ => {} }` in closure must not fail with UnknownLocal");
+        let rep = blaze_flow::check(&cf.lowered.flow, crate::region_fixture::alloc()).expect("check");
+        assert!(rep.moves.is_empty() && rep.borrows.is_empty(), "POSITIVE: clean: {:?}", rep.borrows);
+    }
+
     // NEGATIVE: `fn dlopen_deref_bad(mut s: S) { let r = &s; let m = &mut s; let _ = *r; use_mut(m); }`
     // Deref `*r` inside `let _ = *r;` MUST NOT be skipped (it reads through `r`, invalidating `m`!).
     {

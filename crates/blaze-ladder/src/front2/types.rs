@@ -1548,6 +1548,53 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         Ok(found)
     }
 
+    /// The constant expression at `at`, of type `ty`, written in a type of block `scope` of a
+    /// body, when it names an item one of the body's blocks declares or imports: naga's
+    /// `const VEC_LENGTH: u8 = 4; let parts: [_; VEC_LENGTH as usize] = ..`. It is filed in that
+    /// block (body.rs `body_anon` does the same for a `[x; N]` expression's length); read at the
+    /// module, the name was "cannot find value". `None`: no block binds a name of it, and it is
+    /// read as any type's constant is ([`Builder::const_term`]).
+    #[expect(clippy::too_many_arguments, reason = "one constant expression: where it is, its block and its type")]
+    fn block_const(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, scope: Option<u32>, at: lf::BodyRange, ty: PTy, r: Range) -> Result<Option<PTy>, Why> {
+        let source = v.text_at(at)?;
+        if !block_names(env, scope, source) {
+            return Ok(None);
+        }
+        let Some(body) = env.body else { return Ok(None) };
+        let Some((owner, scope)) = body.locals.scope_or_declared(body.owner, scope) else { return Ok(None) };
+        let text = source.trim();
+        let self_ = super::const_open::ground_self(tys.view(), env, text);
+        if self_.is_none() && super::anon::mentions(text, env.params) {
+            return Err(Why::Unsupported("a constant expression over a generic parameter", r));
+        }
+        let node = tys.view().get(ty).copied().unwrap_or(PNode::Infer);
+        let refused = || Why::ConstPath(Box::from(text), r);
+        let ask = super::anon::Ask::in_body(body.module, node, text, owner, scope, self_).ok_or_else(refused)?;
+        let mut marks = v.marks_in(at, self.heads.mark_alloc().ok_or_else(refused)?)?;
+        // From `source`'s start to `text`'s.
+        let leading = (source.len() - source.trim_start().len()) as u32;
+        marks.retain_mut(|(start, _)| {
+            let inside = (leading..leading + text.len() as u32).contains(start);
+            *start = start.saturating_sub(leading);
+            inside
+        });
+        let ask = ask.carry_marks(marks);
+        let need = ask.need;
+        // Tried and refused by the evaluator: refused by its reason, never asked again.
+        if let Some(why) = self.heads.anon_failed(need) {
+            return Err(Why::ConstPath(format!("{text}: {why}").into_boxed_str(), r));
+        }
+        let bits = super::anon::body_value(self.heads, ask, r)?;
+        let val_ty = match node {
+            PNode::Infer => match self.heads.const_ty(need) {
+                Some(found) => intern(tys, found)?,
+                None => ty,
+            },
+            _ => ty,
+        };
+        intern(tys, PNode::ConstValue { ty: val_ty, bits }).map(Some)
+    }
+
     /// A path's generic arguments in written order: each type argument from `kids` (as
     /// [`children`] listed them: a qualified path's self type first), each const argument
     /// and each one-name argument (`N`: a type if the name is a type parameter or resolves in
@@ -1665,7 +1712,18 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         let ar = v.site(at)?;
                         let text = v.text_at(at)?;
                         let want = |tys: &mut PortableTys<'_>| self.const_want(tys, env, v, target, index, ar);
-                        self.const_term(tys, env, text, ar, &want)?
+                        let block = v.path(p)?.scope.map(|s| s.0);
+                        let made = match block_names(env, block, text) {
+                            true => {
+                                let ty = want(tys)?;
+                                self.block_const(tys, env, v, block, at, ty, ar)?
+                            }
+                            false => None,
+                        };
+                        match made {
+                            Some(made) => made,
+                            None => self.const_term(tys, env, text, ar, &want)?,
+                        }
                     }
                     lf::GenericArg::AssocType { args, .. } if args.len == 0 => {
                         let made = next.next().ok_or_else(|| Why::Program("a type argument is missing".into(), r))?;
@@ -1893,7 +1951,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     Some(bits) => intern(tys, PNode::ConstValue { ty: usize_ty, bits })?,
                     None => match body_const_len(&self.resolver, self.marks, self.heads, env, v, t, text, lr)? {
                         Some(bits) => intern(tys, PNode::ConstValue { ty: usize_ty, bits })?,
-                        None => self.const_term(tys, env, text, lr, &|_| Ok(usize_ty))?,
+                        None => match self.block_const(tys, env, v, type_scope(v, t)?.map(|s| s.0), at, usize_ty, lr)? {
+                            Some(made) => made,
+                            None => self.const_term(tys, env, text, lr, &|_| Ok(usize_ty))?,
+                        },
                     },
                 };
                 intern(tys, PNode::Array(kids[0], n))
@@ -2759,6 +2820,14 @@ fn type_scope(v: &View<'_>, t: lf::TypeId) -> Result<Option<lf::ScopeId>, Why> {
         }
     }
     Ok(None)
+}
+
+/// Whether the constant expression `text`, written in block `scope` of the body of `env`, names
+/// an item one of the body's blocks binds ([`super::locals::Locals::binds_a_word_of`]).
+fn block_names(env: &Env<'_>, scope: Option<u32>, text: &str) -> bool {
+    env.body.is_some_and(|body| {
+        body.locals.scope_or_declared(body.owner, scope).is_some_and(|(owner, scope)| body.locals.binds_a_word_of(owner, scope, text))
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "one lookup of a body-local array type length")]

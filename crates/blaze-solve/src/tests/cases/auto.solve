@@ -303,3 +303,18 @@ goal wf(fn(str) -> u8) => yes
 case wf_projection_yes = eval_ctxt/mod.rs::compute_well_formed_goal
 # unsure: the alias may be normalized before the WellFormed goal is asked
 goal wf(<u32 as Add<u32>>::Output) => yes
+
+# core's `AtomicPtr<D>` in `D` itself (tracing's `DefaultCallsite { next: AtomicPtr<Self> }`): the
+# field's type is a projection of the raw pointer to `D`, whose impl asks `D: Sized`.
+case auto_through_a_field_projected_from_itself = search_graph/mod.rs::evaluate_goal
+trait Atomical: Sized { type Storage: Sized; }
+struct Aligned<T>(T)
+impl<T: Sized> Atomical for *mut T { type Storage = Aligned<*mut T>; }
+struct UCell<T>(T)
+struct Atom<T: Atomical>(UCell<<T as Atomical>::Storage>)
+impl<T: Atomical> Sync for Atom<T>
+struct Callsite(u8, Atom<*mut Callsite>)
+goal Callsite: Sized => yes
+goal *mut Callsite: Atomical => yes
+goal Atom<*mut Callsite>: Sized => yes
+goal Callsite: Sync => yes

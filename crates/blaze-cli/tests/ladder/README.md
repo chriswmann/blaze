@@ -2138,7 +2138,7 @@ Done by the successor (2026-11-16 03:00; lib.rs "Adjustments", "Drops"):
       concrete to `dyn` stores (data, `vtable_addr`); upcast: same principal or `Upcast::Prefix` copies,
       `Upcast::Load(slot)` loads one word; `principal()` reads a ground `Dynamic`. New `BuildError::Vtable`.
     - walk.rs `call` -> `dyn_slot` (Self is `Dynamic` and the principal's `Shape::slot` has the item) -> `dyn_call`:
-      receiver passed thin via `thin_receiver` (`&`, `&mut`, raw, `Box` lang ADT `OwnedBox`; Rc/Arc/Pin refused by name).
+      receiver passed thin via `thin_receiver` (`&`, `&mut`, raw, `Box`, `Rc`, `Arc` and a `Pin` of one; a smart pointer with an allocator of its own refused by name).
     - instance.rs: `dyn` types now ground and key (tags 16-19), so `size_of_val::<dyn Tr>` and generic fns at `dyn` build.
     - Tests: crates/blaze-build/src/tests/objects.rs (checker's `Fx`, run natively through `tests.rs`
       `run_native_vt` + `Tables`): size/align of two objects, calls reaching two impls and a supertrait's method,

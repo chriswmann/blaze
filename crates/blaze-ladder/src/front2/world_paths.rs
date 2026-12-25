@@ -490,6 +490,7 @@ pub(super) fn expand_local_use<'n, 'a, 'b, 'l: 'a, S: super::source::NamesSource
     let mut abs = row.abs;
     let mut cur_scope = row.scope;
     let mut first_mark = row.first_mark;
+    let mut current = row;
     let mut prefix = SmallPathBuf::with_capacity(row.path.len() + tail.len(), alloc);
     for &seg in row.path.iter() {
         prefix.push(seg, alloc);
@@ -504,6 +505,9 @@ pub(super) fn expand_local_use<'n, 'a, 'b, 'l: 'a, S: super::source::NamesSource
             break;
         }
         let Some(item) = locals.find(owner, Some(cur_scope), head, LocalNs::Type) else { break };
+        if current.is_use_beside(&item) {
+            break;
+        }
         if item.kind.in_block_module() {
             match item.module {
                 Some(m) => {
@@ -535,6 +539,7 @@ pub(super) fn expand_local_use<'n, 'a, 'b, 'l: 'a, S: super::source::NamesSource
                 next.push(seg, alloc);
             }
             prefix = next;
+            current = item;
             abs = item.abs;
             cur_scope = item.scope;
             first_mark = item.first_mark;

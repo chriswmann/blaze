@@ -42,7 +42,7 @@ goal Wrap<Nest<Nest<Nest<Nest<u8>>>>>: Deep => yes
 
 /// Each `(case, limit)` of `asks` in turn on ONE solver (its global cache kept across them),
 /// with its answer.
-fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
+fn ask_in_order(asks: &[(&str, u32, u32)]) -> Vec<Answer> {
     let r = (|| -> Result<Vec<Answer>, String> {
         let prelude = parse_file(PRELUDE).map_err(|e| format!("the prelude: {e}"))?;
         let f = parse_file(FIXTURE).map_err(|e| format!("the fixture: {e}"))?;
@@ -60,7 +60,7 @@ fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let env = solver.env(&mut tys, &world, &[], &mut reads).map_err(|s| format!("the env: {s:?}"))?;
         let mut out = Vec::new();
-        for &(name, limit) in asks {
+        for &(name, limit, rerun) in asks {
             let case = f.cases.iter().find(|c| c.name == name).ok_or_else(|| format!("no case `{name}`"))?;
             let [g] = &case.goals[..] else { return Err(format!("`{name}`: one goal")) };
             let CheckA::Goal(p) = &g.check else { return Err(format!("line {}: not a goal", g.line)) };
@@ -71,7 +71,7 @@ fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
                 world.names.pred(&mut a, sc, g.line, p, &mut cl).map_err(|e| format!("line {}: {e}", g.line))?;
             }
             let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
-            solver.set_recursion_limit(limit);
+            solver.set_recursion_limits(limit, rerun);
             let a = solver
                 .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
                 .map_err(|s| format!("`{name}` at limit {limit}: the solve stopped: {s:?}"))?;
@@ -93,13 +93,26 @@ fn overflowed(a: Answer) -> bool {
 /// overflows, so the answer depends on the depth and the first assertion is the cache's.
 #[test]
 fn a_parent_of_an_overflow_cache_hit_is_not_reused_deeper() {
-    let [child, shallow, deep] = ask_in_order(&[("child", 2), ("parent", 3), ("parent", 64)])[..] else { panic!("three answers") };
+    let [child, shallow, deep] = ask_in_order(&[("child", 2, 2), ("parent", 3, 3), ("parent", 64, 64)])[..] else { panic!("three answers") };
     assert!(overflowed(child), "the child overflows at limit 2: {child:?}");
     assert!(overflowed(shallow), "the parent at limit 3 meets the child's overflow: {shallow:?}");
     assert_eq!(deep, Answer::Yes, "at limit 64 the parent holds; never the limit-3 overflow from the cache");
 
-    let [fresh_deep] = ask_in_order(&[("parent", 64)])[..] else { panic!("one answer") };
+    let [fresh_deep] = ask_in_order(&[("parent", 64, 64)])[..] else { panic!("one answer") };
     assert_eq!(fresh_deep, Answer::Yes, "CONTROL: a fresh solver at limit 64: the parent holds");
-    let [fresh_shallow] = ask_in_order(&[("parent", 3)])[..] else { panic!("one answer") };
+    let [fresh_shallow] = ask_in_order(&[("parent", 3, 3)])[..] else { panic!("one answer") };
     assert!(overflowed(fresh_shallow), "CONTROL: a fresh solver at limit 3: the parent overflows: {fresh_shallow:?}");
+}
+
+/// A root goal that overflows is asked again at the rerun's limit, and that answer stands only
+/// when it does not overflow. CONTROL: with no rerun (both limits 3) the same goal overflows, so
+/// the first answer is the rerun's.
+#[test]
+fn an_overflowed_root_is_asked_again_deeper() {
+    let [deeper] = ask_in_order(&[("parent", 3, 64)])[..] else { panic!("one answer") };
+    assert_eq!(deeper, Answer::Yes, "the rerun at 64 holds");
+    let [once] = ask_in_order(&[("parent", 3, 3)])[..] else { panic!("one answer") };
+    assert!(overflowed(once), "CONTROL: with no rerun it overflows: {once:?}");
+    let [both] = ask_in_order(&[("parent", 2, 3)])[..] else { panic!("one answer") };
+    assert!(overflowed(both), "a rerun that overflows too leaves the overflow: {both:?}");
 }

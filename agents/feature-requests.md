@@ -1379,3 +1379,43 @@ crate that showed it.
   read** ("another process's cleanup slice replaced since"). Running it again works.
 - **Seen once, not traced: with the disk full (0 bytes free), a build of giverny was still running at
   1400 s, where 954 s is its whole time otherwise. A failed write should stop it by name.
+- **Fixed: `extern "system"` was refused as a fn pointer's convention**; it is C's outside 32-bit Windows.
+- **Fixed: `self: Rc<Self>`, `Arc<Self>` and `Pin<..>` methods of a `dyn Trait`** were unbuilt: only `Box`
+  receivers were passed as their thin pointer.
+- **Fixed: a closure that matches a place it does not read** (`match x { _ => .. }`) was refused as using
+  a place it had not captured.
+- **Fixed: a struct literal and a tuple constructor did not register their type's where-clauses**, so an
+  inference variable only a bound decides stayed open. **Missing**: no region relation between a
+  literal's closure signature and the type's arguments.
+- **Fixed: a hidden inherent method or const stopped the search for a visible one of the same name**;
+  only when none is visible is it E0624. **Missing**: a private inherent const still counts as visible.
+- **Fixed: a coercion to a `?Sized` parameter's reference, and `&[T; N] as *const T` with `T` open**
+  (`coerce.rs` `bound_without_sized`, `cast.rs` `array_ptr_cast`).
+- **Fixed: a goal over a component of nested cycles took a number of steps exponential in it**
+  (`Send` of wgpu's hub passed the 4 M step cap). The solver now keeps provisional answers when a head
+  pops, as rustc's `rebase_provisional_cache_entries` does. A test asks 3000 random graphs against
+  plain reachability; keeping them across a head's rerun without a check was caught by it.
+- **Fixed: `Send` of wgpu's boxed adapter futures overflowed the depth limit.** rustc asks an overflowed
+  root again at twice the depth, and so does the solver now. **Missing**: a crate's own
+  `#![recursion_limit]` never reaches the solver.
+- **Fixed: explaining a refused goal solved each shared goal again under every path to it.**
+- **Fixed: a block's `use` that binds only a value hid the type of the same name; a macro-written `use a::b;
+  use b::C;` and `use inner::{inner, other};` in a block were read as cycles or not found.**
+- **Fixed: an array length or const argument over a block's own constant** (`[_; LEN as usize]` in a
+  written type) was read at the module: E0425, or the module's constant of the same name.
+- **Mistake: that second case was silent.** A plain-path length had been fixed alone earlier; the sibling
+  forms (an expression, a const argument) were not swept (rule 54).
+- **Built: x86-64 `asm!` with `[reg]` memory operands, `lock`, and xmm operands** (crossbeam's fence, libm).
+- **Fixed: `D { next: AtomicPtr<D> }: Sync` was ambiguous** (tracing's `DefaultCallsite`), once the solver
+  stopped rerunning undecided heads. A projection's trait goal met on the stack was answered as a cycle,
+  with no proof named; the reference proves it inline, and so does the solver now.
+- **Mistake: the solver's own tests passed while it refused a common program.** Only a build of a large
+  project showed it. The case is now in `auto.solve`; a changed solver should be run over a real project
+  before it is believed.
+- **Built: drop glue of a struct with an unsized tail that needs drop** (`Mutex<dyn Tr>`, `RefCell<[T]>`,
+  a `Drop` impl on `Own<dyn Tr>`), and drops of `repr(packed)` parts below their alignment, moved to an
+  aligned place first.
+- **Fixed, wrong behaviour on every target: a struct whose only part needing drop was its unsized tail
+  counted as needing no drop**, so `Box<S<dyn Tr>>` leaked its tail where a prefix field needed none.
+- **Built: `harness/programs`**, run by `scripts/src/bin/programs.rs` and CI: small programs of the shapes
+  above, each compared with its expected output, for the drop log noted as missing earlier.

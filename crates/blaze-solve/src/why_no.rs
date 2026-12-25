@@ -2,9 +2,9 @@
 //! that answers No by itself (`Solver::why_no`).
 //!
 //! It is on demand, never a mode: the caller asks it only for a goal it reports as unmet, and
-//! the solver evaluates that one goal again, framing every goal under it (no fast path, no
-//! global cache, no shared answer, no ADT summary, so each step is a frame whose candidates
-//! are seen), and keeps per framed input the FIRST of its candidates whose nested goal had no
+//! the solver evaluates that one goal again, framing every goal under it once (no fast path, no
+//! shared answer, no ADT summary, and the global cache only for a goal this evaluation framed
+//! already, so each step is a frame whose candidates are seen), and keeps per framed input the FIRST of its candidates whose nested goal had no
 //! solution, with the goal that failed and how the candidate reached it ([`Reach`]). The walk
 //! then goes from the root's input along those rows to the first input with none: the leaf,
 //! classified by what its candidates met ([`Leaf`]).
@@ -181,16 +181,19 @@ pub(crate) struct Row {
 /// The rows of one `why_no` evaluation.
 pub(crate) struct NoLog<'a> {
     rows: Vec<Row, Alloc<'a>>,
+    /// Per input: whether it was framed, a row kept or not.
+    framed: Vec<bool, Alloc<'a>>,
 }
 
 impl<'a> NoLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> NoLog<'a> {
-        NoLog { rows: Vec::new_in(alloc) }
+        NoLog { rows: Vec::new_in(alloc), framed: Vec::new_in(alloc) }
     }
 
     /// Empty, for the next `why_no`.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.framed.clear();
     }
 
     fn row_mut(&mut self, input: u32) -> Option<&mut Row> {
@@ -211,6 +214,18 @@ impl<'a> NoLog<'a> {
     /// [`Leaf::NoImpl`]).
     pub fn framed(&mut self, input: u32) {
         let _ = self.row_mut(input);
+        let at = input as usize;
+        if self.framed.len() <= at {
+            self.framed.resize(at + 1, false);
+        }
+        self.framed[at] = true;
+    }
+
+    /// Whether `input` was framed: its candidates were seen, so its cached answer serves. Solving
+    /// it again under each goal that needs it is exponential in shared fields (wgpu's
+    /// `Ready<Result<Adapter, _>>: Send`).
+    pub fn was_framed(&self, input: u32) -> bool {
+        self.framed.get(input as usize).is_some_and(|&f| f)
     }
 
     /// Candidate `c` of `input` was refused by its rule (`negative`: an impl refused by its
