@@ -118,8 +118,8 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
                 true
             });
             super::anon::Ask::in_body(types_at, ty_node, text, body.owner, scope.0, self_).map(|a| a.carry_marks(marks))
-        } else if let Some((self_ty, self_node)) = self_ {
-            super::anon::Ask::of_self(types_at, ty_node, inner, self_ty, self_node).map(|a| a.at_item(Some(written_in)))
+        } else if let Some(self_) = self_ {
+            super::anon::Ask::of_self(types_at, ty_node, inner, self_).map(|a| a.at_item(Some(written_in)))
         } else {
             super::anon::Ask::of(types_at, ty_node, inner).map(|a| a.at_item(Some(written_in)))
         };

@@ -1408,7 +1408,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // anonymous constant is filed with that `Self` in scope. Every other expression is
         // read as before; one over a generic parameter is refused there by name.
         let (bits, eval_ty) = match super::const_open::ground_self(tys.view(), env, text) {
-            Some((self_ty, self_node)) => super::anon::self_value_typed(self.heads, env.module, self.at, node, orig_text, text, self_ty, self_node, active_marks, orig_owner, inherent_edits, r)?,
+            Some(self_) => super::anon::self_value_typed(self.heads, env.module, self.at, node, orig_text, text, self_, active_marks, orig_owner, inherent_edits, r)?,
             None => self.const_value_bits_owned_typed(env, orig_text, text, r, node, orig_owner, inherent_edits)?,
         };
         let ty = if node == Some(PNode::Infer) {

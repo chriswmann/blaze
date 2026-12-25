@@ -127,28 +127,97 @@ fn names_param(text: &str, params: &[(Name, u32)]) -> bool {
     false
 }
 
-/// `Self`'s type and node when the constant expression `text` names `Self`, names no generic
-/// parameter in scope, and `Self` is GROUND and nameable by a key from text: a built-in type
-/// (`impl u16 { .. size_of::<Self>() .. }`) or an ADT with no generic arguments. Then the
-/// expression has a value at the head (state one). `None` for every other expression: one
-/// that does not name `Self` (the module's anonymous constant, as before), and an OPEN one
-/// (a parameter named; `Self` in a trait, where it is a parameter; a `Self` with generic
-/// arguments, whose identity is not one key), which the caller refuses by name.
-pub(super) fn ground_self(tys: PTys<'_>, env: &Env<'_>, text: &str) -> Option<(PTy, PNode)> {
+/// What `Self` is in an expression that names it where it is ground: its type, and that type
+/// written from text alone ([`spelled`]), which the expression's key holds (rule 21).
+#[derive(Clone, Debug)]
+pub struct GroundSelf {
+    pub ty: PTy,
+    pub spelled: Box<str>,
+}
+
+/// `Self` when the constant expression `text` names it, names no generic parameter in scope, and
+/// `Self` is GROUND: a type with no parameter, hole or projection in it (`impl u16 { ..
+/// size_of::<Self>() .. }`; polars_parquet's `impl NativeType for [u32; 3] { type Bytes = [u8;
+/// size_of::<Self>()]; }`). Then the expression has a value at the head (state one). `None` for
+/// every other expression: one that does not name `Self` (the module's anonymous constant, as
+/// before), and an OPEN one (a parameter named; `Self` in a trait, where it is a parameter),
+/// which the caller refuses by name.
+pub(super) fn ground_self(tys: PTys<'_>, env: &Env<'_>, text: &str) -> Option<GroundSelf> {
     ground_self_in(tys, env.self_, env.params, text)
 }
 
-pub(super) fn ground_self_in(tys: PTys<'_>, self_: SelfTy, params: &[(Name, u32)], text: &str) -> Option<(PTy, PNode)> {
+pub(super) fn ground_self_in(tys: PTys<'_>, self_: SelfTy, params: &[(Name, u32)], text: &str) -> Option<GroundSelf> {
     if !super::anon::mentions(text, &[]) || names_param(text, params) {
         return None;
     }
-    let SelfTy::Ty(t, _) = self_ else { return None };
-    let node = tys.get(t).copied()?;
-    match node {
-        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str => Some((t, node)),
-        PNode::Adt(_, args) if args.len == 0 => Some((t, node)),
-        _ => None,
+    let SelfTy::Ty(ty, _) = self_ else { return None };
+    let mut spelled = String::new();
+    spell(tys, ty, 0, &mut spelled)?;
+    Some(GroundSelf { ty, spelled: spelled.into_boxed_str() })
+}
+
+/// The deepest type [`spell`] writes.
+const DEEPEST_SELF: u32 = 32;
+
+/// Writes `t` into `out`: a built-in type by its name, an ADT by its key, an argument, element
+/// or length inside its parent's brackets, so no two types are written alike. `None` for a type
+/// that is not ground, or whose identity is not text (a closure, an opaque type, a fn pointer).
+fn spell(tys: PTys<'_>, t: PTy, depth: u32, out: &mut String) -> Option<()> {
+    use core::fmt::Write as _;
+    if depth > DEEPEST_SELF {
+        return None;
     }
+    let all = |list, out: &mut String| {
+        for &t in tys.list(list).ok()? {
+            spell(tys, t, depth + 1, out)?;
+            out.push(',');
+        }
+        Some(())
+    };
+    match tys.get(t).copied()? {
+        PNode::Float(f) => write!(out, "{f:?}").ok()?,
+        PNode::Str => out.push_str("str"),
+        PNode::Never => out.push('!'),
+        PNode::Adt(adt, args) => {
+            write!(out, "the type {:x}", adt.0).ok()?;
+            if args.len != 0 {
+                out.push('<');
+                all(args, out)?;
+                out.push('>');
+            }
+        }
+        PNode::Tuple(items) => {
+            out.push('(');
+            all(items, out)?;
+            out.push(')');
+        }
+        PNode::Array(elem, len) => {
+            out.push('[');
+            spell(tys, elem, depth + 1, out)?;
+            out.push(';');
+            spell(tys, len, depth + 1, out)?;
+            out.push(']');
+        }
+        PNode::Slice(elem) => {
+            out.push('[');
+            spell(tys, elem, depth + 1, out)?;
+            out.push(']');
+        }
+        PNode::Ref(m, to) => {
+            write!(out, "&{m:?} ").ok()?;
+            spell(tys, to, depth + 1, out)?;
+        }
+        PNode::Ptr(m, to) => {
+            write!(out, "*{m:?} ").ok()?;
+            spell(tys, to, depth + 1, out)?;
+        }
+        PNode::ConstValue { ty, bits } => {
+            write!(out, "{bits}:").ok()?;
+            spell(tys, ty, depth + 1, out)?;
+        }
+        prim => out.push_str(super::anon::prim_name(prim)?),
+    }
+    Some(())
 }
 
 /// The most parentheses and braces around a repeat length's name that are looked through.

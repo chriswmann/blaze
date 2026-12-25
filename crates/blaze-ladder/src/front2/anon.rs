@@ -47,6 +47,7 @@ use blaze_scope::crate_roots::TextMarks;
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, Name, PNode};
 
+use super::const_open::GroundSelf;
 use super::heads::{FnHead, FnQualifiers, Store};
 use super::keys::{KeyClash, Keys, MemberKind, anon_const_key, checker_of};
 use super::preds::Preds;
@@ -416,47 +417,40 @@ impl Ask {
     /// (front2/const_open.rs `ground_self`; der's `impl DecodeValue for u128`: "let mut buf =
     /// [0u8; (Self::BITS as usize / 8) + UNSIGNED_HEADROOM];" beside a body's `const
     /// UNSIGNED_HEADROOM`): the head is filed with both the block and that `Self` in scope,
-    /// and the key says what `Self` is as [`Ask::of_self`]'s does. `None` as [`Ask::of`], or
-    /// when `self_`'s node is neither a built-in type nor an ADT with no arguments.
-    pub fn in_body(module: LibKey, ty: PNode, text: &str, owner: ItemKey, scope: u32, self_: Option<(tc::PTy, PNode)>) -> Option<Ask> {
+    /// and the key says what `Self` is as [`Ask::of_self`]'s does. `None` as [`Ask::of`].
+    pub fn in_body(module: LibKey, ty: PNode, text: &str, owner: ItemKey, scope: u32, self_: Option<GroundSelf>) -> Option<Ask> {
         let text = text.trim();
         let prim = written_ty(ty, text)?;
         if text.is_empty() {
             return None;
         }
-        let name = match self_ {
+        let name = match &self_ {
             None => format!("{prim}: {text} in the body {:x} at block {scope}", owner.0),
-            Some((_, PNode::Adt(adt, args))) if args.len == 0 => format!("{prim}: {text} in the body {:x} at block {scope} where Self is the type {:x}", owner.0, adt.0),
-            Some((_, other)) => format!("{prim}: {text} in the body {:x} at block {scope} where Self is {}", owner.0, PRIMS.iter().find(|(_, n)| *n == other)?.0),
+            Some(it) => format!("{prim}: {text} in the body {:x} at block {scope} where Self is {}", owner.0, it.spelled),
         }
         .into_boxed_str();
         let need = body_need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: self_.map(|(t, _)| t), body: Some((owner, scope)), at: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, name, text: text.into(), self_ty: self_.map(|it| it.ty), body: Some((owner, scope)), at: None, head_owner: None, marked: None })
     }
 
     /// The anonymous constant `text` of type `ty` written in `module` where `Self` is the
-    /// ground type `self_ty` (its node `self_node`: a built-in type, or an ADT with no generic
-    /// arguments: front2/const_open.rs `ground_self`). The pinned core, library/core/src/num/
+    /// ground type `self_` (front2/const_open.rs `ground_self`). The pinned core, library/core/src/num/
     /// uint_macros.rs, in `impl u16`: "pub const fn from_le_bytes(bytes: [u8;
     /// size_of::<Self>()]) -> Self". Its head is filed with that `Self` in scope
     /// ([`file_asked`]), so the expression is lowered and checked as written. Its key is a
-    /// function of (the module, the type, the text, WHAT `Self` IS): `Self` by its built-in
-    /// name or its ADT's key (a key from text), so `size_of::<Self>()` of `impl u16` and of
+    /// function of (the module, the type, the text, WHAT `Self` IS): `Self` as
+    /// [`GroundSelf`] spells it from text, so `size_of::<Self>()` of `impl u16` and of
     /// `impl u32` in one module are two records (rule 21), and one head asked from two
-    /// places is one. `None` as [`Ask::of`], or when `self_node` is neither.
-    pub fn of_self(module: LibKey, ty: PNode, text: &str, self_ty: tc::PTy, self_node: PNode) -> Option<Ask> {
+    /// places is one. `None` as [`Ask::of`].
+    pub fn of_self(module: LibKey, ty: PNode, text: &str, self_: GroundSelf) -> Option<Ask> {
         let text = text.trim();
         let prim = written_ty(ty, text)?;
         if text.is_empty() {
             return None;
         }
-        let name = match self_node {
-            PNode::Adt(adt, args) if args.len == 0 => format!("{prim}: {text} where Self is the type {:x}", adt.0),
-            other => format!("{prim}: {text} where Self is {}", PRIMS.iter().find(|(_, n)| *n == other)?.0),
-        }
-        .into_boxed_str();
+        let name = format!("{prim}: {text} where Self is {}", self_.spelled).into_boxed_str();
         let need = need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: Some(self_ty), body: None, at: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, name, text: text.into(), self_ty: Some(self_.ty), body: None, at: None, head_owner: None, marked: None })
     }
 
     /// This expression as `item`, a library item, writes it. One that calls a macro reads the
@@ -669,15 +663,14 @@ pub fn self_value_typed<H: super::types::Heads + ?Sized>(
     ty: Option<PNode>,
     orig_source: &str,
     text: &str,
-    self_ty: tc::PTy,
-    self_node: PNode,
+    self_: GroundSelf,
     marks: Option<TextMarks<'_>>,
     head_owner: Option<(HeadOwner, Option<&str>, Option<HeadSite<'_>>)>,
     edits: Option<AVec<'static, TextEdit>>,
     r: blaze_surface::Range,
 ) -> Result<(u128, Option<PNode>), Why> {
     let source = text.trim();
-    let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, source, self_ty, self_node)) else { return Err(Why::ConstPath(source.into(), r)) };
+    let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, source, self_)) else { return Err(Why::ConstPath(source.into(), r)) };
     ask = ask.at_item(item);
     if let Some(alloc) = heads.mark_alloc() {
         let carried_marks = if let Some(marks) = marks {

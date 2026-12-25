@@ -17,7 +17,8 @@
 //!   local has field flags from `scan_update_moves`);
 //! - a temporary base (`..make()`, `..S { .. }`): its `hold_temp` entry becomes a
 //!   `Held::Moved` with a word of its own, as `move_temp_field` makes it, so its statement's
-//!   end drops what is left.
+//!   end drops what is left; so is a place inside a temporary, through its boxes too
+//!   (`..*field.clone()` of a `Box<Field>`), whose part is the field at the end of that path.
 //! Refused by name: a taken field that needs drop out of a base whose type implements `Drop`
 //! (E0509) or behind a pointer or in a static (E0507), out of a temporary not held to its
 //! statement's end, of a zero-sized part, and more than 64 parts of one value.
@@ -219,47 +220,27 @@ impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, A> {
             self.clear_bit(mask, bit);
             return Ok(());
         }
-        if self.is_place_expr(base)? {
-            return Err(unsupported(
-                e,
-                "a struct update moving a field that needs drop out of a place that is not a local's field path (behind a reference or a pointer, or a static: E0507)",
-            ));
-        }
-        let found = self
-            .scope_pats
-            .iter()
-            .rposition(|h| matches!(*h, Held::Rest { at: a, variant: None, .. } | Held::Moved { at: a, .. } if a == src));
-        let Some(i) = found else {
-            if !self.live {
-                // Unreachable code: nothing runs, nothing is held (`Task::Spill` held nothing).
-                return Ok(());
+        // A temporary, or a place inside one, through its boxes too: polars_arrow's `Field {
+        // dtype, ..*field.clone() }` takes the rest out of a `Box<Field>`, whose allocation and
+        // unmoved `dtype` drop at the statement's end.
+        let (temp, start, len, held_at) = if self.is_place_expr(base)? {
+            let Some((temp, start, len, drops, off, has_box)) = self.temp_path_steps(base, 0)? else {
+                return Err(unsupported(
+                    e,
+                    "a struct update moving a field that needs drop out of a place that is neither a local's nor a temporary's (behind a reference or a pointer, or a static: E0507)",
+                ));
+            };
+            if drops {
+                self.moves.steps.truncate(start as usize);
+                return Err(unsupported(e, "a struct update moving a field out of a type that implements `Drop` (E0509)"));
             }
-            let t = self.adjusted_ty(base)?;
-            let g = self.ground_ty(t).map_err(|error| Self::ty_err(base, error))?;
-            if !self.needs_drop(g).map_err(|error| Self::ty_err(base, error))? {
-                // A temporary whose own type needs no drop (e.g. `ManuallyDrop<T>`) was never held.
-                return Ok(());
-            }
-            return Err(unsupported(e, "a struct update moving a field out of a temporary base not held to its statement's end (an extended temporary)"));
+            let held_at = if has_box { self.moves.temp_spills.iter().rev().find(|&&(b, _)| b == temp).map(|&(_, at)| at) } else { Some((src.0, src.1 - off)) };
+            (temp, start, len, held_at)
+        } else {
+            (base, self.moves.steps.len() as u32, 0, Some(src))
         };
-        let mask = match self.scope_pats[i] {
-            // A second field of the same base: its word is made.
-            Held::Moved { mask, .. } => mask,
-            _ => {
-                let t = self.adjusted_ty(base)?;
-                let g = self.ground_ty(t).map_err(|error| Self::ty_err(base, error))?;
-                let slot = self.new_temp_mask(src, base);
-                self.scope_pats[i] = Held::Moved { at: src, g, mask: slot };
-                slot
-            }
-        };
-        let start = self.moves.steps.len() as u32;
         self.moves.steps.push(Step::Field(row));
-        let Some(bit) = self.part_bit(mask, start, 1, 0, Some(e))? else {
-            return Err(unsupported(e, "a struct update moving out more than 256 parts of one temporary (its bitset)"));
-        };
-        self.clear_bit(mask, bit);
-        Ok(())
+        self.clear_temp_part(e, temp, start, len + 1, held_at)
     }
 
     /// `scan_flags`: a local that is (or whose field path is) the base of a struct update

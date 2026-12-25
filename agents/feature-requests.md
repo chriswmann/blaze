@@ -1425,3 +1425,19 @@ crate that showed it.
   written without that. Found by a GUI program's panic in `core/src/convert/num.rs:242`; no test of blaze
   covered it on x86-64 (`harness/programs/casts-of-128-bits` now). Wanted: a routine's contract held as data
   beside its name, so that a selector cannot call it outside that contract.
+- **Fixed: `match &e { E::C(mut n, ..) => .. }` gave the field's address.** The switch's arm code
+  (`walk.rs` `bind_variant`) bound every name under a reference scrutinee as `&field`; `mut` resets the
+  binding mode to move, which the tests' path (`matches.rs`) knew. A struct field was refused ("a scalar
+  where a place was expected", so polars' code found it); a `u32` or `usize` field **ran with its address as
+  its value**. Wanted: one function that says how a binding binds, returning a type both paths must take.
+- **Fixed, found in polars and its crates:** `size_of::<Self>()` in an impl for `[u32; 3]` or another type
+  that is no plain path; a legacy const argument named through a block's glob import
+  (`_mm_prefetch(p, _MM_HINT_T1)`), and its callee; `Field { dtype, ..*field.clone() }` over a boxed
+  temporary; a closure's written return type meeting its expected one before its body is checked; a closure
+  hint naming the closure's own type (`trait UnaryFnMut<A>: FnMut(A) -> Self::Ret`), which made a type
+  holding itself and an export with no end. Walks from a body out to the blocks around it were written out
+  five times, each forgetting a body's anonymous constants: `Locals::outside` is their one home. Still
+  wanted: the type export reports a type that holds itself, by name, instead of running to its limit.
+- **Test red, not caused by the above:** ladder `front2_glob_uses` expects `ambiguous_used` to lower and stop
+  at the check's gap; `alias_args` refuses it while lowering, for the same reason (E0659). Two of
+  `front2_const_open`'s tests at once need 4 GB, so three threads were killed for memory; alone, all pass.

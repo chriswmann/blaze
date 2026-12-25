@@ -1,0 +1,4 @@
+None Some(Union { inputs: [Node(1)], options: Opt { a: None, flat: true, k: [1, 2, 3] } }) 31
+5 0
+4 7 Some(Opt { a: Some((1, 2)), flat: true, k: [1, 2, 3] }) Some(Opt { a: Some((1, 2)), flat: true, k: [1, 2, 3] }) Some(Opt { a: Some((1, 2)), flat: false, k: [1, 9, 3] }) Some(Opt { a: Some((1, 2)), flat: false, k: [1, 9, 3] }) 7 0
+8 11 9

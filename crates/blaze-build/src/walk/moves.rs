@@ -1278,6 +1278,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         at: (Value, i32),
         repr: Repr,
     ) -> Result<V, BuildError> {
+        self.clear_temp_part(e, base, start, len, held_at)?;
+        // Copied out first, as `move_field` does.
+        let tmp = self.temp(repr);
+        self.store(V::Place(at.0, at.1), repr, tmp)?;
+        Ok(V::Place(tmp.0, tmp.1))
+    }
+
+    /// Marks part `steps[start..start + len]` of temporary `base` (held at `held_at`) as moved
+    /// out by `e`: its bit in the temporary's word is cleared, the word made at the first part.
+    pub(super) fn clear_temp_part(&mut self, e: ExprId, base: ExprId, start: u32, len: u32, held_at: Option<(Value, i32)>) -> Result<(), BuildError> {
         let found = held_at.and_then(|held_at| {
             self.scope_pats
                 .iter()
@@ -1292,9 +1302,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 // Unreachable code, or a temporary whose own type needs no drop (e.g.
                 // `ManuallyDrop::new(x).value`): `Task::Spill` held nothing because nothing in
                 // the temporary drops at statement end.
-                let tmp = self.temp(repr);
-                self.store(V::Place(at.0, at.1), repr, tmp)?;
-                return Ok(V::Place(tmp.0, tmp.1));
+                return Ok(());
             }
             return Err(unsupported(e, "a move out of a field of a temporary not held to its statement's end (an extended temporary)"));
         };
@@ -1313,10 +1321,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Err(unsupported(e, "a move out of more than 256 parts of one temporary (its bitset)"));
         };
         self.clear_bit(mask, bit);
-        // Copied out first, as `move_field` does.
-        let tmp = self.temp(repr);
-        self.store(V::Place(at.0, at.1), repr, tmp)?;
-        Ok(V::Place(tmp.0, tmp.1))
+        Ok(())
     }
 
     /// The path of struct/tuple fields and `Box` dereferences from a temporary to place

@@ -1,0 +1,12 @@
+Fixed(Field { name: "f", dtype: List(Field { name: "f", dtype: Int, nullable: true, md: Some(4) }), nullable: true, md: Some(4) }, 3)
+["a"] ["new", "b", "c"]
+[] 2
+["a", "b", "c"]
+["b", "t", "a", "b", "c"] ["a", "new", "c"]
+["1", "2", "3", "t", "c"] ["a", "b", "new"]
+["a", "b", "c"] ["na", "nb", "nc"]
+[] ["new", "b", "c"]
+Some(1) ["a", "new", "b", "c"]
+None []
+Some(1) ["new", "b", "c", "new", "a"]
+None ["new", "b", "c", "a"]

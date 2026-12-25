@@ -202,12 +202,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         output: Name,
     ) -> Result<Option<Expected>, Stop> {
         match self.ty.closure_hint(var, fn_traits, output)? {
-            Some(((inputs, ic, kind), Some((o, oc)))) => Ok(Some(Expected {
-                inputs,
-                output: Some(o),
-                from: sig_from_causes(ic, Some(oc)),
-                kind: Some(kind),
-            })),
+            Some(((inputs, ic, kind), Some((o, oc)))) => {
+                let named = self.mentions_var(&[o], var)?;
+                Ok(Some(Expected {
+                    inputs,
+                    output: (!named).then_some(o),
+                    from: sig_from_causes(ic, (!named).then_some(oc)),
+                    kind: Some(kind),
+                }))
+            }
             Some(((inputs, ic, kind), None)) => {
                 let (seeds, _) = self.pending_var_goals(var, fn_traits, output)?;
                 let (_, elab_out) = if seeds.is_empty() {
@@ -215,6 +218,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 } else {
                     self.elaborate_fn_supertraits(&seeds, fn_traits, output, Some(inputs))?
                 };
+                let elab_out = self.unless_naming(elab_out, var)?;
                 let from = match (sig_from_causes(ic, None), elab_out) {
                     (SigFrom::Clause { expr, nth, .. }, Some(o)) => {
                         let out_nth = self.trait_clause_nth(
@@ -249,9 +253,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let Some(sfn) = found_fn else {
                     return Ok(None);
                 };
-                let (out, out_prov) = match elab_out {
+                let (out, out_prov) = match self.unless_naming(elab_out, var)? {
                     Some(o) => (Some(o.ty), Some(o)),
-                    None => (self.matching_proj_output(&direct_projs, sfn.inputs)?, None),
+                    None => {
+                        let direct = self.matching_proj_output(&direct_projs, sfn.inputs)?;
+                        let named = direct.map_or(Ok(false), |o| self.mentions_var(&[o], var))?;
+                        (direct.filter(|_| !named), None)
+                    }
                 };
                 let from = self.supertrait_sig_from(sfn, out_prov, fn_traits[2], output, SigFrom::Inferred)?;
                 Ok(Some(Expected {
@@ -262,6 +270,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }))
             }
         }
+    }
+
+    /// `out`, unless its type names `var`, the closure's own type: polars' `trait
+    /// UnaryFnMut<A>: FnMut(A) -> Self::Ret { type Ret; }` gives a closure passed as `F:
+    /// UnaryFnMut<_>` the output `<F as UnaryFnMut<_>>::Ret`, which is what the closure's body
+    /// will say it is. Taken as the output, it made a type that holds itself, and the walk that
+    /// exports the body's types had no end. rustc drops it too ("Don't infer a closure signature
+    /// from a goal that names the closure type": hir_typeck closure.rs).
+    fn unless_naming(&mut self, out: Option<SupertraitOut>, var: Ty) -> Result<Option<SupertraitOut>, Stop> {
+        Ok(match out {
+            Some(o) if self.mentions_var(&[o.ty], var)? => None,
+            other => other,
+        })
     }
 
     /// Resolves `SigFrom::Supertrait` provenance (the declaring trait's clause indices in
@@ -793,7 +814,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 _ => None,
             };
             let output = match (ret, expected.and_then(|(_, o)| o), hinted_output) {
-                (Some(r), _, _) => self.lower_body_ty(r, At::Expr(e))?,
+                (Some(r), wanted, _) => {
+                    let written = self.lower_body_ty(r, At::Expr(e))?;
+                    // rustc's `merge_supplied_sig_with_expected_sig`: the written type is equated
+                    // with the clause's before the body, which may read what that settles
+                    // (unicode-width's `rfold((0, ..), |(sum, _), c| -> (usize, _) { ..
+                    // sum.wrapping_add_signed(..) })`). One that differs is the clause's
+                    // obligation to refuse.
+                    if let Some(wanted) = wanted {
+                        self.unify(wanted, written)?;
+                    }
+                    written
+                }
                 (None, Some(o), None) => o,
                 (None, _, Some(_)) | (None, None, None) => self.fresh_from(crate::diag::VarOrigin::ClosureReturn { closure: e })?,
             };

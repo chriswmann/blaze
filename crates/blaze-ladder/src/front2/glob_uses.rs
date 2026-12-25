@@ -291,8 +291,8 @@ pub fn any_glob(locals: &Locals<'_>, owner: ItemKey) -> bool {
         if locals.body(body).is_some_and(|b| b.rows.iter().any(is_glob)) {
             return true;
         }
-        match locals.head(body) {
-            Some(h) => body = h.enclosing,
+        match locals.outside(body) {
+            Some((enclosing, _)) => body = enclosing,
             None => return false,
         }
     }
@@ -381,10 +381,10 @@ where
         let (b, here): (&BodyLocals<'l>, u32) = match (locals.body(body), at) {
             (Some(b), Some(here)) => (b, here),
             // Out of this body's blocks: the blocks around a local item's declaration.
-            _ => match locals.head(body) {
-                Some(h) => {
-                    body = h.enclosing;
-                    at = Some(h.scope);
+            _ => match locals.outside(body) {
+                Some((enclosing, scope)) => {
+                    body = enclosing;
+                    at = Some(scope);
                     continue;
                 }
                 None => {

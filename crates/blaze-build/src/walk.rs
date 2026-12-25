@@ -8214,6 +8214,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // Through a reference: a binding is `&field` (its address), `_` reads nothing.
                 match self.pat(sub)? {
                     Pat::Wild => {}
+                    // `mut` resets the binding mode to move (the Reference, "Binding modes"):
+                    // `E::C(mut n, ..)` over a `&E` binds a copy of the field, which is `Copy`
+                    // (else E0507). Its address was bound here: refused for a struct, and for a
+                    // `u32` the address itself was the value.
+                    Pat::Bind { ann, sub: None, .. } if ann.mutable => {
+                        let v = self.load(repr, part);
+                        let g = self.layout_field_tys[row];
+                        self.bind_value_of(sub, v, g)?;
+                    }
                     Pat::Bind { sub: None, .. } => {
                         let a = self.address(part);
                         self.bind_value(sub, V::Scalar(a))?;

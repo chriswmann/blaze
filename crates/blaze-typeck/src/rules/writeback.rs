@@ -235,7 +235,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether any of `tys` holds the (resolved) variable `root`.
     #[inline(never)]
-    fn mentions_var(&mut self, tys: &[Ty], root: Ty) -> Result<bool, CheckError> {
+    pub(super) fn mentions_var(&mut self, tys: &[Ty], root: Ty) -> Result<bool, CheckError> {
         let mut stack: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut kids: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut seen = blaze_hash::HashSet::new_in(self.alloc);

@@ -80,14 +80,13 @@ pub(super) fn glob_nearer(locals: &Locals<'_>, owner: ItemKey, scope: u32, named
     for _ in 0..MAX_STEPS {
         let (b, here) = match (locals.body(body), at) {
             (Some(b), Some(here)) => (b, here),
-            _ => match locals.head(body) {
-                Some(h) => {
-                    body = h.enclosing;
-                    at = Some(h.scope);
+            _ => match locals.outside(body) {
+                Some((enclosing, scope)) => {
+                    body = enclosing;
+                    at = Some(scope);
                     continue;
                 }
-                // Out of every block: `named` was found by `Locals::find` through a body
-                // this walk does not enter (an anonymous constant's): no glob was met.
+                // Out of every block: no glob was met.
                 None => return Ok(()),
             },
         };

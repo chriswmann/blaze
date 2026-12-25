@@ -1450,34 +1450,47 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         Some(super::types::intern(tys, val_ty).and_then(|t| super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty: t, bits })))
     }
 
-    /// The free fn a call's plain-path callee `path` names, resolved as [`BodyTypes::arg_param`]
-    /// resolves a path (the module's names at the path's own spelling and site): `None` for
-    /// any other item, a path a generic parameter or a block of the body may name, or a path
-    /// the module does not resolve whole. Those are the checker's to read (blaze-typeck
-    /// rules/legacy_const.rs reads its own callee).
+    /// The free fn a call's plain-path callee `path` names, read through the body's blocks as
+    /// [`BodyTypes::arg_param`] reads a path (xxhash-rust and polars_utils write `use
+    /// core::arch::x86_64::*;` in the block of the call): `None` for any other item, a path a
+    /// generic parameter names, or one that does not resolve whole. Those are the checker's to
+    /// read (blaze-typeck rules/legacy_const.rs reads its own callee).
     fn legacy_callee(&self, view: &View<'_>, path: blaze_typeck::PathIdx) -> Result<Option<LibKey>, Why> {
         use crate::resolve::{Kind, Ns};
         let Ok((abs, texts, segs, range)) = super::types::path_texts_of(view, path, false) else { return Ok(None) };
         if texts.is_empty() || segs.iter().any(|s| !matches!(s.kind, lf::SegKind::Ident | lf::SegKind::Crate | lf::SegKind::DollarCrate | lf::SegKind::SelfMod | lf::SegKind::Super)) {
             return Ok(None);
         }
-        if self.env.params.iter().any(|(n, _)| *n == Name::of(texts[0])) {
+        let Some(found) = self.path_from_block(view, path, abs, &texts[..], Ns::Value, range)? else { return Ok(None) };
+        if found.consumed as usize != texts.len() || !matches!(found.target.kind, Kind::Fn) {
             return Ok(None);
         }
-        if self.locals.head(self.owner).is_some() {
-            return Ok(None);
-        }
-        if let Some(b) = self.locals.body(self.owner) {
-            if b.rows.iter().any(|r| r.name == texts[0] || r.name == super::glob_uses::GLOB) {
-                return Ok(None);
-            }
-        }
-        let site = super::item_site::written_site(&self.builder.resolver, self.builder.marks, self.env.module, view, path, abs, texts[0], range)?;
-        let Ok(found) = self.builder.resolver.path_with(site.module, site.dollar_crate, abs, &texts[..], Ns::Value) else { return Ok(None) };
-        if found.consumed as usize != texts.len() || !matches!(found.kind, Kind::Fn) {
-            return Ok(None);
-        }
-        Ok(Some(found.key))
+        Ok(Some(found.target.key))
+    }
+
+    /// What `texts`, the first words of `path`, name in `ns` from the block `path` is written in
+    /// ([`super::world_paths::resolve_body_path`]).
+    fn path_from_block(&self, view: &View<'_>, path: blaze_typeck::PathIdx, abs: bool, texts: &[&str], ns: crate::resolve::Ns, range: Range) -> Result<Option<super::world_paths::ResolvedBodyPath>, Why> {
+        let mark = super::item_site::path_mark(self.builder.marks, view, path, range)?;
+        let (owner, scope) = match self.locals.scope_or_declared(self.owner, view.path(path)?.scope.map(|s| s.0)) {
+            Some((o, s)) => (o, Some(s)),
+            None => (self.owner, None),
+        };
+        super::world_paths::resolve_body_path(
+            &self.builder.resolver,
+            self.locals,
+            owner,
+            self.env.module,
+            self.env.params,
+            self.env.consts,
+            scope,
+            abs,
+            texts,
+            ns,
+            mark,
+            self.mark_alloc,
+        )
+        .map_err(|gap| Why::Unsupported(gap.form, range))
     }
 
     /// The declared type of the const parameter that the argument at `at` fills, when the
@@ -1517,29 +1530,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         }
         let Some(upto) = texts.get(..=seg) else { return Ok(None) };
         let ns = if seg + 1 == texts.len() { Ns::Value } else { Ns::Type };
-        let mark = super::item_site::path_mark(self.builder.marks, view, at.path, range)?;
-        let (owner, scope) = match self.locals.scope_or_declared(self.owner, view.path(at.path)?.scope.map(|s| s.0)) {
-            Some((o, s)) => (o, Some(s)),
-            None => (self.owner, None),
-        };
-        let Some(resolved) = super::world_paths::resolve_body_path(
-            &self.builder.resolver,
-            self.locals,
-            owner,
-            self.env.module,
-            self.env.params,
-            self.env.consts,
-            scope,
-            abs,
-            upto,
-            ns,
-            mark,
-            self.mark_alloc,
-        )
-        .map_err(|gap| Why::Unsupported(gap.form, range))?
-        else {
-            return Ok(None);
-        };
+        let Some(resolved) = self.path_from_block(view, at.path, abs, upto, ns, range)? else { return Ok(None) };
         if usize::try_from(resolved.consumed).ok() != Some(upto.len()) {
             return Ok(None);
         }

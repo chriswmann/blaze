@@ -1135,13 +1135,19 @@ impl<'n> Locals<'n> {
     /// The `(body, scope)` at which an AST node of `owner` with lowered block scope `scope` stands:
     /// inside `owner` at `s` when `scope` is `Some(s)`, or—when `scope` is `None` (a local item's
     /// signature or unblocked initializer, which has no enclosing `Expr::Block` in its own view)—at
-    /// the declaring block `(h.enclosing, h.scope)` of that local item (`LocalHead`). `None` for a
-    /// non-local item's signature.
+    /// its declaring block ([`Self::outside`]). `None` for a non-local item's signature.
     pub fn scope_or_declared(&self, owner: ItemKey, scope: Option<u32>) -> Option<(ItemKey, u32)> {
         match scope {
             Some(s) => Some((owner, s)),
-            None => self.head(owner).map(|h| (h.enclosing, h.scope)),
+            None => self.outside(owner),
         }
+    }
+
+    /// The body and the block that hold `key`, a local item or an anonymous constant of a body:
+    /// where a walk of the blocks around a name goes on past `key`'s own. `None`: `key` stands in
+    /// no block.
+    pub fn outside(&self, key: ItemKey) -> Option<(ItemKey, u32)> {
+        self.heads.get(&key).map(|h| (h.enclosing, h.scope)).or_else(|| self.anons.get(&key).copied())
     }
 
     /// The local item `name` names in `ns`, written in block `scope` of the body `owner`: the
@@ -1153,10 +1159,13 @@ impl<'n> Locals<'n> {
 
     /// Whether a word of the constant expression `text`, written in block `scope` of the body
     /// `owner`, is a name one of its blocks binds: the expression is then the block's to read
-    /// ([`super::anon::Ask::in_body`]), never the module's, where the name means another item.
+    /// ([`super::anon::Ask::in_body`]), never the module's, where the name means another item. A
+    /// glob import of a block may bind any word (polars_utils' `use std::arch::x86_64::*;`
+    /// beside `_mm_prefetch(ptr, _MM_HINT_T1)`), so the block reads each such expression.
     pub(super) fn binds_a_word_of(&self, owner: ItemKey, scope: u32, text: &str) -> bool {
-        super::body::identifiers(text)
-            .any(|word| [LocalNs::Value, LocalNs::Type].into_iter().any(|ns| self.find(owner, Some(scope), word, ns).is_some()))
+        let binds = |word| [LocalNs::Value, LocalNs::Type].into_iter().any(|ns| self.find(owner, Some(scope), word, ns).is_some());
+        let mut words = super::body::identifiers(text).peekable();
+        (words.peek().is_some() && binds(super::glob_uses::GLOB)) || words.any(binds)
     }
 
     /// Like [`Self::find`], returning the innermost matching row for which `accept` returns `true`.
@@ -1183,10 +1192,7 @@ impl<'n> Locals<'n> {
                     s = b.parents.get(here as usize).copied().flatten();
                 }
             }
-            let (enclosing, scope) = match self.heads.get(&body) {
-                Some(h) => (h.enclosing, h.scope),
-                None => *self.anons.get(&body)?,
-            };
+            let (enclosing, scope) = self.outside(body)?;
             body = enclosing;
             at = Some(scope);
         }

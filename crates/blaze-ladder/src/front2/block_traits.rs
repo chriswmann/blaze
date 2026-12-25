@@ -373,7 +373,7 @@ fn keep_list(keys: &mut AVec<'static, ItemKey>, last: &mut Option<(u32, u32)>, l
 pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey, module: LibKey, _krate: usize, module_traits: &[ItemKey], alloc: Alloc<'static>) -> BlockTraits {
     let mut out = BlockTraits::module(alloc);
     let body = locals.body(owner);
-    if body.is_none() && locals.head(owner).is_none() {
+    if body.is_none() && locals.outside(owner).is_none() {
         return out;
     }
     let reader = Reader { names, locals, module };
@@ -384,18 +384,19 @@ pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey,
     let mut base_refused: Option<LocalGap> = None;
     let mut cur = owner;
     let mut nested = 0u32;
-    while let Some(h) = locals.head(cur) {
+    while let Some((enclosing, scope)) = locals.outside(cur) {
         nested += 1;
-        if nested > MOST_NESTING {
+        // A body's constant (no head) is in a local item's body, or in no other.
+        if nested > MOST_NESTING && let Some(h) = locals.head(cur) {
             base_refused = base_refused.or(Some(LocalGap { item: h.lib, form: NESTING, range: h.range }));
             break;
         }
-        if let Some(b) = locals.body(h.enclosing) {
-            if let Some(g) = reader.chain(h.enclosing, b, h.scope, &mut base, alloc) {
+        if let Some(b) = locals.body(enclosing) {
+            if let Some(g) = reader.chain(enclosing, b, scope, &mut base, alloc) {
                 base_refused = base_refused.or(Some(g));
             }
         }
-        cur = h.enclosing;
+        cur = enclosing;
     }
     base.sort_unstable();
     base.dedup();
