@@ -2507,6 +2507,9 @@ pub struct ItemText<'t> {
     pub name: Option<&'t str>,
     pub impl_header: Option<&'t str>,
     pub text: &'t str,
+    /// Where it is written, as [`BodySrc::place`]; `None`: read back from the items record,
+    /// which holds no place (the scopes' records do: `ScopeBuilder::places`).
+    pub place: Option<(ItemKey, u32)>,
 }
 
 /// A member of a trait or an impl: an associated fn, const or type (or a macro call).
@@ -3195,7 +3198,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // which the attribute is applied is replaced by the zero or more items in the returned
         // TokenStream"), so the input has no text of its own; the expansion's items have theirs.
         let impl_header = matches!(item.detail, ItemDetail::Impl).then(|| self.impl_header(item));
-        self.out.texts.push(ItemText { key, module: self.module, item: idx, name, impl_header, text: whole });
+        self.out.texts.push(ItemText { key, module: self.module, item: idx, name, impl_header, text: whole, place: Some((self.owner, self.pos)) });
         // Each value written as a call, at the item's place: where its macros are looked up.
         for &(attr, call) in attrs.values.iter() {
             let tokens = self.call_tokens(call.expr, crate::nested_input::InputCut::Whole);

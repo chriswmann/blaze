@@ -592,7 +592,6 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Option<RpoOrderOutput<A>>, SimplifyError> {
     let blocks = view.blocks();
-    let len = view.len();
     if blocks <= 1 {
         return Ok(None);
     }
@@ -625,6 +624,12 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     }
 
     let order = compute_hot_first_rpo(blocks, &succs, &is_cold, alloc);
+    laid_out(view, &order, alloc).map(Some)
+}
+
+/// `view` with its blocks laid out in `order` (every block once, the entry first), verified.
+pub(super) fn laid_out<A: Allocator + Copy>(view: View<'_>, order: &[usize], alloc: A) -> Result<RpoOrderOutput<A>, SimplifyError> {
+    let (blocks, len) = (view.blocks(), view.len());
     let mut new_block = filled(blocks, NONE, &alloc);
     let mut new_inst = filled(len, NONE, &alloc);
     let mut old_inst_of_new: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
@@ -662,7 +667,7 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
     }
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok(Some(RpoOrderOutput { func, old_inst_of_new }))
+    Ok(RpoOrderOutput { func, old_inst_of_new })
 }
 
 #[cfg(test)]

@@ -1915,6 +1915,24 @@ fn defaults_gate<'n, S: NamesSource<'n>>(names: S, krate: usize, typeck: &Typeck
 /// body's text); one longer is not placed (`line!()` refused by name), never cut short.
 const MOST_LOCAL_LEVELS: usize = 64;
 
+impl Store<'_> {
+    /// The library item `owner` is written in: `item`, its own, for a library body; for a local
+    /// item or an anonymous constant, the item around every body it is in (one deeper than
+    /// [`MOST_LOCAL_LEVELS`]: `item`).
+    pub(super) fn library_item(&self, owner: ItemKey, item: LibKey) -> LibKey {
+        let mut key = owner;
+        for _ in 0..MOST_LOCAL_LEVELS {
+            match self.locals.written_in(key) {
+                Some(super::locals::WrittenIn::Item(item)) => return item,
+                Some(super::locals::WrittenIn::Body(body)) => key = body,
+                None if key == owner => return item,
+                None => return self.fns.get(&key).map_or(item, |head| head.lib),
+            }
+        }
+        item
+    }
+}
+
 /// Where the body lowered from `text` under `item` (checker key `owner`) stands in its file
 /// (body_host.rs [`super::body_host::BodyAt`]): the library body the names place, the free fn
 /// or member whose body `text` is ([`super::locals::library_item_or_member`]: a member by its
@@ -2002,6 +2020,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     };
     // The store's per-body work allocator: the body, its types and its block traits are kept for the check.
     let alloc = store.work_alloc();
+    let written_in = store.library_item(owner, item);
     let edition = names.edition_of(krate).ok_or(BodyError::NoText(item))?;
     let atoms = names.cfg_atoms(krate).ok_or(BodyError::NoText(item))?;
 
@@ -2015,7 +2034,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         let (hand, _) = store.locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc);
         hand.map(|hand| super::scoped::body_blocks_from(crate_key, nested, hand, alloc))
     });
-    let scoped = ScopedBy { names, module, prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) };
+    let scoped = ScopedBy { names, module, item: Some(super::scoped::item_of(names, written_in)), prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) };
     // The crate's host, the one item-level expansion answers from (census 13, brief 13): env,
     // includes, proc macros; `NoHost` refused them all.
     // Placed by the body it is (a local item's: its enclosing item's), so `line!()` in a local
@@ -2222,7 +2241,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             // Every word's mark is in the lowered record (`View::mark_of_path`): an expansion's
             // lowered into the body, and the item's own when a macro wrote it
             // (`lower_body_expanding_marked`), so the builder needs no second copy of them.
-            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), expanded: None, expanded_marks: None },
+            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), at: Some(written_in), expanded: None, expanded_marks: None },
             // A written type's first segment is asked of the blocks' named imports first
             // (super::block_type_uses): a block holding only `use`s is no module to read at.
             env: Env {

@@ -17,6 +17,33 @@ use blaze_surface::{
 use crate::facts::Name;
 use crate::task::Variant;
 
+/// How much of a module's textual sequence a walk sees.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Upto {
+    /// All of it: a reader that stands at no item of the module.
+    End,
+    /// What is before the `mod` line of this child; nothing for a child the module marks no
+    /// place for.
+    Child(ItemKey),
+    /// What is before this item of the module (or this block of a body in it): all of it when
+    /// no macro is written after the item, so the module holds no place for it.
+    Item(ItemKey),
+    /// The first this many.
+    Len(u32),
+}
+
+impl Upto {
+    fn end(self, len: usize, mark: impl FnOnce(ItemKey) -> Option<u32>, place: impl FnOnce(ItemKey) -> Option<u32>) -> usize {
+        match self {
+            Upto::End => len,
+            Upto::Child(c) => mark(c).map_or(0, |at| at as usize),
+            Upto::Item(k) => place(k).map_or(len, |at| at as usize),
+            Upto::Len(at) => at as usize,
+        }
+        .min(len)
+    }
+}
+
 /// A module's finished scope, as the walk reads it. `Copy`: a reference or a view.
 pub trait ScopeRead<'w, N>: Copy {
     /// The module's own binding of `name` in `ns`.
@@ -25,9 +52,12 @@ pub trait ScopeRead<'w, N>: Copy {
     fn globs(self) -> Globs<'w>;
     /// Its first refused macro call and why.
     fn refused(self) -> Option<(ItemKey, RefusedWhy)>;
-    /// The latest `macro_rules!` named `name` visible at the end of its textual scope (`None`)
-    /// or at the `mod` line of `child`: the definition and its call shapes.
-    fn textual(self, child: Option<ItemKey>, name: N) -> Option<(ItemKey, MacroShapes)>;
+    /// The latest `macro_rules!` named `name` its textual scope holds before `upto`: the
+    /// definition and its call shapes.
+    fn textual(self, upto: Upto, name: N) -> Option<(ItemKey, MacroShapes)>;
+    /// For a body's outermost block solved alone: its body's place in its PARENT's textual
+    /// sequence, which its own scope holds (`ScopeBuilder::places`); `module` is its own key.
+    fn entered(self, module: ItemKey) -> Option<u32>;
     /// Whether it marks a place in its textual sequence for `child`: a `mod` line of it. A
     /// body's outermost written block has none (blocks.rs: its `mod` is dropped).
     fn marked(self, child: ItemKey) -> bool;
@@ -77,12 +107,13 @@ impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<'w, N> {
         })
     }
 
-    fn textual(self, child: Option<ItemKey>, name: N) -> Option<(ItemKey, MacroShapes)> {
-        let end = match child {
-            None => self.textual.len(),
-            Some(c) => self.mark(c).map_or(0, |len| len as usize),
-        };
-        self.textual[..end.min(self.textual.len())].iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
+    fn textual(self, upto: Upto, name: N) -> Option<(ItemKey, MacroShapes)> {
+        let end = upto.end(self.textual.len(), |c| self.mark(c), |k| self.place(k));
+        self.textual[..end].iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
+    }
+
+    fn entered(self, module: ItemKey) -> Option<u32> {
+        ScopeBuilder::place(self, module)
     }
 
     fn marked(self, child: ItemKey) -> bool {
@@ -114,8 +145,13 @@ impl<'w, N: Name> ScopeRead<'w, N> for ScopeView<'w> {
         ScopeView::refused(&self)
     }
 
-    fn textual(self, child: Option<ItemKey>, name: N) -> Option<(ItemKey, MacroShapes)> {
-        self.textual_before(child, name.as_ref()).map(|d| (d.def, d.shapes))
+    fn textual(self, upto: Upto, name: N) -> Option<(ItemKey, MacroShapes)> {
+        let end = upto.end(ScopeView::textual(&self).len(), |c| self.mark(c), |k| self.place(k));
+        self.textual_before(end, name.as_ref()).map(|d| (d.def, d.shapes))
+    }
+
+    fn entered(self, module: ItemKey) -> Option<u32> {
+        ScopeView::place(&self, module)
     }
 
     fn marked(self, child: ItemKey) -> bool {

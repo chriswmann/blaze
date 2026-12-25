@@ -54,7 +54,7 @@ use crate::cell_key::{BindingKey, BindingKeys, CellKey, cell_key};
 use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
 use crate::items_record::{ItemsRecord, ItemsRecordError, TextOf, TextSpan};
-use crate::names::{RootRead, ScopeRead, VariantHit, World};
+use crate::names::{RootRead, ScopeRead, Upto, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
 use crate::resolve::{CrateNames, aligned};
 
@@ -63,7 +63,7 @@ use crate::resolve::{CrateNames, aligned};
 pub const KEY_DOMAIN: &str = "blaze v2 crate names cell key 1";
 /// The domain of a cell's digest. "1": a `Module` cell that held the module's textual macros
 /// and marks, now the `Textual` cell's. "4": 128-bit cell digests in `TABLE_ROW` (32 B rows).
-pub const DIGEST_DOMAIN: &str = "blaze v2 crate names cell digest 4";
+pub const DIGEST_DOMAIN: &str = "blaze v2 crate names cell digest 5";
 
 static KEYS: Domain = Domain::new(KEY_DOMAIN);
 static DIGESTS: Domain = Domain::new(DIGEST_DOMAIN);
@@ -168,7 +168,8 @@ pub enum NameCell {
     /// `export_shim::record_search` reads of every crate in scope. Absent for proc-macro crates
     /// and every crate with no exported functions, so edits in unrelated crates wake no callers.
     Exports { krate: [u8; 8] },
-    /// A module's `macro_rules!` sequence and its `mod` lines' marks in it: what a textual
+    /// A module's `macro_rules!` sequence, its `mod` lines' marks and its items' places in it
+    /// (a place only where a macro is written after the item): what a textual
     /// macro lookup reads of the module, and no other walk; absent for a module the record does
     /// not hold a scope of.
     Textual { module: ItemKey },
@@ -887,8 +888,8 @@ fn module_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId>
 }
 
 /// What `Textual(module)` holds, `None` for a module the record holds no scope of: its
-/// `macro_rules!` sequence in order and each `mod` line's mark in it, what
-/// [`ScopeRead::textual`] and [`ScopeRead::marked`] answer from.
+/// `macro_rules!` sequence in order, each `mod` line's mark in it and each item's place, what
+/// [`ScopeRead::textual`], [`ScopeRead::marked`] and [`ScopeRead::entered`] answer from.
 fn textual_cell_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
     let view: ScopeView<'_> = record.scope(module)?;
     let mut h = Hasher::of(&DIGESTS);
@@ -903,6 +904,11 @@ fn textual_cell_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<Cont
     h.update(&(marks.len() as u64).to_le_bytes());
     for mark in marks {
         h.std(&mark);
+    }
+    let places = view.places();
+    h.update(&(places.len() as u64).to_le_bytes());
+    for place in places {
+        h.std(&place);
     }
     Some(h.finish())
 }
@@ -1239,9 +1245,15 @@ impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
         self.scope.refused()
     }
 
-    fn textual(self, child: Option<ItemKey>, name: N) -> Option<(ItemKey, MacroShapes)> {
+    /// The items' places are the scope's `Textual` cell's too.
+    fn textual(self, upto: Upto, name: N) -> Option<(ItemKey, MacroShapes)> {
         self.log.put(NameCell::Textual { module: self.module });
-        self.scope.textual(child, name)
+        self.scope.textual(upto, name)
+    }
+
+    fn entered(self, module: ItemKey) -> Option<u32> {
+        self.log.put(NameCell::Textual { module: self.module });
+        self.scope.entered(module)
     }
 
     /// The marks are the scope's `Textual` cell's ([`textual_cell_digest`]).

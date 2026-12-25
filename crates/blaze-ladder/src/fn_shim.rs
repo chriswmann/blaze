@@ -6,10 +6,11 @@
 //! ... as well as (safe) function pointers").
 //!
 //! Tabled (run.rs's instance loop indexes every instance by a tabled fn): a fn item's shim at
-//! the callee's own index, whose signature is the shim's `sig`; a fn pointer's at the index of
-//! the fn whose body called it (no fn stands for a pointer; the builder reads no body for it,
-//! and the key below tells it apart from that fn's own instances). A self of any other type is
-//! no shim: it stays the typed refusal it is.
+//! the callee's own index, whose signature is the shim's `sig`; a fn pointer's at the `Fn*`
+//! method's own row (no fn stands for a pointer, and the trait's method has no body, so no other
+//! instance is built there: [`FnShim::at_its_own_row`]). Never at its caller's: two callers of
+//! one pointer type (`option.map(f)`, `result.map(f)`) would table one symbol under two fns. A
+//! self of any other type is no shim: it stays the typed refusal it is.
 
 use std::vec::Vec;
 
@@ -31,7 +32,23 @@ pub(crate) struct FnShim {
     pub item: Option<(ItemKey, List)>,
 }
 
+impl FnShim {
+    /// Whether the shim is tabled at the row of its own item, the `Fn*` method: a fn pointer's.
+    pub fn at_its_own_row(&self) -> bool {
+        self.item.is_none()
+    }
+}
+
 const METHODS: [FnTrait; 3] = [FnTrait::Fn, FnTrait::FnMut, FnTrait::FnOnce];
+
+/// Whether `item` is `Fn::call`, `FnMut::call_mut` or `FnOnce::call_once`: no body to check, its
+/// row (a fn pointer's shims' home) made from its head.
+pub(crate) fn is_fn_trait_method<P: FrontEnd>(program: &P, item: ItemKey) -> bool {
+    METHODS.into_iter().any(|which| {
+        let (lang, name) = crate::front2::langs::fn_trait_method(which);
+        program.lang_trait_fn(lang, name) == Some(item)
+    })
+}
 
 /// A ground list or node an instance names that its ground table does not hold: the instance
 /// is malformed, an `Err` naming so, never "not this shim" (a `None`). Shared by the shim
@@ -55,17 +72,14 @@ pub(crate) fn fn_shim_of(adts: &dyn Adts, called: Instance, ground: &PortableTys
 }
 
 /// The tabled index of `called` as a shim (module doc): a fn item's own index (`Ok(None)` when
-/// the program tables no such fn: the call stays refused by name), a fn pointer's `caller`.
-pub(crate) fn fn_shim_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, called: Instance, ground: &PortableTys<'_>, caller: usize) -> Result<Option<usize>, BuildError> {
+/// the program tables no such fn: the call stays refused by name), a fn pointer's the method's.
+pub(crate) fn fn_shim_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, called: Instance, ground: &PortableTys<'_>) -> Result<Option<usize>, BuildError> {
     let Some(shim) = fn_shim_of(adts, called, ground)? else { return Ok(None) };
-    Ok(match shim.item {
-        Some((item, _)) => program.fn_index(item),
-        None => Some(caller),
-    })
+    Ok(program.fn_index(shim.item.map_or(called.item, |(item, _)| item)))
 }
 
 /// The item (and its arguments) whose row a LANGUAGE-GIVEN `Fn*` method instance tables at
-/// ([`fn_shim_owner`]: a fn item's shim at the item; run.rs `closure_owner`: a closure's body at
+/// ([`fn_shim_owner`]: a fn item's shim at the item, a fn pointer's at the method; run.rs `closure_owner`: a closure's body at
 /// its owner) when no row tables that item yet; `None` for any other call, and for one whose
 /// row is tabled.
 ///
@@ -96,6 +110,7 @@ pub(crate) fn untabled_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, called: 
             Some(&first) => match view.node(first).map_err(past_ground)? {
                 PNode::FnDef(item, args) => Some(Instance { item, args }),
                 PNode::Closure { owner, args, .. } => Some(Instance { item: owner, args }),
+                PNode::FnPtr(..) => Some(called),
                 _ => None,
             },
         }

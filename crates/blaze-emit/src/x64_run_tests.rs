@@ -1472,3 +1472,80 @@ fn call4(exec: &Executable, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64) -> u64>(exec.code_address() as usize) };
     f(a, b, c, d)
 }
+
+/// A `switch` on an `i128` (`Option<u128>`'s tag) reads all 128 bits: values that differ from a
+/// case in one word take the default. Cases with and without block arguments.
+#[test]
+fn a_switch_on_a_128_bit_value_reads_both_words() {
+    let cases = [0u128, 1, u128::from(u64::MAX), 1 << 64, (5 << 64) | 9, 1 << 100, u128::MAX];
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let (join, plain, other) = (b.create_block(BlockKind::Normal), b.create_block(BlockKind::Normal), b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let (x, y) = (b.param(Ty::I128), b.param(Ty::I64));
+    let numbers: std::vec::Vec<_> = (0..cases.len()).map(|i| [b.iconst(Ty::I64, i as u128 + 10)]).collect();
+    let to: std::vec::Vec<_> = cases.iter().zip(&numbers).enumerate().map(|(i, (&c, n))| (c, if i == 0 { (plain, &[][..]) } else { (join, &n[..]) })).collect();
+    b.switch(x, (other, &[]), &to);
+    b.begin(plain);
+    let ten = b.iconst(Ty::I64, 10);
+    b.ret(&[ten]);
+    b.begin(other);
+    b.ret(&[y]);
+    b.begin(join);
+    let n = b.param(Ty::I64);
+    b.ret(&[n]);
+    let placed = placed_on(&b.finish_checked().expect("builds"), X86_64_LINUX);
+    // SAFETY: an emitted System V function of an `i128` and an `i64`.
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u64) -> u64>(placed.code_address() as usize) };
+    for (i, c) in cases.into_iter().enumerate() {
+        assert_eq!(f(c, 7), i as u64 + 10, "case {c:#x}");
+        for near in [c ^ 1 << 127, c ^ 1 << 65, c ^ 2, c.rotate_left(64)] {
+            let want = cases.iter().position(|&k| k == near).map_or(7, |k| k as u64 + 10);
+            assert_eq!(f(near, 7), want, "{near:#x}, near case {c:#x}");
+        }
+    }
+}
+
+/// An access through `ptr + (i << k)` of `1 << k` bytes: a scalar's shift is folded into its
+/// address, a 16- or 32-byte vector's is not (an address scales by 8 at most). Folded, the vector's
+/// address was never made and the function was refused ("unallocated x64 GPR").
+#[test]
+fn an_index_scaled_by_the_size_of_its_access_is_read_and_written() {
+    let vector = |lanes| Ty::vector(blaze_lir::Scalar::I8, lanes).expect("a vector type");
+    let avx = Machine { features: Machine::AVX2, ..X86_64_LINUX };
+    let shapes = [(Ty::I8, 0, X86_64_LINUX), (Ty::I16, 1, X86_64_LINUX), (Ty::I32, 2, X86_64_LINUX), (Ty::I64, 3, X86_64_LINUX), (vector(16), 4, X86_64_LINUX), (vector(32), 5, avx)];
+    for (ty, shift, machine) in shapes {
+        if machine.features != 0 && !std::is_x86_feature_detected!("avx2") {
+            continue;
+        }
+        let mut b = Builder::<A, Full>::new_in(64, heap());
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let (dst, src, i) = (b.param(Ty::PTR), b.param(Ty::PTR), b.param(Ty::I64));
+        let k = b.iconst(Ty::I64, shift);
+        let from = b.binary(Op::Shl, Flags::NONE, i, k);
+        let from = b.ptr_add(Flags::NONE, src, from);
+        let v = b.load(ty, Flags::NONE, from, 0, MemAttrs::default());
+        // Another index: the builder shares one shift between equal ones, and a shared one is not folded.
+        let one = b.iconst(Ty::I64, 1);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        let to = b.binary(Op::Shl, Flags::NONE, next, k);
+        let to = b.ptr_add(Flags::NONE, dst, to);
+        b.store(Flags::NONE, v, to, 0, MemAttrs::default());
+        b.ret(&[i]);
+        let exec = placed_on(&b.finish_checked().expect("builds"), machine);
+        let src: [u8; 160] = core::array::from_fn(|i| i as u8 + 1);
+        for i in 0..4usize {
+            let mut dst = [0u8; 160];
+            call3(&exec, dst.as_mut_ptr() as u64, src.as_ptr() as u64, i as u64);
+            let at = (i + 1) << shift..(i + 2) << shift;
+            for (j, &b) in dst.iter().enumerate() {
+                assert_eq!(b, if at.contains(&j) { src[j - (1 << shift)] } else { 0 }, "{} bytes, index {i}, byte {j}", 1 << shift);
+            }
+        }
+    }
+}

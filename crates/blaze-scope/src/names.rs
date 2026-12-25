@@ -27,7 +27,7 @@ use crate::builtin::builtin_type_in;
 use crate::facts::Name;
 
 mod seam;
-pub use seam::{RootRead, ScopeRead, VariantHit, variant_in};
+pub use seam::{RootRead, ScopeRead, Upto, VariantHit, variant_in};
 
 /// The finished records a path is read through: the working forms of a fresh solve
 /// (`&ScopeBuilder`, `&CrateRootBuilder`) or a names record's views of its own bytes
@@ -247,12 +247,27 @@ pub fn path_in<N: Name, W: World<N>>(
     path: Written<'_, N>,
     scratch: &mut ThroughScratch<'_>,
 ) -> Result<Resolved, PathError> {
+    path_at(world, module, None, ns, path, scratch)
+}
+
+/// [`path_in`] for a path written in `item`, an item of `module` (for a member, its impl or
+/// trait): a macro's one-segment name reads the module's textual scope up to the item, never a
+/// `macro_rules!` written after it. `None`: a reader that stands at no item, which reads the
+/// scope at the module's end.
+pub fn path_at<N: Name, W: World<N>>(
+    world: &W,
+    module: ItemKey,
+    item: Option<ItemKey>,
+    ns: Namespace,
+    path: Written<'_, N>,
+    scratch: &mut ThroughScratch<'_>,
+) -> Result<Resolved, PathError> {
     let rooted = path.kind == PathKind::Plain && path.segments.first().is_some_and(|s| s.as_ref() == "{{root}}");
     if !rooted {
-        return walk(world, module, ns, path, scratch);
+        return walk(world, module, item, ns, path, scratch);
     }
     let global = Written { kind: PathKind::Abs, segments: &path.segments[1..] };
-    match walk(world, module, ns, global, scratch) {
+    match walk(world, module, item, ns, global, scratch) {
         Ok(r) => Ok(Resolved { def: r.def, consumed: r.consumed + 1 }),
         Err(e) if e.why == Why::Empty => Err(PathError { module, at: 0, why: Why::Empty }),
         Err(e) => Err(PathError { at: e.at + 1, ..e }),
@@ -262,6 +277,7 @@ pub fn path_in<N: Name, W: World<N>>(
 fn walk<N: Name, W: World<N>>(
     world: &W,
     module: ItemKey,
+    item: Option<ItemKey>,
     ns: Namespace,
     path: Written<'_, N>,
     scratch: &mut ThroughScratch<'_>,
@@ -273,8 +289,21 @@ fn walk<N: Name, W: World<N>>(
     let head = root.head();
     // Where the walk starts: a module named by the path's head, or the lexical layers.
     let (mut current, first) = match path.kind {
-        // `::x` in edition 2015 is the crate root's `x`.
-        PathKind::Abs if head.edition == Edition::E2015 => (Some(head.root_module), 0),
+        // `::x` in edition 2015 is the crate root's `x`, then the extern prelude's
+        // (`PathKind::Abs`): a derive of a later edition writes `::core::fmt::Display` into a
+        // 2015 crate, and means the crate `core` (thiserror under kdtree). rustc asks the
+        // token's own edition; a root item of the crate's name is taken here where it would
+        // take the crate.
+        PathKind::Abs if head.edition == Edition::E2015 => {
+            let first = path.segments[0];
+            let first_ns = if last == 0 { ns } else { Namespace::Types };
+            let held = in_source(world, Def::module(head.root_module), first_ns, first, scratch).map_err(|why| fail(0, why))?;
+            match root.extern_crate(first) {
+                Some(krate_root) if held.is_none() && last > 0 => (Some(krate_root), 1),
+                Some(krate_root) if held.is_none() => return Ok(Resolved { def: Def::module(krate_root), consumed: 1 }),
+                _ => (Some(head.root_module), 0),
+            }
+        }
         PathKind::Crate => (Some(head.root_module), 0),
         // A written `self` or `super` passes over blocks' modules ([`written_up`]).
         PathKind::SelfMod => match written_up::<N, W>(world, chain, 0) {
@@ -301,7 +330,7 @@ fn walk<N: Name, W: World<N>>(
         let ns_here = if at == last { ns } else { Namespace::Types };
         let def = match current {
             None => {
-                let def = lexical(world, module, chain, root, ns_here, name, scratch).map_err(|why| fail(at, why))?;
+                let def = lexical(world, module, item, chain, root, ns_here, name, scratch).map_err(|why| fail(at, why))?;
                 // A built-in type's name in type position, bound lexically to a module (`use
                 // core::str;` then `&str`): the built-in type, since a module is never a type. Only
                 // a whole one-segment path in the type namespace is a type position; as a prefix
@@ -419,6 +448,7 @@ fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_pre
 fn lexical<'w, N: Name, W: World<N>>(
     world: &'w W,
     module: ItemKey,
+    item: Option<ItemKey>,
     chain: &[ItemKey],
     root: W::Root<'w>,
     ns: Namespace,
@@ -433,8 +463,9 @@ fn lexical<'w, N: Name, W: World<N>>(
         _ => {}
     }
     if ns == Namespace::Macros {
-        // Textual scope: the module's own `macro_rules!`, latest first, then each ancestor's
-        // before the `mod` line of the child the chain came through.
+        // Textual scope: the module's own `macro_rules!` before the item the path is written in,
+        // latest first, then each ancestor's before the `mod` line of the child the chain came
+        // through.
         //
         // A body's outermost written block has no `mod` line: its module is an expansion of
         // the body, its `mod` dropped (blocks.rs, resolve.rs `make_blocks`), so its parent (the
@@ -442,23 +473,29 @@ fn lexical<'w, N: Name, W: World<N>>(
         // block is inside the body and the body is one of the parent's items, so the parent's
         // `macro_rules!` are in the block's textual scope (the Reference, "Macros by example",
         // "Textual scope": a definition's scope "extends to the end of the enclosing module or
-        // block"), read as the parent's whole sequence: what every call of a body read before
-        // the call was read at its block (the body's module, `child` `None`). Rust's own place
-        // is the body item's, so a `macro_rules!` written after the body is in scope here too;
-        // a mark at the item's place is the owed record change. An unmarked child that is no
-        // block's module is a missing record and stays the empty prefix.
+        // block"), read up to the body's place: the parent's row of the block, or the block's
+        // own when its body was solved alone (`ScopeBuilder::places`). An unmarked child that is
+        // no block's module is a missing record and stays the empty prefix.
         let mut child: Option<ItemKey> = None;
+        let mut entered: Option<u32> = None;
         for m in chain.iter() {
-            if let Some(scope) = world.scope(*m) {
-                let upto = match child {
-                    Some(c) if !scope.marked(c) && world.anonymous(c) => None,
-                    other => other,
+            let scope = world.scope(*m);
+            if let Some(scope) = scope {
+                let upto = match (child, entered) {
+                    (None, _) => item.map_or(Upto::End, Upto::Item),
+                    (Some(_), Some(len)) => Upto::Len(len),
+                    (Some(c), None) if !scope.marked(c) && world.anonymous(c) => Upto::Item(c),
+                    (Some(c), None) => Upto::Child(c),
                 };
                 if let Some((key, shapes)) = scope.textual(upto, name) {
                     return Ok(Def { key, kind: DefKind::Macro(shapes) });
                 }
             }
             child = Some(*m);
+            entered = match scope {
+                Some(scope) if world.anonymous(*m) => scope.entered(*m),
+                _ => None,
+            };
         }
     }
     if let Some(p) = in_source(world, Def::module(module), ns, name, scratch)? {

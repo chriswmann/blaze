@@ -1990,10 +1990,12 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         if let Some(f) = r.store.fns.get(&key) {
             let tys = r.store.tys.view();
             let self_ref = f.self_param && f.inputs.first().is_some_and(|&t| matches!(tys.node(t), Ok(tc::PNode::Ref(..))));
-            let callee = CalleeFacts { writes_lifetimes: f.qualifiers.writes_lifetimes(), self_ref, c_variadic: f.c_variadic };
-            g.callees.push((k, callee));
+            if let Some(legacy_consts) = blaze_flow_lower::LegacyConsts::of(&f.legacy_const_generics) {
+                let callee = CalleeFacts { writes_lifetimes: f.qualifiers.writes_lifetimes(), self_ref, c_variadic: f.c_variadic, legacy_consts };
+                g.callees.push((k, callee));
+            }
         } else if r.store.ctors.contains_key(&key) {
-            g.callees.push((k, CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false }));
+            g.callees.push((k, CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false, legacy_consts: blaze_flow_lower::LegacyConsts::NONE }));
         } else {
             g.reads.push(head_read(k, HeadAnswer::NotMade));
         }
@@ -2481,7 +2483,8 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             if let Some(f) = r.store.fns.get(&impl_fn) {
                 let tys = r.store.tys.view();
                 let self_ref = f.self_param && f.inputs.first().is_some_and(|&t| matches!(tys.node(t), Ok(tc::PNode::Ref(..))));
-                g.callees.push((impl_fn.0, CalleeFacts { writes_lifetimes: f.qualifiers.writes_lifetimes(), self_ref, c_variadic: f.c_variadic }));
+                // The attribute is only for a free fn, so an impl's lists nothing.
+                g.callees.push((impl_fn.0, CalleeFacts { writes_lifetimes: f.qualifiers.writes_lifetimes(), self_ref, c_variadic: f.c_variadic, legacy_consts: blaze_flow_lower::LegacyConsts::NONE }));
                 let out = r.store.fn_output(impl_fn).unwrap_or(f.output);
                 let mut st: AVec<'a, tc::PTy> = AVec::new_in(alloc);
                 st.push(out);

@@ -170,6 +170,8 @@ impl<'a, N: Name> Resolver<'a, N> {
                 errors: errors.list,
                 textual,
                 marks,
+                // This solve's callers read no item's place (the cell core writes them).
+                places: Vec::new_in(a),
                 traits,
                 macro_exports,
             },

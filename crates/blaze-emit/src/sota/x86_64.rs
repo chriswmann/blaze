@@ -252,7 +252,7 @@ fn is_wide(ty: Ty) -> bool {
 
 /// The 128-bit integers the x86-64 selector takes, each in its spill home: made by a load, a
 /// constant, `uninit` or `freeze`, a block parameter, or a call's or invoke's one result; used by
-/// a store (as its value), an `icmp`, an edge or a `return` (as the one value). Anything else is
+/// a store (as its value), an `icmp`, a `switch` (`Option<u128>`'s tag), an edge or a `return` (as the one value). Anything else is
 /// refused by name.
 fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
     let refuse = |inst: usize, what| Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what });
@@ -318,7 +318,7 @@ fn check_x64_wide(view: &View<'_>) -> Result<(), TierError> {
                     Op::Store => at_u32(view.extra, at) != v || at_u32(view.extra, at + 1) == v,
                     Op::Return => at_u32(view.extra, at) != 1,
                     // A call's argument: a register pair (check_x64_sig counts it two).
-                    Op::Icmp | Op::Jump | Op::Br | Op::Trunc | Op::Call | Op::Invoke => false,
+                    Op::Icmp | Op::Jump | Op::Br | Op::Switch | Op::Trunc | Op::Call | Op::Invoke => false,
                     Op::CallIndirect | Op::InvokeIndirect => at_u32(view.extra, at) == v,
                     Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Mul => false,
                     Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem | Op::Neg | Op::Not | Op::Bswap => false,
@@ -1693,7 +1693,9 @@ pub(crate) fn emit_sota_x64<'a>(
                             } else if off == 0 && pop == Op::PtrAdd {
                                 let ri = to_idx(r);
                                 let want_sc = u8_of(bytes.trailing_zeros());
-                                if want_sc > 0 && at_u32(&use_count, ri) == 1 && at_u32(&inst_block, ri) == b && view.op(ri) == Op::Shl && !at_bool(&skip_emit, ri) {
+                                // An address scales an index by 8 at most: a vector's 16 and up
+                                // stay in the shift.
+                                if (1..=3).contains(&want_sc) && at_u32(&use_count, ri) == 1 && at_u32(&inst_block, ri) == b && view.op(ri) == Op::Shl && !at_bool(&skip_emit, ri) {
                                     let sat = to_idx(at_u32(view.data, ri));
                                     let idx = at_u32(view.extra, sat);
                                     let sk = at_u32(view.extra, sat + 1);
@@ -6663,13 +6665,21 @@ pub(crate) fn emit_sota_x64<'a>(
                     let sv = at_u32(view.extra, at);
                     let sty = ty_at(view.tys, to_idx(sv));
                     let bits = sty.bits(64);
-                    if bits > 64 || bits == 0 {
-                        return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 switch on a scrutinee wider than 64 bits" });
+                    // A 128-bit scrutinee stays in its home: each case compares the low word, then
+                    // the high, through `r10` and `r11`.
+                    let wide = match at_loc(&loc_of, to_idx(sv)) {
+                        X64Loc::WideSpill(s) => Some(spill_off(spill_base, s)),
+                        _ => None,
+                    };
+                    if bits == 0 || (bits > 64) != wide.is_some() {
+                        return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 switch on a scrutinee held in no form it reads" });
                     }
                     let words = to_idx(sty.const_words());
-                    let rs = load_gpr(&mut code, sv, R10)?;
-                    if rs != R10 {
-                        x64::mov_rr(&mut code, true, R10, rs);
+                    if wide.is_none() {
+                        let rs = load_gpr(&mut code, sv, R10)?;
+                        if rs != R10 {
+                            x64::mov_rr(&mut code, true, R10, rs);
+                        }
                     }
                     match bits {
                         8 => x64::alu_ri(&mut code, false, 4, R10, 0xFF),
@@ -6678,7 +6688,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         32 => x64::mov_rr(&mut code, false, R10, R10),
                         _ => {}
                     }
-                    let width_mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                    let width_mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
                     let default_b = at_u32(view.extra, at + 1);
                     let default_argc = to_idx(at_u32(view.extra, at + 2));
                     let mut k = at + 3 + default_argc;
@@ -6689,12 +6699,33 @@ pub(crate) fn emit_sota_x64<'a>(
                         for w in 0..words.min(2) {
                             value |= u64::from(at_u32(view.extra, k + w)) << (32 * w);
                         }
+                        let mut high = 0u64;
+                        for w in 2..words.min(4) {
+                            high |= u64::from(at_u32(view.extra, k + w)) << (32 * (w - 2));
+                        }
                         k += words;
                         let target_b = at_u32(view.extra, k);
                         let argc = to_idx(at_u32(view.extra, k + 1));
                         let args_at = k + 2;
                         k += 2 + argc;
                         let value = value & width_mask;
+                        if let Some(home) = wide {
+                            let mut skips = [0usize; 2];
+                            for ((skip, word), disp) in skips.iter_mut().zip([value, high]).zip([home, home + 8]) {
+                                x64::load_disp(&mut code, 8, R10, RSP, disp);
+                                x64::mov_imm64(&mut code, R11, word);
+                                x64::alu_rr(&mut code, true, 0x39, R10, R11);
+                                *skip = x64::jcc_rel32(&mut code, Cc::Ne);
+                            }
+                            emit_edge_x64(&mut code, &mut gpr_moves, &mut xmm_moves, &mut const_writes, target_b, args_at, argc)?;
+                            let j = x64::jmp_rel32(&mut code);
+                            patches.push(Rel32Patch { disp_at: j, target_block: target_b });
+                            let here = code.len();
+                            for skip in skips {
+                                patch_rel32(&mut code, skip, here);
+                            }
+                            continue;
+                        }
                         match imm32_of(value) {
                             // A 64-bit compare sign-extends its imm32: exact for this value.
                             Some(imm) => x64::alu_ri(&mut code, true, 7, R10, imm),

@@ -43,7 +43,7 @@ use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, DefKind
 
 use crate::asked::Question;
 use crate::crate_scope::Dep;
-use crate::names::{PathError, RootRead, ScopeRead, VariantHit, Why, World, Written, variant_in};
+use crate::names::{PathError, RootRead, ScopeRead, Upto, VariantHit, Why, World, Written, variant_in};
 use crate::nested_input::{CallTokens, NestedInputError};
 use crate::resolve::{Built, CrateNames, EAGER_DEPTH, definition_of};
 use crate::task::{Loc, to_fn_macro_path_head};
@@ -373,17 +373,24 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
         }
     }
 
-    fn textual(self, child: Option<ItemKey>, name: &'a str) -> Option<(ItemKey, MacroShapes)> {
-        match (self, child) {
+    fn textual(self, upto: Upto, name: &'a str) -> Option<(ItemKey, MacroShapes)> {
+        match (self, upto) {
             // The site's own module: the definitions before the item (the Reference, "Macros
             // By Example", "Textual scope": a `macro_rules!` is in scope after it is defined).
-            (ValueScope::Own { scope, cut: Some(cut) }, None) => {
+            (ValueScope::Own { scope, cut: Some(cut) }, Upto::End) => {
                 let end = (cut as usize).min(scope.textual.len());
                 scope.textual[..end].iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
             }
-            (ValueScope::Own { scope, .. }, child) => <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::textual(scope, child, name),
+            (ValueScope::Own { scope, .. }, upto) => <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::textual(scope, upto, name),
             // A walk never enters a dependency's textual scope.
             (ValueScope::Dep { .. }, _) => None,
+        }
+    }
+
+    fn entered(self, module: ItemKey) -> Option<u32> {
+        match self {
+            ValueScope::Own { scope, .. } => scope.place(module),
+            ValueScope::Dep { .. } => None,
         }
     }
 

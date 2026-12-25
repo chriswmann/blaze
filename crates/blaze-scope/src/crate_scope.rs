@@ -520,6 +520,7 @@ pub(crate) fn write_records_opt<'a, 'b>(
         if let Some(inner) = inner.as_mut() {
             inner.textual.extend_from_slice(&src.textual);
             inner.marks.extend_from_slice(&src.marks);
+            inner.places.extend_from_slice(&src.places);
             inner.errors.reserve(src.errors.len());
             for err in src.errors.iter() {
                 inner.errors.push(clone_scope_error_in(err, alloc));

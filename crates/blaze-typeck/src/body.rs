@@ -641,6 +641,22 @@ impl<'b> BodyView<'b> {
         self.call_arg_ints.get(i).map(|&(_, v)| v)
     }
 
+    /// Whether a call written `callee(..)` with `n` arguments passes const generics by position
+    /// when `callee` names a fn whose `#[rustc_legacy_const_generics]` lists `listed`
+    /// (rules/legacy_const.rs, module doc): a path with no qualified self and no lang item whose
+    /// last segment writes no arguments, and every listed position below `n`. The caller has
+    /// checked that the path names the fn itself.
+    pub fn passes_legacy_consts(&self, callee: ExprId, listed: &[u32], n: usize) -> bool {
+        if listed.is_empty() || listed.iter().any(|&i| i as usize >= n) {
+            return false;
+        }
+        let Some(&Expr::Path(p)) = self.exprs.get(callee.ix()) else { return false };
+        let Some(path) = self.paths.get(p.0 as usize) else { return false };
+        path.anchor.is_none()
+            && path.lang.is_none()
+            && self.segments.get(path.segments.range()).and_then(|s| s.last()).is_some_and(|last| !last.has_args)
+    }
+
     /// The const term of the legacy const generic argument `e`, when the lowering gave it
     /// (`legacy_args`).
     pub(crate) fn legacy_arg(&self, e: ExprId) -> Option<PTy> {

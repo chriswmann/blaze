@@ -7696,20 +7696,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if listed.is_empty() {
             return Ok(&[]);
         }
-        let Expr::Path(p) = self.expr(callee)? else { return Ok(&[]) };
-        let path = *self.body.paths.get(p.0 as usize).ok_or(malformed("a callee's path past `paths`"))?;
-        if path.anchor.is_some() || path.lang.is_some() || self.expr_def(callee) != Some(Def::Fn(item)) {
-            return Ok(&[]);
-        }
-        let segs = self.body.segments.get(path.segments.range()).ok_or(malformed("a callee's path segments past `segments`"))?;
-        match segs.last() {
-            Some(last) if !last.has_args => {}
-            _ => return Ok(&[]),
-        }
-        if listed.iter().any(|&i| i as usize >= n) {
-            return Ok(&[]);
-        }
-        Ok(listed)
+        let passes = self.expr_def(callee) == Some(Def::Fn(item)) && self.body.passes_legacy_consts(callee, listed, n);
+        Ok(if passes { listed } else { &[] })
     }
 
     fn call(&mut self, e: ExprId) -> Result<(), BuildError> {

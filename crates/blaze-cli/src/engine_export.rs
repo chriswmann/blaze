@@ -1444,6 +1444,14 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         let scope_failed = scope.join(self.cx).is_err();
         collect_lto_worker_parts(count, parts, scope_failed, out_alloc)
     }
+
+    fn in_frame<T>(f: impl FnOnce(Alloc<'_>) -> T) -> Result<T, blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError> {
+        let frame = Frame::with_reserve(EXPORT_LTO_WORKER_FRAME, bstd::mem::Tag::Other).map_err(|_| {
+            blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO function frame reserve failed" }
+        })?;
+        let erased = Erased::new(&frame);
+        Ok(f(erased.handle()))
+    }
 }
 
 /// `Cx::scope`-backed parallel executor and monotonic timer for `blaze_export::export_par`:

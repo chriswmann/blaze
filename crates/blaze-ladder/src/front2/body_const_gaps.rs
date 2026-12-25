@@ -105,6 +105,7 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
             })
         });
         let use_body = local || (!marks.is_empty() && identifiers(inner).next().is_some());
+        let written_in = r.store.library_item(body.owner, body.item);
         let ask = if use_body {
             let Some(scope) = expr_scope else { continue };
             let Ok(leading) = u32::try_from(source.len().saturating_sub(source.trim_start().len())) else { continue };
@@ -118,9 +119,9 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
             });
             super::anon::Ask::in_body(types_at, ty_node, text, body.owner, scope.0, self_).map(|a| a.carry_marks(marks))
         } else if let Some((self_ty, self_node)) = self_ {
-            super::anon::Ask::of_self(types_at, ty_node, inner, self_ty, self_node)
+            super::anon::Ask::of_self(types_at, ty_node, inner, self_ty, self_node).map(|a| a.at_item(Some(written_in)))
         } else {
-            super::anon::Ask::of(types_at, ty_node, inner)
+            super::anon::Ask::of(types_at, ty_node, inner).map(|a| a.at_item(Some(written_in)))
         };
         let Some(ask) = ask else { continue };
         let need = ask.need;

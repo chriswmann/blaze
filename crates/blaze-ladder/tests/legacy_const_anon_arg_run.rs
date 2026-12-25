@@ -134,3 +134,36 @@ pub extern \"C\" fn main() -> i32 {
     println!("LOCAL LEGACY ARGUMENT: {got:?}");
     assert!(got.is_err(), "a local is no anonymous constant (E0435): {got:?}");
 }
+
+/// A constant named at the listed position (`_mm_slli_epi64(x, SHIFT)`) is the const argument,
+/// and no value of the call: 1 + 80.
+#[test]
+fn a_named_legacy_const_argument_runs() {
+    let got = run("
+const SHIFT: u32 = 8;
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    (shr(256, SHIFT) + 80) as i32
+}
+");
+    println!("NAMED LEGACY ARGUMENT: {got:?}");
+    assert_eq!(got, Ok(81), "`shr(256, SHIFT)` is `shr::<{{ SHIFT }}>(256)`");
+}
+
+/// A `const fn`'s call at the listed position (stdarch's `_MM_SHUFFLE(..)`): 1 + 90.
+#[test]
+fn a_called_legacy_const_argument_runs() {
+    let got = run("
+const fn eight() -> u32 {
+    4 + 4
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    (shr(256, eight()) + 90) as i32
+}
+");
+    println!("CALLED LEGACY ARGUMENT: {got:?}");
+    assert_eq!(got, Ok(91), "`shr(256, eight())` is `shr::<{{ eight() }}>(256)`");
+}

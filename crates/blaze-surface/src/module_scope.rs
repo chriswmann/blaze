@@ -266,6 +266,16 @@ pub struct ScopeBuilder<'a, N> {
     pub textual: AVec<'a, TextualDef<N>>,
     /// For each `mod` child (sorted by child key), where its `mod` line falls in `textual`.
     pub marks: AVec<'a, TextualMark>,
+    /// Where an item of the module stands in `textual` (sorted by item key), for each item a
+    /// `macro_rules!` of the sequence is written AFTER: what the item writes reads the sequence
+    /// up to there (the Reference, "Macros by example", "Textual scope"). An item with no row
+    /// has the whole sequence before it, so a module whose macros come first holds none.
+    ///
+    /// A body's outermost written block, a module with no `mod` line, has a row here too, by its
+    /// own key: in its parent's scope when one solve wrote both, else in its own scope (a body
+    /// solved alone, its parent's scope finished before): its body's place in the PARENT's
+    /// sequence.
+    pub places: AVec<'a, TextualMark>,
     /// The `use .. as _` imports, in the module's tree order: the traits they bring into scope.
     /// (A glob does not carry them on yet.)
     pub traits: AVec<'a, AnonImport>,
@@ -285,6 +295,7 @@ impl<'a, N> ScopeBuilder<'a, N> {
             errors: AVec::new_in(alloc),
             textual: AVec::new_in(alloc),
             marks: AVec::new_in(alloc),
+            places: AVec::new_in(alloc),
             globs: AVec::new_in(alloc),
             traits: AVec::new_in(alloc),
             macro_exports: AVec::new_in(alloc),
@@ -310,6 +321,11 @@ impl<N: Ord + Copy> ScopeBuilder<'_, N> {
     pub fn mark(&self, child: ItemKey) -> Option<u32> {
         self.marks.binary_search_by(|m| m.child.cmp(&child)).ok().map(|at| self.marks[at].len)
     }
+
+    /// The place of `item` ([`ScopeBuilder::places`]), if a macro is written after it.
+    pub fn place(&self, item: ItemKey) -> Option<u32> {
+        self.places.binary_search_by(|m| m.child.cmp(&item)).ok().map(|at| self.places[at].len)
+    }
 }
 
 impl<'b, N: PartialEq> PartialEq<ScopeBuilder<'b, N>> for ScopeBuilder<'_, N> {
@@ -323,6 +339,7 @@ impl<'b, N: PartialEq> PartialEq<ScopeBuilder<'b, N>> for ScopeBuilder<'_, N> {
             })
             && self.textual[..] == other.textual[..]
             && self.marks[..] == other.marks[..]
+            && self.places[..] == other.places[..]
             && self.traits[..] == other.traits[..]
             && self.macro_exports[..] == other.macro_exports[..]
     }
@@ -493,14 +510,16 @@ blaze_format::record! {
 blaze_format::record! {
     /// Form 4: adds `vis_keys` dictionary so restricted visibility keys are stored once per
     /// distinct module per scope instead of 32 zero/repeated bytes on every binding/glob/trait row.
+    /// Form 5: adds `places`.
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct ModuleScopeRoot: 4 {
+    pub(crate) struct ModuleScopeRoot: 5 {
         pub(crate) module: ContentId,
         pub(crate) bindings: Slice<BindingRow>,
         pub(crate) globs: Slice<GlobRow>,
         pub(crate) errors: Slice<ErrorRow>,
         pub(crate) textual: Slice<TextualRow>,
         pub(crate) marks: Slice<MarkRow>,
+        pub(crate) places: Slice<MarkRow>,
         pub(crate) traits: Slice<TraitRow>,
         pub(crate) macro_exports: Slice<TextualRow>,
         pub(crate) paths: Slice<PathRow>,
@@ -666,6 +685,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         pos = push_col::<ErrorRow>(pos, self.errors.len());
         pos = push_col::<TextualRow>(pos, self.textual.len());
         pos = push_col::<MarkRow>(pos, self.marks.len());
+        pos = push_col::<MarkRow>(pos, self.places.len());
         pos = push_col::<TraitRow>(pos, self.traits.len());
         pos = push_col::<TextualRow>(pos, self.macro_exports.len());
         pos = push_col::<PathRow>(pos, path_rows);
@@ -792,6 +812,13 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         if let Some(pair) = marks.windows(2).find(|pair| pair[0].child == pair[1].child) {
             return Err(BuildError::Twice { table: "ModuleScope marks", key: pair[1].child });
         }
+        let mut places = Vec::from_iter_in(self.places.iter().map(|m| MarkRow { len: m.len, child: m.child.0 }), alloc);
+        if sort {
+            places.sort_unstable_by_key(|m| m.child);
+        }
+        if let Some(pair) = places.windows(2).find(|pair| pair[0].child == pair[1].child) {
+            return Err(BuildError::Twice { table: "ModuleScope places", key: pair[1].child });
+        }
         let mut traits = Vec::with_capacity_in(self.traits.len(), alloc);
         for t in self.traits.iter() {
             let (def, def_kind, shape) = def_parts(Some(t.def));
@@ -817,6 +844,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         let errors = Column::push(&mut out, &errors);
         let textual = Column::push(&mut out, &textual);
         let marks = Column::push(&mut out, &marks);
+        let places = Column::push(&mut out, &places);
         let traits = Column::push(&mut out, &traits);
         let macro_exports = Column::push(&mut out, &macro_exports);
         let path_rows = Column::push(&mut out, &paths.rows);
@@ -829,6 +857,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
             errors: errors.slice(at, offset_of!(ModuleScopeRoot, errors)),
             textual: textual.slice(at, offset_of!(ModuleScopeRoot, textual)),
             marks: marks.slice(at, offset_of!(ModuleScopeRoot, marks)),
+            places: places.slice(at, offset_of!(ModuleScopeRoot, places)),
             traits: traits.slice(at, offset_of!(ModuleScopeRoot, traits)),
             macro_exports: macro_exports.slice(at, offset_of!(ModuleScopeRoot, macro_exports)),
             paths: path_rows.slice(at, offset_of!(ModuleScopeRoot, paths)),
@@ -931,6 +960,7 @@ impl<'a, 'b> ScopeBuilder<'b, &'a str> {
         out.errors.extend(view.errors().map(|e| e.map_path(|p| p.to_path_in(alloc))));
         out.textual.extend(view.textual());
         out.marks.extend(view.marks());
+        out.places.extend(view.places());
         out.traits.extend(view.traits());
         out.macro_exports.extend(view.macro_exports());
         out
@@ -946,6 +976,7 @@ pub struct ScopeView<'a> {
     errors: &'a [ErrorRow],
     textual: &'a [TextualRow],
     marks: &'a [MarkRow],
+    places: &'a [MarkRow],
     traits: &'a [TraitRow],
     macro_exports: &'a [TextualRow],
     paths: Paths<'a>,
@@ -980,6 +1011,7 @@ impl<'a> ScopeView<'a> {
             errors: root.errors.follow(buffer)?,
             textual: root.textual.follow(buffer)?,
             marks: root.marks.follow(buffer)?,
+            places: root.places.follow(buffer)?,
             traits: root.traits.follow(buffer)?,
             macro_exports: root.macro_exports.follow(buffer)?,
             paths,
@@ -1015,6 +1047,7 @@ impl<'a> ScopeView<'a> {
             check_text(strings, row.name, row, buffer)?;
         }
         check_increasing(view.marks, buffer, "textual marks out of order or repeated", |row| row.child)?;
+        check_increasing(view.places, buffer, "item places out of order or repeated", |row| row.child)?;
         Ok(view)
     }
 
@@ -1115,6 +1148,18 @@ impl<'a> ScopeView<'a> {
     /// Where each `mod` child's line falls in [`ScopeView::textual`], by child.
     pub fn marks(&self) -> impl ExactSizeIterator<Item = TextualMark> + use<'a> {
         self.marks.iter().map(|row| TextualMark { child: ItemKey(row.child), len: row.len })
+    }
+
+    /// Where each item with a macro written after it stands in [`ScopeView::textual`], by item
+    /// ([`ScopeBuilder::places`]).
+    pub fn places(&self) -> impl ExactSizeIterator<Item = TextualMark> + use<'a> {
+        self.places.iter().map(|row| TextualMark { child: ItemKey(row.child), len: row.len })
+    }
+
+    /// The place of `item`, by one binary search.
+    pub fn place(&self, item: ItemKey) -> Option<u32> {
+        let at = self.places.binary_search_by(|row| row.child.cmp(&item.0)).ok()?;
+        Some(self.places[at].len)
     }
 
     /// The textual mark of `child`, by one binary search.

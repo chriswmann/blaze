@@ -233,6 +233,9 @@ pub struct Ask {
     /// an item declared in the body ([`Ask::in_body`]): its names are read there first, then
     /// at the module. `None`: a constant of the module.
     pub body: Option<(ItemKey, u32)>,
+    /// The library item the expression is written in, for one that calls a macro
+    /// ([`Ask::at_item`]).
+    at: Option<LibKey>,
     /// The enclosing library item whose `blaze-scope` block modules hold items declared inside
     /// this head-level anonymous constant expression ([`Ask::in_head_item`]).
     head_owner: Option<HeadOwned>,
@@ -397,7 +400,7 @@ impl Ask {
         }
         let name = format!("{prim}: {text}").into_boxed_str();
         let need = need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: None, body: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, name, text: text.into(), self_ty: None, body: None, at: None, head_owner: None, marked: None })
     }
 
     /// The anonymous constant `text` of type `ty` written in block `scope` of the body `owner`
@@ -428,7 +431,7 @@ impl Ask {
         }
         .into_boxed_str();
         let need = body_need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: self_.map(|(t, _)| t), body: Some((owner, scope)), head_owner: None, marked: None })
+        Some(Ask { need, module, ty, name, text: text.into(), self_ty: self_.map(|(t, _)| t), body: Some((owner, scope)), at: None, head_owner: None, marked: None })
     }
 
     /// The anonymous constant `text` of type `ty` written in `module` where `Self` is the
@@ -453,7 +456,21 @@ impl Ask {
         }
         .into_boxed_str();
         let need = need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: Some(self_ty), body: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, name, text: text.into(), self_ty: Some(self_ty), body: None, at: None, head_owner: None, marked: None })
+    }
+
+    /// This expression as `item`, a library item, writes it. One that calls a macro reads the
+    /// `macro_rules!` written before its item ([`super::scoped::ScopedBy::item`]), so its key
+    /// holds the item: one text in two items of a module may expand to two values (rule 21).
+    /// Any other is the module's, one constant however many items write it. Asked before
+    /// [`Ask::in_head_item`] and [`Ask::carry_marks`], whose keys are made from this one's.
+    pub(super) fn at_item(mut self, item: Option<LibKey>) -> Self {
+        if let Some(item) = item.filter(|_| self.body.is_none() && self.text.contains('!')) {
+            self.name = format!("{} in the item {:x}", self.name, item).into_boxed_str();
+            self.need = need_key(anon_const_key(checker_of(self.module), &self.name));
+            self.at = Some(item);
+        }
+        self
     }
 
     pub(super) fn in_head_item(
@@ -648,6 +665,7 @@ fn file_marks<'n>(
 pub fn self_value_typed<H: super::types::Heads + ?Sized>(
     heads: &H,
     module: LibKey,
+    item: Option<LibKey>,
     ty: Option<PNode>,
     orig_source: &str,
     text: &str,
@@ -660,6 +678,7 @@ pub fn self_value_typed<H: super::types::Heads + ?Sized>(
 ) -> Result<(u128, Option<PNode>), Why> {
     let source = text.trim();
     let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, source, self_ty, self_node)) else { return Err(Why::ConstPath(source.into(), r)) };
+    ask = ask.at_item(item);
     if let Some(alloc) = heads.mark_alloc() {
         let carried_marks = if let Some(marks) = marks {
             let mark_edits = edits.as_deref().unwrap_or(&[]);
@@ -809,6 +828,9 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
         // A body's constant reads its names in the block it is written in first.
         if let Some((owner, scope)) = a.body {
             store.locals.file_anon(key, owner, scope);
+        }
+        if let Some(item) = a.at {
+            store.locals.file_anon_item(key, item);
         }
         let prim = written_ty(a.ty, &a.text).ok_or(FileFail::NoName(a.ty))?;
         if let Some((owner, exp_text, edits)) = a.head_owner() {

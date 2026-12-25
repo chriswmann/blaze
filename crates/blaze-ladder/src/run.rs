@@ -659,11 +659,11 @@ fn closure_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, called: Instance, gr
 /// The tabled index `called` runs as where the LANGUAGE gives its trait's method and no impl
 /// is selected: an async block's `Future::poll` (its owner's, front2/coroutines.rs), a
 /// closure's `Fn*` method (its owner's, [`closure_owner`]), a fn item's or pointer's `Fn*`
-/// method (its shim, fn_shim.rs; a pointer's at `caller`). One answer for a call's callee and
+/// method (its shim, fn_shim.rs). One answer for a call's callee and
 /// for a vtable's method word (census g091226: 467 words "NoImpl at a closure" while calls
 /// found the closure's body). `Err`: a shim instance whose arguments are past the ground table
 /// (clone_shim.rs, fn_shim.rs), which stops the chain, never read as "the next rule".
-fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instance, ground: &PortableTys<'_>, caller: usize) -> Result<Option<usize>, BuildError> {
+fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instance, ground: &PortableTys<'_>) -> Result<Option<usize>, BuildError> {
     let mut shims: [Option<ItemKey>; 8] = [None; 8];
     let mut n = 0usize;
     for slot in &mut shims {
@@ -681,7 +681,7 @@ fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instanc
     if let Some(c) = closure_owner(program, adts, called, ground)? {
         return Ok(Some(c));
     }
-    if let Some(c) = crate::fn_shim::fn_shim_owner(program, adts, called, ground, caller)? {
+    if let Some(c) = crate::fn_shim::fn_shim_owner(program, adts, called, ground)? {
         return Ok(Some(c));
     }
     if let Some(c) = blaze_build::reify_shim_of(called, ground.view()).and_then(|t| program.fn_index(t.item)) {
@@ -1980,7 +1980,7 @@ fn build_vtable_in_tables<P: FrontEnd>(
                     let by_value_shim = matches!(to, VtableTarget::ByValueShim(_));
                     let f = crate::fn_item_resolve::resolved_shim_self(program, adts, caller_i, f, ground)
                         .map_err(|error| note_refusal(program, ground, caller_name(), f, error))?;
-                    let owner = language_owner(program, adts, f, ground, caller_i).map_err(|error| RunError::Build { function: caller_name(), error, range: None })?;
+                    let owner = language_owner(program, adts, f, ground).map_err(|error| RunError::Build { function: caller_name(), error, range: None })?;
                     if let Some(c) = owner {
                         let inst = match by_value_shim {
                             true => blaze_build::vtable_shim_instance(f, ground).map_err(|e| fail(VtableFail::Build(e)))?,
@@ -3180,7 +3180,7 @@ fn resolve_step_callees<P: FrontEnd>(
         let owned = match clones.owner_non_adt(program, adts, world_of, called, ground, alloc) {
             Some(Ok(c)) => Ok(Some(c)),
             Some(Err(e)) => Err(e),
-            None => language_owner(program, adts, called, ground, i).map_err(crate::clone_shim::NoteError::Build),
+            None => language_owner(program, adts, called, ground).map_err(crate::clone_shim::NoteError::Build),
         };
         let tabled_as = match owned {
             Ok(c) => c,
@@ -3833,8 +3833,17 @@ fn build_from<P: FrontEnd>(
                 None
             };
             let i = spec_i.unwrap_or(orig_i);
-            let is_own_instance = spec_i.is_some() || instance.item == program.function(i).key;
             let function = program.function(i);
+            // A fn pointer's `Fn*` shim is at the method's own row, and is no body of it.
+            let is_pointer_shim = match crate::fn_shim::fn_shim_of(&keyer, instance, &ground) {
+                Ok(shim) => shim.is_some_and(|s| s.at_its_own_row()),
+                Err(error) => {
+                    let e = RunError::Build { function: function.named(), error, range: None };
+                    handle_step_refusal(program_mut, i, &mut at, &mut asked_rounds, &mut survey, e)?;
+                    continue;
+                }
+            };
+            let is_own_instance = !is_pointer_shim && (spec_i.is_some() || instance.item == function.key);
             let ctor_row = match (function.kind, function.body) {
                 (FnKind::Ctor, None) => program.ctor_of(function.key).map(|(_, variant)| variant),
                 _ => None,

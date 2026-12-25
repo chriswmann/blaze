@@ -1294,3 +1294,41 @@ crate that showed it.
 - **Measured (2026-12-25): stdarch's own x86 tests through `blaze run`:** 852 of 904 pass, 486 before this
   work. None of the 52 others gives a wrong answer: each is refused by name (`pcmp?str?`, SHA-512, SM3,
   SM4, `_mm*_stream_*`, `_mm*_maskload/maskstore`, F16C's `cvtph`).
+- **Fixed, wrong code on every target (2026-12-25): a body or a signature read the LAST `macro_rules!`
+  of a name in its module**, whatever stood before its item, so a macro defined twice in one module
+  silently expanded to the wrong text (matrixmultiply defines `loop_m!` twice). A module's scope
+  record now holds each item's place in the textual sequence when a macro is written after it
+  (`ScopeBuilder::places`), and `names::path_at` reads up to it. The code had said so in a comment
+  ("a mark at the item's place is the owed record change") and nowhere else.
+  **Missing**: a macro an expansion writes INTO an impl reads from the impl's place, and
+  `SurfaceNames` (the effects reader) still reads the whole module.
+- **Mistake: a known wrong answer was recorded only as a comment beside the code.** It should have been a
+  refusal by name, or a row here.
+- **Fixed: a fn pointer's `Fn*` shim was tabled at its caller's row**, so two callers (std's `option.map(f)`
+  and `result.map(f)`) stopped the build ("declared as tabled under fn .. and under fn .."). It is tabled
+  at the `Fn*` method's own row (`fn_shim.rs`). **Missing**: that error names its fns only by key.
+- **Fixed: `match` on an `i128`** on x86-64; it was refused.
+- **Fixed: `#[rustc_legacy_const_generics]`** arguments that are constants, calls or `const` items.
+- **Fixed: `::x` in an edition-2015 crate** when a derive of a later edition wrote it, and a `$crate` path
+  through an alias in an item a macro wrote.
+- **Fixed: raw identifiers (`r#type`) in blaze's own expansions of serde, thiserror and strum derives.**
+- **Fixed: LIR passes took a block's place in the list for its place in the order of dominance**
+  (`schedule_dag`, `coldsplit`, `bce`, `superopt`, `mach_egraph`). The soundness tests now also run each
+  case with its blocks shuffled.
+- **Fixed: a release build's LTO kept one frame for the whole program**; each function has its own now.
+- **Missing: `blaze-ladder`'s whole-run tests need AArch64** ("the trap watch"), so on x86-64 only the walk
+  and check halves prove anything.
+- **Red, not compared with an older tree:** blaze-lir's
+  `memssa_dse_eliminates_overwritten_store_and_dead_memset`; blaze-scope's
+  `parallel_arena_holds_the_sum_of_a_waves_expansions` ("the wave ran through `par.map`").
+- **Fixed: an array length or const argument in a signature that calls a macro** (`[u8; N!()]`) was one
+  constant for its whole module, so two items with one text shared the first's value. Its key now
+  holds the item (`Ask::at_item`).
+- **Fixed: a 16- or 32-byte vector read or written through `p.add(i << 4)` stopped a release build on
+  x86-64** ("unallocated x64 GPR"): the shift was folded into an address, which scales by 8 at most,
+  and the vector path then looked for the address that was never made.
+- **Mistake: the first test of that passed with the fault planted.** The builder shares equal shifts, and a
+  shared shift is not folded, so the test never reached the fold. Only the planted control showed it.
+- **Red before this work too (compared with `0e4f5ca1`):** blaze-typeck's
+  `a_defaults_literal_with_no_record_type_is_a_finding` and `repeats_that_need_no_copy_are_accepted`,
+  blaze-body-lower's `a_become_of_no_call_is_refused_by_shape`, and the blaze-lir one above.

@@ -56,7 +56,7 @@ impl<'n, S: NamesSource<'n>> EffectNames<'n> for SurfaceNames<'n, '_, S> {
         let segments = [name];
         let written = Written { kind: PathKind::SelfMod, segments: &segments[..] };
         match ns {
-            Namespace::Macros => self.names.macro_at(module, written).ok().map(|at| self.keep(at)),
+            Namespace::Macros => self.names.macro_at(module, None, written).ok().map(|at| self.keep(at)),
             Namespace::Types | Namespace::Values => self.names.walk(module, ns, written).ok().and_then(|r| r.whole(1)).map(|d| d.key),
         }
     }
@@ -68,7 +68,7 @@ impl<'n, S: NamesSource<'n>> EffectNames<'n> for SurfaceNames<'n, '_, S> {
 
 impl<'n, S: NamesSource<'n>> BodyNames<'n> for SurfaceNames<'n, '_, S> {
     fn macro_in(&self, module: ItemKey, kind: PathKind, segments: &[&'n str]) -> Option<ItemKey> {
-        self.names.macro_at(module, Written { kind, segments }).ok().map(|at| self.keep(at))
+        self.names.macro_at(module, None, Written { kind, segments }).ok().map(|at| self.keep(at))
     }
 
     fn module_in(&self, module: ItemKey, kind: PathKind, segments: &[&'n str]) -> Option<ItemKey> {

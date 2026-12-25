@@ -126,6 +126,7 @@ impl<'a> ScopeView<'a> {
             errors: field!(root, ModuleScopeRoot, errors).items().as_slice(),
             textual: field!(root, ModuleScopeRoot, textual).items().as_slice(),
             marks: field!(root, ModuleScopeRoot, marks).items().as_slice(),
+            places: field!(root, ModuleScopeRoot, places).items().as_slice(),
             traits: field!(root, ModuleScopeRoot, traits).items().as_slice(),
             macro_exports: field!(root, ModuleScopeRoot, macro_exports).items().as_slice(),
             paths,
@@ -150,13 +151,9 @@ impl<'a> ScopeView<'a> {
         })
     }
 
-    /// The latest `macro_rules!` named `name` visible at the end of the module's textual
-    /// scope (`child: None`) or at the `mod` line of `child` (none: nothing of the module is).
-    pub fn textual_before(&self, child: Option<ItemKey>, name: &str) -> Option<TextualDef<&'a str>> {
-        let end = match child {
-            None => self.textual.len(),
-            Some(c) => self.mark(c).map_or(0, |len| len as usize),
-        };
+    /// The latest `macro_rules!` named `name` of the first `end` of the module's textual
+    /// sequence.
+    pub fn textual_before(&self, end: usize, name: &str) -> Option<TextualDef<&'a str>> {
         let strings = self.strings;
         self.textual[..end.min(self.textual.len())].iter().rev().find(|row| text_of(strings, row.name) == name).map(|row| TextualDef {
             name: text_of(strings, row.name),

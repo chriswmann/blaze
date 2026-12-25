@@ -447,6 +447,15 @@ pub(super) struct HeadAnon<'n> {
     pub edits: &'n [super::anon::TextEdit],
 }
 
+/// Where an item or a constant that is no library item is written ([`Locals::written_in`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WrittenIn {
+    /// In the head of this library item.
+    Item(LibKey),
+    /// In the body of this checker key.
+    Body(ItemKey),
+}
+
 /// The local items of every body lowered in this command, kept in the command's frame.
 pub struct Locals<'n> {
     frame: &'n Frame,
@@ -460,6 +469,9 @@ pub struct Locals<'n> {
     /// constant's own body continues there ([`Locals::find`]), as a local item's does; the
     /// constant is no item, so it is not in `heads`.
     anons: HashMap<ItemKey, (ItemKey, u32), &'n Frame>,
+    /// The library item each head-level anonymous constant that calls a macro is written in
+    /// ([`super::anon::Ask::at_item`]), by checker key.
+    anon_items: HashMap<ItemKey, LibKey, &'n Frame>,
     /// Head-level anonymous constants that may declare items or invoke macros inside a block,
     /// mapped back to the enclosing library item whose `blaze-scope` block modules hold them.
     head_anons: HashMap<ItemKey, HeadAnon<'n>, &'n Frame>,
@@ -489,6 +501,7 @@ impl<'n> Locals<'n> {
             heads: HashMap::new_in(frame),
             foreign: HashMap::new_in(frame),
             anons: HashMap::new_in(frame),
+            anon_items: HashMap::new_in(frame),
             head_anons: HashMap::new_in(frame),
             block_owners: HashMap::new_in(frame),
             planted: super::scope_table::Planted::None,
@@ -497,11 +510,12 @@ impl<'n> Locals<'n> {
     }
 
     pub fn clear(&mut self) {
-        let Locals { frame: _, bodies, heads, foreign, anons, head_anons, block_owners, planted, body_scopes } = self;
+        let Locals { frame: _, bodies, heads, foreign, anons, anon_items, head_anons, block_owners, planted, body_scopes } = self;
         bodies.clear();
         heads.clear();
         foreign.clear();
         anons.clear();
+        anon_items.clear();
         head_anons.clear();
         block_owners.clear();
         *planted = super::scope_table::Planted::None;
@@ -519,6 +533,21 @@ impl<'n> Locals<'n> {
     /// key is never filed at two places.
     pub(super) fn file_anon(&mut self, key: ItemKey, owner: ItemKey, scope: u32) {
         self.anons.insert(key, (owner, scope));
+    }
+
+    /// Files the anonymous constant `key` as written in the library item `item`, which its key
+    /// says ([`super::anon::Ask::at_item`]).
+    pub(super) fn file_anon_item(&mut self, key: ItemKey, item: LibKey) {
+        self.anon_items.insert(key, item);
+    }
+
+    /// The item an anonymous constant says it is written in ([`Locals::file_anon_item`],
+    /// [`Locals::file_head_anon`]), or the body a local item or a body's constant is in.
+    pub(super) fn written_in(&self, key: ItemKey) -> Option<WrittenIn> {
+        if let Some(item) = self.anon_items.get(&key).copied().or_else(|| self.head_anons.get(&key).map(|h| h.owner_item)) {
+            return Some(WrittenIn::Item(item));
+        }
+        self.anons.get(&key).map(|&(body, _)| body).or_else(|| self.heads.get(&key).map(|h| h.enclosing)).map(WrittenIn::Body)
     }
 
     /// Files the head-level anonymous constant `key` as originating from `owner` in its enclosing

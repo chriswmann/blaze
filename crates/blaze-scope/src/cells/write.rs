@@ -42,6 +42,9 @@ pub(crate) struct WriteIndex<'a, N> {
     /// Each fragment's explicit entries (no `#[macro_export]`): the non-glob bindings a later
     /// import of the same name is a `Duplicate` of.
     explicit: AVec<'a, AVec<'a, (Namespace, N, Def)>>,
+    /// Each item, and each block of a body, by the fragment and position it is written at,
+    /// sorted: [`blaze_surface::ScopeBuilder::places`].
+    places: AVec<'a, (FragId, u32, ItemKey)>,
 }
 
 impl<'a, N: crate::Name> Cells<'a, N> {
@@ -150,7 +153,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The writer's index over the fragments read so far (made after the run, once).
     pub(crate) fn write_index(&self, alloc: Alloc<'a>) -> WriteIndex<'a, N> {
         let n = self.frags.len();
-        let mut ix = WriteIndex { uses: AVec::with_capacity_in(n, alloc), call: AVec::with_capacity_in(n, alloc), explicit: AVec::with_capacity_in(n, alloc) };
+        let mut ix = WriteIndex { uses: AVec::with_capacity_in(n, alloc), call: AVec::with_capacity_in(n, alloc), explicit: AVec::with_capacity_in(n, alloc), places: AVec::new_in(alloc) };
         for _ in 0..n {
             ix.uses.push(AVec::new_in(alloc));
             ix.call.push(None);
@@ -171,6 +174,20 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
         }
+        let blocks = self.modules.iter().filter_map(|md| md.block_at.map(|at| (at, md.key)));
+        for ((owner, pos), item) in self.item_places.iter().copied().chain(blocks) {
+            let frag = match self.by_key.get(&owner) {
+                Some(&m) => self.modules[m as usize].text,
+                None => match self.call_ids.get(&owner).and_then(|&c| self.items[c as usize].expansion) {
+                    Some(f) => f,
+                    None => continue,
+                },
+            };
+            if frag != FragId::MAX {
+                ix.places.push((frag, pos, item));
+            }
+        }
+        ix.places.sort_unstable();
         ix
     }
 
@@ -209,6 +226,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut export_frags: AVec<'_, FragId> = AVec::new_in(self.alloc);
         let text = self.modules[m as usize].text;
         stack.push((text, 0, 0, true));
+        // The next row of `ix.places` of each fragment of the module's own on the stack.
+        let first_place = |f: FragId| ix.places.partition_point(|r| r.0 < f);
+        let mut at_place: AVec<'_, usize> = AVec::new_in(self.alloc);
+        at_place.push(first_place(text));
         for &(ns, name, def) in ix.explicit[text as usize].iter() {
             bind(ns, name, def, &mut out.errors);
         }
@@ -216,8 +237,21 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let frag = &self.frags[f as usize];
             let next_slot = frag.slots.get(si).copied();
             let next_use = if own { ix.uses[f as usize].get(ui).copied() } else { None };
+            // The items written before the next slot see the sequence as it is here.
+            if own && let Some(p) = at_place.last_mut() {
+                while let Some(&(frag, pos, item)) = ix.places.get(*p)
+                    && frag == f
+                    && next_slot.is_none_or(|(slot, _)| slot > pos)
+                {
+                    out.places.push(TextualMark { child: item, len: out.textual.len() as u32 });
+                    *p += 1;
+                }
+            }
             let take_use = match (next_slot, next_use) {
                 (None, None) => {
+                    if own {
+                        at_place.pop();
+                    }
                     stack.pop();
                     continue;
                 }
@@ -344,6 +378,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     if let Some(e) = it.expansion {
                         stack.push((e, 0, 0, own));
                         if own {
+                            at_place.push(first_place(e));
                             for &(ns, name, def) in ix.explicit[e as usize].iter() {
                                 bind(ns, name, def, &mut out.errors);
                             }
@@ -360,6 +395,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         out.marks.sort_unstable_by_key(|k| k.child);
+        // An item with the whole sequence before it has no row.
+        let whole = out.textual.len() as u32;
+        out.places.retain(|k| k.len < whole);
+        if let Some(&len) = self.body_cuts.get(&module) {
+            out.places.push(TextualMark { child: module, len });
+        }
+        out.places.sort_unstable_by_key(|k| k.child);
         // The `#[macro_export]` macros expansions wrote are listed in the walk's tree order: where
         // each is written in the module's text with every call's expansion at the call, a
         // function of the text alone (rule 25). Fragment ids are given as expansions are read,

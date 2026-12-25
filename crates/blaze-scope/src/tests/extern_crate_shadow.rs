@@ -233,3 +233,25 @@ fn duplicate_root_extern_crate_keeps_first_declaration_in_both_key_orders() {
         assert_eq!(at(&["sub", "FromSubAbs"]).krate, 0, "first root `extern crate` wins for `::foo` path");
     }
 }
+
+const OLD_USER: &str = "#![no_core]
+pub struct Own;
+pub mod here { pub struct Marker; }
+";
+
+static OLD_TEXTS: Texts = Texts(&[&[("/user/lib.rs", OLD_USER)], &[("/ext_foo/lib.rs", EXT_FOO)]]);
+
+/// `::x` in a 2015 crate is the root's `x`, then the crate `x`: a derive of a later edition
+/// writes `::core::fmt::Display` there. The root's own name still comes first.
+#[test]
+fn a_global_path_in_edition_2015_reads_the_root_then_the_crates() {
+    let mut user = crate_with_key("user", 1, "/user/lib.rs", &[("foo", 1), ("here", 1)]);
+    user.edition = Edition::E2015;
+    let names = resolved(&[user, crate_with_key("foo", 2, "/ext_foo/lib.rs", &[])], &OLD_TEXTS);
+    let at = |segments: &'static [&'static str]| names.item_at(names.root(0), Namespace::Types, Written { kind: PathKind::Abs, segments }, Alloc::global());
+    let krate = |segments| at(segments).unwrap_or_else(|e| panic!("{segments:?}: {e}")).krate;
+    assert_eq!(krate(&["foo", "Marker"]), 1, "the crate `foo`: the root has no `foo`");
+    assert_eq!(krate(&["here", "Marker"]), 0, "the root's `here`, not the crate");
+    assert_eq!(krate(&["Own"]), 0);
+    assert!(at(&["none", "Marker"]).is_err());
+}

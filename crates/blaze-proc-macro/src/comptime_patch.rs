@@ -354,18 +354,60 @@ enum FieldsShape {
     Unit,
 }
 
+/// A type's, variant's or field's name. Displayed it is the identifier as code writes it
+/// (`r#type`); [`Name::bare`] is what a string of it says (`type`, as serde, strum and
+/// thiserror write it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Name {
+    written: String,
+}
+
+impl Name {
+    /// The identifier at token `at`.
+    fn at(stream: &TokenStream<'_>, at: usize) -> Name {
+        let bare = stream.text_at(at);
+        let written = match stream.tokens()[at].kind {
+            TokenKind::Ident { raw: Raw::Yes, .. } => format!("r#{bare}"),
+            _ => bare.to_owned(),
+        };
+        Name { written }
+    }
+
+    fn bare(&self) -> &str {
+        self.written.strip_prefix("r#").unwrap_or(&self.written)
+    }
+}
+
+impl core::fmt::Display for Name {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.written)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ParsedField {
     attrs: Vec<RawAttr>,
-    name: Option<String>,
+    name: Option<Name>,
     ty: String,
     ty_range: (usize, usize),
+}
+
+impl ParsedField {
+    /// The field's name as code writes it; empty for a tuple's.
+    fn written(&self) -> &str {
+        self.name.as_ref().map_or("", |name| &name.written)
+    }
+
+    /// The field's name as a string says it; empty for a tuple's.
+    fn bare(&self) -> &str {
+        self.name.as_ref().map_or("", Name::bare)
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ParsedVariant {
     attrs: Vec<RawAttr>,
-    name: String,
+    name: Name,
     shape: FieldsShape,
     fields: Vec<ParsedField>,
 }
@@ -391,7 +433,7 @@ struct ParsedAdt {
     attrs: Vec<RawAttr>,
     vis: String,
     kind: AdtKind,
-    name: String,
+    name: Name,
     generics: Vec<GenericParam>,
     where_predicates: Vec<String>,
     /// For structs: a single variant with `name == adt.name`. For enums: all variants.
@@ -812,7 +854,7 @@ fn parse_named_fields(stream: &TokenStream<'_>, open_brace: usize) -> Option<Vec
         if p >= close || !is_any_ident(stream, p) {
             return None;
         }
-        let name = stream.text_at(p).to_owned();
+        let name = Name::at(stream, p);
         p += 1;
         if p >= close || !is_punct(stream, p, ':') {
             return None;
@@ -877,7 +919,7 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
     if i >= end || !is_any_ident(stream, i) {
         return None;
     }
-    let name = stream.text_at(i).to_owned();
+    let name = Name::at(stream, i);
     i += 1;
 
     let generics = parse_generics(stream, &mut i, end)?;
@@ -961,7 +1003,7 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                 if !is_any_ident(stream, p) {
                     return None;
                 }
-                let v_name = stream.text_at(p).to_owned();
+                let v_name = Name::at(stream, p);
                 p += 1;
                 let (shape, fields) = if p < close
                     && matches!(tokens[p].kind, TokenKind::Open(Delim::Brace))
@@ -1406,7 +1448,7 @@ fn gen_serde_serialize(
     sp: &str,
 ) -> Option<String> {
     let name = &adt.name;
-    let container_wire = cattrs.rename.as_deref().unwrap_or(name);
+    let container_wire = cattrs.rename.as_deref().unwrap_or(name.bare());
     let impl_g = adt.impl_generics(None);
     let ty_g = adt.ty_generics();
     let ser_bound = format!("{sp}::Serialize");
@@ -1428,7 +1470,7 @@ fn gen_serde_serialize(
             let fs = &fattrs[0];
             if cattrs.transparent {
                 let access = match v.shape {
-                    FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_deref()?),
+                    FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_ref()?),
                     FieldsShape::Tuple => "&self.0".to_owned(),
                     FieldsShape::Unit => return None,
                 };
@@ -1480,12 +1522,12 @@ fn gen_serde_serialize(
                             active_count
                         );
                         for (field, fa) in v.fields.iter().zip(fs.iter()).filter(|(_, f)| !f.skip_serializing) {
-                            let raw = field.name.as_deref().unwrap_or("");
+                            let raw = field.bare();
                             let wire = match fa.rename.as_deref() {
                                 Some(r) => Cow::Borrowed(r),
                                 None => Cow::Owned(cattrs.rename_all.apply(raw)),
                             };
-                            let fname = field.name.as_deref()?;
+                            let fname = field.name.as_ref()?;
                             let _ = writeln!(
                                 out,
                                 "        {sp}::ser::SerializeStruct::serialize_field(&mut __state, {}, &self.{fname})?;",
@@ -1506,7 +1548,7 @@ fn gen_serde_serialize(
                     let vname = &v.name;
                     let vwire = match vattrs[vi].rename.as_deref() {
                         Some(r) => Cow::Borrowed(r),
-                        None => Cow::Owned(cattrs.rename_all.apply(vname)),
+                        None => Cow::Owned(cattrs.rename_all.apply(vname.bare())),
                     };
                     let fs = &fattrs[vi];
                     if vattrs[vi].skip_serializing {
@@ -1575,14 +1617,14 @@ fn gen_serde_serialize(
                                 .iter()
                                 .enumerate()
                                 .map(|(i, f)| {
-                                    let fnm = f.name.as_deref().unwrap_or("");
+                                    let fnm = f.written();
                                     format!("{fnm}: ref __f{i}")
                                 })
                                 .collect();
                             let active: Vec<(usize, &str)> = (0..v.fields.len())
                                 .filter(|&i| !fs[i].skip_serializing)
                                 .map(|i| {
-                                    let raw = v.fields[i].name.as_deref().unwrap_or("");
+                                    let raw = v.fields[i].bare();
                                     let wire = fs[i].rename.as_deref().unwrap_or(raw);
                                     (i, wire)
                                 })
@@ -1632,7 +1674,8 @@ fn gen_serde_deserialize(
     sp: &str,
 ) -> Option<String> {
     let name = &adt.name;
-    let container_wire = cattrs.rename.as_deref().unwrap_or(name);
+    let bare = name.bare();
+    let container_wire = cattrs.rename.as_deref().unwrap_or(name.bare());
     let impl_g = adt.impl_generics(Some("'de"));
     let ty_g = adt.ty_generics();
     let de_bound = format!("{sp}::Deserialize<'de>");
@@ -1678,7 +1721,7 @@ fn gen_serde_deserialize(
                 );
                 match v.shape {
                     FieldsShape::Named => {
-                        let fname = f.name.as_deref()?;
+                        let fname = f.name.as_ref()?;
                         let _ = writeln!(out, "        ::core::result::Result::Ok({name} {{ {fname}: __v }})");
                     }
                     FieldsShape::Tuple => {
@@ -1698,7 +1741,7 @@ fn gen_serde_deserialize(
                         let _ = writeln!(
                             out,
                             "            fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, {}) }}",
-                            quote_str(&format!("unit struct {name}"))
+                            quote_str(&format!("unit struct {bare}"))
                         );
                         let _ = writeln!(
                             out,
@@ -1729,7 +1772,7 @@ fn gen_serde_deserialize(
                             let _ = writeln!(
                                 out,
                                 "            fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, {}) }}",
-                                quote_str(&format!("tuple struct {name}"))
+                                quote_str(&format!("tuple struct {bare}"))
                             );
                             let _ = writeln!(
                                 out,
@@ -1738,7 +1781,7 @@ fn gen_serde_deserialize(
                             );
                             let _ = writeln!(
                                 out,
-                                "            fn visit_seq<__A>(self, mut __seq: __A) -> ::core::result::Result<Self::Value, __A::Error> where __A: {sp}::de::SeqAccess<'de> {{ let __f0 = match {sp}::de::SeqAccess::next_element::<{}>(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => return ::core::result::Result::Err({sp}::de::Error::invalid_length(0usize, &\"tuple struct {name} with 1 element\")), }}; ::core::result::Result::Ok({name}(__f0)) }}",
+                                "            fn visit_seq<__A>(self, mut __seq: __A) -> ::core::result::Result<Self::Value, __A::Error> where __A: {sp}::de::SeqAccess<'de> {{ let __f0 = match {sp}::de::SeqAccess::next_element::<{}>(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => return ::core::result::Result::Err({sp}::de::Error::invalid_length(0usize, &\"tuple struct {bare} with 1 element\")), }}; ::core::result::Result::Ok({name}(__f0)) }}",
                                 v.fields[0].ty
                             );
                             let _ = writeln!(out, "        }}");
@@ -1766,7 +1809,7 @@ fn gen_serde_deserialize(
                             let _ = writeln!(
                                 out,
                                 "            fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, {}) }}",
-                                quote_str(&format!("tuple struct {name}"))
+                                quote_str(&format!("tuple struct {bare}"))
                             );
                             let _ = writeln!(
                                 out,
@@ -1788,7 +1831,7 @@ fn gen_serde_deserialize(
                                 } else {
                                     let _ = writeln!(
                                         out,
-                                        "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => return ::core::result::Result::Err({sp}::de::Error::invalid_length({elem_idx}usize, &\"tuple struct {name}\")) }};",
+                                        "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => return ::core::result::Result::Err({sp}::de::Error::invalid_length({elem_idx}usize, &\"tuple struct {bare}\")) }};",
                                         f.ty
                                     );
                                     elem_idx += 1;
@@ -1871,10 +1914,11 @@ fn gen_serde_struct_visitor(
     sp: &str,
 ) -> Option<()> {
     let name = &adt.name;
+    let bare = name.bare();
     let active: Vec<(usize, &str, Cow<'_, str>)> = (0..v.fields.len())
         .filter(|&i| !fs[i].skip_deserializing)
         .map(|i| {
-            let raw = v.fields[i].name.as_deref().unwrap_or("");
+            let raw = v.fields[i].bare();
             let wire = match fs[i].rename.as_deref() {
                 Some(r) => Cow::Borrowed(r),
                 None => Cow::Owned(cattrs.rename_all.apply(raw)),
@@ -1991,7 +2035,7 @@ fn gen_serde_struct_visitor(
     let _ = writeln!(
         out,
         "            fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, {}) }}",
-        quote_str(&format!("struct {name}"))
+        quote_str(&format!("struct {bare}"))
     );
 
     // visit_seq
@@ -2002,7 +2046,7 @@ fn gen_serde_struct_visitor(
     emit_serde_container_default(out, cattrs.default);
     let mut seq_i = 0usize;
     for (i, f) in v.fields.iter().enumerate() {
-        let missing = serde_default_of(fs[i].default, cattrs.default, &f.name.as_deref()?);
+        let missing = serde_default_of(fs[i].default, cattrs.default, &f.written());
         if fs[i].skip_deserializing {
             let _ = writeln!(out, "                let __f{i}: {} = {missing};", f.ty);
         } else if fs[i].default || cattrs.default {
@@ -2015,7 +2059,7 @@ fn gen_serde_struct_visitor(
         } else {
             let _ = writeln!(
                 out,
-                "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => return ::core::result::Result::Err({sp}::de::Error::invalid_length({seq_i}usize, &\"struct {name}\")) }};",
+                "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => return ::core::result::Result::Err({sp}::de::Error::invalid_length({seq_i}usize, &\"struct {bare}\")) }};",
                 f.ty
             );
             seq_i += 1;
@@ -2025,7 +2069,7 @@ fn gen_serde_struct_visitor(
         .fields
         .iter()
         .enumerate()
-        .map(|(i, f)| format!("{}: __f{i}", f.name.as_deref().unwrap_or("")))
+        .map(|(i, f)| format!("{}: __f{i}", f.written()))
         .collect();
     let _ = writeln!(
         out,
@@ -2068,8 +2112,8 @@ fn gen_serde_struct_visitor(
     let _ = writeln!(out, "                }}");
     emit_serde_container_default(out, cattrs.default);
     for (i, f) in v.fields.iter().enumerate() {
-        let raw = f.name.as_deref()?;
-        let missing = serde_default_of(fs[i].default, cattrs.default, &raw);
+        let raw = f.bare();
+        let missing = serde_default_of(fs[i].default, cattrs.default, &f.written());
         if fs[i].skip_deserializing {
             let _ = writeln!(out, "                let __f{i}: {} = {missing};", f.ty);
         } else if fs[i].default || cattrs.default {
@@ -2229,12 +2273,13 @@ fn gen_serde_enum_deserialize(
     // `plan_serde` accepted only externally tagged enums with no container `default` whose
     // deserialized variants are units or one-field newtypes.
     let name = &adt.name;
+    let bare = name.bare();
     let active_vars: Vec<(usize, Cow<'_, str>)> = (0..adt.variants.len())
         .filter(|&i| !vattrs[i].skip_deserializing)
         .map(|i| {
             let wire = match vattrs[i].rename.as_deref() {
                 Some(r) => Cow::Borrowed(r),
-                None => Cow::Owned(cattrs.rename_all.apply(&adt.variants[i].name)),
+                None => Cow::Owned(cattrs.rename_all.apply(adt.variants[i].name.bare())),
             };
             (i, wire)
         })
@@ -2328,7 +2373,7 @@ fn gen_serde_enum_deserialize(
     let _ = writeln!(
         out,
         "            fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, {}) }}",
-        quote_str(&format!("enum {name}"))
+        quote_str(&format!("enum {bare}"))
     );
     let _ = writeln!(
         out,
@@ -2754,7 +2799,7 @@ fn plan_thiserror(label: &str, stream: &TokenStream<'_>) -> Result<ThiserrorPlan
                     return Err(Declined::Shape);
                 }
                 explicit_source = Some(i);
-            } else if matches!(f.name.as_deref(), Some("source" | "r#source")) {
+            } else if f.bare() == "source" {
                 implicit_source = Some(i);
             }
         }
@@ -2806,7 +2851,7 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                 };
                 match v.shape {
                     FieldsShape::Named => {
-                        let fname = f.name.as_deref()?;
+                        let fname = f.name.as_ref()?;
                         let _ = writeln!(
                             from_impls,
                             "#[automatically_derived] impl{impl_g} ::core::convert::From<{from_ty}> for {name}{ty_g}{where_c} {{ fn from(__source: {from_ty}) -> Self {{ {name} {{ {fname}: {source_expr} }} }} }}",
@@ -2824,7 +2869,7 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
             let source_field = ev.source.map(|i| (i, &v.fields[i]));
             if ev.transparent && v.fields.len() == 1 {
                 let acc = match v.shape {
-                    FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_deref()?),
+                    FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_ref()?),
                     FieldsShape::Tuple => "&self.0".to_owned(),
                     FieldsShape::Unit => return None,
                 };
@@ -2834,7 +2879,7 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                 );
             } else if let Some((idx, f)) = source_field {
                 let acc = match v.shape {
-                    FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
+                    FieldsShape::Named => format!("&self.{}", f.name.as_ref()?),
                     FieldsShape::Tuple => format!("&self.{idx}"),
                     FieldsShape::Unit => return None,
                 };
@@ -2872,7 +2917,7 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                     };
                     match v.shape {
                         FieldsShape::Named => {
-                            let fname = f.name.as_deref()?;
+                            let fname = f.name.as_ref()?;
                             let _ = writeln!(
                                 from_impls,
                                 "#[automatically_derived] impl{impl_g} ::core::convert::From<{from_ty}> for {name}{ty_g}{where_c} {{ fn from(__source: {from_ty}) -> Self {{ {name}::{vname} {{ {fname}: {source_expr} }} }} }}",
@@ -2924,7 +2969,7 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
     ))
 }
 
-fn variant_ref_pattern(enum_name: &str, v: &ParsedVariant) -> String {
+fn variant_ref_pattern(enum_name: &Name, v: &ParsedVariant) -> String {
     let vname = &v.name;
     match v.shape {
         FieldsShape::Unit => format!("{enum_name}::{vname}"),
@@ -2937,7 +2982,7 @@ fn variant_ref_pattern(enum_name: &str, v: &ParsedVariant) -> String {
                 .fields
                 .iter()
                 .enumerate()
-                .map(|(i, f)| format!("{}: __f{i}", f.name.as_deref().unwrap_or("")))
+                .map(|(i, f)| format!("{}: __f{i}", f.written()))
                 .collect();
             format!("{enum_name}::{vname} {{ {} }}", binds.join(", "))
         }
@@ -2969,7 +3014,7 @@ fn parse_thiserror_attr(
             return Err(Declined::Shape);
         }
         let target = if is_struct {
-            match (v.shape, v.fields[0].name.as_deref()) {
+            match (v.shape, v.fields[0].name.as_ref()) {
                 (FieldsShape::Named, Some(field)) => format!("&self.{field}"),
                 (FieldsShape::Tuple, _) => "&self.0".to_owned(),
                 (FieldsShape::Named | FieldsShape::Unit, _) => return Err(Declined::Shape),
@@ -3009,8 +3054,8 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
                 }
                 if is_struct { format!("(&self.{idx}).as_display()") } else { format!("__f{idx}.as_display()") }
             } else {
-                let pos = v.fields.iter().position(|f| f.name.as_deref() == Some(key))?;
-                if is_struct { format!("(&self.{key}).as_display()") } else { format!("__f{pos}.as_display()") }
+                let pos = v.fields.iter().position(|f| f.name.is_some() && f.bare() == key)?;
+                if is_struct { format!("(&self.{}).as_display()", v.fields[pos].written()) } else { format!("__f{pos}.as_display()") }
             };
             new_fmt.push_str("{}");
             fmt_args.push(expr);
@@ -3137,7 +3182,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
                 let f = &v.fields[0];
                 let body = match v.shape {
                     FieldsShape::Tuple => format!("{name}(__v)"),
-                    FieldsShape::Named => format!("{name} {{ {}: __v }}", f.name.as_deref()?),
+                    FieldsShape::Named => format!("{name} {{ {}: __v }}", f.name.as_ref()?),
                     FieldsShape::Unit => return None,
                 };
                 Some(format!(
@@ -3154,7 +3199,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
                     let body = match v.shape {
                         FieldsShape::Tuple => format!("{name}::{vname}(__v)"),
                         FieldsShape::Named => {
-                            format!("{name}::{vname} {{ {}: __v }}", v.fields[0].name.as_deref()?)
+                            format!("{name}::{vname} {{ {}: __v }}", v.fields[0].name.as_ref()?)
                         }
                         FieldsShape::Unit => return None,
                     };
@@ -3171,7 +3216,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
             let f = &v.fields[0];
             let acc = match v.shape {
                 FieldsShape::Tuple => "__v.0".to_owned(),
-                FieldsShape::Named => format!("__v.{}", f.name.as_deref()?),
+                FieldsShape::Named => format!("__v.{}", f.name.as_ref()?),
                 FieldsShape::Unit => return None,
             };
             Some(format!(
@@ -3184,7 +3229,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
             let f = &v.fields[0];
             let acc = match v.shape {
                 FieldsShape::Tuple => "&self.0".to_owned(),
-                FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
+                FieldsShape::Named => format!("&self.{}", f.name.as_ref()?),
                 FieldsShape::Unit => return None,
             };
             Some(format!(
@@ -3196,7 +3241,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
             let v = &adt.variants[0];
             let acc = match v.shape {
                 FieldsShape::Tuple => "&mut self.0".to_owned(),
-                FieldsShape::Named => format!("&mut self.{}", v.fields[0].name.as_deref()?),
+                FieldsShape::Named => format!("&mut self.{}", v.fields[0].name.as_ref()?),
                 FieldsShape::Unit => return None,
             };
             Some(format!(
@@ -3208,7 +3253,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
             let f = &v.fields[0];
             let acc = match v.shape {
                 FieldsShape::Tuple => "&self.0".to_owned(),
-                FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
+                FieldsShape::Named => format!("&self.{}", f.name.as_ref()?),
                 FieldsShape::Unit => return None,
             };
             Some(format!(
@@ -3221,7 +3266,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
             let f = &v.fields[0];
             let acc = match v.shape {
                 FieldsShape::Tuple => "&mut self.0".to_owned(),
-                FieldsShape::Named => format!("&mut self.{}", f.name.as_deref()?),
+                FieldsShape::Named => format!("&mut self.{}", f.name.as_ref()?),
                 FieldsShape::Unit => return None,
             };
             Some(format!(
@@ -3236,13 +3281,13 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
                 .fields
                 .iter()
                 .enumerate()
-                .map(|(i, f)| match f.name.as_deref() {
+                .map(|(i, f)| match f.name.as_ref() {
                     Some(pname) => format!("{pname}: {}", f.ty),
                     None => format!("__f{i}: {}", f.ty),
                 })
                 .collect();
             let body: Cow<'_, str> = match v.shape {
-                FieldsShape::Unit => Cow::Borrowed(name.as_str()),
+                FieldsShape::Unit => Cow::Borrowed(name.written.as_str()),
                 FieldsShape::Tuple => {
                     let mut body = format!("{name}(");
                     for i in 0..v.fields.len() {
@@ -3260,7 +3305,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
                         if i > 0 {
                             body.push_str(", ");
                         }
-                        body.push_str(f.name.as_deref().unwrap_or(""));
+                        body.push_str(f.written());
                     }
                     body.push_str(" }");
                     Cow::Owned(body)
@@ -3278,7 +3323,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
                     let v = &adt.variants[0];
                     let acc = match v.shape {
                         FieldsShape::Tuple => "&self.0".to_owned(),
-                        FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_deref()?),
+                        FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_ref()?),
                         FieldsShape::Unit => return None,
                     };
                     Some(format!(
@@ -3292,7 +3337,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
                             arms,
                             "            {name}::{} => ::core::fmt::Formatter::write_str(__f, {}),",
                             v.name,
-                            quote_str(&v.name)
+                            quote_str(v.name.bare())
                         );
                     }
                     Some(format!(
@@ -3306,7 +3351,7 @@ fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
             let vis = if adt.vis.is_empty() { "" } else { &adt.vis };
             let mut methods = String::new();
             for v in &adt.variants {
-                let fn_name = format!("is_{}", to_snake_case(&v.name));
+                let fn_name = format!("is_{}", to_snake_case(v.name.bare()));
                 let pat = match v.shape {
                     FieldsShape::Unit => format!("{name}::{}", v.name),
                     FieldsShape::Tuple => format!("{name}::{}(..)", v.name),
@@ -3410,7 +3455,7 @@ fn plan_strum(stream: &TokenStream<'_>, macro_name: &str) -> Result<StrumPlan, D
     let mut names = Vec::with_capacity(adt.variants.len());
     if which != StrumMacro::EnumCount {
         for v in &adt.variants {
-            names.push(parse_strum_variant_name(&v.attrs, &v.name, rule).ok_or(Declined::Attribute)?);
+            names.push(parse_strum_variant_name(&v.attrs, v.name.bare(), rule).ok_or(Declined::Attribute)?);
         }
     }
     Ok(StrumPlan { adt, which, names })
@@ -3660,6 +3705,31 @@ mod tests {
             Ok(Route::Real(_)) => None,
             Err(bug) => panic!("{bug}"),
         }
+    }
+
+    /// A raw identifier is written `r#type` as code and `type` in a string (async-openai's
+    /// `WebSearchUserLocation`: `&self.type` did not parse).
+    #[test]
+    fn a_raw_identifier_is_raw_in_code_and_bare_in_strings() {
+        let squeezed = |krate: &str, mac: &str, input: &str| -> String {
+            let out = expand_code(krate, ProcKind::Derive, mac, input).unwrap_or_else(|| panic!("{krate} {mac} declined {input}: {:?}", declined(krate, ProcKind::Derive, mac, input)));
+            out.chars().filter(|c| !c.is_whitespace()).collect()
+        };
+        let keyword_as_code = |out: &str| [".type", "type:", ".match", "::match", "::type"].iter().any(|w| out.contains(w));
+        let item = "struct U { r#type: String, b: u8 }";
+        for (mac, wants) in [("Serialize", ["&self.r#type", "\"type\""]), ("Deserialize", ["r#type:__f0", "\"type\""])] {
+            let out = squeezed("serde_derive", mac, item);
+            assert!(wants.iter().all(|w| out.contains(w)), "{mac}: {out}");
+            assert!(!keyword_as_code(&out.replace("r#type", "")), "{mac}: {out}");
+            assert!(!out.contains("\"r#"), "{mac}: {out}");
+        }
+        let kinds = "enum K { r#match, Other(u8) }";
+        for mac in ["Serialize", "Deserialize"] {
+            let out = squeezed("serde_derive", mac, kinds);
+            assert!(out.contains("K::r#match") && out.contains("\"match\"") && !out.contains("\"r#"), "{mac}: {out}");
+        }
+        let error = "#[error(\"bad {type}\")] struct E { r#type: String }";
+        assert!(squeezed(THISERROR, "Error", error).contains("(&self.r#type).as_display()"));
     }
 
     /// The predicate's reason for `input`, or `None` when it accepts.

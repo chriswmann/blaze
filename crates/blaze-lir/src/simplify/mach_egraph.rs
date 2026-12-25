@@ -4228,6 +4228,10 @@ pub fn optimize_mach_egraph<A: Allocator + Copy>(
             stats: MachEGraphStats::default(),
         });
     }
+    // Values are numbered as they are written below, so each block comes after those that
+    // dominate it.
+    let ordered = super::coldsplit::reorder_blocks_rpo(view, alloc)?;
+    let view = ordered.as_ref().map_or(view, |out| out.func.view());
 
     let model = AppleM5PortModel::apple_m5();
     let mut func = view.to_func_in(alloc);

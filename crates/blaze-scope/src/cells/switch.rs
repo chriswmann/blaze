@@ -86,7 +86,8 @@ pub(crate) struct Solved<'a> {
 /// order), which `facts.expansion` then hands back; `made` lists every module made so far
 /// (expansions' modules, blocks); `places` says where a block's body is written; `held` lists the
 /// places of the bodies whose blocks are left to their own solve (D189 step 4,
-/// `BlockScopes::Bodies`), each counted into [`Solved::cuts`]. When `par_workers > 1` and
+/// `BlockScopes::Bodies`), each counted into [`Solved::cuts`]; `items` lists every item by its
+/// place, for each scope's `places`. When `par_workers > 1` and
 /// `par_alloc` is `Some` (a thread-safe allocator living for `'a`), `NamesPart::Scopes` builds
 /// module scopes in parallel via `par.map` and merges them in exact sorted `ItemKey` order.
 #[expect(clippy::too_many_arguments, reason = "the solve's inputs, each named; one caller")]
@@ -99,6 +100,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     expand_batch: &dyn Fn(&[(ItemKey, Def)]),
     made: &dyn Fn(&mut AVec<'_, ItemKey>),
     held: &dyn Fn(&mut AVec<'_, (ItemKey, u32)>),
+    items: &dyn Fn(&mut AVec<'_, ((ItemKey, u32), ItemKey)>),
     check: Option<&dyn Fn() -> u64>,
     plant: crate::task::DecidePlant,
     groups: bool,
@@ -193,6 +195,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         if let Some(r) = c.member_refusal {
             return Err(Unwritten::Member(r));
         }
+        items(&mut c.item_places);
         let ix = c.write_index(solver_alloc);
         let mut keys: AVec<'_, ItemKey> = AVec::with_capacity_in(c.modules.len(), solver_alloc);
         keys.extend(c.modules.iter().filter(|m| !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));

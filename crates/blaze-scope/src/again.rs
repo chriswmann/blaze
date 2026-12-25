@@ -139,7 +139,7 @@ impl<'a, N: Name> Touched<'a, N> {
     /// Adds the names whose bindings differ between a module's `old` and `new` scopes; every
     /// name when its glob edges or textual scope differ.
     pub fn add_changed(&mut self, old: &ScopeBuilder<'_, N>, new: &ScopeBuilder<'_, N>) {
-        if old.globs[..] != new.globs[..] || old.textual[..] != new.textual[..] || old.marks[..] != new.marks[..] {
+        if old.globs[..] != new.globs[..] || old.textual[..] != new.textual[..] || old.marks[..] != new.marks[..] || old.places[..] != new.places[..] {
             self.wild = true;
             return;
         }

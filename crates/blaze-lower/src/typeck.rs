@@ -1166,8 +1166,8 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// `#[rustc_legacy_const_generics]` position: its term, by the caller
     /// ([`Types::legacy_term`]), into `legacy_args`. Only a plain path callee can name such a
     /// fn (blaze-typeck rules/legacy_const.rs). The forms blaze-typeck's `legacy_term` reads
-    /// itself are not asked (a literal, `-` of one, a path or a local, through parentheses),
-    /// so a call costs a question only for an argument written as an expression. A gap is a
+    /// itself are not asked (a literal, `-` of one, or a local, through parentheses), so a call
+    /// costs a question only for an argument written as a path (`f(a, SHIFT)`) or an expression. A gap is a
     /// hole with the gap listed ([`Conv::term`]).
     fn legacy_args(&mut self, callee: ExprId, args: List) -> Result<(), Refused> {
         let Expr::Path(path) = self.v.expr(callee)? else { return Ok(()) };
@@ -1178,7 +1178,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 x = inner;
             }
             let own = match self.v.expr(x)? {
-                Expr::Lit(_) | Expr::Path(_) | Expr::Local { .. } | Expr::Missing => true,
+                Expr::Lit(_) | Expr::Local { .. } | Expr::Missing => true,
                 Expr::Unary { op: UnOp::Neg, operand } => matches!(self.v.expr(operand)?, Expr::Lit(_) | Expr::Paren(_)),
                 _ => false,
             };

@@ -451,8 +451,10 @@ pub trait NamesSource<'n>: Copy {
 
     /// Question 21, whole: the item the macro path `written` in `module` names, its lowered
     /// source and its defining crate's facts ([`MacroAt`]): what `blaze_scope::resolve::
-    /// definition_of` makes a definition from ([`super::scoped::ScopedBy`]).
-    fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError>;
+    /// definition_of` makes a definition from ([`super::scoped::ScopedBy`]). `item` is the item of
+    /// `module` the path is written in: a `macro_rules!` written after it is not in scope there
+    /// (`blaze_scope::names::path_at`; `None`: a reader that stands at no item).
+    fn macro_at(self, module: ItemKey, item: Option<ItemKey>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError>;
 
     /// Question 20: a module's path as a finding shows it (`krate::a::b`). `None`: the module
     /// has no path (a block's module), or its crate is not read.
@@ -824,10 +826,10 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         Ok(found.macro_src.map(|s| s.body))
     }
 
-    fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+    fn macro_at(self, module: ItemKey, item: Option<ItemKey>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
         let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
             let scratch = blaze_own::Erased::new(frame);
-            self.item_at(module, Namespace::Macros, written, scratch.handle())
+            self.item_from(module, item, Namespace::Macros, written, scratch.handle())
         })?;
         let owner: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(found.krate);
         Ok(MacroAt { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition })
@@ -1530,11 +1532,12 @@ impl<'n> Records<'n> {
     /// [`NamesSource::walk`] with every cell the walk consults put in `sink` (blaze-scope
     /// names_cells.rs `Logged`, the one seam a reader by cell walks through): what the
     /// read-only view (front2 tables/view.rs) answers a path from.
-    pub fn walk_logged(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
+    /// `item`: the item of `module` the path is written in (`blaze_scope::names::path_at`).
+    pub fn walk_logged(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, item: Option<ItemKey>, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: &self.paths, log: sink };
         // The segments are read for the call alone ([`Records::walk`]'s note); the glob walk's
         // memory is the records' one scratch.
-        names::path_in(&logged, module, ns, written, &mut self.scratch.borrow_mut())
+        names::path_at(&logged, module, item, ns, written, &mut self.scratch.borrow_mut())
     }
 
     /// [`NamesSource::written_module`] with every cell consulted put in `sink`.
@@ -1998,7 +2001,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             Some(header) => Some(self.span_now(krate, header)?),
             None => None,
         };
-        Some(ItemText { key, module: row.module, item: row.outline, name: row.name, impl_header, text })
+        Some(ItemText { key, module: row.module, item: row.outline, name: row.name, impl_header, text, place: None })
     }
 
     fn name_of(self, key: ItemKey) -> Option<&'n str> {
@@ -2461,11 +2464,11 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn macro_body_of(self, module: ItemKey, written: Written<'_, &str>) -> Result<Option<MacroBody<'n>>, PathError> {
-        Ok(self.macro_at(module, written)?.src.map(|s| s.body))
+        Ok(self.macro_at(module, None, written)?.src.map(|s| s.body))
     }
 
-    fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
-        let found = self.walk(module, Namespace::Macros, written)?;
+    fn macro_at(self, module: ItemKey, item: Option<ItemKey>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        let found = names::path_at(&self.paths, module, item, Namespace::Macros, written, &mut self.scratch.borrow_mut())?;
         let len = written.segments.len();
         let def = found.whole(len).ok_or(PathError { module, at: found.consumed, why: Why::NotAModule })?;
         let unread = || PathError { module, at: len.saturating_sub(1), why: Why::NotRead { module: def.key, layer: Unheld::Step } };

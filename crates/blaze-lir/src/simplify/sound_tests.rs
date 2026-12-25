@@ -271,6 +271,22 @@ fn same_meaning(
     Ok(())
 }
 
+/// `view`, in half the cases with its blocks after the entry laid out in a drawn order. The
+/// generator lays every definition out before its uses; LIR asks only that it dominate them, and
+/// a pass that numbers values in layout order as it copies them breaks the others.
+fn shuffled(tape: &Tape, view: View<'_>) -> Result<Func<TestHeap>, Broken<Unsound>> {
+    if tape.next_u64("blocks shuffled") & 1 == 0 {
+        return Ok(view.to_func_in(TestHeap));
+    }
+    let mut order: Vec<usize> = (0..view.blocks()).collect();
+    for at in (2..order.len()).rev() {
+        order.swap(at, 1 + (tape.next_u64("a block's place") % at as u64) as usize);
+    }
+    super::coldsplit::laid_out(view, &order, TestHeap)
+        .map(|out| out.func)
+        .map_err(|why| Broken::Harness(format!("a shuffled pass input is not LIR: {why:?}")))
+}
+
 /// One case: `pass` on a generated function, `plant` put into its output, both properties.
 fn judge(
     pass_name: &'static str,
@@ -281,7 +297,8 @@ fn judge(
 ) -> Result<(), Broken<Unsound>> {
     let input = random::pass_input(tape, TestHeap).map_err(not_built)?;
     let callees = input.callees();
-    let before = input.func.view();
+    let shuffled = shuffled(tape, input.func.view())?;
+    let before = shuffled.view();
     let mut after = pass(before, &callees)
         .map_err(|error| Broken::Oracle(Unsound::Errored { pass: pass_name, error, before: print(before) }))?;
     match plant {

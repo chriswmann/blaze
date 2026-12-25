@@ -62,7 +62,7 @@ impl Facts for DropWorld {
         }
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: Default::default() })
     }
     fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
     fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }

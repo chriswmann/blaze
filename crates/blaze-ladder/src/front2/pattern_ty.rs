@@ -47,7 +47,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
     ) -> Result<PTy, Why> {
         let text = v.text_at(v.type_range(t)?)?;
         let text_marks = self.marks_for(text);
-        let x = super::type_expand::expand_type_text(self.resolver.names, env.module, text, text_marks, r, tys.alloc())?;
+        let x = super::type_expand::expand_type_text(self.resolver.names, env.module, self.at, text, text_marks, r, tys.alloc())?;
         // A fn's return type with a macro in it is expanded whole by `heads.rs` `fn_head`
         // before its opaques are numbered, so no return opaque arrives here. An `impl Trait`
         // a type macro writes anywhere else (a parameter's type, a field, an alias) is refused
@@ -80,6 +80,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
             marks: text_marks,
             owner: self.owner,
             owner_key: self.owner_key,
+            at: self.at,
             expanded,
             expanded_marks: exp_marks,
         };

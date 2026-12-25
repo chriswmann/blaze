@@ -133,6 +133,9 @@ impl<'a> EnumNames<&'a str> for LoggedEnums<'_, 'a> {
 /// members), where each outermost block's body is written, and each outermost block's cut of
 /// its module's textual sequence.
 pub(crate) struct BodyTree<'r, 'a> {
+    /// Every item of the body's blocks by where it is written (`BodySrc::place`), for each
+    /// scope's `places`.
+    pub(crate) items: &'r dyn Fn(&mut AVec<'_, ((ItemKey, u32), ItemKey)>),
     /// Every module the body's blocks made so far (and the expansions in them), for the rounds.
     pub(crate) made: &'r dyn Fn(&mut AVec<'a, ItemKey>),
     /// Whether a module is one the body's blocks made: read from its text.
@@ -221,6 +224,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     if let Some(r) = c.member_refusal {
         return Err(Unwritten::Member(r));
     }
+    (tree.items)(&mut c.item_places);
     let ix = c.write_index(work);
     let mut keys: AVec<'_, ItemKey> = AVec::new_in(work);
     keys.extend(c.modules.iter().filter(|m| m.answered == Answered::Text && !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));

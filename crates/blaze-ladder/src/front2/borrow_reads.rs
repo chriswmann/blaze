@@ -52,7 +52,7 @@ const ADT_DOMAIN: &str = "blaze-ladder front2 borrow adt read v10";
 /// v5 (D148, piece LJ2): a head's regions are its head record's column (blaze-typeck
 /// `Region::{Static, Param, Late}`, each child's slots, the params' late flags and bounds), or
 /// the typed `RegionsUnread`; no text is read, so no ADT or path answer is in the row.
-const HEAD_DOMAIN: &str = "blaze-ladder front2 borrow head read v5";
+const HEAD_DOMAIN: &str = "blaze-ladder front2 borrow head read v6";
 
 /// What the borrow check took about one ADT.
 pub enum AdtAnswer<'f> {
@@ -298,10 +298,11 @@ pub fn head_read(item: u128, answer: HeadAnswer<'_>) -> Read {
         HeadAnswer::NotMade => h.tag(0),
         HeadAnswer::Made { callee, sig } => {
             h.tag(1);
-            let CalleeFacts { writes_lifetimes, self_ref, c_variadic } = callee;
+            let CalleeFacts { writes_lifetimes, self_ref, c_variadic, legacy_consts } = callee;
             flag(&mut h, writes_lifetimes);
             flag(&mut h, self_ref);
             flag(&mut h, c_variadic);
+            h.u32(legacy_consts.bits());
             match sig {
                 Ok(life) => {
                     h.tag(1);

@@ -315,6 +315,61 @@ fn a_block_reads_the_macro_rules_of_its_module_first() {
     assert_eq!((by_module, by_own, inner), (4, 1, 1), "four blocks read the module's (one an inner block), one its own");
 }
 
+/// A `macro_rules!` written twice in one module: each item reads the last one written before it
+/// (the Reference, "Macros by example", "Textual scope": "macros can be defined multiple times,
+/// with the most recent declaration shadowing the previous one"), its text and its blocks alike,
+/// and so does an item a call wrote, which stands where the call does, and an item after a
+/// `#[macro_use]` module that redefines it. Before 2026-12-25 every body read the last definition
+/// of the module (matrixmultiply's `loop_m!`, redefined after the kernels that use it).
+const BY_PLACE: &str = "#![no_core]
+macro_rules! fns { ($a:ident) => { pub fn $a() { { seven!(); } } } }
+macro_rules! seven { () => {} }
+pub fn first() { { seven!(); } }
+fns! { made_first }
+macro_rules! seven { () => { ; } }
+pub const SECOND: u8 = { { seven!(); } 2 };
+#[macro_use]
+mod kept { macro_rules! seven { () => { ;; } } }
+pub fn third() { { seven!(); } }
+macro_rules! seven { () => { ;;; } }
+fns! { made_last }
+pub fn last() { { seven!(); } }
+";
+
+static BY_PLACE_TEXTS: Texts = Texts(&[&[("/user/lib.rs", BY_PLACE)]]);
+
+#[test]
+fn an_item_reads_the_macro_rules_written_before_it() {
+    let crates = [input("user", "/user/lib.rs", &[])];
+    let names = resolved(&crates, &BY_PLACE_TEXTS);
+    let krate = names.krate(0);
+    let root = names.root(0);
+    let scope = &krate.done.get(&root).expect("the root's scope").scope;
+    let defs: Vec<_> = scope.textual.iter().filter(|d| d.name == "seven").map(|d| d.def).collect();
+    assert_eq!(defs.len(), 4);
+    let written = Written { kind: PathKind::Plain, segments: &["seven"] };
+    let at = |module, item| {
+        let got = names.item_from(module, item, Namespace::Macros, written, Alloc::global()).unwrap_or_else(|e| panic!("`seven`: {e}")).def.key;
+        defs.iter().position(|d| *d == got).expect("one of the module's")
+    };
+    for (item, want) in [("first", 0), ("made_first", 0), ("SECOND", 1), ("third", 2), ("made_last", 3), ("last", 3)] {
+        let &(text, _) = krate.tables.texts.values().find(|(t, _)| t.name == Some(item)).unwrap_or_else(|| panic!("`{item}`"));
+        assert_eq!(at(root, Some(text.key)), want, "`{item}`'s own text");
+        assert_eq!(scope.place(text.key).is_none(), want == 3, "`{item}` has a row only when a macro is written after it");
+    }
+    // Each body's inner block reaches the module through its outer one.
+    let mut blocks: Vec<usize> = krate
+        .chains
+        .iter()
+        .filter(|(k, c)| c.len() > 2 && crate::names::World::anonymous(&names, **k))
+        .map(|(k, _)| at(*k, None))
+        .collect();
+    blocks.sort_unstable();
+    std::println!("BY_PLACE blocks read {blocks:?}");
+    assert!(blocks.starts_with(&[0]) && blocks.contains(&1) && blocks.contains(&2) && blocks.ends_with(&[3]), "{blocks:?}");
+    assert_eq!(at(root, None), 3, "a reader at no item reads the module's end");
+}
+
 /// A trait declared in a block: the shape of core's `Write::write_fmt` (library/core/src/fmt/
 /// mod.rs: `trait SpecWriteFmt { .. }` and `impl<W: Write + ?Sized> SpecWriteFmt for &mut W`
 /// in the fn's body), and a block whose only item is a trait. The Reference, "Statements",

@@ -570,6 +570,11 @@ pub trait LtoRunner {
     ) -> Result<OwnVec<T, SharedAlloc<'static>>, SimplifyError>
     where
         F: Fn(usize, Alloc<'_>) -> T + Sync;
+
+    /// Runs `f` in working memory of its own, given back when `f` returns: one function's of a
+    /// recursive component, whose functions are one item of [`LtoRunner::par_map`] (a parser's
+    /// hundreds of functions in one item's memory passed 2 GiB).
+    fn in_frame<T>(f: impl FnOnce(Alloc<'_>) -> T) -> Result<T, SimplifyError>;
 }
 
 /// Sequential [`LtoRunner`] running every item inline on the caller's thread.
@@ -593,21 +598,26 @@ impl LtoRunner for SequentialLtoRunner {
         }
         Ok(out)
     }
+
+    fn in_frame<T>(f: impl FnOnce(Alloc<'_>) -> T) -> Result<T, SimplifyError> {
+        Ok(f(Alloc::global()))
+    }
 }
 
 /// Read-only overlay for a multi-node recursive SCC running inside one worker task: checks
-/// SCC-local updated bodies/imports first, falling back to the frozen module from lower levels.
-struct SccLocalBodies<'a, 'b, A: Allocator> {
+/// SCC-local updated bodies/imports (in `L`) first, falling back to the frozen module from lower
+/// levels.
+struct SccLocalBodies<'b, L: Allocator, A: Allocator> {
     local_indices: &'b [u32],
-    local_funcs: &'b [Option<Func<Alloc<'a>>>],
-    local_imports: &'b [Option<OwnVec<ImportedRef, Alloc<'a>>>],
+    local_funcs: &'b [Option<Func<L>>],
+    local_imports: &'b [Option<OwnVec<ImportedRef, L>>],
     base_bodies: &'b [ModuleBody<A>],
     base_imports: &'b [OwnVec<ImportedRef, A>],
     id_to_index: &'b Map<BodyId, usize, FixedState, A>,
     external: &'b (dyn Bodies + Sync),
 }
 
-impl<A: Allocator> SccLocalBodies<'_, '_, A> {
+impl<L: Allocator, A: Allocator> SccLocalBodies<'_, L, A> {
     fn local_pos(&self, idx: usize) -> Option<usize> {
         let idx_u32 = u32::try_from(idx).ok()?;
         self.local_indices.binary_search(&idx_u32).ok()
@@ -637,7 +647,7 @@ impl<A: Allocator> SccLocalBodies<'_, '_, A> {
     }
 }
 
-impl<A: Allocator> Bodies for SccLocalBodies<'_, '_, A> {
+impl<L: Allocator, A: Allocator> Bodies for SccLocalBodies<'_, L, A> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         let (callee_id, ext_view) = self.external.callee(orig_from, orig_ref)?;
@@ -677,6 +687,49 @@ impl<A: Allocator> Bodies for SccLocalBodies<'_, '_, A> {
 
     fn position(&self, item: u128, site: u32) -> Option<(u32, u32)> {
         self.external.position(item, site)
+    }
+}
+
+/// `others`, but function `id`'s references are the ones its inlining just imported.
+struct SelfImports<'b, L: Allocator, A: Allocator> {
+    others: &'b SccLocalBodies<'b, L, A>,
+    imports: &'b [ImportedRef],
+    id: BodyId,
+}
+
+impl<L: Allocator, A: Allocator> SelfImports<'_, L, A> {
+    /// Where `reference` of `from` was written: past this function's own imports, `others`'.
+    fn written(&self, from: BodyId, reference: RefId) -> (BodyId, RefId) {
+        if from == self.id
+            && let Ok(at) = self.imports.binary_search_by_key(&reference, |r| r.caller_ref)
+        {
+            return (self.imports[at].source_body, self.imports[at].source_ref);
+        }
+        (from, reference)
+    }
+}
+
+impl<L: Allocator, A: Allocator> Bodies for SelfImports<'_, L, A> {
+    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        let (from, reference) = self.written(from, reference);
+        self.others.callee(from, reference)
+    }
+
+    fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+        let (from, reference) = self.written(from, reference);
+        self.others.target(from, reference)
+    }
+
+    fn datum(&self, id: DatumId) -> Option<Datum<'_>> {
+        self.others.datum(id)
+    }
+
+    fn body(&self, id: BodyId) -> Option<View<'_>> {
+        self.others.body(id)
+    }
+
+    fn position(&self, item: u128, site: u32) -> Option<(u32, u32)> {
+        self.others.position(item, site)
     }
 }
 
@@ -981,25 +1034,30 @@ pub fn lto_optimize_module_par<R: LtoRunner>(
             }
 
             // Multi-node recursive SCC: process nodes in deterministic ascending index order
-            // within this worker task using a local overlay over the frozen base module.
-            let mut local_funcs: OwnVec<Option<Func<Alloc<'_>>>, Alloc<'_>> = OwnVec::with_capacity_in(comp.len(), scratch);
-            let mut local_imps: OwnVec<Option<OwnVec<ImportedRef, Alloc<'_>>>, Alloc<'_>> = OwnVec::with_capacity_in(comp.len(), scratch);
+            // within this worker task using a local overlay over the frozen base module. Each
+            // node works in a frame of its own; what later nodes read of it is its result.
+            let mut local_funcs: OwnVec<Option<Func<SharedAlloc<'static>>>, Alloc<'_>> = OwnVec::with_capacity_in(comp.len(), scratch);
+            let mut local_imps: OwnVec<Option<OwnVec<ImportedRef, SharedAlloc<'static>>>, Alloc<'_>> = OwnVec::with_capacity_in(comp.len(), scratch);
             for _ in 0..comp.len() {
                 local_funcs.push(None);
                 local_imps.push(None);
             }
-            let mut local_sums: Map<BodyId, FnSummary, FixedState, Alloc<'_>> = Map::new(MapOpts {
-                hasher: FixedState,
-                alloc: scratch,
-                capacity: Some(comp.len()),
-            });
+            let mut done: OwnVec<(usize, BodyId, FnSummary, OwnVec<BodyId, SharedAlloc<'static>>), Alloc<'_>> =
+                OwnVec::with_capacity_in(comp.len(), scratch);
             for (lpos, &node_u32) in comp.iter().enumerate() {
-                let idx = to_idx(node_u32);
-                let Some(mb) = module_ref.get(idx) else {
-                    continue;
+                let Some(mb) = module_ref.get(to_idx(node_u32)) else {
+                    return Err(SimplifyError::Refused { inst: 0, what: "a component's function out of the module's range" });
                 };
                 let body_id = mb.id;
-                let inlined = {
+                let (func, imported, summary, read) = R::in_frame(|frame| -> Result<_, SimplifyError> {
+                    let mut local_sums: Map<BodyId, FnSummary, FixedState, Alloc<'_>> = Map::new(MapOpts {
+                        hasher: FixedState,
+                        alloc: frame,
+                        capacity: Some(comp.len()),
+                    });
+                    for &(_, id, summary, _) in done.iter() {
+                        local_sums.insert(id, summary);
+                    }
                     let overlay = SccLocalBodies {
                         local_indices: comp,
                         local_funcs: local_funcs.as_slice(),
@@ -1009,7 +1067,7 @@ pub fn lto_optimize_module_par<R: LtoRunner>(
                         id_to_index: id_to_index_ref,
                         external,
                     };
-                    inline_guided_with_base_cache(
+                    let inlined = inline_guided_with_base_cache(
                         mb.func.view(),
                         body_id,
                         &overlay,
@@ -1017,49 +1075,40 @@ pub fn lto_optimize_module_par<R: LtoRunner>(
                         policy,
                         Some(summaries_ref),
                         &mut local_sums,
-                        scratch,
+                        frame,
                     )
-                    .map_err(from_inline)?
-                };
-                let spliced_count = inlined.read.len();
-                let mut cur_func = if spliced_count > 0 {
-                    simplify_body(inlined.func.view(), scratch)?
-                } else {
-                    inlined.func
-                };
-                let read_shared = copy_own_vec(inlined.read.as_slice(), alloc);
-                let imp_shared = copy_own_vec(inlined.imported_refs.as_slice(), alloc);
-                if let Some(slot) = local_imps.get_mut(lpos) {
-                    *slot = Some(copy_own_vec(inlined.imported_refs.as_slice(), scratch));
-                }
-                let tce = {
-                    let overlay = SccLocalBodies {
-                        local_indices: comp,
-                        local_funcs: local_funcs.as_slice(),
-                        local_imports: local_imps.as_slice(),
-                        base_bodies: module_ref,
-                        base_imports: imports_ref,
-                        id_to_index: id_to_index_ref,
-                        external,
+                    .map_err(from_inline)?;
+                    let mut cur_func = if inlined.read.is_empty() {
+                        inlined.func
+                    } else {
+                        simplify_body(inlined.func.view(), frame)?
                     };
-                    eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &overlay, scratch)?
-                };
-                if let Some((tce_func, _)) = tce {
-                    cur_func = simplify_body(tce_func.view(), scratch)?;
-                }
-                let final_summary = FnSummary::compute(cur_func.view(), &scratch);
-                local_sums.insert(body_id, final_summary);
-                let shared_func = cur_func.view().to_func_in(alloc);
+                    // The tail-call pass resolves this function's references by its new imports.
+                    let tce_overlay = SelfImports { others: &overlay, imports: inlined.imported_refs.as_slice(), id: body_id };
+                    let tce = eliminate_self_tail_calls_if_any(cur_func.view(), body_id, &tce_overlay, frame)?;
+                    if let Some((tce_func, _)) = tce {
+                        cur_func = simplify_body(tce_func.view(), frame)?;
+                    }
+                    Ok((
+                        cur_func.view().to_func_in(alloc),
+                        copy_own_vec(inlined.imported_refs.as_slice(), alloc),
+                        FnSummary::compute(cur_func.view(), &frame),
+                        copy_own_vec(inlined.read.as_slice(), alloc),
+                    ))
+                })??;
+                done.push((to_idx(node_u32), body_id, summary, read));
                 if let Some(slot) = local_funcs.get_mut(lpos) {
-                    *slot = Some(cur_func);
+                    *slot = Some(func);
                 }
-                results.push(SccNodeResult {
-                    idx,
-                    func: shared_func,
-                    summary: final_summary,
-                    read: read_shared,
-                    imported_refs: imp_shared,
-                });
+                if let Some(slot) = local_imps.get_mut(lpos) {
+                    *slot = Some(imported);
+                }
+            }
+            for ((idx, _, summary, read), (func, imported)) in done.into_iter().zip(local_funcs.into_iter().zip(local_imps)) {
+                let (Some(func), Some(imported_refs)) = (func, imported) else {
+                    return Err(SimplifyError::Refused { inst: 0, what: "a component's function without its result" });
+                };
+                results.push(SccNodeResult { idx, func, summary, read, imported_refs });
             }
             Ok(results)
         })?;

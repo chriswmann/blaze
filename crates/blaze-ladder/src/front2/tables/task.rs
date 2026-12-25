@@ -525,7 +525,7 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
     fn macro_body_of(self, module: ItemKey, _written: blaze_scope::names::Written<'_, &str>) -> Result<Option<blaze_scope::task::MacroBody<'n>>, blaze_scope::names::PathError> {
         Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
-    fn macro_at(self, module: ItemKey, _written: blaze_scope::names::Written<'_, &str>) -> Result<super::super::source::MacroAt<'n>, blaze_scope::names::PathError> {
+    fn macro_at(self, module: ItemKey, _item: Option<ItemKey>, _written: blaze_scope::names::Written<'_, &str>) -> Result<super::super::source::MacroAt<'n>, blaze_scope::names::PathError> {
         Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
     fn module_path(self, _module: ItemKey) -> Option<&'n str> { None }
@@ -2726,6 +2726,7 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
             writes_lifetimes: false,
             self_ref: false,
             c_variadic: self.program.c_variadic(item).is_some(),
+            legacy_consts: blaze_flow_lower::LegacyConsts::of(self.program.legacy_const_generics(item))?,
         })
     }
 

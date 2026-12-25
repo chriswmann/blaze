@@ -22,7 +22,7 @@
 //!
 //! The constant of an argument: an integer literal's value (`BodyView::call_arg_ints`, the
 //! lowering's), `-` of one at a fixed-width signed type, `true`/`false`, a const parameter of
-//! the body's item, or a constant item with no generics. Any other constant expression (a
+//! the body's item. Any other constant expression (a
 //! block, arithmetic, a `const fn` call) is an anonymous constant of the body, valued by the
 //! lowering's caller, the one home of written constants (blaze-lower `Types::legacy_term`,
 //! `BodyView::legacy_args`): its term, or a hole with the gap listed. A caller that resolves no
@@ -200,6 +200,8 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             Expr::Path(_) => {
                 match self.expr_def(x) {
                     Some(Def::TyParam(j)) => self.mk(TyView::ConstParam(j)),
+                    // A named constant is valued by the lowering's caller too, where it could.
+                    Some(Def::Const(_)) if let Some(t) = self.body.legacy_arg(arg) => self.lower_len(t, At::Expr(arg)),
                     Some(Def::Const(item)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.reads.const_value(item)? {
                         Some(v) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(v) }),
                         None => Err(CheckError::Unported("a constant passed as a legacy const generic whose value the world does not give").into()),

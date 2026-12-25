@@ -1167,7 +1167,13 @@ impl<'a> Names<'a> {
     /// is [`Why::NotAModule`] at the first segment not consumed: the type checker's, not this.
     /// `alloc` is scratch for the walk; nothing is kept in it.
     pub fn item_at(&self, module: ItemKey, ns: Namespace, written: Written<'_, &str>, alloc: Alloc<'_>) -> Result<ItemAt<'a>, PathError> {
-        let found = self.path(module, ns, written, alloc)?;
+        self.item_from(module, None, ns, written, alloc)
+    }
+
+    /// [`Names::item_at`] for a path written in `item`, an item of `module`
+    /// ([`crate::names::path_at`]).
+    pub fn item_from(&self, module: ItemKey, item: Option<ItemKey>, ns: Namespace, written: Written<'_, &str>, alloc: Alloc<'_>) -> Result<ItemAt<'a>, PathError> {
+        let found = crate::names::path_at(self.shorter(), module, item, ns, written, &mut blaze_surface::ThroughScratch::new_in(alloc))?;
         let len = written.segments.len();
         let def = found.whole(len).ok_or(PathError { module, at: found.consumed, why: Why::NotAModule })?;
         let krate = self.crate_of(def.key).ok_or(PathError { module, at: len - 1, why: Why::NotRead { module: def.key, layer: Unheld::Step } })?;
@@ -1769,6 +1775,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             out.extend(run.held.lock().iter().map(|b| b.0.place));
             out.extend(run.tables.read().values.iter().map(|v| v.place));
         };
+        let item_places = |out: &mut AVec<'_, ((ItemKey, u32), ItemKey)>| out.extend(run.tables.read().texts.values().filter_map(|(t, _)| t.place.map(|at| (at, t.key))));
         let solve_scratch = |work: &mut dyn FnMut(Alloc<'_>)| par.solve_scratch(work);
         let solved = crate::cells::solve_and_write(
             &cx.facts,
@@ -1779,6 +1786,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             &expand_batch,
             &made,
             &held_places,
+            &item_places,
             par.decide_check(),
             par.decide_plant(),
             par.names_groups(),
@@ -2252,6 +2260,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
             out.extend(run.made.read().keys().copied());
         };
         let own = |k: ItemKey| run.made.read().contains_key(&k);
+        let item_places = |out: &mut AVec<'_, ((ItemKey, u32), ItemKey)>| out.extend(run.tables.read().texts.values().filter_map(|(t, _)| t.place.map(|at| (at, t.key))));
         let places = |m: ItemKey| run.block_places.lock().get(&m).copied();
         let expand = |call: ItemKey, def: Def| {
             if prefix(def.key) == c.key.prefix()
@@ -2279,7 +2288,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         // The crate's own standard prelude (core's, std's) is read as one of its modules.
         let prelude: &[ItemKey] = c.crate_root.head.prelude.and_then(|p| c.chains.get(&p)).map(|up| &up[..]).unwrap_or(&[]);
         let solved = crate::task::Scratch::run(hook, Arena::of(bump), |work: Arena<'_>| {
-            let tree = crate::cells::BodyTree { made: &made, members: &own, places: &places, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
+            let tree = crate::cells::BodyTree { items: &item_places, made: &made, members: &own, places: &places, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
             crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, c.root, tree, &expand, work.alloc(), alloc)
         })
         .map_err(|error| BodySolveError::Cells { body: at, error })?;

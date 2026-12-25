@@ -1050,6 +1050,15 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         }
     }
 
+    /// The arguments of call `callee(..)` (of `n`, of fn item `k`) that are its const generics.
+    fn legacy_consts(&self, callee: ExprId, k: ItemKey, n: usize) -> blaze_flow_lower::LegacyConsts {
+        let none = blaze_flow_lower::LegacyConsts::NONE;
+        if self.expr_def(callee) != Some(Def::Fn(k)) {
+            return none;
+        }
+        self.facts.callee(k).map_or(none, |c| c.legacy_consts.passed(self.body, callee, n))
+    }
+
     /// `callee(args..)`: a constructor is an aggregate; a fn item is called by name (its path
     /// not evaluated); a fn pointer is called through its value, evaluated first; closures and
     /// `Fn`/`FnMut`/`FnOnce`/`dyn Fn` values are called through their `Fn*` trait method with
@@ -1072,7 +1081,14 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     let _ = self.operand(callee)?;
                 }
                 let c = self.item_callee(k, l, e)?;
-                let ops = self.operands_of(ids)?;
+                let consts = self.legacy_consts(callee, k, ids.len());
+                let ops = if consts == blaze_flow_lower::LegacyConsts::NONE {
+                    self.operands_of(ids)?
+                } else {
+                    let mut values: Vec<ExprId, A> = Vec::with_capacity_in(ids.len(), self.alloc);
+                    values.extend(ids.iter().enumerate().filter(|&(j, _)| !consts.holds(j)).map(|(_, &a)| a));
+                    self.operands_of(&values)?
+                };
                 self.emit_call(c, &ops, dest, e, act)
             }
             PNode::FnPtr(..) => {
@@ -1902,8 +1918,9 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                             let _ = self.operand(callee)?;
                         }
                         let c = self.item_callee(k, l, call_e)?;
+                        let consts = self.legacy_consts(callee, k, ids.len());
                         let mut ops: Vec<Operand, A> = Vec::with_capacity_in(ids.len(), self.alloc);
-                        for &a in ids {
+                        for (_, &a) in ids.iter().enumerate().filter(|&(j, _)| !consts.holds(j)) {
                             ops.push(self.materialize_tail_operand(a)?);
                         }
                         self.finish_tail_call(c, &ops, arg_mark, act, span)

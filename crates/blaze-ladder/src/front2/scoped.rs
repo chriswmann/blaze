@@ -41,6 +41,10 @@ pub struct ScopedBy<'d, 'n: 'd, S> {
     /// The module the body is in. The `macro_rules!` the body itself writes are in textual
     /// scope before any of these names: the lowering's driver hands them to each call.
     pub module: ItemKey,
+    /// The item of `module` the text is in (a member's is its impl or trait, [`item_of`]): a
+    /// `macro_rules!` of the module written after it is not in scope. `None`: no item is known,
+    /// and the module's textual scope is read at its end.
+    pub item: Option<ItemKey>,
     /// The definitions prepared so far, shared by every body over `names`; `None` prepares a
     /// definition at each call (a signature's type macro, which has no place to keep them).
     pub prepared: Option<&'d Prepares<'n>>,
@@ -52,6 +56,11 @@ pub struct ScopedBy<'d, 'n: 'd, S> {
     /// module through its `use super::*`. `None` for a text with no block of the names library
     /// (a signature, a local item's own body).
     pub blocks: Option<&'d dyn BlockModules>,
+}
+
+/// The item of a module that `lib` stands in: the impl or trait of a member, else itself.
+pub(super) fn item_of<'n, S: NamesSource<'n>>(names: S, lib: ItemKey) -> ItemKey {
+    names.member_owner(lib).map_or(lib, |(container, _)| container)
 }
 
 /// A body's blocks as the names library made them modules. For the body's own text: the scan
@@ -296,7 +305,7 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         // `const _` block). Every cell of that walk is the block module's (rule 21). Rust's
         // order is the walk's own (blaze-scope names.rs `lexical`): a one-segment name is read
         // first in textual scope, the block's `macro_rules!` and then each enclosing module's
-        // (the body's module whole: a body's block has no `mod` line there), and only then as a
+        // (the body's module up to its item, [`ScopedBy::item`]), and only then as a
         // path from the block outward (its items, its `use super::*`, the preludes).
         // A call an expansion wrote inside a block of its own is read at that block first
         // (`PathAt::block`, `BlockModules::expansion_module`): proptest's `prop_assert!` writes
@@ -309,7 +318,7 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
             (None, Some(call)) if at_call => self.blocks.and_then(|b| b.hand_module(call)).unwrap_or(site.module),
             _ => site.module,
         };
-        let found = self.names.macro_at(module, written).map_err(|e| NoMacro::Names(MacroDefError::Path(e)))?;
+        let found = self.names.macro_at(module, self.item, written).map_err(|e| NoMacro::Names(MacroDefError::Path(e)))?;
         let Some(src) = found.src else {
             // A procedural macro with no source row: its crate's runner, by the name it is
             // defined under. The last segment is that name unless a `use .. as` renamed it,

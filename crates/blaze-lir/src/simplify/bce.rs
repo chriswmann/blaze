@@ -2601,11 +2601,24 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         m_params_start: usize,
         m_params_len: usize,
     }
+    // A block whose own values another block reads can not be bypassed: it no longer dominates
+    // them (a loop's header, whose parameter the body adds one to, entered with a constant).
+    let mut read_elsewhere = filled(blocks, false, &alloc);
+    for b in 0..blocks {
+        for inst in view.block(Block(to_u32(b))) {
+            super::dce::for_each_use(&view, inst, |v| {
+                let home = to_idx(at_u32(&inst_block, to_idx(v)));
+                if home != b {
+                    set_at(&mut read_elsewhere, home, true);
+                }
+            });
+        }
+    }
     let mut threadable: Vec<Option<ThreadTarget>, A> = Vec::with_capacity_in(blocks, alloc);
     for b in 0..blocks {
         let mut info = None;
         let b32 = to_u32(b);
-        if b != 0 && view.block_kind(Block(b32)) == BlockKind::Normal {
+        if b != 0 && view.block_kind(Block(b32)) == BlockKind::Normal && !read_elsewhere[b] {
             let range = view.block(Block(b32));
             let params = view.params(Block(b32));
             let term = range.end.saturating_sub(1);

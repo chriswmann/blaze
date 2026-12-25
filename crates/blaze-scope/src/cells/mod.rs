@@ -987,6 +987,9 @@ pub(crate) struct Cells<'a, N> {
     /// module's textual sequence at the body's place: a `macro_rules!` walk out of the block
     /// reads that module's finished sequence cut there ([`Cells::textual`]). Empty otherwise.
     body_cuts: ABTreeMap<'a, ItemKey, u32>,
+    /// Each item of the texts read, by where it is written (`BodySrc::place`): set before the
+    /// scopes are written, for each scope's `places`. Empty: no scope holds one.
+    pub(crate) item_places: AVec<'a, ((ItemKey, u32), ItemKey)>,
 }
 
 /// A read of a cell by an item: decided, or the item now waits on it.
@@ -1452,6 +1455,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             outside: None,
             member_refusal: None,
             body_cuts: ABTreeMap::new_in(alloc),
+            item_places: AVec::new_in(alloc),
         };
         // The dependencies by name before any text is read: an `extern crate` of any module
         // names one.

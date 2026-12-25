@@ -276,6 +276,46 @@ pub struct CalleeFacts {
     /// A C-variadic foreign fn (`extern "C" fn(..., ...)`): calls may pass extra trailing
     /// arguments beyond the declared formal inputs (each carrying no lifetime slots).
     pub c_variadic: bool,
+    /// The arguments a call by plain path passes as the fn's own const generics
+    /// (`#[rustc_legacy_const_generics]`): no operands of the call.
+    pub legacy_consts: LegacyConsts,
+}
+
+/// The argument positions a fn's `#[rustc_legacy_const_generics(i, ..)]` lists, a bit each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LegacyConsts(u32);
+
+impl LegacyConsts {
+    pub const NONE: Self = Self(0);
+
+    /// The set of `listed`; `None` for a position past the 32 held (stdarch's highest is 4), so
+    /// the callee's facts are not known and the call is refused.
+    pub fn of(listed: &[u32]) -> Option<Self> {
+        let mut bits = 0u32;
+        for &i in listed {
+            bits |= 1u32.checked_shl(i)?;
+        }
+        Some(Self(bits))
+    }
+
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether argument `j` is one of them.
+    pub fn holds(self, j: usize) -> bool {
+        u32::try_from(j).ok().and_then(|j| 1u32.checked_shl(j)).is_some_and(|b| self.0 & b != 0)
+    }
+
+    /// Those a call written `callee(..)` with `n` arguments passes: all or none
+    /// ([`BodyView::passes_legacy_consts`]).
+    pub fn passed(self, body: &BodyView<'_>, callee: ExprId, n: usize) -> Self {
+        // The rule asks only whether the highest position is one of the call's arguments.
+        match self.0.checked_ilog2() {
+            Some(last) if body.passes_legacy_consts(callee, &[last], n) => self,
+            _ => Self::NONE,
+        }
+    }
 }
 
 /// The facts the type checker's record does not hold (flow.md section 7: the named questions).
@@ -6175,7 +6215,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             let value_callee = !matches!(def, Some(Def::Fn(_)));
                             let mark = u32::try_from(self.two_phase.len()).unwrap_or(u32::MAX);
                             let temp_mark = u32::try_from(self.temps.len()).unwrap_or(u32::MAX);
-                            let arg_count = u32::try_from(args.len()).unwrap_or(u32::MAX);
+                            let consts = self.legacy_consts(callee, def, args.len());
+                            let last = (0..args.len()).rev().find(|&j| !consts.holds(j));
+                            let arg_count = u32::try_from(args.len()).unwrap_or(u32::MAX) - consts.bits().count_ones();
                             let n_vals = arg_count + u32::from(value_callee);
                             self.tasks.push(Task::BecomeReturnDone(e, temp_mark));
                             if self.adjust_rows(call_e).0 < self.adjust_rows(call_e).1 {
@@ -6183,8 +6225,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             self.tasks.push(Task::CallDone(call_e, arg_count, value_callee, mark));
                             self.tasks.push(Task::BecomeDrops(e, temp_mark, n_vals));
-                            for (j, &a) in args.iter().enumerate().rev() {
-                                if j + 1 < args.len() {
+                            for (j, &a) in args.iter().enumerate().rev().filter(|&(j, _)| !consts.holds(j)) {
+                                if Some(j) != last {
                                     self.tasks.push(Task::Settle(a));
                                 }
                                 self.tasks.push(Task::Eval(a, false));
@@ -6240,14 +6282,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     _ => None,
                 };
                 let mark = self.two_phase.len() as u32;
+                let consts = self.legacy_consts(callee, def, args.len());
+                let last = (0..args.len()).rev().find(|&j| !consts.holds(j));
                 match def {
                     Some(Def::Ctor { .. }) => self.tasks.push(Task::CtorDone(e, args.len() as u32)),
-                    Some(Def::Fn(_)) => self.tasks.push(Task::CallDone(e, args.len() as u32, false, mark)),
+                    Some(Def::Fn(_)) => self.tasks.push(Task::CallDone(e, args.len() as u32 - consts.bits().count_ones(), false, mark)),
                     _ => self.tasks.push(Task::CallDone(e, args.len() as u32, true, mark)),
                 }
                 // Each operand but the last read where it is evaluated ([`Lower::settle_operand`]).
-                for (j, &a) in args.iter().enumerate().rev() {
-                    if j + 1 < args.len() {
+                for (j, &a) in args.iter().enumerate().rev().filter(|&(j, _)| !consts.holds(j)) {
+                    if Some(j) != last {
                         self.tasks.push(Task::Settle(a));
                     }
                     self.tasks.push(Task::Eval(a, false));
@@ -8584,6 +8628,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             None => return self.refuse(Form::Malformed, e),
         }
         Ok(())
+    }
+
+    /// The arguments call `callee(..)` (of `n`, `callee` naming `def`) passes as const generics.
+    /// Each is a constant, so no flow holds it. A callee whose facts are not known has none
+    /// here, and its call is refused by the rule.
+    fn legacy_consts(&self, callee: ExprId, def: Option<Def>, n: usize) -> LegacyConsts {
+        match def {
+            Some(Def::Fn(k)) => self.facts.callee(k).map_or(LegacyConsts::NONE, |c| c.legacy_consts.passed(self.body, callee, n)),
+            _ => LegacyConsts::NONE,
+        }
     }
 
     fn call_done(&mut self, e: ExprId, n: u32, value_callee: bool, mark: u32) -> Result<(), Refusal> {
@@ -12450,7 +12504,7 @@ mod region_record_tests {
             None
         }
         fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
-            if self.refused.contains(&k) { None } else { Some(CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false }) }
+            if self.refused.contains(&k) { None } else { Some(CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false, legacy_consts: Default::default() }) }
         }
         fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
             None
@@ -12870,7 +12924,7 @@ mod region_record_tests {
                 None
             }
             fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false, legacy_consts: Default::default() })
             }
             fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
                 None

@@ -186,7 +186,12 @@ impl<'t, 'n> Tables<'t, 'n> {
     /// The walk's cells are recorded by walking it here (a macro path, `binds`): `macro_at`
     /// and `binds` of the records walk again inside, unlogged, over the same cells.
     fn walked(self, module: ItemKey, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
-        self.records.walk_logged(&NamesInto(self.reads), module, ns, written)
+        self.walked_in(module, None, ns, written)
+    }
+
+    /// [`Tables::walked`] for a path written in `item`, an item of `module`.
+    fn walked_in(self, module: ItemKey, item: Option<ItemKey>, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
+        self.records.walk_logged(&NamesInto(self.reads), module, item, ns, written)
     }
 }
 
@@ -574,14 +579,14 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
 
     /// The walk's cells, the definition's item cell and its crate's root cell (its key, its
     /// proc-macro runner, its edition).
-    fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
-        let found = self.walked(module, Namespace::Macros, written)?;
+    fn macro_at(self, module: ItemKey, item: Option<ItemKey>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        let found = self.walked_in(module, item, Namespace::Macros, written)?;
         if let Some(def) = found.whole(written.segments.len()) {
             self.item(def.key);
             self.reads.read(TableRead::Text { key: def.key });
             self.cell(NameCell::Root { krate: def.key.crate_prefix() });
         }
-        self.records.macro_at(module, written)
+        self.records.macro_at(module, item, written)
     }
 
     /// The module's own cell (its module row).

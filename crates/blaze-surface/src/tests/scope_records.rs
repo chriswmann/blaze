@@ -81,12 +81,13 @@ pub(super) enum Plant {
     Unsorted,
 }
 
-/// The `ModuleScope` record of `key(200)` with `rows` and two children's marks, given out of
-/// order.
+/// The `ModuleScope` record of `key(200)` with `rows`, two children's marks and two items'
+/// places, given out of order.
 pub(super) fn write_scope(rows: &[ScopeEntry<&str>], plant: Plant) -> std::vec::Vec<u8, Alloc<'static>> {
     let mut out = ScopeBuilder::new_in(key(200), blaze_own::testing::heap().alloc());
     out.bindings.extend_from_slice(rows);
     out.marks.extend_from_slice(&[TextualMark { child: key(202), len: 1 }, TextualMark { child: key(201), len: 0 }]);
+    out.places.extend_from_slice(&[TextualMark { child: key(204), len: 0 }, TextualMark { child: key(203), len: 2 }]);
     out.write_sorted(matches!(plant, Plant::None), blaze_own::testing::heap().alloc()).expect("a drawn scope holds one binding per slot")
 }
 
@@ -110,6 +111,10 @@ fn scope_agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let marks = [TextualMark { child: key(201), len: 0 }, TextualMark { child: key(202), len: 1 }];
     if view.bindings().count() != rows.len() || !view.marks().eq(marks) {
         return Err(Broke::Oracle("the scope lists other bindings or marks than written".into()));
+    }
+    let places = [TextualMark { child: key(203), len: 2 }, TextualMark { child: key(204), len: 0 }];
+    if !view.places().eq(places) || view.place(key(203)) != Some(2) || view.place(key(201)).is_some() {
+        return Err(Broke::Oracle("the scope lists other places than written".into()));
     }
     Ok(())
 }

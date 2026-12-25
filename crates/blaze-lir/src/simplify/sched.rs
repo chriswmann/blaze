@@ -915,7 +915,13 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
     GlobalLoopReps { is_loop_replaced_param, head, param, next }
 }
 
-fn copy_remapped<A: Allocator>(view: &View<'_>, inst: usize, val_map: &[u32], func: &mut Func<A>) -> u32 {
+/// Places `inst` next in the new `order`; its new number is that place.
+fn place<A: Allocator>(inst: usize, order: &mut Vec<usize, A>, val_map: &mut [u32]) {
+    set_at(val_map, inst, to_u32(order.len()));
+    order.push(inst);
+}
+
+fn copy_remapped<A: Allocator>(view: &View<'_>, inst: usize, val_map: &[u32], func: &mut Func<A>) {
     let op = view.op(inst);
     let op_raw = at_u8(view.ops, inst);
     let flags = at_u8(view.flags, inst);
@@ -1007,14 +1013,12 @@ fn copy_remapped<A: Allocator>(view: &View<'_>, inst: usize, val_map: &[u32], fu
             dst
         }
     };
-    let idx = to_u32(func.ops.len());
     func.ops.push(op_raw);
     func.flags.push(flags);
     func.tys.push(ty);
     func.data.push(data);
     func.attrs.push(attr);
     func.locs.push(loc);
-    idx
 }
 
 /// Schedules pure instruction segments inside every basic block using register-pressure-aware
@@ -1107,12 +1111,16 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     func.block_starts.clear();
     func.block_kinds.clear();
 
+    // Every instruction's place is decided before any is written: blocks are in layout order, and a
+    // use may be laid out before the block that defines its value (dominance orders them, not
+    // layout), so an operand's new number is known only once every block is placed.
     let mut val_map = filled(len, NONE, &alloc);
+    let mut order: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
     let mut stats = SchedStats::default();
 
     for b in 0..blocks {
         let b32 = to_u32(b);
-        func.block_starts.push(to_u32(func.ops.len()));
+        func.block_starts.push(to_u32(order.len()));
         func.block_kinds.push(at_u8(view.block_kinds, b));
         let range = view.block(Block(b32));
         let params_end = view.params(Block(b32)).end;
@@ -1120,8 +1128,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         let mut blk_uses_ready = false;
 
         for inst in range.start..params_end {
-            let mapped = copy_remapped(&view, inst, &val_map, &mut func);
-            set_at(&mut val_map, inst, mapped);
+            place(inst, &mut order, &mut val_map);
         }
 
         // Partition `params_end..term` into maximal schedulable pure segments separated by barriers.
@@ -1129,8 +1136,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         let mut block_reordered = false;
         while cur < term {
             if !is_schedulable_pure(view.op(cur), Flags(at_u8(view.flags, cur))) {
-                let mapped = copy_remapped(&view, cur, &val_map, &mut func);
-                set_at(&mut val_map, cur, mapped);
+                place(cur, &mut order, &mut val_map);
                 cur += 1;
                 continue;
             }
@@ -1144,8 +1150,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // blocks; 512 covers large unrolled/SWAR hot bodies like `decode_exec_leaf_single`).
             if seg_len < 4 || seg_len > 512 {
                 for inst in seg_start..seg_end {
-                    let mapped = copy_remapped(&view, inst, &val_map, &mut func);
-                    set_at(&mut val_map, inst, mapped);
+                    place(inst, &mut order, &mut val_map);
                 }
                 continue;
             }
@@ -1794,8 +1799,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 } else if matches!(view.op(orig), Op::Select | Op::Icmp | Op::Fcmp) {
                     active_cmp_family = None;
                 }
-                let mapped = copy_remapped(&view, orig, &val_map, &mut func);
-                set_at(&mut val_map, orig, mapped);
+                place(orig, &mut order, &mut val_map);
 
                 // Update `region_live`, `rem_non_exit_uses`, and `seg_rem_uses` for the scheduled
                 // instruction.
@@ -1849,8 +1853,10 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         if block_reordered {
             stats.blocks_scheduled += 1;
         }
-        let mapped = copy_remapped(&view, term, &val_map, &mut func);
-        set_at(&mut val_map, term, mapped);
+        place(term, &mut order, &mut val_map);
+    }
+    for &inst in &order {
+        copy_remapped(&view, inst, &val_map, &mut func);
     }
 
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
@@ -1866,6 +1872,43 @@ mod tests {
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv},
     };
+
+    /// Blocks are in layout order and a definition only dominates its uses: `block1` reads `v13`
+    /// and `v14`, which `block2`, laid out after it, defines (mdbook's `sub` was refused so).
+    #[test]
+    fn a_use_laid_out_before_its_definition_keeps_its_value() {
+        let src = "\
+func ptr64 sig s0 attrs [] features \"\"
+sig s0 = c (i64, i64) -> (i64)
+block0 normal:
+  v0 = param i64
+  v1 = param i64
+  jump block2()
+block1 normal:
+  v3 = sub i64 v13, v14
+  v4 = mul i64 v3, v0
+  v5 = mul i64 v4, v3
+  v6 = add i64 v5, v1
+  v7 = mul i64 v0, v1
+  v8 = mul i64 v7, v13
+  v9 = xor i64 v6, v8
+  return (v9)
+block2 normal:
+  v11 = mul i64 v0, v0
+  v12 = mul i64 v11, v1
+  v13 = add i64 v12, v1
+  v14 = mul i64 v1, v1
+  jump block1()
+";
+        let func = crate::parse::parse_in(src, TestHeap).expect("parses");
+        crate::verify::verify_in(func.view(), func.allocator()).expect("a use before its definition in layout is LIR");
+        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let args = [Val::Int(7), Val::Int(3)];
+        let r0 = eval::run_in(func.view(), &args, 1000, TestHeap).unwrap();
+        let r1 = eval::run_in(sched.func.view(), &args, 1000, TestHeap).unwrap();
+        assert!(matches!(r0, Outcome::Returned(_)));
+        assert_eq!(format!("{r0:?}"), format!("{r1:?}"));
+    }
 
     #[test]
     fn schedule_dag_interleaves_independent_mul_chains_and_matches_eval() {

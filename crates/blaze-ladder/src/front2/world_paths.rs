@@ -198,7 +198,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         // Whether the path is read at the body's module exactly as written (no item of a
         // block, no local `use`, no `$crate`): the one case the body's conversion expands an
         // alias in ([`AliasPaths::expand`], which asks the same way).
-        let plain = via_use.is_none() && via_glob.is_none() && local_type.is_none() && site.module == self.module && !written.iter().any(|t| *t == "$crate");
+        let plain = via_use.is_none() && via_glob.is_none() && local_type.is_none() && read_at_the_body(&site, self.module, &written);
         let mut shift = 0u32;
         if let Some(hit) = &via_glob {
             let mut through = SmallPathBuf::with_capacity(hit.path.len() + written.len() + 1, alloc);
@@ -564,7 +564,7 @@ pub(super) struct ResolvedBodyPath {
     pub target: crate::resolve::Target,
     /// Segments consumed in the WRITTEN path (after subtracting any local-`use` / glob prefix).
     pub consumed: u32,
-    /// Matches [`BodyWorld::path`]'s `plain`: read directly at the body's module with no block
+    /// [`BodyWorld::path`]'s `plain`, by the same test ([`read_at_the_body`]): read directly at the body's module with no block
     /// item, block `use`, glob `use`, foreign mark, or `$crate`.
     pub plain: bool,
 }
@@ -668,9 +668,7 @@ where
     let plain = via_use.is_none()
         && via_glob.is_none()
         && local_type.is_none()
-        && site.module == module
-        && site.dollar_crate.is_none()
-        && !texts.iter().any(|t| *t == "$crate");
+        && read_at_the_body(&site, module, texts);
     let mut shift = 0u32;
     let target = if let Some(hit) = &via_glob {
         let mut through = SmallPathBuf::with_capacity(hit.path.len() + texts.len(), alloc);
@@ -875,6 +873,15 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
         }
         Ok(Some(at))
     }
+}
+
+/// Whether a path (`texts`, at `site`) is read at the body's own `module`, not through a
+/// `$crate`. The one test of the body's conversion, which expands an alias's arguments, and of
+/// the checker's world, which then calls the alias its struct: where they differed, nothing
+/// filled the arguments. An item a macro wrote has its `$crate` in the site alone, not in the
+/// texts (ppv-lite86's `$crate::x86_64::AVX2::instance()`, under rand_chacha).
+fn read_at_the_body(site: &blaze_lower::mark_site::PathSite, module: blaze_id::ItemKey, texts: &[&str]) -> bool {
+    site.module == module && site.dollar_crate.is_none() && !texts.iter().any(|t| *t == "$crate")
 }
 
 /// The built-in type a path can name for a type node (the Reference, "Primitive types").

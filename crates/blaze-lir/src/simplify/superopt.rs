@@ -1243,12 +1243,31 @@ pub fn superopt_a64<A: Allocator + Copy>(
     mut is_hot: impl FnMut(u32) -> bool,
     alloc: A,
 ) -> Result<SuperoptOutput<A>, SimplifyError> {
-    let len = view.len();
-    let ptr_bits = view.head.ptr_bits;
     if view.blocks() == 0 {
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats: SuperoptStats::default() });
     }
+    // Values are numbered as they are written below, so each block comes after those that
+    // dominate it.
+    if let Some(ordered) = super::coldsplit::reorder_blocks_rpo(view, alloc)? {
+        let of = ordered.func.view();
+        let hot = |b: u32| {
+            let old = to_u32(at(&ordered.old_inst_of_new, of.block(Block(b)).start));
+            is_hot(to_u32(view.block_starts.partition_point(|&start| start <= old) - 1))
+        };
+        return superopt_ordered(of, opts, hot, alloc);
+    }
+    superopt_ordered(view, opts, is_hot, alloc)
+}
 
+/// [`superopt_a64`], every block laid out after the blocks that dominate it.
+fn superopt_ordered<A: Allocator + Copy>(
+    view: View<'_>,
+    opts: SuperoptOpts,
+    mut is_hot: impl FnMut(u32) -> bool,
+    alloc: A,
+) -> Result<SuperoptOutput<A>, SimplifyError> {
+    let len = view.len();
+    let ptr_bits = view.head.ptr_bits;
     let mut func = view.to_func_in(alloc);
     func.ops.clear();
     func.flags.clear();

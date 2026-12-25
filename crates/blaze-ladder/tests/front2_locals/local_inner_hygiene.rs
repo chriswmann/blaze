@@ -494,7 +494,7 @@ fn local_inner_macros_token_hygiene_positives_and_negative_controls() {
     {
         let alloc = a();
         let item = names.item_text(neg2a_key).expect("neg2_stringify item text");
-        let scoped = blaze_ladder::front2::scoped::ScopedBy { names: records, module: item.module, prepared: None, blocks: None };
+        let scoped = blaze_ladder::front2::scoped::ScopedBy { names: records, module: item.module, item: Some(item.key), prepared: None, blocks: None };
         let mut expand = blaze_lower::by_name::ByName::with_names(&scoped, NoHost, alloc);
         let lowered = blaze_lower::lower_body_expanding(item.text, Edition::E2021, &mut NoCfg, &mut NoVals, &mut expand, alloc)
             .unwrap_or_else(|e| panic!("neg2_stringify lower: {e:?}"));

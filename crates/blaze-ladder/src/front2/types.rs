@@ -928,6 +928,9 @@ pub struct Builder<'b, H: Heads, S> {
     /// scope structural-record field default tags independently of whether the item holds const
     /// blocks (`owner`).
     pub owner_key: Option<ItemKey>,
+    /// The library item the types are written in (a member's, or its impl's or trait's): where
+    /// a type macro's name is read from ([`super::source::NamesSource::macro_at`]).
+    pub at: Option<LibKey>,
     /// Present when this builder walks an expanded type's view (`pattern_ty.rs` / `heads.rs`):
     /// maps const blocks inside macro expansions back to the enclosing head call's expansion
     /// block modules.
@@ -1252,6 +1255,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
         }
         let Some(mut ask) = ty.and_then(|ty| super::anon::Ask::of(env.module, ty, text)) else { return Err(other()) };
+        ask = ask.at_item(self.at);
         if let Some(alloc) = self.heads.mark_alloc() {
             let final_edits = match (carried_edits, qpath_edits) {
                 (Some(first_edits), Some(second_edits)) if with_values.is_some() && !second_edits.is_empty() => {
@@ -1404,7 +1408,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // anonymous constant is filed with that `Self` in scope. Every other expression is
         // read as before; one over a generic parameter is refused there by name.
         let (bits, eval_ty) = match super::const_open::ground_self(tys.view(), env, text) {
-            Some((self_ty, self_node)) => super::anon::self_value_typed(self.heads, env.module, node, orig_text, text, self_ty, self_node, active_marks, orig_owner, inherent_edits, r)?,
+            Some((self_ty, self_node)) => super::anon::self_value_typed(self.heads, env.module, self.at, node, orig_text, text, self_ty, self_node, active_marks, orig_owner, inherent_edits, r)?,
             None => self.const_value_bits_owned_typed(env, orig_text, text, r, node, orig_owner, inherent_edits)?,
         };
         let ty = if node == Some(PNode::Infer) {
@@ -2483,6 +2487,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 marks,
                 owner: Some((alias, alias_text.text)),
                 owner_key: Some(super::keys::checker_of(alias)),
+                at: Some(alias),
                 expanded: None,
                 expanded_marks: None,
             };
@@ -4712,6 +4717,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 marks,
                 owner: Some((item_key, def_owner_text)),
                 owner_key: Some(super::keys::checker_of(item_key)),
+                at: Some(item_key),
                 expanded: None,
                 expanded_marks: None,
             };
@@ -6103,6 +6109,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 marks,
                 owner: Some((alias_key, alias_text.text)),
                 owner_key: Some(super::keys::checker_of(alias_key)),
+                at: Some(alias_key),
                 expanded: None,
                 expanded_marks: None,
             };
@@ -7536,7 +7543,7 @@ mod ptr_width_tests {
         fn macro_body_of(self, module: LibKey, _written: blaze_scope::names::Written<'_, &str>) -> Result<Option<blaze_scope::task::MacroBody<'n>>, blaze_scope::names::PathError> {
             Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
         }
-        fn macro_at(self, module: LibKey, _written: blaze_scope::names::Written<'_, &str>) -> Result<super::super::source::MacroAt<'n>, blaze_scope::names::PathError> {
+        fn macro_at(self, module: LibKey, _item: Option<LibKey>, _written: blaze_scope::names::Written<'_, &str>) -> Result<super::super::source::MacroAt<'n>, blaze_scope::names::PathError> {
             Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
         }
         fn module_path(self, _module: LibKey) -> Option<&'n str> { None }

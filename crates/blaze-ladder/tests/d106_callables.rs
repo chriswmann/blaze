@@ -1960,3 +1960,72 @@ pub extern \"C-unwind\" fn main() -> i32 {{
         42,
     );
 }
+
+/// One fn pointer type called through `Fn*` by TWO fns (std's `option.map(f)` and
+/// `result.map(f)`): both reach one shim, so both must table it under one fn. Tabled at its
+/// caller's row, the walk stopped "the instance of symbol .. is declared as tabled under fn ..
+/// and under fn ..".
+///
+/// The walk alone: it needs no machine, where `row`'s run is AArch64's.
+#[test]
+fn a_fn_pointer_called_by_two_fns_is_one_shim() {
+    let walked = walk_text(&program(
+        "
+fn first_of<F: FnOnce(u8) -> u8>(f: F, x: u8) -> u8 {
+    f(x)
+}
+
+fn second_of<F: FnOnce(u8) -> u8>(x: u8, f: F) -> u8 {
+    f(x) + 1
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    let f: fn(u8) -> u8 = triple;
+    (first_of(f, 4) + second_of(5, f)) as i32
+}
+",
+    ));
+    walked.unwrap_or_else(|e| panic!("two callers of one fn pointer type: {e}"));
+}
+
+/// Each body, constant, impl and signature reads the `macro_rules!` written before its item, not
+/// the module's last of that name (the Reference, "Macros by example", "Textual scope"): the two
+/// definitions of `one!` and of `ty!` have two types, so reading the other is a type error.
+#[test]
+fn an_item_reads_the_macro_written_before_it() {
+    let walked = walk_text(&program(
+        "
+struct S;
+
+macro_rules! one { () => { 1u8 } }
+macro_rules! ty { () => { u8 } }
+
+const A: u8 = one!();
+
+fn a(x: ty!()) -> ty!() {
+    let y: u8 = one!();
+    if x == 0 { one!() } else { y }
+}
+
+impl S {
+    fn b(&self) -> ty!() {
+        one!()
+    }
+}
+
+macro_rules! one { () => { 1i32 } }
+macro_rules! ty { () => { i32 } }
+
+fn c(x: ty!()) -> ty!() {
+    x + one!()
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    c((A + a(3) + S.b()) as i32)
+}
+",
+    ));
+    walked.unwrap_or_else(|e| panic!("each item's own macros: {e}"));
+}

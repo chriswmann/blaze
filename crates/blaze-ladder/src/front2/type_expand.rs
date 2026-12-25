@@ -75,11 +75,13 @@ impl<'a, 't> Expanded<'a, 't> {
 }
 
 /// The type written as `text` (a signature's type, read from its view) in module `module`, with
-/// every macro call in it expanded by the names of that module and its crate's cfg and edition;
+/// every macro call in it expanded by the names of that module, read from its item `item`
+/// ([`ScopedBy::item`]; a member is its container's), and its crate's cfg and edition;
 /// `r` is the written type's place in the item, for a refusal; the expansion is made in `alloc`.
 pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     names: S,
     module: LibKey,
+    item: Option<LibKey>,
     text: &'t str,
     marks: Option<blaze_scope::crate_roots::TextMarks<'t>>,
     r: Range,
@@ -88,7 +90,7 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     let krate = names.crate_of(module).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let atoms = names.cfg_atoms(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the cfg of the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let edition = names.edition_of(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the edition of the crate of module {module:x} is not read").into_boxed_str(), r))?;
-    let scoped = ScopedBy { names, module, prepared: None, blocks: None };
+    let scoped = ScopedBy { names, module, item: item.map(|k| super::scoped::item_of(names, k)), prepared: None, blocks: None };
     let mut expand = ByName::with_names(&scoped, NoHost, alloc);
     // Each word of the type keeps the mark the item's text gives it (drive.md, "A token keeps
     // its mark"; blaze-lower `lower_type_text_expanding_marked`): a macro call's path is read
