@@ -68,6 +68,20 @@ where
     }
 }
 
+/// The C functions and statics the crate `c` declares and does not define, sorted; a crate whose
+/// link facts are refused is `Err` with the refusal's words, as its table would hold them.
+pub fn foreign_names<'n, 'b>(c: &CrateNames<'n>, bump: Bump<'b>) -> Result<AVec<'b, &'b str>, AVec<'b, u8>>
+where
+    'n: 'b,
+{
+    scope_links(c, bump).map(|links| links.foreign).map_err(|refused| {
+        let mut words = AVec::new_in(bump.alloc());
+        // A `Vec` takes every byte: the writer has no error to give here.
+        let _ = write_words(&mut words, refused);
+        words
+    })
+}
+
 /// `links` as a state-0 table.
 pub fn write_table(links: &CrateLinks<'_>, out: &mut AVec<'_, u8>) -> Result<(), TableError> {
     head(out, 0)?;

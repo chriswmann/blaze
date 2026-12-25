@@ -60,7 +60,7 @@ use core::fmt;
 use blaze_build_script::OutputsRef;
 /// The root a crate sees (D96): its home is blaze-expand's `seen`, re-exported for the crates
 /// that make environments.
-pub use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
+pub use blaze_expand::seen::{MemberDirError, Placed, RepoDirError, ScriptSlot, SeenRoot};
 
 /// The root a crate of a FETCHED package at `dir` of its record sees (D96 (2), D230): a git
 /// dependency its repository, the package at `dir` (`/repo/<dir>`); a registry dependency
@@ -83,11 +83,8 @@ use crate::units::{Origin, UnitCrates};
 /// Every name cargo sets for every crate it compiles (the cargo book's list for crates), sorted:
 /// one of these a [`CrateEnv`] holds no value for is [`EnvUnknown`], never unset.
 ///
-/// Not `CARGO` ("Path to the cargo binary performing the build"): UNSET by rule (coordinator,
-/// 2026-11-17): there is no cargo binary (rule 1), and a sandboxed macro could not run one, so
-/// no value is true and none is unknown. `proc-macro-crate` (jsonrpsee's `#[rpc]`, ..) then
-/// skips `cargo locate-project` and reads the calling package's own manifest, as it does in a
-/// vendored folder; before, its read of `CARGO` refused every such call.
+/// Not `CARGO` ("Path to the cargo binary performing the build"): [`CARGO`] for a package's
+/// crate, as its build script is told, and unset for a toolchain crate.
 ///
 /// Not `CARGO_PRIMARY_PACKAGE`: cargo sets it only for a selected package, so it is `1` for a
 /// member's crate and unset for a dependency's, both known (the module's doc).
@@ -110,6 +107,12 @@ pub const CARGO_ALWAYS: &[&str] = &[
     "CARGO_PKG_VERSION_PATCH",
     "CARGO_PKG_VERSION_PRE",
 ];
+
+/// `CARGO` of a package's crate: there is no cargo binary (rule 1), so it names no file. What a
+/// macro asks by running it (`proc-macro-crate`: `cargo locate-project --workspace`) the macro's
+/// host answers itself or refuses by name (blaze-proc-macro sandbox.rs `cargo`). Until
+/// 2026-12-25 it was unset, which `proc-macro-crate` before 3.3 refuses (rstest 0.23).
+pub const CARGO: &str = "cargo";
 
 /// Where an integration test or a bench is told binary `name` of its package `package` is
 /// (`CARGO_BIN_EXE_<name>`): the guest path `/target/debug/bin/<package>/<name>`. A package's
@@ -226,6 +229,9 @@ pub struct CrateEnv<'a> {
     /// The metadata it was made from, in [`PackageMetaVars::NAMES`]' order (a script's
     /// `rustc-env` pair may shadow one in `vars`, so it is kept apart for [`CrateEnv::facts`]).
     meta: Option<[AString<'a>; 8]>,
+    /// Whether [`CrateEnv::get`] of THIS value has answered the root the crate sees
+    /// ([`CrateEnv::root_read`]); a copy of it starts unread.
+    root_read: core::sync::atomic::AtomicBool,
 }
 
 /// A variable cargo sets for the crate whose value this build does not know: a read of it is
@@ -300,6 +306,7 @@ impl<'a> CrateEnv<'a> {
         put(&mut given, "CARGO_MANIFEST_PATH", manifest.as_str());
         if let Some((name, version)) = facts.package {
             let [major, minor, patch, pre] = version_parts(version).ok_or(CrateEnvError::Version { krate: facts.crate_name, version })?;
+            put(&mut given, "CARGO", CARGO);
             put(&mut given, "CARGO_PKG_NAME", name);
             put(&mut given, "CARGO_PKG_VERSION", version);
             put(&mut given, "CARGO_PKG_VERSION_MAJOR", major);
@@ -312,7 +319,7 @@ impl<'a> CrateEnv<'a> {
                 }
             }
         }
-        if let SeenRoot::Member { .. } = facts.seen {
+        if let SeenRoot::Member { .. } = facts.seen.placed() {
             put(&mut given, "CARGO_PRIMARY_PACKAGE", "1");
         }
         if let Some(bin) = facts.bin {
@@ -372,6 +379,7 @@ impl<'a> CrateEnv<'a> {
             bin: facts.bin.map(|bin| AString::from_str_in(bin, alloc)),
             build_script: facts.build_script,
             meta,
+            root_read: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -422,6 +430,9 @@ impl<'a> CrateEnv<'a> {
             SeenRoot::Package => SeenRoot::Package,
             SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
+            SeenRoot::Script { slot, placed: Placed::Package } => SeenRoot::Package.in_script(slot),
+            SeenRoot::Script { slot, placed: Placed::Git { dir } } => SeenRoot::Git { dir: alloc.alloc_str(dir) }.in_script(slot),
+            SeenRoot::Script { slot, placed: Placed::Member { dir } } => SeenRoot::Member { dir: alloc.alloc_str(dir) }.in_script(slot),
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
         let script = match self.script {
@@ -441,6 +452,7 @@ impl<'a> CrateEnv<'a> {
             bin: self.bin.as_ref().map(|bin| text(bin.as_str())),
             build_script: self.build_script,
             meta: self.meta_in(a),
+            root_read: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -479,6 +491,9 @@ impl<'a> CrateEnv<'a> {
             SeenRoot::Package => SeenRoot::Package,
             SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
+            SeenRoot::Script { slot, placed: Placed::Package } => SeenRoot::Package.in_script(slot),
+            SeenRoot::Script { slot, placed: Placed::Git { dir } } => SeenRoot::Git { dir: alloc.alloc_str(dir) }.in_script(slot),
+            SeenRoot::Script { slot, placed: Placed::Member { dir } } => SeenRoot::Member { dir: alloc.alloc_str(dir) }.in_script(slot),
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
         CrateEnv {
@@ -494,6 +509,7 @@ impl<'a> CrateEnv<'a> {
             bin: self.bin.as_ref().map(|bin| text(bin.as_str())),
             build_script: self.build_script,
             meta: self.meta_in(a),
+            root_read: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -501,6 +517,11 @@ impl<'a> CrateEnv<'a> {
     /// it is the Reference's compile error), or [`EnvUnknown`] when cargo sets it and this
     /// build does not know its value.
     pub fn get(&self, name: &str) -> Result<Option<&str>, EnvUnknown> {
+        if matches!(name, "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH") {
+            // A lone flag, read after the compile that shares it has ended: no order with
+            // anything else is asked of it.
+            self.root_read.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         if let Ok(at) = self.vars.binary_search_by(|v| v.0.as_str().cmp(name)) {
             return Ok(Some(self.vars[at].1.as_str()));
         }
@@ -508,6 +529,14 @@ impl<'a> CrateEnv<'a> {
             return Err(EnvUnknown);
         }
         Ok(None)
+    }
+
+    /// Whether the crate's code was given its root (`env!` of `CARGO_MANIFEST_DIR` or
+    /// `CARGO_MANIFEST_PATH`) through this value: a host build script whose crate was may open
+    /// that folder when it runs, so the run opens it there (D238). A proc macro's read of the
+    /// variable is not one ([`CrateEnv::vars`]): it is given where the crate is placed.
+    pub fn root_read(&self) -> bool {
+        self.root_read.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// The folder the crate's files are read under, with its trailing `/`, in the caller's path
@@ -746,6 +775,7 @@ mod tests {
     fn a_crate_s_env_holds_its_package_s_name_version_and_stable_folder() {
         let env = CrateEnv::of(facts("1.20.3-rc.1+build.5"), Alloc::global()).expect("a SemVer version");
         assert_eq!(env.get("CARGO_PKG_NAME"), Ok(Some("tempo-node")));
+        assert_eq!(env.get("CARGO"), Ok(Some("cargo")), "names no file; a macro's host answers what is run by it");
         assert_eq!(env.get("CARGO_CRATE_NAME"), Ok(Some("tempo_node")));
         assert_eq!(env.get("CARGO_PKG_VERSION"), Ok(Some("1.20.3-rc.1+build.5")));
         assert_eq!(env.get("CARGO_PKG_VERSION_MAJOR"), Ok(Some("1")));

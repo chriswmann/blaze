@@ -142,12 +142,25 @@ pub(crate) struct Wanted<'w> {
     pub features: &'w [&'w str],
     pub files: Option<&'w str>,
     pub deps: Option<&'w str>,
-    /// Planned dependency-probe identity frozen during planning (when this build script's
-    /// `wasm64-blaze-wasip1` closure executes dependency build scripts), verified again before
-    /// publishing on a cache miss (Rule 21).
-    pub expected_probes: Option<crate::wasm64_compile::Hex64>,
+    /// The identity of what its dependencies' build scripts see of the machine, frozen during
+    /// planning (they run inside its compile), verified again before publishing on a cache miss
+    /// (Rule 21); held in the record's payload, where the next command's ready wake reads it.
+    pub expected_probes: Option<crate::wasm64_compile::ProbeId>,
     /// This command's code builder: a module blaze compiled is found only when it names it.
     pub made: blaze_proc_macro::script_unit::MadeBy,
+}
+
+/// What a run reads a native module as: its executable's digest and, where its code names the
+/// folder of a package it depends on (`roots`, D238), the dependencies' digest `deps`: that
+/// package's files are then an input of the run, and the same code over other files is another
+/// module to it (rule 21).
+fn native_out(bin_sha256: &str, roots: &str, deps: Option<&str>) -> ContentId {
+    let mut read = std::string::String::from(bin_sha256);
+    if blaze_proc_macro::script_slots::names_a_dependency(roots) {
+        read.push('\n');
+        read.push_str(deps.unwrap_or_default());
+    }
+    ContentId::of(OUT_DOMAIN, read.as_bytes())
 }
 
 /// One build-script module lookup & on-miss self-compile: looks up
@@ -171,6 +184,14 @@ pub(crate) fn run<'b>(
     };
     let store = std::path::Path::new(home).join(".blaze/v2");
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes, made } = wanted;
+    let made_with = |out: ContentId| {
+        let mut made = Made::new_in(name, held);
+        made.out = out;
+        if let Some(probes) = expected_probes {
+            probes.write_payload(&mut made.payload);
+        }
+        made
+    };
     let host = crate::graph::TRIPLE;
     let (found, digest_file) = match ran_as {
         RanAs::Wasm => (blaze_proc_macro::script_unit::module_of_files_and_deps(&store, package, version, features, files, deps, &made), "wasm-sha256"),
@@ -189,11 +210,9 @@ pub(crate) fn run<'b>(
             && let Some(inputs) = compile
         {
             let _compile_cx = cx.span("script module: compile build.rs for the host");
-            return Ok(match crate::wasm64_compile::compile_native_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps) {
-                Ok(bin_sha256) => {
-                    let mut made = Made::new_in(name, held);
-                    made.out = ContentId::of(OUT_DOMAIN, bin_sha256.as_str().as_bytes());
-                    Did::Done(made)
+            return Ok(match crate::wasm64_compile::compile_native_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps, expected_probes) {
+                Ok(built) => {
+                    Did::Done(made_with(native_out(built.bin_sha256.as_str(), &built.roots, deps)))
                 }
                 Err(why) => {
                     let words = bstd::mem::format_in!(held, "the build script of {package} {version}: compiling it for the host failed: {why}");
@@ -211,9 +230,7 @@ pub(crate) fn run<'b>(
             let _compile_cx = cx.span("script module: self-compile build.rs to wasm64");
             match crate::wasm64_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, deps, expected_probes) {
                 Ok(wasm_sha256) => {
-                    let mut made = Made::new_in(name, held);
-                    made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.trim().as_bytes());
-                    return Ok(Did::Done(made));
+                    return Ok(Did::Done(made_with(ContentId::of(OUT_DOMAIN, wasm_sha256.trim().as_bytes()))));
                 }
                 Err(why) => {
                     let words = bstd::mem::format_in!(
@@ -284,9 +301,17 @@ pub(crate) fn run<'b>(
             return Ok(Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held)));
         }
     };
-    let mut made = Made::new_in(name, held);
-    made.out = ContentId::of(OUT_DOMAIN, digest.trim().as_bytes());
-    Ok(Did::Done(made))
+    let out = match ran_as {
+        RanAs::Wasm => ContentId::of(OUT_DOMAIN, digest.trim().as_bytes()),
+        RanAs::Native => match blaze_proc_macro::script_slots::read(&record) {
+            Ok(roots) => native_out(digest.trim(), &roots, deps),
+            Err(why) => {
+                let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {why}");
+                return Ok(Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held)));
+            }
+        },
+    };
+    Ok(Did::Done(made_with(out)))
 }
 
 /// The identity lines a lookup asks a record for (what `script_unit::module_where` matches):

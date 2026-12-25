@@ -674,6 +674,35 @@ fn fn_bound_accepts_and_refuses_a_shape_mismatch() {
     assert_eq!(res, Err(Refused::Shape { item: OWNER, a: u16_, b: u8_, why: crate::ShapeWhy::Heads { a: crate::Head::Uint, b: crate::Head::Uint } }));
 }
 
+/// `many(f)(x)` with `fn many<'k, I>(..) -> impl FnMut(I, &'k u8, &u8) -> I`: the signature is in
+/// the opaque's numbering, and the value's type gives its lifetime and its `I`, here `&u8`.
+/// Slots: 0 the value's `'k`, 1 its `I`'s, 2, 3, 4 the arguments, 5 the destination; the binder's
+/// variable is fresh (100). `x` reaches the result through the value's own `I`.
+#[test]
+fn an_opaque_callable_reads_its_parameters_from_the_values_type() {
+    let mut t = Tys::new();
+    let u8_ = t.u8();
+    let r = t.r(u8_);
+    let p0 = t.param(0);
+    let facts = Facts::default();
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let inputs = [ty(p0, NONE), ty(r, P0), ty(r, L00)];
+    let callee = Callee::Opaque { item: K_OPAQUE, lifetimes: 1, binder: 0, inputs: &inputs, output: ty(p0, NONE) };
+    let types = [arg(r, 1, 1)];
+    let generics = GenericArgs { lifetimes: arg(r, 0, 1).at, types: &types };
+    let given = [arg(r, 2, 1), arg(r, 3, 1), arg(r, 4, 1)];
+    let (res, rec) = run(&cols, &Sel::default(), &Own::default(), 6, callee, generics, &given, arg(r, 5, 1));
+    assert_eq!(res, Ok(()));
+    assert_eq!(set(&rec), pairs(&[(2, 1), (3, 0), (4, 100), (1, 5)]));
+    assert!(rejects(&rec, &[2], &[5]), "the argument's loan is in the result");
+    assert!(!rejects(&rec, &[4], &[5]), "the elided argument's is not");
+
+    // Without the value's type arguments the parameter names nothing: refused, never related as
+    // a parameter of the caller.
+    let (res, _) = run(&cols, &Sel::default(), &Own::default(), 6, callee, GenericArgs { types: &[], ..generics }, &given, arg(r, 5, 1));
+    assert!(res.is_err(), "{res:?}");
+}
+
 /// `a + b` for `&Text`, `Add::add(self, rhs: Rhs) -> Self::Output` with `impl<'x> Add<&'x Text>
 /// for &'x Text { type Output = &'x Text; }` selected. Slots: 0, 1 the arguments, 2 the
 /// destination, 3, 4 the call's `Self` and `Rhs`. The header ties 3 and 4.
@@ -2536,6 +2565,96 @@ fn higher_ranked_impl_projection_propagates_bound_type_param() {
         rec.statics,
         rec.subsets,
     );
+}
+
+/// One projection where-clause may bind what another reads, in either order of writing
+/// (ndarray's `impl<A, B, S, S2, ..> Sub<ArrayBase<S2, E>> for &ArrayBase<S, D> where A: Sub<B,
+/// Output = A>, S: Data<Elem = A>, S2: DataOwned<Elem = B>`). Here `impl<S, A, R> World for
+/// Program<'_, S> where for<'a> A: FnOnce<(&'a u8,), Output = R>, for<'a> S: FnOnce<(&'a u8,),
+/// Output = A>, R: 'static`: `A` is bound by the clause written after the one that reads it.
+#[test]
+fn an_impls_projection_clause_waits_for_the_one_that_binds_its_subject() {
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+    use blaze_typeck::regions::RegionCol;
+
+    const T_WORLD: ItemKey = ItemKey(0x9021);
+    const T_FN_ONCE: ItemKey = ItemKey(0x9022);
+    const K_PROG: ItemKey = ItemKey(0x9023);
+    const IMP_WORLD: ItemKey = ItemKey(0x9024);
+    const RUN_WORLD: ItemKey = ItemKey(0x9025);
+
+    let mut t = Tys::new();
+    let u8_ = t.u8();
+    let unit = t.unit();
+    let r_u8 = t.r(u8_);
+    let (p0, p1, p2) = (t.param(0), t.param(1), t.param(2));
+    let prog_p0 = t.adt(K_PROG, &[p0]);
+    let args_list = t.list(&[r_u8]);
+    let args_tup = t.n(PNode::Tuple(args_list));
+    let impl_header = t.extrait(T_WORLD, &[prog_p0]);
+    let reads_a = t.exproj(T_FN_ONCE, OUTPUT, &[p1, args_tup], p2);
+    let binds_a = t.exproj(T_FN_ONCE, OUTPUT, &[p0, args_tup], p1);
+    let call_clause = t.extrait(T_WORLD, &[p0]);
+    // `fn(&u8) -> fn(&u8) -> &'r u8`: slots argument, inner argument, `'r`.
+    let inner = t.fnptr(&[r_u8, r_u8]);
+    let outer = t.fnptr(&[r_u8, inner]);
+    let prog_fn = t.adt(K_PROG, &[outer]);
+
+    let facts = Facts::default()
+        .adt(K_PROG, 1, &[Variance::Co, Variance::In])
+        .trait_(T_WORLD, 0)
+        .trait_(T_FN_ONCE, 0)
+        .alias(T_FN_ONCE, OUTPUT, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let reads_col = RegionCol::lay(t.t.view(), reads_a, &facts, L00, alloc()).unwrap();
+    let binds_col = RegionCol::lay(t.t.view(), binds_a, &facts, L00, alloc()).unwrap();
+    let r_col = RegionCol::lay(t.t.view(), p2, &facts, NONE, alloc()).unwrap();
+    let reads = |nth| ClauseView { nth, binders: 1, col: ColView::of(&reads_col), outlives: None };
+    let binds = |nth| ClauseView { nth, binders: 1, col: ColView::of(&binds_col), outlives: None };
+    let r_static = ClauseView { nth: 2, binders: 0, col: ColView::of(&r_col), outlives: None };
+    let impl_outlives = [Outlives::Type { clause: 2, region: Region::Static }];
+
+    struct WorldSel<'a> {
+        head: ImplHead<'a>,
+        views: &'a [ClauseView<'a>],
+        outlives: &'a [Outlives],
+    }
+    impl Selected for WorldSel<'_> {
+        fn select(&self, ask: Ask) -> Selection<'_> {
+            if ask.trait_ == T_WORLD && ask.name.is_none() {
+                Selection::Impl { head: self.head, value: None }
+            } else {
+                Selection::Not(NotSelected::Unanswered)
+            }
+        }
+        fn is_fn_trait(&self, trait_: ItemKey) -> bool {
+            trait_ == T_FN_ONCE
+        }
+        fn impl_where(&self, _: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
+            Ok(ImplWhere { params: &[], outlives: self.outlives, views: self.views })
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    let p = params(0, &[]);
+    let inputs = [ty(p0, NONE)];
+    let clauses = [ClauseIn::TraitOf { trait_ref: ty(call_clause, NONE), binders: 0 }];
+    let sig = Sig { item: RUN_WORLD, params: ParamsView::of(&p), inputs: &inputs, output: ty(unit, NONE), clauses: &clauses };
+    let passed = [arg(prog_fn, 0, 4)];
+    let relate = |views: &[ClauseView<'_>]| {
+        let sel = WorldSel { head: ImplHead { imp: IMP_WORLD, lifetimes: 1, types: 3, trait_ref: ty(impl_header, P0) }, views, outlives: &impl_outlives };
+        let generics = GenericArgs { lifetimes: SlotRange::EMPTY, types: &passed };
+        run(&cols, &sel, &Own::default(), 4, Callee::Fn(sig), generics, &passed, arg(unit, 0, 0))
+    };
+    for views in [[reads(0), binds(1), r_static], [binds(0), reads(1), r_static]] {
+        let (res, rec) = relate(&views);
+        assert_eq!(res, Ok(()));
+        assert!(reach(&rec, 3).contains(&STATIC_NODE), "`R: 'static` holds of the inner return: {:?} {:?}", rec.subsets, rec.statics);
+    }
+    // A parameter no clause binds is still refused by name.
+    let (res, _) = relate(&[reads(0), r_static]);
+    assert!(matches!(res, Err(Refused::Malformed { what: Bad::Unconstrained { index: 1 }, .. })), "{res:?}");
 }
 
 /// An impl header whose `SelfTy` (child 0) contains a projection over a type parameter `T` bound

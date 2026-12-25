@@ -12,6 +12,7 @@ use blaze_expand::seen::SeenRoot;
 use crate::env::{DepMetadata, Given, PackageFacts, env};
 use crate::instr::{Instr, Line, LinkTo, Malformed, OutputError, OutputLimits, SearchKind, Syntax, flags, lines, parse};
 use crate::key::{CMode, KeyInputs, RunLimits, RunnerKey, base};
+use crate::outputs::HostLibrary;
 use crate::outputs::{FileError, FileLimits, FileMode, NoteKind, OutFileRef, Outputs, OutputsRef, RecordError, StoredBytes, StoredError, StoredRef, StoredWhy};
 use crate::probe::{self, Table};
 use crate::probe_ask::Ask;
@@ -255,30 +256,30 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
     assert_eq!(OutputsRef::open(&relative).err(), Some(RecordError::OutDir { at: 8 }));
 }
 
-/// The previous layout (`bzbsout7`, no sonames section) is another layout, refused whole: the
+/// The previous layout (`bzbsout8`, no symbol versions) is another layout, refused whole: the
 /// run key holds the layout word, so an old home's record is made again, never read as this
-/// one. This layout's sonames round-trip, and out of order they are refused.
+/// one. This layout's host libraries round-trip, and out of order they are refused.
 #[test]
-fn a_previous_layout_record_is_refused_and_sonames_round_trip() {
+fn a_previous_layout_record_is_refused_and_host_libraries_round_trip() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Outputs::new_in(OUT, alloc);
     out.link_libs.push(String::from_str_in("ssl", alloc));
     for (name, soname) in [("crypto", "libcrypto.so.3"), ("ssl", "libssl.so.3")] {
-        out.sonames.push((String::from_str_in(name, alloc), String::from_str_in(soname, alloc)));
+        out.host_libraries.push(HostLibrary { name: String::from_str_in(name, alloc), soname: String::from_str_in(soname, alloc), versions: String::from_str_in("get V2\n", alloc) });
     }
     let mut bytes = Vec::new_in(alloc);
     out.encode(&mut bytes);
     let opened = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("this layout opens: {e:?}"));
-    assert!(opened.sonames().eq([("crypto", "libcrypto.so.3"), ("ssl", "libssl.so.3")]));
+    assert!(opened.host_libraries().eq([("crypto", "libcrypto.so.3"), ("ssl", "libssl.so.3")].map(|(name, soname)| HostLibrary { name, soname, versions: "get V2\n" })));
     assert!(opened.to_owned(alloc) == out);
     let mut previous = Vec::new_in(alloc);
     previous.extend_from_slice(&bytes);
-    previous[..8].copy_from_slice(b"bzbsout7");
+    previous[..8].copy_from_slice(b"bzbsout8");
     assert!(OutputsRef::open(&previous).err() == Some(RecordError::Layout));
-    out.sonames.swap(0, 1);
+    out.host_libraries.swap(0, 1);
     let mut unsorted = Vec::new_in(alloc);
     out.encode(&mut unsorted);
-    assert!(matches!(OutputsRef::open(&unsorted).err(), Some(RecordError::Sonames { .. })));
+    assert!(matches!(OutputsRef::open(&unsorted).err(), Some(RecordError::HostLibraries { .. })));
 }
 
 /// The `OUT_DIR` of the tests' records: the shape `env` gives a unit.
@@ -507,7 +508,7 @@ fn the_environment_of_a_unit() {
 /// environment's variables (the old `NUM_JOBS` in `env`) would differ by the count.
 #[test]
 fn script_jobs_are_told_to_the_run_and_never_keyed() {
-    use crate::env::{Env, Jobs, job_vars, makeflags};
+    use crate::env::{Env, JOBS_READ, JOBS_WRITE, Jobs, Server, job_vars, makeflags};
     let alloc = Alloc::global();
     let cfg = [CfgAtom::flag("unix", alloc)];
     let keyed = env(&given_env(&[], &cfg, &[]), alloc);
@@ -519,9 +520,12 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
     assert_eq!(wasm.get("CARGO_MAKEFLAGS"), None);
     assert_eq!(wasm.vars.len(), keyed.vars.len() + 1);
 
-    let fifo = "/h/.blaze/v2/native-work/blaze/jobs/4242";
+    // The two numbers are cargo's own form; no script slot is one of them.
+    assert_eq!(makeflags(Server::Open, alloc).as_str(), "-j --jobserver-fds=2998,2999 --jobserver-auth=2998,2999");
+    assert!(JOBS_READ < JOBS_WRITE && JOBS_WRITE < blaze_expand::seen::ScriptSlot::OWN.descriptor());
+    let fifo = Server::Fifo("/h/.blaze/v2/native-work/blaze/jobs/4242");
     assert_eq!(makeflags(fifo, alloc).as_str(), "-j --jobserver-fds=fifo:/h/.blaze/v2/native-work/blaze/jobs/4242 --jobserver-auth=fifo:/h/.blaze/v2/native-work/blaze/jobs/4242");
-    let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).expect("a count"), fifo };
+    let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).expect("a count"), server: fifo };
     let native = keyed.for_run(shared(12), alloc);
     assert_eq!(native.get("NUM_JOBS"), Some("12"));
     assert_eq!(native.get("CARGO_MAKEFLAGS"), Some(makeflags(fifo, alloc).as_str()));

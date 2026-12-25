@@ -89,10 +89,10 @@ use crate::instr::{self, Instr, Line, LinkTo, Malformed, OutputError, OutputLimi
 
 /// The record's layout word: `bzbsout` and the layout's number. `bzbsout5` added the stored
 /// files, `bzbsout6` the C inputs, `bzbsout7` the process trees' folder and environment
-/// ([`CTree`]), `bzbsout8` the host libraries' sonames ([`Outputs::sonames`]); a `bzbsout7`
-/// record is another layout ([`RecordError::Layout`]) and the run key holds this word
+/// ([`CTree`]), `bzbsout8` the host libraries' sonames, `bzbsout9` their symbol versions
+/// ([`Outputs::host_libraries`]); a `bzbsout8` record is another layout ([`RecordError::Layout`]) and the run key holds this word
 /// (`key.rs`), so an old home's records are never found and are made again (rule 26).
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout8");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout9");
 
 /// The domain of [`snap_digest`].
 pub const SNAP_DOMAIN: &str = "blaze build-script c input 1";
@@ -354,11 +354,20 @@ pub struct Outputs<'a> {
     pub c_bytes: AVec<'a, ([u8; 32], AVec<'a, u8>)>,
     /// Each process-tree request's folder and environment, by ascending request.
     pub c_trees: AVec<'a, CTree<'a>>,
-    /// Each host library a `rustc-link-lib` of the run names (Linux, outside glibc's table: a
-    /// blaze-native `Source::Host`), with the `DT_SONAME` of the `lib<N>.so` the run's read
-    /// found (D235): `(name, soname)`, sorted by name, distinct. The link takes each library's
-    /// install name from here; the run's key holds every file the search read.
-    pub sonames: AVec<'a, (AString<'a>, AString<'a>)>,
+    /// Each host library a `rustc-link-lib` of the run names, sorted by name, distinct.
+    pub host_libraries: AVec<'a, HostLibrary<AString<'a>>>,
+}
+
+/// A host library a `rustc-link-lib` of a run names (Linux, outside glibc's table: a blaze-native
+/// `Source::Host`), as the `lib<N>.so` the run's read found states it (D235). The link takes the
+/// library's install name and versions from here; the run's key holds every file the search read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLibrary<T> {
+    pub name: T,
+    /// Its `DT_SONAME`.
+    pub soname: T,
+    /// The versions its names are referenced at (blaze-native `Versions::text`).
+    pub versions: T,
 }
 
 /// How much a script may write into `OUT_DIR`.
@@ -415,7 +424,7 @@ impl<'a> Outputs<'a> {
             c_states: Vec::new_in(alloc),
             c_bytes: Vec::new_in(alloc),
             c_trees: Vec::new_in(alloc),
-            sonames: Vec::new_in(alloc),
+            host_libraries: Vec::new_in(alloc),
         }
     }
 
@@ -626,11 +635,16 @@ impl<'a> Outputs<'a> {
         }
     }
 
-    /// The sections after the files: the C requests, then the host libraries' sonames.
+    /// The sections after the files: the C requests, then the host libraries.
     pub(crate) fn encode_tail(&self, out: &mut AVec<'_, u8>) {
         count(out, self.c_requests.len());
         self.c_requests.iter().for_each(|it| text(out, &it.argv));
-        pairs(out, &self.sonames);
+        count(out, self.host_libraries.len());
+        for library in self.host_libraries.iter() {
+            text(out, &library.name);
+            text(out, &library.soname);
+            text(out, &library.versions);
+        }
     }
 }
 
@@ -669,9 +683,9 @@ pub enum RecordError {
     /// The C inputs at `at` are not whole: a request's state that is not there, a count of
     /// states other than the requests', a held digest with no bytes, bytes out of order.
     CInput { at: usize },
-    /// The host libraries' sonames at `at` are not sorted by name and distinct, or one is
-    /// empty ([`Outputs::sonames`]).
-    Sonames { at: usize },
+    /// The host libraries at `at` are not sorted by name and distinct, or a name or soname is
+    /// empty ([`Outputs::host_libraries`]).
+    HostLibraries { at: usize },
 }
 
 /// A cursor over a record's bytes.
@@ -798,6 +812,7 @@ pub(crate) enum Entry<'b> {
     Arg(u8, &'b str, &'b str),
     Note(u32, NoteKind, &'b str),
     File(&'b str, &'b [u8]),
+    Host(HostLibrary<&'b str>),
 }
 
 pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b>, RecordError> {
@@ -812,7 +827,8 @@ pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b
             }
         }
         1 | 3 | 7 | 8 | 11 => Entry::Text(cur.text()?),
-        2 | 6 | 12 => Entry::Pair(cur.text()?, cur.text()?),
+        2 | 6 => Entry::Pair(cur.text()?, cur.text()?),
+        12 => Entry::Host(HostLibrary { name: cur.text()?, soname: cur.text()?, versions: cur.text()? }),
         4 => {
             let at = cur.at;
             let kind = SearchKind::from_u8(cur.u8()?).ok_or(RecordError::Kind { at })?;
@@ -921,11 +937,11 @@ impl<'b> OutputsRef<'b> {
         }
         let opened = OutputsRef { bytes, out_dir, starts, stored_at, c_states, c_at, c_trees, c_bytes, c_blobs, area: None };
         let mut last: Option<&str> = None;
-        for (name, soname) in opened.sonames() {
-            if name.is_empty() || soname.is_empty() || last.is_some_and(|last| last >= name) {
-                return Err(RecordError::Sonames { at: starts[12].0 });
+        for library in opened.host_libraries() {
+            if library.name.is_empty() || library.soname.is_empty() || last.is_some_and(|last| last >= library.name) {
+                return Err(RecordError::HostLibraries { at: starts[12].0 });
             }
-            last = Some(name);
+            last = Some(library.name);
         }
         // Each held digest has its bytes (a final file is looked up by name where it is laid).
         let mut cur = Cursor { bytes, at: c_states.0 };
@@ -1169,9 +1185,9 @@ impl<'b> OutputsRef<'b> {
         self.texts(11)
     }
 
-    /// Each host library the run named, with its soname ([`Outputs::sonames`]).
-    pub fn sonames(&self) -> impl Iterator<Item = (&'b str, &'b str)> + use<'b> {
-        self.pairs(12)
+    /// Each host library the run named ([`Outputs::host_libraries`]).
+    pub fn host_libraries(&self) -> impl Iterator<Item = HostLibrary<&'b str>> + use<'b> {
+        self.entries(12).filter_map(|e| if let Entry::Host(library) = e { Some(library) } else { None })
     }
 
     /// The record owned in `alloc`.
@@ -1197,7 +1213,7 @@ impl<'b> OutputsRef<'b> {
         for (argv, state) in self.c_requests().zip(self.c_request_states()) {
             out.c_requests.push(CRequest { argv: own(argv, alloc), state });
         }
-        self.sonames().for_each(|(a, b)| out.sonames.push((own(a, alloc), own(b, alloc))));
+        self.host_libraries().for_each(|it| out.host_libraries.push(HostLibrary { name: own(it.name, alloc), soname: own(it.soname, alloc), versions: own(it.versions, alloc) }));
         for stored in self.stored() {
             out.stored.push(StoredFile { name: own(stored.name, alloc), len: stored.len, mode: stored.mode, sha256: *stored.sha256 });
         }

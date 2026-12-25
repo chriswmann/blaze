@@ -798,8 +798,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Look up a projection equality `<aps[0] as at>::an = term` in the caller's `where`-clauses,
-    /// the associated-type item bounds of any `PNode::Alias` prefix of `aps[0]`, and their
-    /// transitive supertraits and trait predicates (bounded worklist, no recursion).
+    /// a trait object's own bounds, the associated-type item bounds of any `PNode::Alias` prefix
+    /// of `aps[0]`, and their transitive supertraits and trait predicates (bounded worklist, no
+    /// recursion).
     fn normalize_from_env_or_assoc(
         &mut self,
         ex: &mut Export<'a>,
@@ -849,6 +850,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             )?
         {
             return Ok(Some(rhs));
+        }
+
+        // Seed 1b: a trait object's own bounds: the type its `Name = T` gives (`<dyn Iterator<Item =
+        // T> as Iterator>::Item`, reached through `Box<I>: Iterator`'s `I::Item`), else what its
+        // traits' supertraits give.
+        if let PNode::Dynamic(preds) = ex.out.view().node(self_ty)? {
+            let mut object: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+            object.extend_from_slice(ex.out.view().list(preds)?);
+            for &pred in &object {
+                match ex.out.view().node(pred)? {
+                    PNode::ExProj { trait_, name, args, term } if trait_ == at && name == an => {
+                        if Some(ex.out.view().list(args)?) == aps.get(1..) {
+                            return Ok(Some(term));
+                        }
+                    }
+                    PNode::ExTrait(trait_, args) => {
+                        scratch.clear();
+                        scratch.push(self_ty);
+                        scratch.extend_from_slice(ex.out.view().list(args)?);
+                        let list = ex.out.intern_list(&scratch)?;
+                        if visited.insert((trait_, list), ()).is_none() {
+                            work.push((trait_, list));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Seed 2: associated-type item bounds, opaque type bounds, and trait predicates along `chain`.

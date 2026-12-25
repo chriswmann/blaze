@@ -15,7 +15,9 @@
 //!   [`DEPS_ROOT`]`/<links>` (`/deps/zstd/zstd/lib`), and the reader's sandbox mounts that tree
 //!   read-only there ([`DepMount::Tree`]): the producer's mount point is the reader's own;
 //! - any other absolute path names the machine (`/usr/include` from pkg-config): refused by
-//!   name ([`DepPathError`]), never passed on (rule 3);
+//!   name ([`DepPathError`]), never passed on (rule 3), unless the reading run is native with
+//!   its host reads traced ([`MachinePaths::Traced`], D236), which is given it as written: the
+//!   value is in its key, and each machine file it then opens is a read of its record;
 //! - a value not starting with `/` (`fips`, `30000000`, `include`) is passed as written.
 //!
 //! A value joined by `:` with each part absolute (`std::env::join_paths` on Unix:
@@ -74,6 +76,25 @@ impl Sight<'_> {
             }
         }
     }
+}
+
+/// Whether the reading run may be given a path of the machine (D236).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MachinePaths {
+    /// Its reads of the machine are in no key: a wasm sandbox, and a native run without a tracer.
+    Refused,
+    /// A native run whose every read outside its keyed folders is traced and held in its record
+    /// (D235, Linux).
+    Traced,
+}
+
+/// Whether every path of `value` (one absolute path, or several joined by `:`) names the machine:
+/// absolute, not climbing (`..`), and under none of the roots a script's sandbox shows
+/// (`/package`, `/workspace`, `/repo`, `/target`, [`DEPS_ROOT`]). A path under one of those that
+/// no producer serves is a mistake to name, never a machine path.
+pub fn names_machine(value: &str) -> bool {
+    const SHOWN: [&str; 5] = [blaze_expand::seen::PACKAGE_ROOT, blaze_expand::seen::WORKSPACE_ROOT, blaze_expand::seen::REPO_ROOT, "/target", DEPS_ROOT];
+    value.split(':').all(|path| path.starts_with('/') && !path.split('/').any(|part| part == "..") && SHOWN.iter().all(|root| under(path, root).is_none()))
 }
 
 /// One producer of `links` metadata, as the reading script's plan needs it.
@@ -247,6 +268,17 @@ mod tests {
         );
         let climbing = [DepMetadata { links: "zstd", key: "root", value: "/package/../etc" }];
         assert!(matches!(super::plan(&producers, &climbing, alloc), Err(DepPathError::Climbs { .. })));
+    }
+
+    /// `names_machine` takes what pkg-config prints and nothing a sandbox shows, joined or alone.
+    #[test]
+    fn only_a_path_of_the_machine_names_the_machine() {
+        for yes in ["/usr/include", "/usr/include/openssl:/opt/ssl/include", "/packages/x", "/targets"] {
+            assert!(names_machine(yes), "{yes}");
+        }
+        for no in ["", "include", "/package", "/package/x", "/workspace/a", "/repo/a", "/deps/zstd", ZSTD_OUT, "/usr/../etc", "/usr/include:/package/x", "/a:b"] {
+            assert!(!names_machine(no), "{no}");
+        }
     }
 
     /// A member producer was served its workspace at `/workspace`: its `/workspace/crates/sys/x`

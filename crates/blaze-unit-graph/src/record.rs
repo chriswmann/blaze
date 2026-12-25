@@ -653,6 +653,10 @@ impl Source {
                 None => self.0.part(b"flag"),
             };
         }
+        self.0.part(&(desc.features.len() as u64).to_le_bytes());
+        for (package, feature) in desc.features {
+            self.0.part(package.as_bytes()).part(feature.as_bytes());
+        }
         self
     }
 
@@ -841,7 +845,7 @@ impl<'b, 'a> Reader<'b, 'a> {
             }
             cfg.push(atom);
         }
-        Ok(TargetDesc { triple, cfg })
+        Ok(TargetDesc { triple, cfg, features: &[] })
     }
 
     fn unit(&mut self, n: usize) -> Result<UnitId, RecordRefused> {
@@ -900,8 +904,9 @@ mod scan_tests {
                 c.push(CfgAtom { name: s("unix"), value: None });
                 c
             },
+            features: &[],
         };
-        let host = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: Vec::new_in(alloc) };
+        let host = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: Vec::new_in(alloc), features: &[] };
         let ed = PackageEdition { syntax: Edition::Edition2024, blaze: None };
 
         let make_unit = |kind, name: &str, crate_name: &str, root: &str, for_host: bool, feature_side: HostFeatureSide, feats: &[&str], build_script: Option<UnitId>| {
@@ -1025,7 +1030,7 @@ mod scan_tests {
     fn previous_magic_bug4_is_refused() {
         let alloc = blaze_own::testing::heap().alloc();
         let s = |v: &str| String::from_str_in(v, alloc);
-        let desc = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: Vec::new_in(alloc) };
+        let desc = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: Vec::new_in(alloc), features: &[] };
         let graph = UnitGraph { units: Vec::new_in(alloc), resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
         let mut bytes = encode(&graph, &desc, &desc, alloc).expect("encode empty graph");
         assert_eq!(&bytes[..4], b"BUG5");

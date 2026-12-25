@@ -1331,7 +1331,12 @@ pub fn discr_ty(repr: blaze_build::layout::ReprAttrs) -> tc::DiscrRepr {
 /// a constant item; another expression is [`Why::ConstPath`] naming it); an implicit one is
 /// the previous variant's plus one (the first's is 0). Two variants with one value are the
 /// language's error (E0081), as is one past the type's range.
-fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'a>, env: &Env<'_>, v: &View<'_>, repr: blaze_build::layout::ReprAttrs, written: &[(Option<lf::ConstIdx>, Range)]) -> Result<blaze_own::Vec<i128, Alloc<'a>>, Why> {
+///
+/// A written one may cast other variants of the enum, before it or after it (`C = E::A as u8 |
+/// E::B as u8`; each variant's discriminant is its own constant, "Constant evaluation"): it is
+/// read once theirs are known ([`super::const_inherent::OwnVariants`]), and variants that wait
+/// for each other are E0391.
+fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'a>, env: &Env<'_>, v: &View<'_>, (adt, variants): (ItemKey, &[tc::Variant]), repr: blaze_build::layout::ReprAttrs, written: &[(Option<lf::ConstIdx>, Range)]) -> Result<blaze_own::Vec<i128, Alloc<'a>>, Why> {
     let mut out: blaze_own::Vec<i128, Alloc<'a>> = blaze_own::Vec::with_capacity_in(written.len(), tys.alloc());
     if written.is_empty() {
         return Ok(out);
@@ -1359,56 +1364,89 @@ fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut
         (false, 128) => (0, i128::MAX),
         (false, w) => (0, (1i128 << w) - 1),
     };
-    // A written discriminant that is a constant not evaluated yet (a constant item, or an
-    // expression `1 << 0`: an anonymous constant, front2/anon.rs) is a need; EVERY written one
-    // is asked before the first need is returned, so the driver evaluates them in one round.
-    let mut need: Option<Why> = None;
-    for (k, &(c, r)) in written.iter().enumerate() {
-        let value = match c {
-            Some(c) => {
-                let at = v.const_range(c)?;
-                let cr = v.site(at)?;
-                let made = match b.const_term(tys, env, v.text_at(at)?, cr, &|_| Ok(ty)) {
-                    Ok(made) => made,
-                    Err(why @ Why::NeedConst(..)) => {
-                        need.get_or_insert(why);
+    let mut values: blaze_own::Vec<Option<i128>, Alloc<'a>> = blaze_own::Vec::with_capacity_in(written.len(), tys.alloc());
+    values.extend(written.iter().map(|_| None));
+    let resolve = |abs: bool, segs: &[&str]| b.resolver.path(env.module, abs, segs, crate::resolve::Ns::Type);
+    // Each pass gives a value to every variant whose value rests on known ones; a pass after the
+    // first runs only where a discriminant names a variant after it.
+    loop {
+        // A written discriminant that is a constant not evaluated yet (a constant item, or an
+        // expression `1 << 0`: an anonymous constant, front2/anon.rs) is a need; EVERY written
+        // one whose own variants are known is asked before the first need is returned, so the
+        // driver evaluates them in one round.
+        let mut need: Option<Why> = None;
+        let mut waits: Option<(usize, usize)> = None;
+        let mut moved = false;
+        for (k, &(c, r)) in written.iter().enumerate() {
+            if values[k].is_some() {
+                continue;
+            }
+            let value = match c {
+                Some(c) => {
+                    let at = v.const_range(c)?;
+                    let cr = v.site(at)?;
+                    let text = v.text_at(at)?;
+                    let own = super::const_inherent::OwnVariants { adt, ty: node, variants, values: &values };
+                    if text.contains("::") {
+                        match own.unknown(&resolve, text, tys.alloc()) {
+                            Ok(None) => {}
+                            Ok(Some(on)) => {
+                                waits.get_or_insert((k, on));
+                                continue;
+                            }
+                            Err(_) => return Err(Why::Unsupported("more paths in a discriminant than front2/const_inherent.rs reads (rule 18)", cr)),
+                        }
+                    }
+                    let made = match b.const_term_over(tys, env, Some(own), text, cr, &|_| Ok(ty)) {
+                        Ok(made) => made,
+                        Err(why @ Why::NeedConst(..)) => {
+                            need.get_or_insert(why);
+                            continue;
+                        }
+                        Err(why) => return Err(why),
+                    };
+                    let Some(&PNode::ConstValue { bits: raw, .. }) = tys.view().get(made) else {
+                        return Err(Why::ConstPath(Box::from(text.trim()), cr));
+                    };
+                    // The bits are the value's in the type's width: sign-extend a signed one.
+                    if signed && bits == 128 {
+                        raw as i128
+                    } else if signed && raw >> (bits - 1) & 1 == 1 {
+                        (raw | !((1u128 << bits) - 1)) as i128
+                    } else {
+                        i128::try_from(raw).map_err(|_| Why::Unsupported("a `u128` discriminant past `i128::MAX`", cr))?
+                    }
+                }
+                None => match k.checked_sub(1).map(|before| (before, values[before])) {
+                    None => 0,
+                    Some((_, Some(prev))) if prev < most => prev + 1,
+                    Some((_, Some(_))) => return Err(Why::Program(format!("enum discriminant overflowed: the variant after the value {most} has no value of `{shown}` (E0370)").into_boxed_str(), r)),
+                    Some((before, None)) => {
+                        waits.get_or_insert((k, before));
                         continue;
                     }
-                    Err(why) => return Err(why),
-                };
-                if need.is_some() {
-                    continue;
-                }
-                let Some(&PNode::ConstValue { bits: raw, .. }) = tys.view().get(made) else {
-                    return Err(Why::ConstPath(Box::from(v.text_at(at)?.trim()), cr));
-                };
-                // The bits are the value's in the type's width: sign-extend a signed one.
-                if signed && bits == 128 {
-                    raw as i128
-                } else if signed && raw >> (bits - 1) & 1 == 1 {
-                    (raw | !((1u128 << bits) - 1)) as i128
-                } else {
-                    i128::try_from(raw).map_err(|_| Why::Unsupported("a `u128` discriminant past `i128::MAX`", cr))?
-                }
+                },
+            };
+            if value < least || value > most {
+                return Err(Why::Program(format!("the discriminant {value} is not a `{shown}`").into_boxed_str(), r));
             }
-            // After a need the values so far are not all known: nothing is judged this pass.
-            None if need.is_some() => continue,
-            None => match out.last() {
-                None => 0,
-                Some(&prev) if prev < most => prev + 1,
-                Some(_) => return Err(Why::Program(format!("enum discriminant overflowed: the variant after the value {most} has no value of `{shown}` (E0370)").into_boxed_str(), r)),
-            },
-        };
-        if value < least || value > most {
-            return Err(Why::Program(format!("the discriminant {value} is not a `{shown}`").into_boxed_str(), r));
+            values[k] = Some(value);
+            moved = true;
         }
+        if let Some(why) = need {
+            return Err(why);
+        }
+        match waits {
+            None => break,
+            Some(_) if moved => {}
+            Some((k, on)) => return Err(Why::Program(format!("the discriminant of variant {k} needs variant {on}'s, which needs its own (E0391)").into_boxed_str(), written[k].1)),
+        }
+    }
+    for (k, value) in values.iter().flatten().copied().enumerate() {
         if let Some(j) = out.iter().position(|&o| o == value) {
-            return Err(Why::Program(format!("discriminant value `{value}` assigned more than once (E0081): variants {j} and {k}").into_boxed_str(), r));
+            return Err(Why::Program(format!("discriminant value `{value}` assigned more than once (E0081): variants {j} and {k}").into_boxed_str(), written[k].1));
         }
         out.push(value);
-    }
-    if let Some(why) = need {
-        return Err(why);
     }
     Ok(out)
 }
@@ -6743,7 +6781,7 @@ impl<'n> Store<'n> {
             linear.attribute(path);
         }
         sans_io |= names.in_sans_io_scope(key, module);
-        let discrs = discriminants(&b, &mut self.tys, &env, v, repr, &written)?;
+        let discrs = discriminants(&b, &mut self.tys, &env, v, (ck, &variants), repr, &written)?;
         self.register_record_defaults(names, keys, key, ck, owner, &env, marks, v)?;
         let (lifetimes, field_region_at, field_region_list) = super::borrows::freeze_field_regions(names, keys, self, ck, v, kind, &fields, self.tys.alloc())?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.tys.alloc());
@@ -8111,9 +8149,11 @@ impl<'n> Store<'n> {
             let path = v.text_at(a.path)?.trim();
             qualifiers.attribute(path);
             let mark_args = match a.meta {
+                // No mark is written `#[unsafe(..)]`.
+                _ if a.in_unsafe => blaze_effects::Args::Other,
                 lf::AttrMeta::Path => blaze_effects::Args::None,
                 lf::AttrMeta::Tokens => blaze_effects::Args::Tokens(v.text_at(a.args)?),
-                lf::AttrMeta::KeyValue | lf::AttrMeta::Unsafe => blaze_effects::Args::Other,
+                lf::AttrMeta::KeyValue => blaze_effects::Args::Other,
             };
             effect_marks.read(path, mark_args);
             if path == "rustc_legacy_const_generics" {
@@ -8746,6 +8786,52 @@ impl<'a> Dup for Named<'a> {
             store.region_gaps.get(&checker_of(lib)),
         );
         std::println!("dup: {derived:?} expansion-written and by hand; without the count: {kind:?}, the impl {impl_kind:?}");
+    }
+
+    /// `impl IndexMut<&K> for S { fn index_mut(..) -> &mut Self::Output }`: `Output` is the
+    /// supertrait's, whose argument holds the header's lifetime (types.rs `super_arg_regions`).
+    /// Laid as `<S as Index<&'k K>>::Output` written out, and the argument's own: `'k`, never
+    /// `'n` of the subtrait's other argument.
+    #[test]
+    fn a_supertrait_s_projection_takes_its_argument_s_lifetime_from_the_impl_s_header() {
+        macro_rules! app {
+            ($out:literal) => {
+                concat!(
+                    "pub trait At<I> {
+    type Output;
+}
+pub trait AtMut<N, I>: At<I> {
+    fn at_mut(&mut self) -> &mut Self::Output;
+}
+pub struct K;
+pub struct S;
+impl<'n, 'k> AtMut<&'n K, &'k K> for S {
+    fn at_mut(&mut self) -> &mut ",
+                    $out,
+                    " {
+        loop {}
+    }
+}
+"
+                )
+            };
+        }
+        let the_impl = |names: crate::front2::tables::head_tests::Src| -> (Want, ItemKey) {
+            let mut found = None;
+            NamesSource::each_item(names, 0, &mut |key, _| {
+                if NamesSource::text_of(names, key).is_some_and(|t| t.impl_header.is_some()) {
+                    assert!(found.replace(key).is_none(), "the fixture has one impl");
+                }
+            });
+            let lib = found.expect("the fixture's impl");
+            let key = member_key_of(checker_of(lib), MemberKind::Fn, "at_mut");
+            (Want::MemberFn(lib, key), key)
+        };
+        let short = sig_of(app!("Self::Output"), the_impl).unwrap_or_else(|e| panic!("`Self::Output`: {e}"));
+        let whole = sig_of(app!("<S as At<&'k K>>::Output"), the_impl).unwrap_or_else(|e| panic!("written out: {e}"));
+        let other = sig_of(app!("<S as At<&'n K>>::Output"), the_impl).unwrap_or_else(|e| panic!("the other argument: {e}"));
+        assert_eq!(short, whole);
+        assert_ne!(short, other, "the two arguments' lifetimes are told apart");
     }
 
     /// std's `Mutex::lock` shape (the real two-crate fixture's `std_calls`, refused

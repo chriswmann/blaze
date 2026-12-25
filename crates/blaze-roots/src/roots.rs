@@ -34,6 +34,10 @@ pub enum RootKind<'g> {
     /// headers, a dependency's record view): every file beneath it may be read, and nothing
     /// beneath it changes while the digest is the same.
     Tree { tree: Digest },
+    /// A private copy of the immutable tree `tree`, laid for this one run and thrown away after
+    /// it (a fetched package's folder, D236): read as a [`RootKind::Tree`], and the run may
+    /// write in it. What it writes is neither an input nor an output.
+    Copy { tree: Digest },
     /// A directory on disk (a workspace member's checkout): only the files its globs admit may
     /// be read, and each read is keyed by its digest in the read list.
     Package { globs: &'g [Glob<'g>] },
@@ -55,7 +59,7 @@ impl Root<'_> {
     /// Whether the file `path` may be read under this root.
     pub fn admits_file(&self, path: RelPath<'_>) -> bool {
         match self.kind {
-            RootKind::Tree { .. } => true,
+            RootKind::Tree { .. } | RootKind::Copy { .. } => true,
             RootKind::Package { globs } => globs.iter().any(|glob| glob.matches(path)),
             RootKind::Output => false,
         }
@@ -65,7 +69,7 @@ impl Root<'_> {
     /// reaches beneath it.
     pub fn admits_dir(&self, path: RelPath<'_>) -> bool {
         match self.kind {
-            RootKind::Tree { .. } => true,
+            RootKind::Tree { .. } | RootKind::Copy { .. } => true,
             RootKind::Package { globs } => globs.iter().any(|glob| glob.reaches(path)),
             RootKind::Output => false,
         }
@@ -103,7 +107,7 @@ impl<'g> Roots<'g> {
                     None => output = Some(id),
                 },
                 RootKind::Package { globs } if globs.is_empty() => return Err(RootsError::NoGlobs { root: id }),
-                RootKind::Package { .. } | RootKind::Tree { .. } => {}
+                RootKind::Package { .. } | RootKind::Tree { .. } | RootKind::Copy { .. } => {}
             }
         }
         Ok(Roots { roots, output })
@@ -146,6 +150,10 @@ impl<'g> Roots<'g> {
                 }
                 RootKind::Output => {
                     h.update(&[2]);
+                }
+                RootKind::Copy { tree } => {
+                    h.update(&[3]);
+                    h.update(&tree.0);
                 }
             }
         }

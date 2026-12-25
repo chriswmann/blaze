@@ -27,9 +27,8 @@
 //!    ([`FileEnd::Fetched`]), no such crate ([`FileEnd::Absent`]) or why not
 //!    ([`FileEnd::Failed`]).
 //!
-//! The answer is plain rows, read in place from the records ([`IndexView`]). No resolver reads
-//! them today: blaze-resolve, which did, was deleted with the cargo layer (2544cddab3,
-//! docs/v2/plan/parked.md).
+//! The answer is plain rows, read in place from the records ([`IndexView`]):
+//! blaze-resolve chooses versions from them (blaze-cli lock_write.rs drives both).
 
 #![blaze::sans_io]
 

@@ -75,7 +75,7 @@ pub(crate) const MODULE_LISTING: &str = "v2/proc-macro/modules";
 /// on-miss self-compilation can revalidate the live answerer before publishing.
 pub struct ListedMacro {
     pub(crate) identity: MacroIdentity,
-    pub(crate) dep_probes: Option<crate::wasm64_compile::Hex64>,
+    pub(crate) dep_probes: Option<crate::wasm64_compile::ProbeId>,
 }
 
 /// Per-macro identity or probe-setup refusal kept on that crate alone so one dependent
@@ -271,19 +271,19 @@ pub(crate) fn list(
         });
         let listed = match (identity, u32::try_from(idx).ok(), probes) {
             (Ok(id), Some(uid), Some(probes)) => {
-                match crate::wasm64_compile::unit_has_dep_build_scripts(
+                match crate::wasm64_compile::dep_script_probes(
                     &decoded.graph,
                     wasm_graph,
                     blaze_unit_graph::UnitId(uid),
                     true,
                     probes.shared(),
                 ) {
-                    Ok(true) => match planned_entry {
+                    Ok(Some(kind)) => match planned_entry {
                         Some(crate::engine_scripts::PlannedProbe::Failed(err)) => {
                             Err(MacroListFailure::Probes(err.duplicate()))
                         }
                         Some(crate::engine_scripts::PlannedProbe::Digest(planned_hex)) => {
-                            match probes.dep_probe_identity_hex(cx) {
+                            match probes.dep_probe_identity(cx, kind) {
                                 Ok(live_hex) if live_hex == *planned_hex => Ok(ListedMacro {
                                     identity: id.with_dep_probes(planned_hex.as_str()),
                                     dep_probes: Some(*planned_hex),
@@ -312,7 +312,7 @@ pub(crate) fn list(
                                 probes.shared(),
                             ),
                         )),
-                        None => match probes.dep_probe_identity_hex(cx) {
+                        None => match probes.dep_probe_identity(cx, kind) {
                             Ok(hex) => Ok(ListedMacro {
                                 identity: id.with_dep_probes(hex.as_str()),
                                 dep_probes: Some(hex),
@@ -320,7 +320,7 @@ pub(crate) fn list(
                             Err(err) => Err(MacroListFailure::Probes(err)),
                         },
                     },
-                    Ok(false) => match planned_entry {
+                    Ok(None) => match planned_entry {
                         Some(crate::engine_scripts::PlannedProbe::Failed(err)) => {
                             Err(MacroListFailure::Probes(err.duplicate()))
                         }
@@ -419,7 +419,7 @@ pub(crate) fn run<'b>(
             let mut made = Made::new_in(name, held);
             made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.as_bytes());
             if let Some(dep_probes) = listed.dep_probes {
-                made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
+                dep_probes.write_payload(&mut made.payload);
             }
             Ok(Did::Done(made))
         }
@@ -431,7 +431,7 @@ pub(crate) fn run<'b>(
                         let mut made = Made::new_in(name, held);
                         made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.as_bytes());
                         if let Some(dep_probes) = listed.dep_probes {
-                            made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
+                            dep_probes.write_payload(&mut made.payload);
                         }
                         return Ok(Did::Done(made));
                     }

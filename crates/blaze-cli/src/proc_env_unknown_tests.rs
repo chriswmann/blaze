@@ -94,7 +94,7 @@ fn a_macro_s_getenv_answers_each_name_as_env_does_and_refuses_an_unknown_one_by_
     assert_eq!(package.env.get("CARGO_BIN_EXE_app"), EnvAnswer::Set("/target/debug/bin/app/app"), "an integration test's binary: the guest path of its launcher stub");
     assert_eq!(package.env.get("CARGO_BIN_EXE_other"), EnvAnswer::Unset, "no binary of that name in the package");
     assert_eq!(package.env.get("CARGO_BIN_NAME"), EnvAnswer::Unset, "not a binary");
-    assert_eq!(package.env.get("CARGO"), EnvAnswer::Unset, "no cargo binary: proc-macro-crate reads the package's manifest");
+    assert_eq!(package.env.get("CARGO"), EnvAnswer::Set("cargo"), "what a macro runs by it, its host answers or refuses by name");
     assert_eq!(package.env.get("PATH"), EnvAnswer::Unset, "no ambient environment (rule 75)");
 
     // The sandbox: an unknown read is a refusal naming the variable and the calling crate.
@@ -119,13 +119,14 @@ fn a_macro_s_getenv_answers_each_name_as_env_does_and_refuses_an_unknown_one_by_
 /// `XApiServer`"): it reads `CARGO_MANIFEST_DIR`, then `CARGO` (set: it runs `cargo
 /// locate-project`), then `$CARGO_MANIFEST_DIR/Cargo.toml`. A fetched git package (reth's
 /// `reth-rpc-api`, its manifest as written in the repository, `workspace = true` keys and all)
-/// is served from its record at `/package`: `CARGO` is unset by rule (no cargo binary), and the
+/// is served from its record at `/package`: `CARGO` names no file, its host answers
+/// `cargo locate-project` with that same manifest (blaze-proc-macro sandbox.rs), and the
 /// manifest is the package's own bytes. CONTROL: the env as it was (`CARGO` among the unknown
 /// names) refuses the read, which stopped every such call before the macro looked.
 ///
-/// Expected: `test proc_env_unknown_tests::a_git_package_s_macro_finds_cargo_unset_and_reads_its_own_manifest ... ok`.
+/// Expected: `test proc_env_unknown_tests::a_git_package_s_macro_is_told_cargo_and_reads_its_own_manifest ... ok`.
 #[test]
-fn a_git_package_s_macro_finds_cargo_unset_and_reads_its_own_manifest() {
+fn a_git_package_s_macro_is_told_cargo_and_reads_its_own_manifest() {
     use blaze_wasi::{Open, ROOT_FD, System};
 
     const MANIFEST: &[u8] = b"[package]\nname = \"reth-rpc-api\"\nversion.workspace = true\n\n[dependencies]\njsonrpsee = { workspace = true, features = [\"server\", \"macros\"] }\n";
@@ -151,8 +152,10 @@ fn a_git_package_s_macro_finds_cargo_unset_and_reads_its_own_manifest() {
     let mut sandbox = Sandbox::new(Arc::new(package));
     let dir = sandbox.var("CARGO_MANIFEST_DIR").unwrap_or_else(|e| panic!("{e:?}")).unwrap_or_else(|| panic!("CARGO_MANIFEST_DIR unset"));
     assert_eq!(dir, "/package");
-    // asks blaze: asserts that the sandboxed proc-macro env leaves CARGO unset
-    assert_eq!(sandbox.var("CARGO"), Ok(None), "CARGO is unset by rule: proc-macro-crate skips `cargo locate-project`");
+    // asks blaze: asserts that the sandboxed proc-macro env names CARGO
+    assert_eq!(sandbox.var("CARGO"), Ok(Some(String::from("cargo"))), "proc-macro-crate runs `cargo locate-project` by it");
+    let locate = ["cargo", "locate-project", "--workspace", "--message-format=plain", "--manifest-path=/package/Cargo.toml"].map(String::from);
+    assert_eq!(sandbox.cargo(&locate).map_err(|e| e.0), Ok(String::from("/package/Cargo.toml\n")));
     const READ_ONLY: Open = Open { dirflags: 1, oflags: 0, rights_base: 1 << 1, rights_inheriting: 0, fdflags: 0 };
     let path = std::format!("{dir}/Cargo.toml");
     let fd = match sandbox.open(ROOT_FD, path.as_bytes(), READ_ONLY) {
@@ -181,7 +184,7 @@ fn a_git_package_s_macro_finds_cargo_unset_and_reads_its_own_manifest() {
     let mut old = Sandbox::new(Arc::new(Package::new(files(), old_env).unwrap_or_else(|e| panic!("{e}"))));
     // asks blaze: asserts that the planted old env refused CARGO
     assert!(old.var("CARGO").is_err(), "the planted old env answered CARGO");
-    println!("git package's macro: CARGO unset, read {} manifest bytes at {path}; the old env refused CARGO", read.len());
+    println!("git package's macro: CARGO answered, read {} manifest bytes at {path}; the old env refused CARGO", read.len());
 }
 
 /// The set pairs as macro-env-per-unit's `unit_package` gave them (the control's env).

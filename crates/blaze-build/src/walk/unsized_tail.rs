@@ -34,7 +34,6 @@ use core::alloc::Allocator;
 
 use blaze_lir::{Flags, Ty, Value};
 use blaze_lir::builder::MemAttrs;
-use blaze_lir::func::SlotKind;
 use blaze_typeck::{Expr, ExprId, PTy};
 
 use super::{Shape, TyErr, V, Walk, malformed, unsupported};
@@ -94,7 +93,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 self.b.ptr_add(Flags::INBOUNDS, addr, off)
             }
         };
-        let slot = self.b.slot(16, 3, SlotKind::Temp);
+        let slot = self.temp_slot(16, 3);
         let to = self.b.slot_addr(slot);
         self.b.store(Flags::NONE, to_tail, to, 0, MemAttrs::aligned(3));
         self.b.store(Flags::NONE, meta, to, 8, MemAttrs::aligned(3));

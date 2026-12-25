@@ -146,6 +146,8 @@ pub(crate) enum Route<'s> {
     Fact(Fact<'s>),
     /// A C or native tool in `check`: kept as a C request, answered exit 0.
     Deferred,
+    /// A program of this machine the command's setting grants the script (D240).
+    Machine,
     /// The deterministic sandbox's executor.
     Executor,
     /// No answerer: the sandbox is off on this machine.
@@ -154,13 +156,13 @@ pub(crate) enum Route<'s> {
 
 /// The route of the spawn of `name` (the program's last path component) with `args`, in this
 /// fixed order: a program not `found` ([`program_found`] of the program as spawned); `rustc`;
-/// a git question; a derived fact; a deferred tool in `CMode::Deferred`; then the executor when
-/// there is one, else a refusal. Decided from text alone. Not found is first, so a name the
+/// a git question; a derived fact; a deferred tool in `CMode::Deferred`; a program of the
+/// machine the setting grants (`machine`); then the executor when there is one, else a refusal. Decided from text alone. Not found is first, so a name the
 /// shim was told is missing is never answered here either (`found_covers_every_answered_route`
 /// in the tests holds that every name a later arm answers is found).
 #[cfg(test)]
 pub(crate) fn route<'s>(name: &'s str, args: &'s [&'s str], c_mode: CMode, found: bool, has_executor: bool) -> Route<'s> {
-    route_with_stdin(name, args, false, c_mode, found, has_executor)
+    route_with_stdin(name, args, false, c_mode, found, false, has_executor)
 }
 
 /// Like [`route`], additionally excluding `Fact::CcProbe` when `has_stdin` is true or `program`
@@ -172,6 +174,7 @@ pub(crate) fn route_with_stdin<'s>(
     has_stdin: bool,
     c_mode: CMode,
     found: bool,
+    machine: bool,
     has_executor: bool,
 ) -> Route<'s> {
     let name = program.rsplit('/').next().unwrap_or(program);
@@ -196,6 +199,9 @@ pub(crate) fn route_with_stdin<'s>(
     }
     if (probe::is_deferred_tool(program, args) || (has_stdin && probe::is_c_tool(name))) && c_mode == CMode::Deferred {
         return Route::Deferred;
+    }
+    if machine {
+        return Route::Machine;
     }
     if has_executor { Route::Executor } else { Route::Refused }
 }
@@ -315,6 +321,9 @@ pub struct SpawnSetting {
     pub userland: Option<ContentId>,
     /// The derived facts' pins; `None` refuses a fact that needs them by name.
     pub pins: Option<FactPins>,
+    /// The programs of this machine the script may start (D240): its own grant, which the
+    /// caller makes for each script ([`SpawnSetting::with_machine_tools`]).
+    pub machine_tools: Vec<crate::machine_tool::MachineTool>,
 }
 
 impl SpawnSetting {
@@ -355,13 +364,19 @@ impl SpawnSetting {
 
     /// The sandbox off: hvbox not allowed, no tool pinned, no userland, no pins.
     pub fn off() -> SpawnSetting {
-        SpawnSetting { hvbox_allowed: false, tools: Vec::new(), userland: None, pins: None }
+        SpawnSetting { hvbox_allowed: false, tools: Vec::new(), userland: None, pins: None, machine_tools: Vec::new() }
+    }
+
+    /// This setting for a script granted `tools`.
+    pub fn with_machine_tools(mut self, tools: Vec<crate::machine_tool::MachineTool>) -> SpawnSetting {
+        self.machine_tools = tools;
+        self
     }
 
     /// The derived facts answered from `pins`, and nothing else: hvbox not allowed, no tool
     /// pinned, no userland (brief P; the pins from `crate::fact_pins::command_spawn_setting`).
     pub fn facts_only(pins: FactPins) -> SpawnSetting {
-        SpawnSetting { hvbox_allowed: false, tools: Vec::new(), userland: None, pins: Some(pins) }
+        SpawnSetting { hvbox_allowed: false, tools: Vec::new(), userland: None, pins: Some(pins), machine_tools: Vec::new() }
     }
 
     /// Why a spawn finds no sandbox: the owner's word first, then the missing pin.
@@ -786,6 +801,39 @@ impl ScriptSandbox {
                     "no C compiler probe setting configured on this Script (rule 3)".to_owned(),
                 )))),
             }
+        }
+    }
+
+    /// The spawn answered by the program of this machine the setting grants (D240): each file it
+    /// read a read of the script, its outputs delivered as any child's.
+    pub(crate) fn spawn_machine(&mut self, program: &str, args: &[String], spawned: &Decoded) -> Result<(), Stop> {
+        let script = Arc::clone(&self.script);
+        let Some(tool) = script.spawn_setting.machine_tools.iter().find(|tool| tool.is(program)) else {
+            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.to_owned(), args: args.to_vec(), why: NoSandbox::ToolNotPinned })));
+        };
+        let refused = |why: String| Refusal::Spawn(SpawnRefusal::Machine { args: args.to_vec(), why });
+        let mount = script.cwd();
+        let out_dir = script.out_dir();
+        // It runs in an empty folder of the machine's, not in one of the script's.
+        if let Some(cwd) = spawned.cwd.as_deref().filter(|cwd| !same_guest_dir(cwd, &mount)) {
+            return Err(self.refuse(refused(format!("`{program}` was to start in {cwd}, and a program of the machine starts in no folder of the script's"))));
+        }
+        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
+            Ok(frame) => frame,
+            Err(e) => return Err(self.refuse(refused(format!("`{program}`: no frame for its run: {e}")))),
+        };
+        let erased = blaze_own::Erased::new(&frame);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env = child_env(&script.env, spawned);
+        let guest = [script.root.seen().mount(), out_dir];
+        match tool.ask(&arg_refs, &env, &spawned.stdin, &guest, erased.handle()) {
+            Ok(told) => {
+                for read in told.reads {
+                    self.record(read.subject, read.digest);
+                }
+                self.deliver(program, spawned.modes, told.code, &told.stdout, &told.stderr)
+            }
+            Err(why) => Err(self.refuse(refused(why.to_string()))),
         }
     }
 

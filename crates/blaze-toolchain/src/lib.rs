@@ -61,6 +61,11 @@ pub const WASM64_TARGET_EXTRA_CFGS: &[(&str, Option<&str>)] = &[
     ("getrandom_backend", Some("custom")),
 ];
 
+/// Features [`WASM64_TARGET`] turns on, as `(package, feature)`: `getrandom` 0.2 chooses the same
+/// backend by its feature `custom` where 0.3 and 0.4 read a cfg ([`WASM64_TARGET_EXTRA_CFGS`]),
+/// and calls `__getrandom_custom`, beside theirs in `library/wasi_rt/src/rt/random.rs`.
+pub const WASM64_TARGET_FEATURES: &[(&str, &str)] = &[("getrandom", "custom")];
+
 /// Target-level extra cfg atoms for `triple` (empty for targets that need none).
 pub fn target_extra_cfgs(triple: &str) -> &'static [(&'static str, Option<&'static str>)] {
     if triple == WASM64_TARGET { WASM64_TARGET_EXTRA_CFGS } else { &[] }
@@ -99,7 +104,8 @@ pub fn target_desc<'a>(
             None => blaze_unit_graph::CfgAtom::flag(name, alloc),
         });
     }
-    Some(blaze_unit_graph::TargetDesc::new(triple, cfg, alloc))
+    let desc = blaze_unit_graph::TargetDesc::new(triple, cfg, alloc);
+    Some(if triple == WASM64_TARGET { desc.turning_on(WASM64_TARGET_FEATURES) } else { desc })
 }
 
 /// The toolchain's library units for `triple` on one side (`for_host`: what build scripts and

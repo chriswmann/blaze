@@ -212,8 +212,8 @@ pub fn decode_answers<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Answers
 
 /// The shim's answer to `argv0 args..`, a program of [`KEYED`], from the run's `answers`:
 /// `rustc`'s version forms and try-compiles as the wasm path answers them
-/// (blaze-proc-macro script_sandbox.rs `Route::Rustc`), `rustc --print cfg` from the pinned
-/// answers ([`probe::print_cfg`]; `bootstrap` is the child's `RUSTC_BOOTSTRAP`, whose `-1`
+/// (blaze-proc-macro script_sandbox.rs `Route::Rustc`), `rustc --print target-features` and
+/// `--print cfg` from the pinned answers ([`probe::print_target_features`], [`probe::print_cfg`]; `bootstrap` is the child's `RUSTC_BOOTSTRAP`, whose `-1`
 /// makes the nightly print a stable release's cfgs), `cargo`'s version. A try-compile's
 /// input is read by the driver through `input` (stdin, or a file under the working folder). A
 /// question no answer covers is refused by name (rule 3): the run then fails naming it.
@@ -260,8 +260,16 @@ pub fn ask_keyed<'a>(
                         }),
                     }
                 }
+                Ok(crate::probe_check::Line::Print { what: crate::probe_check::PrintKind::TargetFeatures, target }) => {
+                    match probe::print_target_features(blaze_pins::ANSWERS_JSON, target.unwrap_or(answers.host), alloc) {
+                        Ok(printed) => said(0, printed, String::new_in(alloc), subject),
+                        Err(why) => refuse(subject, &|o| {
+                            o.str("`--print target-features` for ").str(target.unwrap_or(answers.host)).str(": ").str(why.what());
+                        }),
+                    }
+                }
                 Ok(crate::probe_check::Line::Print { what, .. }) => refuse(subject, &|o| {
-                    o.str("`--print ").str(what.text()).str("` is not answered yet (only `cfg` is)");
+                    o.str("`--print ").str(what.text()).str("` is not answered yet (only `cfg` and `target-features` are)");
                 }),
                 Ok(_) => refuse(subject, &|o| {
                     o.str("a `--print` line read as another question");
@@ -481,6 +489,32 @@ mod tests {
         let unanswered = super::ask_keyed("rustc", &args, Some(&empty), crate::probe::Release::Nightly, &mut snippet, alloc);
         assert_eq!((unanswered.code, unanswered.answered), (REFUSED_CODE, false), "CONTROL: no rows, refused");
         println!("keyed: rustc -vV host {host}; anyhow probe {}, without rows {}", probed.code, unanswered.code);
+    }
+
+    /// `rustc --print target-features` is the pinned rustc's text whole: its first section, up to
+    /// the blank line, holds the features rustc names (`avx2`) and none only its back end does
+    /// (`fast-hops`), which is what cpufeatures 0.3.2's script reads from it. CONTROL: a target with no recorded list is refused by name.
+    #[test]
+    fn print_target_features_is_what_the_pinned_rustc_prints() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let host = "x86_64-unknown-linux-gnu";
+        let answers = super::Answers { host, rows: Vec::new_in(alloc) };
+        let mut no_input = |_: crate::probe_ask::Snippet<'_>| Err(String::from_str_in("no input", alloc));
+        let mut ask = |args: &[&str]| super::ask_keyed("rustc", args, Some(&answers), crate::probe::Release::Nightly, &mut no_input, alloc);
+        let printed = ask(&["--print", "target-features", "--target", host]);
+        assert!((printed.code, printed.answered) == (0, true), "{}", printed.stderr.as_str());
+        let text = printed.stdout.as_str();
+        assert!(text.starts_with("Features supported by rustc for this target:\n") && text.ends_with('\n'), "{text}");
+        let named = |name: &str| {
+            text.lines().skip(1).take_while(|line| !line.trim().is_empty()).filter_map(|line| line.split_whitespace().next()).any(|it| it == name)
+        };
+        assert!(named("avx2") && named("aes") && !named("fast-hops"), "{text}");
+        assert!(text.contains("\n    fast-hops"), "a back end's own feature is in the second section: {text}");
+        assert!(ask(&["--print", "target-features"]).stdout.as_str() == text, "with no `--target`, the host's");
+        for target in ["wasm32-unknown-unknown", "riscv64gc-unknown-linux-gnu"] {
+            let refused = ask(&["--print", "target-features", "--target", target]);
+            assert!((refused.code, refused.answered) == (REFUSED_CODE, false), "CONTROL: {target} answered");
+        }
     }
 
     /// `rustc --print cfg` is what the pinned rustc prints (its output on x86_64 Linux, quoted

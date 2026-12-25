@@ -25,11 +25,11 @@
 //! | Macro | Accepts |
 //! |---|---|
 //! | serde `Serialize` | structs (named, tuple, unit) and enums; container `rename`, `rename_all`, `transparent` (a one-field struct whose field is not skipped [Shape, Attribute]), `default`, `deny_unknown_fields`, `crate`; field and variant `rename`, `default` (fields only), `skip`, `skip_serializing`, `skip_deserializing` [Attribute] |
-//! | serde `Deserialize` | as `Serialize`, and no lifetime parameters [Generics]; an enum needs no container `default` [Attribute], a variant at least [Shape], and each variant deserialized a unit or a one-field tuple whose field is not skipped [Shape] |
+//! | serde `Deserialize` | as `Serialize`, and no lifetime parameters [Generics]; an enum needs no container `default` [Attribute], a variant at least [Shape], and each variant deserialized a unit or a one-field tuple whose field is not skipped [Shape]; a one-field tuple struct has no `default` and its field is not skipped [Attribute] |
 //! | bytemuck `Zeroable` | a struct [Shape] with no `#[bytemuck]` attribute [Attribute] |
 //! | bytemuck `Pod`, `NoUninit`, `AnyBitPattern` | as `Zeroable`, with `#[repr(C)]` or `#[repr(transparent)]` [Attribute] |
 //! | bytemuck `TransparentWrapper` | as `Zeroable`, one field [Shape] and `#[repr(transparent)]` [Attribute] |
-//! | thiserror `Error` | no type parameters [Generics]; no field type naming `Path`, `Report`, `eyre`, `anyhow` or `dyn` [FieldType]; no `#[backtrace]`, an `#[error(..)]` on the struct or each variant [Attribute]; `#[error(transparent)]` on one field without `#[source]` [Shape, Attribute] or `#[error("..")]` with `{N}`/`{field}` placeholders naming a field and no specs or extra args [Format]; at least one variant, `#[from]` only on a one-field variant, one `#[from]`/`#[source]` per variant [Shape] |
+//! | thiserror `Error` | thiserror 1.0.48 and later or 2.0 [MacroVersion]; no type parameters [Generics]; no `#[backtrace]`, an `#[error(..)]` on the struct or each variant [Attribute]; `#[error(transparent)]` on one field without `#[source]` [Shape, Attribute] or `#[error("..")]` with `{N}`/`{field}` placeholders naming a field and no specs or extra args [Format]; at least one variant, `#[from]` only on a one-field variant, one `#[from]`/`#[source]` per variant [Shape] |
 //! | derive_more `From` | no derive_more attribute anywhere [Attribute]; a one-field struct, or an enum whose variants each hold one field of a type no other variant holds [Shape] |
 //! | derive_more `Into`, `Deref`, `DerefMut`, `AsRef`, `AsMut` | no derive_more attribute [Attribute]; a one-field struct [Shape] |
 //! | derive_more `Constructor` | no derive_more attribute [Attribute]; a struct [Shape] |
@@ -61,7 +61,7 @@ use blaze_expand::{
 use blaze_own::{AVec, Alloc};
 
 /// Versioned digest domain used when caching pure comptime-patch expansions.
-pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v5";
+pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v7";
 
 /// Cumulative telemetry counters for the built-in comptime patch library: each call of a
 /// patched macro is counted once, by the route [`route`] chose for it.
@@ -107,9 +107,9 @@ pub enum Declined {
     /// Generic parameters the patch does not bound as the real macro does (Deserialize with
     /// lifetimes, thiserror with type parameters).
     Generics,
-    /// A field type the real macro treats specially (thiserror: `Path`, `Report`, `eyre`,
-    /// `anyhow`, `dyn`).
-    FieldType,
+    /// A version of the macro crate whose runtime crate keeps the items the expansion names at a
+    /// path the patch does not know, or a crate given with no version (thiserror).
+    MacroVersion,
     /// An item kind, field count or variant kind the macro's patch does not emit.
     Shape,
     /// A format string the patch does not render (a spec such as `{0:?}`, an unknown field, a
@@ -289,7 +289,7 @@ pub fn plan(crate_name: &str, kind: ProcKind, macro_name: &str, input: &TokenStr
             let (adt, which) = plan_bytemuck(input, m)?;
             Planned::Bytemuck(adt, which)
         }
-        ("thiserror_impl", ProcKind::Derive, "Error") => Planned::Thiserror(plan_thiserror(input)?),
+        ("thiserror_impl", ProcKind::Derive, "Error") => Planned::Thiserror(plan_thiserror(crate_name, input)?),
         ("derive_more" | "derive_more_impl", ProcKind::Derive, m) => {
             let (adt, which) = plan_derive_more(input, m)?;
             Planned::DeriveMore(adt, which)
@@ -1342,6 +1342,18 @@ fn plan_serde(stream: &TokenStream<'_>, is_deserialize: bool) -> Result<SerdePla
         }
     }
 
+    // Deserialize of a one-field tuple struct that has a default or is skipped: serde asks the
+    // format for a newtype and takes the default from a sequence alone, a form not written here.
+    if is_deserialize
+        && !cattrs.transparent
+        && adt.kind == AdtKind::Struct
+        && adt.variants[0].shape == FieldsShape::Tuple
+        && let [only] = field_attrs[0].as_slice()
+        && (cattrs.default || only.default || only.skip_deserializing)
+    {
+        return Err(Declined::Attribute);
+    }
+
     // Deserialize of an enum: externally tagged, no container `default`, at least one variant,
     // and every variant deserialized is a unit or a one-field newtype not skipped.
     if is_deserialize && adt.kind == AdtKind::Enum {
@@ -1760,18 +1772,16 @@ fn gen_serde_deserialize(
                                 out,
                                 "            fn visit_seq<__A>(self, mut __seq: __A) -> ::core::result::Result<Self::Value, __A::Error> where __A: {sp}::de::SeqAccess<'de> {{"
                             );
+                            emit_serde_container_default(&mut out, cattrs.default);
                             let mut elem_idx = 0usize;
                             for (i, f) in v.fields.iter().enumerate() {
+                                let missing = serde_default_of(fs[i].default, cattrs.default, &i);
                                 if fs[i].skip_deserializing {
-                                    let _ = writeln!(
-                                        out,
-                                        "                let __f{i}: {} = ::core::default::Default::default();",
-                                        f.ty
-                                    );
+                                    let _ = writeln!(out, "                let __f{i}: {} = {missing};", f.ty);
                                 } else if fs[i].default || cattrs.default {
                                     let _ = writeln!(
                                         out,
-                                        "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => ::core::default::Default::default() }};",
+                                        "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => {missing} }};",
                                         f.ty
                                     );
                                     elem_idx += 1;
@@ -1989,18 +1999,16 @@ fn gen_serde_struct_visitor(
         out,
         "            fn visit_seq<__A>(self, mut __seq: __A) -> ::core::result::Result<Self::Value, __A::Error> where __A: {sp}::de::SeqAccess<'de> {{"
     );
+    emit_serde_container_default(out, cattrs.default);
     let mut seq_i = 0usize;
     for (i, f) in v.fields.iter().enumerate() {
+        let missing = serde_default_of(fs[i].default, cattrs.default, &f.name.as_deref()?);
         if fs[i].skip_deserializing {
-            let _ = writeln!(
-                out,
-                "                let __f{i}: {} = ::core::default::Default::default();",
-                f.ty
-            );
+            let _ = writeln!(out, "                let __f{i}: {} = {missing};", f.ty);
         } else if fs[i].default || cattrs.default {
             let _ = writeln!(
                 out,
-                "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => ::core::default::Default::default() }};",
+                "                let __f{i}: {} = match {sp}::de::SeqAccess::next_element(&mut __seq)? {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => {missing} }};",
                 f.ty
             );
             seq_i += 1;
@@ -2058,29 +2066,16 @@ fn gen_serde_struct_visitor(
     }
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                }}");
-    if cattrs.default {
-        let _ = writeln!(
-            out,
-            "                let __default: Self::Value = ::core::default::Default::default();"
-        );
-    }
+    emit_serde_container_default(out, cattrs.default);
     for (i, f) in v.fields.iter().enumerate() {
         let raw = f.name.as_deref()?;
+        let missing = serde_default_of(fs[i].default, cattrs.default, &raw);
         if fs[i].skip_deserializing {
+            let _ = writeln!(out, "                let __f{i}: {} = {missing};", f.ty);
+        } else if fs[i].default || cattrs.default {
             let _ = writeln!(
                 out,
-                "                let __f{i}: {} = ::core::default::Default::default();",
-                f.ty
-            );
-        } else if fs[i].default {
-            let _ = writeln!(
-                out,
-                "                let __f{i} = match __f{i} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => ::core::default::Default::default() }};"
-            );
-        } else if cattrs.default {
-            let _ = writeln!(
-                out,
-                "                let __f{i} = match __f{i} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => __default.{raw} }};"
+                "                let __f{i} = match __f{i} {{ ::core::option::Option::Some(v) => v, ::core::option::Option::None => {missing} }};"
             );
         } else {
             let wire = match fs[i].rename.as_deref() {
@@ -2113,6 +2108,22 @@ fn gen_serde_struct_visitor(
         quote_str(container_wire)
     );
     Some(())
+}
+
+/// The container's own default value, made once a visit when it has `#[serde(default)]`: what a
+/// field with no default of its own is given when it is missing ([`serde_default_of`]).
+fn emit_serde_container_default(out: &mut impl core::fmt::Write, container: bool) {
+    if container {
+        let _ = writeln!(out, "                let __default: Self::Value = ::core::default::Default::default();");
+    }
+}
+
+/// The value of a missing (or skipped) field that has one, as serde_derive picks it
+/// (`expr_is_missing`, `expr_is_missing_seq`): the field type's default for a `default` of the
+/// field's own, else that field (`member`) of the container's default value, whose type need not
+/// be `Default` itself, else (a skipped field alone) the type's default.
+fn serde_default_of(field: bool, container: bool, member: &dyn core::fmt::Display) -> String {
+    if container && !field { format!("__default.{member}") } else { "::core::default::Default::default()".to_owned() }
 }
 
 /// Emit `serde::private::de::missing_field` semantics inline without depending on serde's
@@ -2653,6 +2664,8 @@ fn option_inner_range(
 /// What thiserror's predicate read of an accepted input.
 struct ThiserrorPlan {
     adt: ParsedAdt,
+    /// The module of `thiserror` that holds `AsDynError` and `AsDisplay` ([`thiserror_private`]).
+    private: String,
     /// One per variant (a struct's one).
     variants: Vec<ErrVariant>,
 }
@@ -2661,6 +2674,8 @@ struct ThiserrorPlan {
 struct ErrVariant {
     /// The Display expression (a struct's) or match-arm body (an enum variant's).
     display: String,
+    /// The expression calls `AsDisplay::as_display`.
+    as_display: bool,
     /// `#[error(transparent)]`: one field, whose `source` is the variant's.
     transparent: bool,
     /// The `#[from]` field (the only field).
@@ -2669,11 +2684,29 @@ struct ErrVariant {
     source: Option<usize>,
 }
 
-/// thiserror's predicate (module docs' table): no type parameters, no field type thiserror
-/// treats specially, no `#[backtrace]` or `#[cfg]`, an `#[error]` on each variant that
+/// The module of the `thiserror` crate whose `AsDynError` and `AsDisplay` the real derive of
+/// `label` (`"thiserror-impl <version>"`) names in its own expansion. The patch calls the same
+/// two methods: which conversion a field takes (`&E`, or the object inside `Box<dyn Error>`,
+/// `anyhow::Error` or `eyre::Report`; `Display`, or `Path::display`) is decided by the field's
+/// type, which its spelling does not tell (`type BoxDynError = Box<dyn Error + Send + Sync>`).
+fn thiserror_private(label: &str) -> Result<String, Declined> {
+    let version = label.split_whitespace().nth(1).ok_or(Declined::MacroVersion)?;
+    let mut parts = version.split('.').map(|part| part.parse::<u32>());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(1)), Some(Ok(0)), Some(Ok(48..)), None) => Ok("thiserror::__private".to_owned()),
+        (Some(Ok(2)), Some(Ok(0)), Some(Ok(0..=16)), None) => Ok("::thiserror::__private".to_owned()),
+        // `thiserror`'s build script names the module after its own patch version.
+        (Some(Ok(2)), Some(Ok(0)), Some(Ok(patch)), None) => Ok(format!("::thiserror::__private{patch}")),
+        _ => Err(Declined::MacroVersion),
+    }
+}
+
+/// thiserror's predicate (module docs' table): a version whose private module is known
+/// ([`thiserror_private`]), no type parameters, no `#[backtrace]` or `#[cfg]`, an `#[error]` on each variant that
 /// [`parse_thiserror_attr`] reads, at most one `#[from]`/`#[source]` per variant, `#[from]`
 /// only on a one-field variant.
-fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
+fn plan_thiserror(label: &str, stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
+    let private = thiserror_private(label)?;
     let adt = parse_adt(stream).ok_or(Declined::Unparsed)?;
     if adt.has_cfg_on_members() {
         return Err(Declined::CfgOnMembers);
@@ -2682,20 +2715,6 @@ fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
     // all type parameters with `Debug + Display`: real `thiserror-impl` bounds them exactly.
     if adt.generics.iter().any(|g| matches!(g.kind, GenericParamKind::Type)) {
         return Err(Declined::Generics);
-    }
-    // `thiserror` v2 auto-calls `.display()` on `Path`/`PathBuf` fields and uses `AsDynError`
-    // autoref specialization for non-`Error` report/boxed-dyn wrappers (`eyre::Report`,
-    // `anyhow::Error`, `Box<dyn Error>`).
-    for v in &adt.variants {
-        if v.fields.iter().any(|f| {
-            f.ty.contains("Path")
-                || f.ty.contains("Report")
-                || f.ty.contains("eyre")
-                || f.ty.contains("anyhow")
-                || f.ty.contains("dyn")
-        }) {
-            return Err(Declined::FieldType);
-        }
     }
     let has_backtrace = |attrs: &[RawAttr]| attrs.iter().any(|a| a.path == "backtrace");
     if has_backtrace(&adt.attrs) {
@@ -2712,7 +2731,8 @@ fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
         }
         let attrs = if is_struct { &adt.attrs } else { &v.attrs };
         let err_attr = attrs.iter().find(|a| a.path == "error").ok_or(Declined::Attribute)?;
-        let (display, transparent) = parse_thiserror_attr(err_attr, v, is_struct)?;
+        let (display, how) = parse_thiserror_attr(err_attr, v, is_struct)?;
+        let transparent = how == DisplayHow::Transparent;
         // `#[from]` / `#[source]` fields (explicit attrs take priority over implicit `source`).
         let mut from = None;
         let mut explicit_source = None;
@@ -2741,9 +2761,15 @@ fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
         if transparent && v.fields[0].attrs.iter().any(|a| a.path == "source") {
             return Err(Declined::Attribute);
         }
-        variants.push(ErrVariant { display, transparent, from, source: explicit_source.or(implicit_source) });
+        variants.push(ErrVariant {
+            display,
+            as_display: how == DisplayHow::AsDisplay,
+            transparent,
+            from,
+            source: explicit_source.or(implicit_source),
+        });
     }
-    Ok(ThiserrorPlan { adt, variants })
+    Ok(ThiserrorPlan { adt, private, variants })
 }
 
 /// thiserror's emitter over an accepted plan; `None` only for a bug.
@@ -2754,9 +2780,16 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
     let ty_g = adt.ty_generics();
     let where_c = adt.where_clause_with_bounds(&[]);
 
+    let private = &plan.private;
     let mut display_arms = String::new();
     let mut source_arms = String::new();
     let mut from_impls = String::new();
+    if plan.variants.iter().any(|v| v.as_display) {
+        let _ = writeln!(display_arms, "        use {private}::AsDisplay as _;");
+    }
+    if plan.variants.iter().any(|v| v.transparent || v.source.is_some()) {
+        let _ = writeln!(source_arms, "        use {private}::AsDynError as _;");
+    }
 
     match adt.kind {
         AdtKind::Struct => {
@@ -2797,7 +2830,7 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                 };
                 let _ = writeln!(
                     source_arms,
-                    "        ::core::error::Error::source({acc})"
+                    "        ::core::error::Error::source(({acc}).as_dyn_error())"
                 );
             } else if let Some((idx, f)) = source_field {
                 let acc = match v.shape {
@@ -2808,12 +2841,12 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                 if option_inner_range(stream, f.ty_range.0, f.ty_range.1).is_some() {
                     let _ = writeln!(
                         source_arms,
-                        "        match ({acc}).as_ref() {{ ::core::option::Option::Some(__e) => ::core::option::Option::Some(__e as &(dyn ::core::error::Error + 'static)), ::core::option::Option::None => ::core::option::Option::None }}"
+                        "        match ({acc}).as_ref() {{ ::core::option::Option::Some(__e) => ::core::option::Option::Some(__e.as_dyn_error()), ::core::option::Option::None => ::core::option::Option::None }}"
                     );
                 } else {
                     let _ = writeln!(
                         source_arms,
-                        "        ::core::option::Option::Some({acc} as &(dyn ::core::error::Error + 'static))"
+                        "        ::core::option::Option::Some(({acc}).as_dyn_error())"
                     );
                 }
             } else {
@@ -2858,18 +2891,18 @@ fn emit_thiserror(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> Option<Stri
                 if ev.transparent && v.fields.len() == 1 {
                     let _ = writeln!(
                         source_arms,
-                        "            {pat} => ::core::error::Error::source(__f0),"
+                        "            {pat} => ::core::error::Error::source(__f0.as_dyn_error()),"
                     );
                 } else if let Some((idx, f)) = source_field {
                     if option_inner_range(stream, f.ty_range.0, f.ty_range.1).is_some() {
                         let _ = writeln!(
                             source_arms,
-                            "            {pat} => match __f{idx}.as_ref() {{ ::core::option::Option::Some(__e) => ::core::option::Option::Some(__e as &(dyn ::core::error::Error + 'static)), ::core::option::Option::None => ::core::option::Option::None }},"
+                            "            {pat} => match __f{idx}.as_ref() {{ ::core::option::Option::Some(__e) => ::core::option::Option::Some(__e.as_dyn_error()), ::core::option::Option::None => ::core::option::Option::None }},"
                         );
                     } else {
                         let _ = writeln!(
                             source_arms,
-                            "            {pat} => ::core::option::Option::Some(__f{idx} as &(dyn ::core::error::Error + 'static)),"
+                            "            {pat} => ::core::option::Option::Some(__f{idx}.as_dyn_error()),"
                         );
                     }
                 } else {
@@ -2911,6 +2944,17 @@ fn variant_ref_pattern(enum_name: &str, v: &ParsedVariant) -> String {
     }
 }
 
+/// How a variant's Display expression is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayHow {
+    /// `#[error(transparent)]`: the one field's own `Display`.
+    Transparent,
+    /// A format string with no placeholder.
+    Text,
+    /// A format string whose placeholders are each a field through `AsDisplay::as_display`.
+    AsDisplay,
+}
+
 /// Parse `#[error("...")]` or `#[error(transparent)]` into a Rust Display expression: part of
 /// thiserror's predicate. Declines extra format args (`#[error("...", x)]`), format specs
 /// (`{0:?}`), and placeholders naming no field.
@@ -2918,7 +2962,7 @@ fn parse_thiserror_attr(
     attr: &RawAttr,
     v: &ParsedVariant,
     is_struct: bool,
-) -> Result<(String, bool), Declined> {
+) -> Result<(String, DisplayHow), Declined> {
     let args = attr.args.as_deref().ok_or(Declined::Attribute)?.trim();
     if args == "transparent" {
         if v.fields.len() != 1 {
@@ -2933,14 +2977,14 @@ fn parse_thiserror_attr(
         } else {
             "__f0".to_owned()
         };
-        return Ok((format!("::core::fmt::Display::fmt({target}, __f)"), true));
+        return Ok((format!("::core::fmt::Display::fmt({target}, __f)"), DisplayHow::Transparent));
     }
     // Single string literal with optional `{0}` or `{field_name}` placeholders (no extra args).
     format_thiserror(args, v, is_struct).ok_or(Declined::Format)
 }
 
 /// The Display expression of thiserror's format string `args`; `None`: one it does not render.
-fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(String, bool)> {
+fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(String, DisplayHow)> {
     let fmt_str = unquote_str(args)?;
     let mut new_fmt = String::new();
     let mut fmt_args: Vec<String> = Vec::new();
@@ -2963,10 +3007,10 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
                 if idx >= v.fields.len() {
                     return None;
                 }
-                if is_struct { format!("self.{idx}") } else { format!("__f{idx}") }
+                if is_struct { format!("(&self.{idx}).as_display()") } else { format!("__f{idx}.as_display()") }
             } else {
                 let pos = v.fields.iter().position(|f| f.name.as_deref() == Some(key))?;
-                if is_struct { format!("self.{key}") } else { format!("__f{pos}") }
+                if is_struct { format!("(&self.{key}).as_display()") } else { format!("__f{pos}.as_display()") }
             };
             new_fmt.push_str("{}");
             fmt_args.push(expr);
@@ -2987,7 +3031,7 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
     if fmt_args.is_empty() {
         Some((
             format!("::core::fmt::Formatter::write_str(__f, {})", quote_str(&new_fmt)),
-            false,
+            DisplayHow::Text,
         ))
     } else {
         Some((
@@ -2996,7 +3040,7 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
                 quote_str(&new_fmt),
                 fmt_args.join(", ")
             ),
-            false,
+            DisplayHow::AsDisplay,
         ))
     }
 }
@@ -3597,6 +3641,9 @@ mod tests {
 
     use super::*;
 
+    /// The label a derive of thiserror 2 is registered under.
+    const THISERROR: &str = "thiserror-impl 2.0.12";
+
     fn expand_code(krate: &str, kind: ProcKind, mac: &str, input: &str) -> Option<String> {
         let alloc = heap().alloc();
         let stream = lex(input, Edition::E2021, alloc).expect("test input lexes");
@@ -3637,8 +3684,8 @@ mod tests {
             ("serde_derive", d, "Serialize", "#[serde(tag = \"t\")] pub enum E { A { x: u32 } }", Declined::Attribute),
             ("serde_derive", d, "Deserialize", "pub struct S<'a> { a: &'a str }", Declined::Generics),
             ("serde_derive", d, "Deserialize", "pub enum E { A { x: u32 } }", Declined::Shape),
-            ("thiserror_impl", d, "Error", "#[error(\"x\")] pub struct E { source: Box<dyn std::error::Error> }", Declined::FieldType),
-            ("thiserror_impl", d, "Error", "#[error(\"{0:?}\")] pub struct E(u32);", Declined::Format),
+            ("thiserror_impl", d, "Error", "#[error(\"x\")] pub struct E(u32);", Declined::MacroVersion),
+            (THISERROR, d, "Error", "#[error(\"{0:?}\")] pub struct E(u32);", Declined::Format),
             ("bytemuck_derive", d, "Pod", "pub struct P { a: u32 }", Declined::Attribute),
             ("derive_more", d, "Deref", "pub struct Two(u32, u32);", Declined::Shape),
             ("strum_macros", d, "AsRefStr", "pub struct NotEnum;", Declined::Shape),
@@ -3763,14 +3810,77 @@ mod tests {
         );
     }
 
+    /// A `#[serde(default)]` container's missing field is that field of the container's own default
+    /// value, in a sequence and a map and when the field is skipped; only a field with a `default`
+    /// of its own asks its type for one (serde_derive 1.0.229 de.rs `expr_is_missing`,
+    /// `expr_is_missing_seq`). Asking the type refused a struct holding a type without `Default`,
+    /// and gave a short sequence the type's value where the container's differs.
+    #[test]
+    fn a_serde_container_default_gives_its_own_fields() {
+        let of = |item: &str| expand_code("serde_derive", ProcKind::Derive, "Deserialize", item).expect("expands").split_whitespace().collect::<String>();
+        let ty = "::core::default::Default::default()";
+        let named = of("#[serde(default)] pub struct S { a: NoDefault, #[serde(default)] b: u32, #[serde(skip)] c: NoDefault }");
+        for wanted in ["None=>__default.a}", &format!("None=>{ty}}}"), "__f2:NoDefault=__default.c;"] {
+            assert_eq!(named.matches(wanted).count(), 2, "`{wanted}` in visit_seq and visit_map: {named}");
+        }
+        assert_eq!(named.matches(&format!("let__default:Self::Value={ty};")).count(), 2, "{named}");
+        let tuple = of("#[serde(default)] pub struct T(NoDefault, u32);");
+        assert!(tuple.contains("None=>__default.0}") && tuple.contains("None=>__default.1}"), "{tuple}");
+        // No container default: a skipped field asks its type, and nothing names `__default`.
+        let plain = of("pub struct P { a: u32, #[serde(skip)] c: u8 }");
+        assert!(plain.contains(&format!("__f1:u8={ty};")) && !plain.contains("__default"), "{plain}");
+        for newtype in ["#[serde(default)] pub struct N(u32);", "pub struct N(#[serde(default)] u32);"] {
+            assert!(expand_code("serde_derive", ProcKind::Derive, "Deserialize", newtype).is_none(), "{newtype}");
+        }
+    }
+
+    /// sqlx-core's `MigrateError`: `#[source] BoxDynError`, an alias that names no `dyn`, whose
+    /// type is no `Error` itself. The expansion names no conversion of its own: it calls
+    /// `thiserror`'s two methods, in the module that the derive's version names (read of
+    /// thiserror-impl 1.0.48, 1.0.65, 2.0.16, 2.0.17 and 2.0.18's `expand.rs`); a version whose
+    /// module is not known is the real macro's.
+    #[test]
+    fn thiserror_fields_are_converted_by_the_crates_own_methods() {
+        let src = r#"
+            #[derive(Debug)]
+            pub enum MigrateError {
+                #[error("while resolving {1}: {0}")]
+                Source(#[source] BoxDynError, PathBuf),
+                #[error(transparent)]
+                Report(eyre::Report),
+            }
+        "#;
+        for (label, module) in [
+            ("thiserror-impl 1.0.48", "thiserror::__private::"),
+            ("thiserror-impl 1.0.65", "thiserror::__private::"),
+            ("thiserror-impl 2.0.16", "::thiserror::__private::"),
+            ("thiserror-impl 2.0.17", "::thiserror::__private17::"),
+            ("thiserror-impl 2.0.18", "::thiserror::__private18::"),
+        ] {
+            let exp = expand_code(label, ProcKind::Derive, "Error", src).expect("a known version expands");
+            for want in [
+                format!("use {module}AsDynError as _;"),
+                format!("use {module}AsDisplay as _;"),
+                "Some(__f0.as_dyn_error())".to_owned(),
+                "Error::source(__f0.as_dyn_error())".to_owned(),
+                "__f1.as_display(), __f0.as_display()".to_owned(),
+            ] {
+                assert!(exp.contains(&want), "{label}: no `{want}` in:\n{exp}");
+            }
+        }
+        for label in ["thiserror-impl", "thiserror-impl 1.0.47", "thiserror-impl 2.1.0", "thiserror-impl 3.0.0", "thiserror-impl 2.0.0-rc.1"] {
+            assert_eq!(declined(label, ProcKind::Derive, "Error", src), Some(Declined::MacroVersion), "{label}");
+        }
+    }
+
     #[test]
     fn comptime_patch_previous_version_is_distinct() {
         assert_ne!(
             COMPTIME_PATCH_VERSION,
-            b"blaze-comptime-patch-v4",
-            "v5 expansion unwraps Option<E> source fields in thiserror_impl and must not share v4's digest domain"
+            b"blaze-comptime-patch-v6",
+            "v7 takes a missing field from a serde container's own default and must not share v6's digest domain"
         );
-        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v5");
+        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v7");
     }
 
     #[test]
@@ -3841,7 +3951,7 @@ mod tests {
                 Other(std::fmt::Error),
             }
         "#;
-        let err_exp = expand_code("thiserror-impl", ProcKind::Derive, "Error", err_item).unwrap();
+        let err_exp = expand_code(THISERROR, ProcKind::Derive, "Error", err_item).unwrap();
         assert!(err_exp.contains("impl ::core::fmt::Display for MyErr"));
         assert!(err_exp.contains("impl ::core::error::Error for MyErr"));
         assert!(err_exp.contains("::core::convert::From") && err_exp.contains("std::io::Error") && err_exp.contains("for MyErr"));
@@ -3890,16 +4000,16 @@ mod tests {
                 source: Option<io::Error>,
             }
         "#;
-        let exp = expand_code("thiserror-impl", ProcKind::Derive, "Error", resolve_err)
+        let exp = expand_code(THISERROR, ProcKind::Derive, "Error", resolve_err)
             .expect("struct explicit #[source] Option<E> expands");
         assert!(
             exp.contains("match (&self.source).as_ref()")
-                && exp.contains("::core::option::Option::Some(__e) =>::core::option::Option::Some(__e as &(dyn ::core::error::Error + 'static))"),
+                && exp.contains("::core::option::Option::Some(__e) =>::core::option::Option::Some(__e.as_dyn_error())"),
             "must unwrap Option<E> via .as_ref() instead of casting &Option<E>:\n{exp}"
         );
         assert!(
-            !exp.contains("&self.source as &(dyn"),
-            "must not cast &Option<E> directly to &dyn Error:\n{exp}"
+            !exp.contains("(&self.source).as_dyn_error()"),
+            "must not convert &Option<E> itself:\n{exp}"
         );
 
         // 2. Struct with implicit `source: Option<E>` (no `#[source]` attr).
@@ -3911,7 +4021,7 @@ mod tests {
                 source: Option<std::io::Error>,
             }
         "#;
-        let exp_imp = expand_code("thiserror_impl", ProcKind::Derive, "Error", implicit_err)
+        let exp_imp = expand_code(THISERROR, ProcKind::Derive, "Error", implicit_err)
             .expect("struct implicit source: Option<E> expands");
         assert!(
             exp_imp.contains("match (&self.source).as_ref()"),
@@ -3924,7 +4034,7 @@ mod tests {
             #[error("wrapped")]
             pub struct TupleOptErr(#[source] Option<std::io::Error>);
         "#;
-        let exp_tup = expand_code("thiserror_impl", ProcKind::Derive, "Error", tuple_err)
+        let exp_tup = expand_code(THISERROR, ProcKind::Derive, "Error", tuple_err)
             .expect("tuple struct #[source] Option<E> expands");
         assert!(
             exp_tup.contains("match (&self.0).as_ref()"),
@@ -3954,7 +4064,7 @@ mod tests {
                 Empty,
             }
         "#;
-        let exp_enum = expand_code("thiserror_impl", ProcKind::Derive, "Error", enum_opt)
+        let exp_enum = expand_code(THISERROR, ProcKind::Derive, "Error", enum_opt)
             .expect("enum Option<E> source variants expand");
         assert!(
             exp_enum.contains("match __f1.as_ref()")
@@ -3962,8 +4072,8 @@ mod tests {
             "enum variants must unwrap Option<E> via __fN.as_ref():\n{exp_enum}"
         );
         assert!(
-            !exp_enum.contains("__f0 as &(dyn") && !exp_enum.contains("__f1 as &(dyn"),
-            "enum variants must not cast &Option<E> directly:\n{exp_enum}"
+            !exp_enum.contains("__f0.as_dyn_error()") && !exp_enum.contains("__f1.as_dyn_error()"),
+            "enum variants must not convert &Option<E> itself:\n{exp_enum}"
         );
 
         // 5. Explicit `#[source]` takes precedence over a later field named `source`.
@@ -3976,7 +4086,7 @@ mod tests {
                 source: String,
             }
         "#;
-        let exp_prec = expand_code("thiserror_impl", ProcKind::Derive, "Error", prec_err)
+        let exp_prec = expand_code(THISERROR, ProcKind::Derive, "Error", prec_err)
             .expect("explicit #[source] before field named source expands");
         assert!(
             exp_prec.contains("match (&self.cause).as_ref()")
@@ -4026,14 +4136,14 @@ mod tests {
 
         // 6a. Unicode module path and char literal `'>'` inside qualified path expand directly.
         let unicode_opt = r#"#[derive(Debug)] #[error("unicode")] pub struct UnicodeOpt { #[source] source: módulo::Option<std::io::Error> }"#;
-        let exp_unicode = expand_code("thiserror_impl", ProcKind::Derive, "Error", unicode_opt)
+        let exp_unicode = expand_code(THISERROR, ProcKind::Derive, "Error", unicode_opt)
             .expect("Unicode module path Option expands directly");
         assert!(
             exp_unicode.contains("match (&self.source).as_ref()"),
             "módulo::Option<E> must unwrap via .as_ref():\n{exp_unicode}"
         );
         let lit_qpath_opt = r#"#[derive(Debug)] #[error("lit qpath")] pub struct LitQPathOpt { #[source] source: <Provider<'>'> as Factory>::Option<std::io::Error> }"#;
-        let exp_lit_qpath = expand_code("thiserror_impl", ProcKind::Derive, "Error", lit_qpath_opt)
+        let exp_lit_qpath = expand_code(THISERROR, ProcKind::Derive, "Error", lit_qpath_opt)
             .expect("qualified path with '>' literal expands directly");
         assert!(
             exp_lit_qpath.contains("match (&self.source).as_ref()"),
@@ -4050,11 +4160,11 @@ mod tests {
                 source: Option<3>,
             }
         "#;
-        let exp_const_opt = expand_code("thiserror_impl", ProcKind::Derive, "Error", const_opt_err)
+        let exp_const_opt = expand_code(THISERROR, ProcKind::Derive, "Error", const_opt_err)
             .expect("const-generic Option<3> expands as a plain error type");
         assert!(
             exp_const_opt.contains("::core::convert::From <Option <3>> for ConstOptErr")
-                && exp_const_opt.contains("::core::option::Option::Some(&self.source as &(dyn ::core::error::Error + 'static))")
+                && exp_const_opt.contains("::core::option::Option::Some((&self.source).as_dyn_error())")
                 && !exp_const_opt.contains(".as_ref()"),
             "Option<3> must not be unwrapped as Option:\n{exp_const_opt}"
         );
@@ -4062,21 +4172,21 @@ mod tests {
         // 6c. Reference-valued sources (`&'static E` and `Option<&'static E>`, `#[source]` & `#[from]`)
         //     expand directly because `core::error::Error` is implemented for `&T`.
         let ref_src = r#"#[derive(Debug)] #[error("ref")] pub struct RefSrc { #[source] source: &'static std::io::Error }"#;
-        let exp_ref_src = expand_code("thiserror_impl", ProcKind::Derive, "Error", ref_src)
+        let exp_ref_src = expand_code(THISERROR, ProcKind::Derive, "Error", ref_src)
             .expect("&'static E source expands directly");
         assert!(
-            exp_ref_src.contains("::core::option::Option::Some(&self.source as &(dyn ::core::error::Error + 'static))"),
-            "direct &'static E source must cast &self.source:\n{exp_ref_src}"
+            exp_ref_src.contains("::core::option::Option::Some((&self.source).as_dyn_error())"),
+            "direct &'static E source must convert &self.source:\n{exp_ref_src}"
         );
         let opt_ref_src = r#"#[derive(Debug)] #[error("opt ref")] pub struct OptRefSrc { #[source] source: Option<&'static std::io::Error> }"#;
-        let exp_opt_ref = expand_code("thiserror_impl", ProcKind::Derive, "Error", opt_ref_src)
+        let exp_opt_ref = expand_code(THISERROR, ProcKind::Derive, "Error", opt_ref_src)
             .expect("Option<&'static E> source expands directly");
         assert!(
             exp_opt_ref.contains("match (&self.source).as_ref()"),
             "Option<&'static E> source must unwrap via .as_ref():\n{exp_opt_ref}"
         );
         let from_opt_ref = r#"#[derive(Debug)] #[error("from opt ref")] pub struct FromOptRef { #[from] source: Option<&'static std::io::Error> }"#;
-        let exp_from_opt_ref = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_ref)
+        let exp_from_opt_ref = expand_code(THISERROR, ProcKind::Derive, "Error", from_opt_ref)
             .expect("#[from] Option<&'static E> expands directly");
         assert!(
             exp_from_opt_ref.contains("::core::convert::From <&'static std::io::Error> for FromOptRef")
@@ -4094,7 +4204,7 @@ mod tests {
                 source: Option<std::io::Error>,
             }
         "#;
-        let exp_from_named = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_named)
+        let exp_from_named = expand_code(THISERROR, ProcKind::Derive, "Error", from_opt_named)
             .expect("struct #[from] Option<E> expands");
         assert!(
             exp_from_named.contains("::core::convert::From <std::io::Error> for FromOptNamed")
@@ -4108,7 +4218,7 @@ mod tests {
             #[error("from tuple")]
             pub struct FromOptTuple(#[from] core::option::Option<std::io::Error>);
         "#;
-        let exp_from_tuple = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_tuple)
+        let exp_from_tuple = expand_code(THISERROR, ProcKind::Derive, "Error", from_opt_tuple)
             .expect("tuple struct #[from] Option<E> expands");
         assert!(
             exp_from_tuple.contains("::core::convert::From <std::io::Error> for FromOptTuple")
@@ -4126,7 +4236,7 @@ mod tests {
                 Fmt(#[from] std::option::Option<std::fmt::Error>),
             }
         "#;
-        let exp_from_enum = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_enum)
+        let exp_from_enum = expand_code(THISERROR, ProcKind::Derive, "Error", from_opt_enum)
             .expect("enum #[from] Option<E> expands");
         assert!(
             exp_from_enum.contains("::core::convert::From <std::io::Error> for FromOptEnum")
@@ -4140,15 +4250,15 @@ mod tests {
         // 8. Transparent custom `Option`, nested `Option<Option<E>>`, qualified assoc `Option`,
         //    and braced macro arg inside `Option<...>` all expand directly on the comptime path.
         let trans_opt = r#"#[derive(Debug)] #[error(transparent)] pub struct TransOpt(Option<Leaf>);"#;
-        let exp_trans = expand_code("thiserror_impl", ProcKind::Derive, "Error", trans_opt)
+        let exp_trans = expand_code(THISERROR, ProcKind::Derive, "Error", trans_opt)
             .expect("#[error(transparent)] wrapping custom Option expands directly");
         assert!(
-            exp_trans.contains("::core::error::Error::source(&self.0)"),
-            "transparent custom Option must delegate directly to Error::source(&self.0):\n{exp_trans}"
+            exp_trans.contains("::core::error::Error::source((&self.0).as_dyn_error())"),
+            "transparent custom Option must delegate to the field's own source:\n{exp_trans}"
         );
 
         let nested_opt = r#"#[derive(Debug)] #[error("nested")] pub struct NestedOpt { #[source] source: Option<CustomOpt::Option<Leaf>> }"#;
-        let exp_nested = expand_code("thiserror_impl", ProcKind::Derive, "Error", nested_opt)
+        let exp_nested = expand_code(THISERROR, ProcKind::Derive, "Error", nested_opt)
             .expect("nested Option<CustomOpt::Option<Leaf>> expands directly");
         assert!(
             exp_nested.contains("match (&self.source).as_ref()"),
@@ -4156,7 +4266,7 @@ mod tests {
         );
 
         let qpath_opt = r#"#[derive(Debug)] #[error("qpath")] pub struct QPathOpt { #[source] source: <Provider as Factory>::Option<std::io::Error> }"#;
-        let exp_qpath = expand_code("thiserror_impl", ProcKind::Derive, "Error", qpath_opt)
+        let exp_qpath = expand_code(THISERROR, ProcKind::Derive, "Error", qpath_opt)
             .expect("qualified associated-type Option expands directly");
         assert!(
             exp_qpath.contains("match (&self.source).as_ref()"),
@@ -4164,7 +4274,7 @@ mod tests {
         );
 
         let braced_macro_opt = r#"#[derive(Debug)] #[error("macro")] pub struct MacroOpt { #[source] source: Option<error_ty! { A, B }> }"#;
-        let exp_macro = expand_code("thiserror_impl", ProcKind::Derive, "Error", braced_macro_opt)
+        let exp_macro = expand_code(THISERROR, ProcKind::Derive, "Error", braced_macro_opt)
             .expect("Option<error_ty! { A, B }> expands directly");
         assert!(
             exp_macro.contains("match (&self.source).as_ref()"),
@@ -4172,17 +4282,14 @@ mod tests {
         );
 
         // 9. Declined by the predicate, so the real `thiserror-impl` runs them:
-        //    - `Option<Box<dyn Error>>` / `Option<&'static dyn Error>`
         //    - `#[error(transparent)]` with invalid `#[source]`
         let declined_inputs = [
-            (r#"#[derive(Debug)] #[error("dyn")] pub struct DynOpt { #[source] source: Option<Box<dyn std::error::Error + Send + Sync>> }"#, Declined::FieldType),
-            (r#"#[derive(Debug)] #[error("dyn ref")] pub struct DynRefOpt { #[source] source: Option<&'static dyn std::error::Error> }"#, Declined::FieldType),
             (r#"#[derive(Debug)] #[error(transparent)] pub struct TransWithSource(#[source] std::io::Error);"#, Declined::Attribute),
         ];
         for (src, why) in declined_inputs {
-            assert_eq!(declined("thiserror_impl", ProcKind::Derive, "Error", src), Some(why), "{src}");
+            assert_eq!(declined(THISERROR, ProcKind::Derive, "Error", src), Some(why), "{src}");
             assert!(
-                expand_code("thiserror_impl", ProcKind::Derive, "Error", src).is_none(),
+                expand_code(THISERROR, ProcKind::Derive, "Error", src).is_none(),
                 "expected the predicate to decline (real thiserror-impl) for:\n{src}"
             );
         }
@@ -4233,7 +4340,7 @@ mod tests {
                 BadKey { key: &'static str },
             }
         "#;
-        let err_impl = expand_raw("thiserror_impl", ProcKind::Derive, "Error", err_enum_annotated);
+        let err_impl = expand_raw(THISERROR, ProcKind::Derive, "Error", err_enum_annotated);
 
         let strum_def = "pub enum Kind { FastPath, SlowFallback }";
         let strum_annotated = r#"

@@ -1635,6 +1635,77 @@ version = \"0.0.0\"
     assert!(!names.contains(&"winonly"), "a cfg(windows) line was reached on macOS: {names:?}");
 }
 
+/// A registry package whose manifest was published with a `path` out of its own folder
+/// (encoding-index-tradchinese 1.20141219.5: `path = "../tests"`): the path is not followed, the
+/// locked registry package is asked for. The control is the test above: the same line in a
+/// workspace's own package is refused.
+#[test]
+fn a_registry_package_s_outside_path_is_asked_of_the_registry() {
+    let lock_text = "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.0.0\"
+dependencies = [
+ \"tables\",
+]
+
+[[package]]
+name = \"index_tests\"
+version = \"0.1.4\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"a246d82be1c9d791c5dfde9a2bd045fc3cbba3fa2b11ad558f27d01712f00569\"
+
+[[package]]
+name = \"tables\"
+version = \"1.0.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"a246d82be1c9d791c5dfde9a2bd045fc3cbba3fa2b11ad558f27d01712f00569\"
+dependencies = [
+ \"index_tests\",
+]
+";
+    let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
+    let id = |name: &str| lock.named(name).next().expect("locked");
+    let pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
+        Package {
+            name: t(name),
+            edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
+            lib: Some(Lib { crate_name: t(name), root: t("src/lib.rs"), proc_macro: false }),
+            bins: Vec::new_in(a()),
+            extras: Vec::new_in(a()),
+            build: None,
+            links: None,
+            features: Vec::new_in(a()),
+            deps,
+            meta: crate::PackageMeta::unstated(a()),
+            patched_from: Vec::new_in(a()),
+        }
+    };
+    let dep = |key: &str, source: DepSource<'static>| Dep {
+        key: t(key),
+        package: t(key),
+        kind: DepKind::Normal,
+        platform: None,
+        optional: false,
+        default_features: true,
+        features: Vec::new_in(a()),
+        source,
+    };
+    let target = mac();
+    let mut roots = Vec::new_in(a());
+    roots.push(id("app"));
+    let asked = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
+    res.member(id("app"), pkg("app", vec_t![dep("tables", DepSource::Registry { req: Some(t("1")) })])).expect("member app");
+    res.package(id("tables"), Some(pkg("tables", vec_t![dep("index_tests", DepSource::OutsideAnchor { path: t("../tests") })]))).expect("package tables");
+    match res.pass().expect("a registry package's path is not followed") {
+        Pass::Need(ids) => assert!(ids.contains(&id("index_tests")), "index_tests is asked of the registry"),
+        Pass::Done(_) | Pass::Partial(_) => panic!("a graph without the unanswered registry package"),
+    }
+}
+
 #[test]
 fn disambiguates_same_name_git_deps_patched_to_different_paths() {
     const LOCK: &str = r#"version = 4
@@ -1788,7 +1859,8 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
         cfg.push(CfgAtom::pair("target_env", "p1", a()));
         cfg.push(CfgAtom::pair("target_arch", "wasm64", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        // A feature the target turns on: `bitflags` declares it, `libc` does not.
+        TargetDesc::new("wasm64-blaze-wasip1", cfg, a()).turning_on(&[("bitflags", "custom"), ("libc", "custom")])
     };
 
     let ps = vec_t![
@@ -1813,7 +1885,7 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
             .dep(dep("libc").on("cfg(target_os = \"wasi\")").no_default())
             .dep(dep("libc_errno").package("errno").on("cfg(target_os = \"wasi\")").no_default()),
         // 3: bitflags
-        pkg("bitflags").feature("std", &[]),
+        pkg("bitflags").feature("std", &[]).feature("custom", &[]),
         // 4: linux_raw_sys
         pkg("linux_raw_sys"),
         // 5: libc (has its own build.rs and `std` feature!)
@@ -1874,6 +1946,15 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
     wasm_dep_names.extend(wasm_rustix.deps.iter().map(|d| d.name.as_str()));
     assert_eq!(wasm_dep_names.as_slice(), ["bitflags", "libc", "libc_errno"]);
     assert!(wasm_rustix.build_script.is_some(), "rustix_like build script kept");
+
+    let bitflags = |graph: &UnitGraph<'_>| {
+        let unit = graph.units.iter().find(|u| u.name.as_str() == "bitflags" && u.kind == UnitKind::Lib).expect("bitflags");
+        let mut names: Vs<Txt> = Vec::new_in(a());
+        names.extend(unit.features.iter().map(|f| Txt::from_str_in(f.as_str(), a())));
+        names
+    };
+    assert_eq!(bitflags(&wasm_graph).as_slice(), ["custom", "std"], "the target turns `custom` on where it is declared");
+    assert_eq!(bitflags(&host_graph).as_slice(), ["std"], "and no other target does");
 
     let libc_dep = wasm_rustix.deps.iter().find(|d| d.name.as_str() == "libc").expect("libc dep");
     let libc_unit = &wasm_graph.units[libc_dep.unit.index()];

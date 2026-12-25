@@ -700,6 +700,8 @@ pub enum SpawnRefusal {
     NoSandbox { program: String, args: Vec<String>, why: blaze_spawn::NoSandbox },
     /// The executor refused the spawn: its refusal's Display.
     Executor(String),
+    /// A program of this machine the script is granted (D240) gave no answer: why, naming it.
+    Machine { args: Vec<String>, why: String },
     /// A derived fact (pkg-config, `sw_vers`, a compiler's identity) not answered: why.
     Fact { program: String, args: Vec<String>, why: String },
     /// A spawn for the executor from a script whose workspace is a folder on disk, whose
@@ -774,6 +776,7 @@ impl core::fmt::Display for SpawnRefusal {
                 args.join(" ")
             ),
             SpawnRefusal::Executor(why) => write!(f, "spawned a program the deterministic sandbox refused: {why}"),
+            SpawnRefusal::Machine { args, why } => write!(f, "spawned a program of this machine with {args:?}: {why} (D240)"),
             SpawnRefusal::Fact { program, args, why } => write!(f, "spawned `{program} {}`, a derived fact blaze does not answer: {why}", args.join(" ")),
             SpawnRefusal::TreeOnDisk { program, args } => write!(
                 f,
@@ -1379,6 +1382,16 @@ impl ScriptSandbox {
         let Ok(program) = core::str::from_utf8(program) else {
             return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::NotUtf8("the program")))));
         };
+        // D240: a program of the machine it is granted is there or not as the machine has it.
+        let script = Arc::clone(&self.script);
+        if let Some(tool) = script.spawn_setting.machine_tools.iter().find(|tool| tool.is(program)) {
+            if !tool.is_there() {
+                for read in tool.reads() {
+                    self.record(read.subject.clone(), read.digest);
+                }
+            }
+            return Ok(tool.is_there());
+        }
         let found = self.look_up(program)?;
         if !found {
             let subject = crate::spawn_route::absent_subject(&self.script.host, program);
@@ -1410,13 +1423,15 @@ impl ScriptSandbox {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let name = program.rsplit('/').next().unwrap_or(program);
-        let found = self.look_up(program)?;
+        let machine = self.script.spawn_setting.machine_tools.iter().any(|tool| tool.is(program) && tool.is_there());
+        let found = machine || self.look_up(program)?;
         let routed = crate::spawn_route::route_with_stdin(
             program,
             &args_text,
             !spawned.stdin.is_empty(),
             self.script.c_mode,
             found,
+            machine,
             self.script.spawner.is_some(),
         );
         let (code, stdout, stderr): (i32, Vec<u8>, Vec<u8>) = match routed {
@@ -1506,6 +1521,7 @@ impl ScriptSandbox {
             }
             crate::spawn_route::Route::Fact(fact) => return self.spawn_fact(&fact, program, args, &spawned),
             crate::spawn_route::Route::Deferred => return self.spawn_deferred(program, &spawned),
+            crate::spawn_route::Route::Machine => return self.spawn_machine(program, args, &spawned),
             crate::spawn_route::Route::Executor => return self.spawn_executor(program, args, &spawned),
             crate::spawn_route::Route::Refused => {
                 let why = self.script.spawn_setting.no_sandbox();

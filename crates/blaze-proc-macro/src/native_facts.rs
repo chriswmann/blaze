@@ -145,7 +145,7 @@ pub struct ShimRun {
 /// (`None`: every fact question is refused by name) and `rustc`/`cargo` from the run's key's
 /// answers: `host` and `table` (D235, [`fact_shim::KEYED`]), the same the key's
 /// `probe::answers_id` holds. A program one of the run's granted `tools` is (its row's name, or
-/// its program's file name: pkg-config's row is `/usr/bin/pkgconf`) gets no link: the script
+/// its program's file name; `pkgconf` is another name of pkg-config's) gets no link: the script
 /// starts the real tool, whose reads its traced run keys (D235), never the shim's answer.
 #[expect(clippy::too_many_arguments, reason = "the run's folder: each argument one input of it")]
 pub fn prepare(
@@ -158,7 +158,7 @@ pub fn prepare(
     tools: &[blaze_build_script::host_tools::HostTool<'_>],
     alloc: Alloc<'_>,
 ) -> Result<ShimRun, NativeFactsError> {
-    let granted = |program: &&str| tools.iter().any(|tool| tool.name == *program || tool.path.rsplit('/').next() == Some(*program));
+    let granted = |program: &&str| tools.iter().any(|tool| tool.name == *program || tool.path.rsplit('/').next() == Some(*program) || (tool.name == "pkg-config" && *program == "pkgconf"));
     let linked = || PROGRAMS.iter().chain(KEYED.iter()).filter(move |program| !granted(program));
     let parent = blaze_own::format_in!(alloc, "{work}/facts");
     std::fs::create_dir_all(parent.as_str()).map_err(files(parent.as_str()))?;

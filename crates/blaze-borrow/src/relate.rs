@@ -157,6 +157,9 @@ pub const MOST_WALK_DEPTH: u32 = 256;
 pub const MOST_BOUND_PAIRS: usize = 32;
 /// How deep impls' where-clauses nest (an impl's clause tied through another impl ..; rule 18).
 pub const MOST_IMPL_NESTING: u32 = 32;
+/// The most where-clauses of one impl whose projections are put in the order they bind
+/// ([`Walk::impl_where`]; rule 18): past it, refused by name.
+pub const MOST_IMPL_PROJECTIONS: usize = 256;
 
 /// A region ready to emit.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2787,18 +2790,73 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         res
     }
 
+    /// Whether the projection clause `proj` of the impl read in `env` names, in its
+    /// `[Self, A..]`, a type parameter of the impl nothing has bound yet. Only the clause's own
+    /// text is walked: what a parameter is bound to holds none of the impl's.
+    fn reads_unbound(&self, proj: Side<'c>, env: EnvId) -> Result<bool, Refused> {
+        let mut stack = [proj.ty; WALK_STACK_CAP];
+        let mut sp = 0usize;
+        let kids = self.kids_of(proj)?;
+        let args = kids.len().checked_sub(1).ok_or(self.malformed(proj.ty, Bad::NotOfKind))?;
+        for k in 0..args {
+            *stack.get_mut(sp).ok_or(self.malformed(proj.ty, Bad::StepBound))? = kids.get(k).ok_or(self.malformed(proj.ty, Bad::NotOfKind))?;
+            sp += 1;
+        }
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            let at = Side { ty: stack[top], slots: proj.slots };
+            if let PNode::Param(param) = self.node(at)? {
+                if matches!(self.envs.type_of(env, param).map_err(|w| self.malformed(at.ty, w))?, TypeAt::Unbound { .. }) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let kids = self.kids_of(at)?;
+            for k in 0..kids.len() {
+                *stack.get_mut(sp).ok_or(self.malformed(proj.ty, Bad::StepBound))? = kids.get(k).ok_or(self.malformed(proj.ty, Bad::NotOfKind))?;
+                sp += 1;
+            }
+        }
+        Ok(false)
+    }
+
     fn impl_where_in(&mut self, w: crate::inst::ImplWhere<'c>, trait_: ItemKey, node: PTy, env: EnvId) -> Result<(), Refused> {
         // Projection clauses FIRST: an impl type parameter that only appears in a projection
         // where-clause (`impl<'a, I, T: 'a + Clone> Iterator for Cloned<I> where I: Iterator<Item = &'a T>`)
-        // is bound by `proj_of` before `T: 'a` and `T: Clone` read `T`.
-        for cv in w.views {
-            let subject = w.outlives.iter().any(|o| matches!(*o, Outlives::Type { clause, .. } if clause == cv.nth));
-            if subject {
-                continue;
-            }
-            let side = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env } };
-            if matches!(self.node(side)?, PNode::ExProj { .. }) {
+        // is bound by `proj_of` before `T: 'a` and `T: Clone` read `T`. One such clause may bind
+        // what another reads, whichever is written first (`impl<A, B, S, S2> Sub<Arr<S2>> for
+        // &Arr<S> where A: Sub<B, Output = A>, S: Data<Elem = A>, S2: Data<Elem = B>`): a clause
+        // waits while its `[Self, A..]` names a parameter nothing has bound. Where every one left
+        // waits, the first is related as it is, and its refusal names the parameter.
+        let mut related = [false; MOST_IMPL_PROJECTIONS];
+        loop {
+            let mut waiting = None;
+            let mut any = false;
+            for (at, cv) in w.views.iter().enumerate() {
+                let side = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env } };
+                if !matches!(self.node(side)?, PNode::ExProj { .. }) || w.outlives.iter().any(|o| matches!(*o, Outlives::Type { clause, .. } if clause == cv.nth)) {
+                    continue;
+                }
+                match related.get(at) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return Err(self.malformed(node, Bad::StepBound)),
+                }
+                if self.reads_unbound(side, env)? {
+                    waiting = waiting.or(Some((at, side, cv.binders)));
+                    continue;
+                }
+                related[at] = true;
+                any = true;
                 self.proj_of(side, cv.binders)?;
+            }
+            match waiting {
+                None => break,
+                Some(_) if any => {}
+                Some((at, side, binders)) => {
+                    related[at] = true;
+                    self.proj_of(side, binders)?;
+                }
             }
         }
         for &(long, short) in w.params {

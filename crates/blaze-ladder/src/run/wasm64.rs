@@ -5,10 +5,19 @@
 //! sealed `DatumView` statics, thread-locals, and vtables directly into a runnable `wasm64`
 //! (`memory64`) `.wasm` binary via [`blaze_export::lir_wasm64::compile_lir_wasm64`].
 //!
+//! A C function no crate of the program defines is imported from the module the caller's resolver
+//! names; one it resolves to [`ABSENT_C_MODULE`] belongs to a library this side has not (D237),
+//! and its import stops the guest naming it. A Rust function whose own body does not build is an
+//! import of the same kind ([`UNBUILT_FN_MODULE`], D239): only a call of it stops the guest. So
+//! is a WASI function called with other types than the host's ([`MISTYPED_C_MODULE`]: the `wasi`
+//! crate 0.11's pointers are 32 bits wide). A root that does not build refuses the module.
+//!
 //! Pure sans-IO, explicit allocator only, zero `unsafe`, zero recursion.
 
 use core::fmt;
 
+use blaze_build_script::guest_stops::{ABSENT_C_MODULE, MISTYPED_C_MODULE, UNBUILT_FN_MODULE};
+use blaze_build_script::wasi64::{self, WASI64_MODULE};
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{Space, Symbol};
 use blaze_export::lir_wasm64::{
@@ -78,6 +87,8 @@ pub struct Wasm64BuildOpts<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Wasm64BuildOut {
     pub func_count: usize,
+    /// The functions reached and not built, each an import that stops the guest naming it.
+    pub unbuilt_count: usize,
     pub static_count: usize,
     pub import_count: usize,
     pub exported: Wasm64Exported,
@@ -92,6 +103,8 @@ pub enum Wasm64BuildError {
     UnresolvedSymbol { space: &'static str, symbol: [u8; 32] },
     UnresolvedImport { name_hash: [u8; 32], name: [u8; 64], name_len: u8, what: &'static str },
     ImportSigMismatch { what: &'static str },
+    /// Two functions call the import `name` with different signatures.
+    ImportConflict { name: [u8; 64], name_len: u8 },
     CallSigMismatch {
         caller: u32,
         inst: usize,
@@ -159,6 +172,10 @@ impl fmt::Display for Wasm64BuildError {
                     write!(f, "wasm64 link: {what} `{shown}` (name hash {}) (wasm64.rs)", Hex(name_hash))
                 }
             }
+            Wasm64BuildError::ImportConflict { name, name_len } => {
+                let shown = core::str::from_utf8(&name[..usize::from(*name_len)]).unwrap_or("");
+                write!(f, "wasm64 link: the import `{shown}` is called with different signatures by two functions (wasm64.rs)")
+            }
             Wasm64BuildError::ImportSigMismatch { what } => {
                 write!(f, "wasm64 link: import signature mismatch: {what} (wasm64.rs)")
             }
@@ -207,40 +224,6 @@ pub fn default_wasm64_import(c_name: &str) -> Option<(&'static str, &'static str
         }
         "__blaze_wasm64_heap_base" => Some((INTRINSIC_MODULE, "heap_base")),
 
-        // wasi_snapshot_preview1_64
-        "args_get" => Some(("wasi_snapshot_preview1_64", "args_get")),
-        "args_sizes_get" => Some(("wasi_snapshot_preview1_64", "args_sizes_get")),
-        "clock_res_get" => Some(("wasi_snapshot_preview1_64", "clock_res_get")),
-        "clock_time_get" => Some(("wasi_snapshot_preview1_64", "clock_time_get")),
-        "environ_get" => Some(("wasi_snapshot_preview1_64", "environ_get")),
-        "environ_sizes_get" => Some(("wasi_snapshot_preview1_64", "environ_sizes_get")),
-        "fd_close" => Some(("wasi_snapshot_preview1_64", "fd_close")),
-        "fd_datasync" => Some(("wasi_snapshot_preview1_64", "fd_datasync")),
-        "fd_fdstat_get" => Some(("wasi_snapshot_preview1_64", "fd_fdstat_get")),
-        "fd_fdstat_set_flags" => Some(("wasi_snapshot_preview1_64", "fd_fdstat_set_flags")),
-        "fd_filestat_get" => Some(("wasi_snapshot_preview1_64", "fd_filestat_get")),
-        "fd_filestat_set_size" => Some(("wasi_snapshot_preview1_64", "fd_filestat_set_size")),
-        "fd_prestat_dir_name" => Some(("wasi_snapshot_preview1_64", "fd_prestat_dir_name")),
-        "fd_prestat_get" => Some(("wasi_snapshot_preview1_64", "fd_prestat_get")),
-        "fd_read" => Some(("wasi_snapshot_preview1_64", "fd_read")),
-        "fd_readdir" => Some(("wasi_snapshot_preview1_64", "fd_readdir")),
-        "fd_seek" => Some(("wasi_snapshot_preview1_64", "fd_seek")),
-        "fd_sync" => Some(("wasi_snapshot_preview1_64", "fd_sync")),
-        "fd_tell" => Some(("wasi_snapshot_preview1_64", "fd_tell")),
-        "fd_write" => Some(("wasi_snapshot_preview1_64", "fd_write")),
-        "path_create_directory" => Some(("wasi_snapshot_preview1_64", "path_create_directory")),
-        "path_filestat_get" => Some(("wasi_snapshot_preview1_64", "path_filestat_get")),
-        "path_link" => Some(("wasi_snapshot_preview1_64", "path_link")),
-        "path_open" => Some(("wasi_snapshot_preview1_64", "path_open")),
-        "path_readlink" => Some(("wasi_snapshot_preview1_64", "path_readlink")),
-        "path_remove_directory" => Some(("wasi_snapshot_preview1_64", "path_remove_directory")),
-        "path_rename" => Some(("wasi_snapshot_preview1_64", "path_rename")),
-        "path_unlink_file" => Some(("wasi_snapshot_preview1_64", "path_unlink_file")),
-        "poll_oneoff" => Some(("wasi_snapshot_preview1_64", "poll_oneoff")),
-        "proc_exit" => Some(("wasi_snapshot_preview1_64", "proc_exit")),
-        "random_get" => Some(("wasi_snapshot_preview1_64", "random_get")),
-        "sched_yield" => Some(("wasi_snapshot_preview1_64", "sched_yield")),
-
         // blaze_build_script_64
         "blaze_bs_found" | "blaze_found" => Some(("blaze_build_script_64", "found")),
         "blaze_bs_spawn" | "blaze_spawn" => Some(("blaze_build_script_64", "spawn")),
@@ -274,7 +257,7 @@ pub fn default_wasm64_import(c_name: &str) -> Option<(&'static str, &'static str
         "host_caps" | "blaze_host_caps" => Some((HOST_MODULE, "host_caps")),
         "host_log" | "blaze_host_log" => Some((HOST_MODULE, "host_log")),
 
-        _ => None,
+        _ => wasi64::preview1(c_name).map(|(field, _)| (WASI64_MODULE, field)),
     }
 }
 
@@ -682,6 +665,21 @@ struct OwnedFunc<'a> {
     built: BuiltLir<Alloc<'a>>,
 }
 
+/// A function the closure reaches and its body could not be built, imported from
+/// [`UNBUILT_FN_MODULE`]: a call of it stops the guest naming it (D239). What a target lacks
+/// makes most of them: tokio has no `TcpStream::connect` on any wasm target, and a macro that
+/// links a database client reaches a call of it that no expansion makes.
+struct Unbuilt<'a> {
+    symbol: Symbol,
+    place: u32,
+    /// The import's name: `<symbol's first bytes> <path>: <why>` (two functions may share both).
+    field: blaze_own::AString<'a>,
+    /// The signature of a direct call of it; none when only its address is taken (as
+    /// [`absent_sig`]: a call through the address stops at the call's own signature check).
+    params: AVec<'a, ValType>,
+    results: AVec<'a, ValType>,
+}
+
 struct OwnedDatum<'a> {
     symbol: Symbol,
     encoded: AVec<'a, u8>,
@@ -694,10 +692,10 @@ struct PreparedStatic<'a> {
     relocs: AVec<'a, LirWasm64StaticReloc>,
 }
 
-struct OwnedImport<'a> {
+struct OwnedImport<'s, 'a> {
     place: u32,
-    module: &'static str,
-    field: &'static str,
+    module: &'s str,
+    field: blaze_own::AString<'a>,
     params: AVec<'a, ValType>,
     results: AVec<'a, ValType>,
 }
@@ -844,6 +842,87 @@ fn find_call_site_sig<'a>(
     Ok(found)
 }
 
+/// An absent C function ([`ABSENT_C_MODULE`]) by name, with its signature at a direct call.
+type AbsentSig<'s, 'a> = (&'s str, AVec<'a, ValType>, AVec<'a, ValType>);
+
+/// Each absent C function called directly by one of `funcs`, with that call's signature, found
+/// before any import is made: one function may only take the address another calls.
+fn absent_call_sigs<'s, 'a>(
+    funcs: &[OwnedFunc<'a>],
+    resolve_import: &mut impl FnMut(&str) -> Option<(&'s str, &'s str)>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, AbsentSig<'s, 'a>>, Wasm64BuildError> {
+    let mut sigs: AVec<'a, AbsentSig<'s, 'a>> = Vec::new_in(alloc);
+    for f in funcs {
+        let view = f.built.func.view();
+        for (at, rec) in view.refs.iter().enumerate() {
+            if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+                continue;
+            }
+            let Some(Callee::C(c_name)) = f.built.callee_at(rec.place) else { continue };
+            let Some((ABSENT_C_MODULE, name)) = resolve_import(c_name) else { continue };
+            if sigs.iter().any(|(n, _, _)| *n == name) {
+                continue;
+            }
+            let at = u32::try_from(at).map_err(|_| Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "ref index" }))?;
+            if let Some((params, results)) = find_call_site_sig(view, RefId(at), alloc)? {
+                sigs.push((name, params, results));
+            }
+        }
+    }
+    Ok(sigs)
+}
+
+/// `name`'s signature among `sigs`; one no function calls directly, its address alone taken, is
+/// given none: a call through the address then stops the guest at the call's own signature
+/// check, before the function is entered.
+fn absent_sig<'a>(sigs: &[AbsentSig<'_, 'a>], name: &str, alloc: Alloc<'a>) -> (AVec<'a, ValType>, AVec<'a, ValType>) {
+    let (mut params, mut results) = (Vec::new_in(alloc), Vec::new_in(alloc));
+    if let Some((_, p, r)) = sigs.iter().find(|(n, _, _)| *n == name) {
+        params.extend_from_slice(p);
+        results.extend_from_slice(r);
+    }
+    (params, results)
+}
+
+/// Gives each of `unbuilt` the signature of the first direct call of it in `funcs` (by its symbol,
+/// or by the C name in `rust_c_fns` it is exported under).
+fn unbuilt_sigs<'a>(
+    funcs: &[OwnedFunc<'a>],
+    func_by_sym: &[([u8; 32], u32)],
+    rust_c_fns: &[(&str, u32)],
+    unbuilt: &mut [Unbuilt<'a>],
+    alloc: Alloc<'a>,
+) -> Result<(), Wasm64BuildError> {
+    let Some(base) = unbuilt.first().map(|one| one.place) else { return Ok(()) };
+    let mut signed: AVec<'a, bool> = Vec::with_capacity_in(unbuilt.len(), alloc);
+    signed.resize(unbuilt.len(), false);
+    for f in funcs {
+        let view = f.built.func.view();
+        for (at, rec) in view.refs.iter().enumerate() {
+            if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+                continue;
+            }
+            let place = match f.built.callee_at(rec.place) {
+                Some(Callee::Symbol(symbol)) => find_place_by_sym(func_by_sym, symbol.0),
+                Some(Callee::C(name)) => find_export_place(rust_c_fns, name),
+                None => None,
+            };
+            let Some(nth) = place.and_then(|place| place.checked_sub(base)) else { continue };
+            let nth = nth as usize;
+            let (Some(one), Some(signed)) = (unbuilt.get_mut(nth), signed.get_mut(nth)) else { continue };
+            if *signed {
+                continue;
+            }
+            let at = u32::try_from(at).map_err(|_| Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "ref index" }))?;
+            if let Some((params, results)) = find_call_site_sig(view, RefId(at), alloc)? {
+                (one.params, one.results, *signed) = (params, results, true);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn builtin_import_sig(module: &str, field: &str) -> Option<(&'static [ValType], &'static [ValType])> {
     if module == INTRINSIC_MODULE {
         return match field {
@@ -863,22 +942,22 @@ fn builtin_import_sig(module: &str, field: &str) -> Option<(&'static [ValType], 
     None
 }
 
-fn intern_import<'a>(
-    imports: &mut AVec<'a, OwnedImport<'a>>,
+fn intern_import<'s, 'a>(
+    imports: &mut AVec<'a, OwnedImport<'s, 'a>>,
     import_place_base: u32,
-    module: &'static str,
-    field: &'static str,
+    module: &'s str,
+    field: blaze_own::AString<'a>,
     params: AVec<'a, ValType>,
     results: AVec<'a, ValType>,
 ) -> Result<u32, Wasm64BuildError> {
     for imp in imports.iter() {
-        if imp.module == module && imp.field == field {
+        if imp.module == module && imp.field.as_str() == field.as_str() {
             if imp.params.as_slice() != params.as_slice()
                 || imp.results.as_slice() != results.as_slice()
             {
-                return Err(Wasm64BuildError::ImportSigMismatch {
-                    what: "import called with conflicting signatures across functions",
-                });
+                let (mut name, len) = ([0u8; 64], field.len().min(64));
+                name[..len].copy_from_slice(&field.as_bytes()[..len]);
+                return Err(Wasm64BuildError::ImportConflict { name, name_len: len as u8 });
             }
             return Ok(imp.place);
         }
@@ -889,6 +968,59 @@ fn intern_import<'a>(
         .ok_or(Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "import place" }))?;
     imports.push(OwnedImport { place, module, field, params, results });
     Ok(place)
+}
+
+/// The types of the WASI function `field` at 64-bit pointers; `None` for a function it has not.
+fn wasi_sig<'a>(field: &str, alloc: Alloc<'a>) -> Option<(AVec<'a, ValType>, AVec<'a, ValType>)> {
+    let (_, letters) = wasi64::preview1(field)?;
+    let (mut params, mut results) = (Vec::new_in(alloc), Vec::new_in(alloc));
+    params.extend(letters.bytes().map(|letter| if letter == b'i' { ValType::I32 } else { ValType::I64 }));
+    results.resize(wasi64::answers(field), ValType::I32);
+    Some((params, results))
+}
+
+/// `field` with the types a call of it gives and takes: `poll_oneoff(i32, i32, i32, i32) -> (i32)`.
+fn typed_field<'a>(field: &str, params: &[ValType], results: &[ValType], alloc: Alloc<'a>) -> blaze_own::AString<'a> {
+    let mut out = blaze_own::String::from_str_in(field, alloc);
+    for (open, types) in [("(", params), (" -> (", results)] {
+        out.push_str(open);
+        for (at, ty) in types.iter().enumerate() {
+            out.push_str(if at == 0 { "" } else { ", " });
+            out.push_str(match ty {
+                ValType::I32 => "i32",
+                ValType::I64 => "i64",
+                ValType::F32 => "f32",
+                ValType::F64 => "f64",
+            });
+        }
+        out.push(')');
+    }
+    out
+}
+
+/// The import a C function called with `params` and `results` is. A WASI function called with
+/// other types than the host's names no function of it, so its import stops the guest
+/// ([`MISTYPED_C_MODULE`]). An absent C function ([`ABSENT_C_MODULE`]) that two crates declare
+/// differently is one import for each declaration: each stops the guest all the same.
+fn intern_c_import<'s, 'a>(
+    imports: &mut AVec<'a, OwnedImport<'s, 'a>>,
+    import_place_base: u32,
+    module: &'s str,
+    field: &str,
+    (params, results): (AVec<'a, ValType>, AVec<'a, ValType>),
+    alloc: Alloc<'a>,
+) -> Result<u32, Wasm64BuildError> {
+    let differs = |(p, r): (&[ValType], &[ValType])| p != params.as_slice() || r != results.as_slice();
+    let (module, field) = if module == WASI64_MODULE && wasi_sig(field, alloc).is_some_and(|(p, r)| differs((p.as_slice(), r.as_slice()))) {
+        (MISTYPED_C_MODULE, typed_field(field, params.as_slice(), results.as_slice(), alloc))
+    } else if module == ABSENT_C_MODULE
+        && imports.iter().any(|imp| imp.module == module && imp.field.as_str() == field && differs((imp.params.as_slice(), imp.results.as_slice())))
+    {
+        (module, typed_field(field, params.as_slice(), results.as_slice(), alloc))
+    } else {
+        (module, blaze_own::String::from_str_in(field, alloc))
+    };
+    intern_import(imports, import_place_base, module, field, params, results)
 }
 
 /// Iteratively copies `ty` (including compound types) from `src` into `dst` builder.
@@ -1047,12 +1179,12 @@ fn enqueue_unique<'a>(
     clippy::too_many_arguments,
     reason = "whole-program wasm64 linker over walk, grant closure, maker, options, import resolver, output buffer, and allocator"
 )]
-pub fn compile_walk_to_wasm64<'a, 'n, G, T>(
+pub fn compile_walk_to_wasm64<'a, 'n, 's, G, T>(
     walk: &Walk<'_>,
     grant_of: impl FnMut(ItemKey) -> Option<G>,
     maker: &mut Maker<'n, G, T>,
     opts: &Wasm64BuildOpts<'_>,
-    resolve_import: impl FnMut(&str) -> Option<(&'static str, &'static str)>,
+    resolve_import: impl FnMut(&str) -> Option<(&'s str, &'s str)>,
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
 ) -> Result<Wasm64BuildOut, Wasm64BuildError>
@@ -1090,13 +1222,13 @@ pub fn fn_symbol_of_item<'a>(item: ItemKey, alloc: Alloc<'a>) -> Result<Symbol, 
     clippy::too_many_arguments,
     reason = "single-pass wasm64 compiler over explicit root items, grant closure, maker, options, import resolver, output buffer, and allocator"
 )]
-pub fn compile_items_to_wasm64<'a, 'n, G, T>(
+pub fn compile_items_to_wasm64<'a, 'n, 's, G, T>(
     root_fns: &[ItemKey],
     root_statics: &[ItemKey],
     grant_of: impl FnMut(ItemKey) -> Option<G>,
     maker: &mut Maker<'n, G, T>,
     opts: &Wasm64BuildOpts<'_>,
-    resolve_import: impl FnMut(&str) -> Option<(&'static str, &'static str)>,
+    resolve_import: impl FnMut(&str) -> Option<(&'s str, &'s str)>,
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
 ) -> Result<Wasm64BuildOut, Wasm64BuildError>
@@ -1124,12 +1256,12 @@ where
     clippy::too_many_arguments,
     reason = "single-pass wasm64 compiler over roots, grant closure, maker, options, import resolver, output buffer, and allocator"
 )]
-pub fn compile_roots_to_wasm64<'a, 'n, G, T>(
+pub fn compile_roots_to_wasm64<'a, 'n, 's, G, T>(
     roots: &Roots<'_>,
     grant_of: impl FnMut(ItemKey) -> Option<G>,
     maker: &mut Maker<'n, G, T>,
     opts: &Wasm64BuildOpts<'_>,
-    resolve_import: impl FnMut(&str) -> Option<(&'static str, &'static str)>,
+    resolve_import: impl FnMut(&str) -> Option<(&'s str, &'s str)>,
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
 ) -> Result<Wasm64BuildOut, Wasm64BuildError>
@@ -1152,14 +1284,14 @@ where
     clippy::too_many_arguments,
     reason = "internal whole-program wasm64 worklist linker"
 )]
-fn compile_worklist_to_wasm64<'a, 'n, G, T>(
+fn compile_worklist_to_wasm64<'a, 'n, 's, G, T>(
     mut queue: AVec<'a, WorkItem<'a>>,
     mut seen_syms: AVec<'a, [u8; 32]>,
     lang_start_shim: Option<(Symbol, Symbol)>,
     mut grant_of: impl FnMut(ItemKey) -> Option<G>,
     maker: &mut Maker<'n, G, T>,
     opts: &Wasm64BuildOpts<'_>,
-    mut resolve_import: impl FnMut(&str) -> Option<(&'static str, &'static str)>,
+    mut resolve_import: impl FnMut(&str) -> Option<(&'s str, &'s str)>,
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
 ) -> Result<Wasm64BuildOut, Wasm64BuildError>
@@ -1197,12 +1329,15 @@ where
         );
         crt_start_sym = Some(sym);
     }
+    // A root's own refusal is the module's: nothing asks for a macro whose entry is not there.
+    let root_count = queue.len();
 
     // 1. Single-pass transitive closure: lower every reached function to verified LIR and
     //    materialize every reached static/TLS/vtable, discovering Rust-to-Rust `extern "C"`
     //    callees and foreign statics on demand.
     let mut funcs: AVec<'a, OwnedFunc<'a>> = Vec::new_in(alloc);
     let mut func_by_sym: AVec<'a, ([u8; 32], u32)> = Vec::new_in(alloc);
+    let mut unbuilt: AVec<'a, Unbuilt<'a>> = Vec::new_in(alloc);
     let mut weak_fn_aliases: AVec<'a, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
     let mut static_datums: AVec<'a, OwnedDatum<'a>> = Vec::new_in(alloc);
     let mut foreign_static_alias: AVec<'a, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
@@ -1270,9 +1405,19 @@ where
                 let mut name_copy: AVec<'a, u8> = Vec::with_capacity_in(name_slice_len, alloc);
                 name_copy.extend_from_slice(queue[head_idx - 1].name.as_slice());
 
-                let built = maker
-                    .build_lir_with_reach_in(&grant, tabled, name_copy.as_slice(), Some(&mut reached_buf), alloc)
-                    .map_err(|error| Wasm64BuildError::BuildLir { symbol: symbol.0, error })?;
+                let built = match maker.build_lir_with_reach_in(&grant, tabled, name_copy.as_slice(), Some(&mut reached_buf), alloc) {
+                    Ok(built) => built,
+                    Err(error) if head_idx > root_count && error.scope() == crate::scope::Scope::One => {
+                        let shown = maker.instance_shown(tabled, name_copy.as_slice());
+                        let path = shown.as_ref().and_then(|shown| shown.item.path()).unwrap_or("a function");
+                        let id = symbol.0.first_chunk::<4>().map_or(0, |id| u32::from_be_bytes(*id));
+                        let mut field = blaze_own::String::new_in(alloc);
+                        let _ = fmt::Write::write_fmt(&mut field, format_args!("{id:08x} {path}: {error}"));
+                        unbuilt.push(Unbuilt { symbol, place: 0, field, params: Vec::new_in(alloc), results: Vec::new_in(alloc) });
+                        continue;
+                    }
+                    Err(error) => return Err(Wasm64BuildError::BuildLir { symbol: symbol.0, error }),
+                };
 
                 for (vsym, vbytes) in built.vtable_data.iter() {
                     push_unique_datum(&mut static_datums, *vsym, vbytes.as_slice(), alloc);
@@ -1527,6 +1672,16 @@ where
             }
         }
     }
+    // Each unbuilt function is an import: its place is among them, above every function's.
+    let unbuilt_base = u32::try_from(funcs.len().saturating_add(IMPORT_PLACE_RESERVE))
+        .map_err(|_| Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "import place base" }))?;
+    for (at, one) in unbuilt.iter_mut().enumerate() {
+        one.place = u32::try_from(at)
+            .ok()
+            .and_then(|at| unbuilt_base.checked_add(at))
+            .ok_or(Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "import place" }))?;
+        func_by_sym.push((one.symbol.0, one.place));
+    }
     func_by_sym.sort_unstable();
     if !weak_fn_aliases.is_empty() {
         for &(weak_sym, winner_sym) in weak_fn_aliases.iter() {
@@ -1626,9 +1781,13 @@ where
     };
 
     // 4. Rewrite every function's `refs` table into unified module places and intern host imports.
-    let import_place_base = u32::try_from(funcs.len().saturating_add(IMPORT_PLACE_RESERVE))
-        .map_err(|_| Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "import place base" }))?;
-    let mut imports: AVec<'a, OwnedImport<'a>> = Vec::new_in(alloc);
+    let import_place_base = u32::try_from(unbuilt.len())
+        .ok()
+        .and_then(|imports| unbuilt_base.checked_add(imports))
+        .ok_or(Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "import place base" }))?;
+    unbuilt_sigs(funcs.as_slice(), func_by_sym.as_slice(), rust_c_fn_to_place.as_slice(), unbuilt.as_mut_slice(), alloc)?;
+    let mut imports: AVec<'a, OwnedImport<'s, 'a>> = Vec::new_in(alloc);
+    let absent_sigs = absent_call_sigs(funcs.as_slice(), &mut resolve_import, alloc)?;
     let mut new_refs: AVec<'a, (u32, u32)> = Vec::new_in(alloc);
     let mut needs_main_void = false;
     let mut needs_call_ctors = false;
@@ -1850,7 +2009,7 @@ where
                                         "unresolved C extern import",
                                     ));
                                 };
-                                let (params, results) =
+                                let sig =
                                     if let Some(sig) = find_call_site_sig(view, ref_id, alloc)? {
                                         sig
                                     } else if let Some((bp, br)) =
@@ -1861,20 +2020,19 @@ where
                                         let mut r = Vec::with_capacity_in(br.len(), alloc);
                                         r.extend_from_slice(br);
                                         (p, r)
+                                    } else if mod_name == ABSENT_C_MODULE {
+                                        absent_sig(absent_sigs.as_slice(), field_name, alloc)
+                                    } else if mod_name == WASI64_MODULE
+                                        && let Some(sig) = wasi_sig(field_name, alloc)
+                                    {
+                                        sig
                                     } else {
                                         return Err(unresolved_import(
                                             c_name,
                                             "C extern referenced without a direct call signature",
                                         ));
                                     };
-                                intern_import(
-                                    &mut imports,
-                                    import_place_base,
-                                    mod_name,
-                                    field_name,
-                                    params,
-                                    results,
-                                )?
+                                intern_c_import(&mut imports, import_place_base, mod_name, field_name, sig, alloc)?
                             }
                         }
                         None => {
@@ -2005,6 +2163,12 @@ where
                             LirWasm64RelocTarget::Static(st_place)
                         } else if t.space == Space::WeakOutside {
                             LirWasm64RelocTarget::Static(NULL_STATIC_PLACE)
+                        } else if let Some(name) = c_name
+                            && let Some((ABSENT_C_MODULE, field_name)) = resolve_import(name)
+                        {
+                            let sig = absent_sig(absent_sigs.as_slice(), field_name, alloc);
+                            let place = intern_c_import(&mut imports, import_place_base, ABSENT_C_MODULE, field_name, sig, alloc)?;
+                            LirWasm64RelocTarget::Func(place)
                         } else {
                             return Err(unresolved_import_hash(
                                 t.symbol.0,
@@ -2087,9 +2251,19 @@ where
     }
 
     let mut lir_imports: AVec<'a, LirWasm64Import<'_>> =
-        Vec::with_capacity_in(imports.len(), alloc);
+        Vec::with_capacity_in(unbuilt.len() + imports.len(), alloc);
     let mut wasm_import_count: usize =
         if opts.include_blaze_host_v1 { HOST_IMPORT_COUNT as usize } else { 0 };
+    for one in unbuilt.iter() {
+        wasm_import_count += 1;
+        lir_imports.push(LirWasm64Import {
+            place: one.place,
+            module: UNBUILT_FN_MODULE,
+            field: one.field.as_str(),
+            params: one.params.as_slice(),
+            results: one.results.as_slice(),
+        });
+    }
     for imp in imports.iter() {
         if imp.module != INTRINSIC_MODULE
             && !(opts.include_blaze_host_v1 && imp.module == HOST_MODULE)
@@ -2099,7 +2273,7 @@ where
         lir_imports.push(LirWasm64Import {
             place: imp.place,
             module: imp.module,
-            field: imp.field,
+            field: imp.field.as_str(),
             params: imp.params.as_slice(),
             results: imp.results.as_slice(),
         });
@@ -2142,7 +2316,7 @@ where
                             imports
                                 .iter()
                                 .find(|imp| imp.place == target_place)
-                                .map(|imp| imp.field)
+                                .map(|imp| imp.field.as_str())
                         })
                         .or_else(|| shown_storage.as_ref().and_then(|s| s.item.path()));
                     if let Some((tp, tr)) = target_sig {
@@ -2205,6 +2379,7 @@ where
 
     Ok(Wasm64BuildOut {
         func_count: lir_funcs.len(),
+        unbuilt_count: unbuilt.len(),
         static_count: lir_statics.len(),
         import_count: wasm_import_count,
         exported,

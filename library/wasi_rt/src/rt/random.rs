@@ -23,3 +23,14 @@ pub unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) ->
         Err(errno) => Err(NonZeroI32::new(-i32::from(errno.raw())).expect("a WASI error's errno is never 0")),
     }
 }
+
+/// getrandom 0.2's `custom` backend, which a program registers with `register_custom_getrandom!`
+/// elsewhere: fills `len` bytes at `dest` and answers 0, or an error's code. A WASI errno is a
+/// positive code there (its own `wasi` backend's), so `Error::raw_os_error` gives it back.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn __getrandom_custom(dest: *mut u8, len: usize) -> u32 {
+    match wasip1::random_get(dest, len) {
+        Ok(()) => 0,
+        Err(errno) => u32::from(errno.raw()),
+    }
+}

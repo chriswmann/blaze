@@ -1214,7 +1214,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn coerce_many_complete(&mut self, site: u32) -> Result<Ty, Stop> {
         let cm = self.coerce_many[site as usize];
         let final_ty = match cm.final_ty {
-            Some(t) => t,
+            Some(t) => {
+                // A `!` source flowed into the site too: when nothing decides its type by the
+                // end of the body, it falls back as any variable a `!` flowed into
+                // (rules/fallback.rs). `Err(e)?;` is the common one: its `match` has the arm
+                // `Continue(v) => v`, whose type nothing names, and an arm that returns.
+                let open = self.ty.shallow_resolve(t);
+                if cm.first_never != u32::MAX && self.is_ty_var(open) && self.active_inferred_err_var() != Some(open) {
+                    self.diverging.push(open);
+                }
+                t
+            }
             None if cm.first_never != u32::MAX => {
                 let expected = self.ty.shallow_resolve(cm.expected);
                 if self.is_err(expected) {

@@ -1299,7 +1299,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                         }
                     }
                     "link_section" if is_static => {
-                        if matches!(w.meta, AttrMeta::KeyValue | AttrMeta::Unsafe)
+                        if w.meta == AttrMeta::KeyValue
                             && let Some(section) = list_value(w.args, self.edition, self.bump)
                             && let Some(priority) = parse_init_section(section)
                         {
@@ -1539,6 +1539,12 @@ mod tests {
         let export = "#[export_name = \"\\u{1}_exact\"] pub extern \"C\" fn g() {}\n";
         let links = links_of(export, MAC, bump).unwrap_or_else(|e| panic!("refused: {e:?}"));
         assert_eq!(links.exports.iter().map(|e| e.name).collect::<std::vec::Vec<_>>(), ["\u{1}_exact"]);
+        // Written `unsafe(..)` (edition 2024), it is the same attribute; the call form is none.
+        let export = "#[unsafe(export_name = \"wrapped\")] pub extern \"C\" fn g() {}\n";
+        let links = links_of(export, MAC, bump).unwrap_or_else(|e| panic!("refused: {e:?}"));
+        assert_eq!(links.exports.iter().map(|e| e.name).collect::<std::vec::Vec<_>>(), ["wrapped"]);
+        let call = "#[unsafe(export_name(\"wrapped\"))] pub extern \"C\" fn g() {}\n";
+        assert!(matches!(links_of(call, MAC, bump), Err(LinksError::Attr { .. })), "`export_name(..)` names no symbol");
         std::println!("links: link_name read as a string literal: 5 symbols; 4 refusals named");
     }
 

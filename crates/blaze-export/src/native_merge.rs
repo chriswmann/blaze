@@ -49,6 +49,7 @@ use core::fmt;
 use blaze_code::record::Symbol;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Addr56, FixTo as NativeFix, Image, Region, TlsReloc};
+use blaze_native::libraries::Linked;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::elf;
@@ -270,6 +271,8 @@ pub struct MergedElf<'a, 'i> {
     pub(crate) other: AVec<'a, ElfRela>,
     /// Distinct `DT_NEEDED` sonames in image order, `libc.so.6` and `libm.so.6` excluded.
     pub libraries: AVec<'a, AString<'a>>,
+    /// The image's libraries, which state the versions their names are referenced at.
+    pub(crate) linked: &'i [Linked<'i>],
     /// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when `Region::Inits` is non-empty.
     pub(crate) inits: Option<ElfInits>,
     /// Native C TLS template when `.tdata` / `.tbss` is non-empty.
@@ -696,6 +699,7 @@ pub fn merge_elf<'a, 'i>(
         relative,
         other,
         libraries,
+        linked: &image.libraries,
         inits,
         tls,
         static_tls,

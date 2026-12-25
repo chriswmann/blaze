@@ -2,7 +2,8 @@
 //! `perl`, which sha3-asm starts to turn cryptogams' perlasm into assembly). The list's one home
 //! is the pin table's `host_tools` (`pins/clang.json`, [`blaze_pins::CLANG_JSON`]).
 //!
-//! A script whose package is in a tool's `needed_by` is granted read and execute of the tool's
+//! A script whose package is in a tool's `needed_by`, or that is built from a package in its
+//! `used_through`, is granted read and execute of the tool's
 //! resolved real path and read-only of the folders its runtime needs; the tool's binary digest
 //! is in its run key ([`crate::key::HostToolKey`]); its record is filed under
 //! [`RUN_KIND_HOST_TOOL`], the `host-tool` mark, so it stays on this machine: the shared-cache
@@ -97,6 +98,23 @@ pub struct HostTool<'t> {
     pub runs: &'t str,
     /// The packages whose scripts are known to start it, space-separated, sorted.
     pub needed_by: &'t str,
+    /// The packages that start it for the scripts that depend on them, space-separated, sorted
+    /// (`"used_through"`, optional): the `pkg-config` crate starts `pkg-config`, so each script
+    /// with that crate in its closure is granted it. Which scripts those are is the graph's to
+    /// say, not a list's here.
+    pub used_through: &'t str,
+    /// Whether its paths are as distributions spell them, each a link or not
+    /// (`"links": "followed"`): `/usr/bin/sh` is dash on one machine and bash on another. The
+    /// key holds the bytes of the file each leads to, and one of `runs` this machine has not is
+    /// left out of the grant and the key. Otherwise a path that is not its own real path is
+    /// refused.
+    pub links_followed: bool,
+    /// Given to it on its standard input, this makes it read what it reads for any script that
+    /// starts it (`"question"`, optional). Those reads are the program's identity on this
+    /// machine: it is in the key of a module compiled over the outputs of a script that starts
+    /// the program, which runs as a module inside that compile (blaze-proc-macro
+    /// `machine_tool`). A tool without one runs for native scripts alone.
+    pub question: Option<&'t str>,
     /// Whether it starts programs the script wrote under its OUT_DIR (`"runs_out_dir": "yes"`;
     /// D112: sh running configure's test programs): the script granted it may start what is
     /// under its OUT_DIR. Every row says yes or no; nothing is assumed.
@@ -136,9 +154,10 @@ impl<'t> HostTool<'t> {
         out
     }
 
-    /// Whether `package`'s script is known to start it.
-    pub fn needed_by(&self, package: &str) -> bool {
-        self.needed_by.split(' ').any(|p| p == package)
+    /// Whether `package`'s script is known to start it, itself or through one of `closure`, the
+    /// packages the script is built from ([`HostTool::used_through`]).
+    pub fn needed_by(&self, package: &str, closure: &[&str]) -> bool {
+        self.needed_by.split(' ').any(|p| p == package) || self.used_through.split(' ').any(|p| !p.is_empty() && closure.contains(&p))
     }
 }
 
@@ -214,12 +233,22 @@ pub fn host_tools<'t, 'a>(text: &'t str, target: &'t str, alloc: Alloc<'a>) -> R
             return Err(malformed("runs"));
         }
         let needed_by = scalar(body, "needed_by").ok_or(malformed("needed_by"))?;
+        let used_through = scalar(body, "used_through").unwrap_or("");
+        let links_followed = match scalar(body, "links") {
+            None => false,
+            Some("followed") if place == Place::Machine => true,
+            Some(_) => return Err(malformed("links")),
+        };
+        let question = scalar(body, "question");
+        if question.is_some() && place == Place::Shelf {
+            return Err(malformed("question"));
+        }
         let runs_out_dir = match scalar(body, "runs_out_dir") {
             Some("yes") => true,
             Some("no") => false,
             _ => return Err(malformed("runs_out_dir")),
         };
-        out.push(HostTool { name, path, place, env, reads, runs, needed_by, runs_out_dir });
+        out.push(HostTool { name, path, place, env, reads, runs, needed_by, used_through, links_followed, question, runs_out_dir });
     }
     Ok(out)
 }
@@ -260,11 +289,12 @@ pub fn path_folders<'t, 'a>(tools: &[HostTool<'t>], alloc: Alloc<'a>) -> AVec<'a
     out
 }
 
-/// The tools `package`'s script is granted, from `tools` (one target's rows), in order.
-pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) -> AVec<'a, HostTool<'t>> {
+/// The tools `package`'s script is granted, from `tools` (one target's rows), in order;
+/// `closure` names the packages the script is built from ([`crate::native::packages`]).
+pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, closure: &[&str], alloc: Alloc<'a>) -> AVec<'a, HostTool<'t>> {
     let mut out: AVec<'a, HostTool<'t>> = Vec::new_in(alloc);
     for tool in tools {
-        if tool.needed_by(package) {
+        if tool.needed_by(package, closure) {
             out.push(*tool);
         }
     }
@@ -290,13 +320,29 @@ mod tests {
         assert!(!perl.runs_out_dir);
         assert_eq!(perl.read_folders().collect::<std::vec::Vec<_>>(), ["/System/Library/Perl", "/private/var/select/sh"]);
         assert_eq!(perl.programs_in("/shelf", alloc).iter().map(|p| p.as_str()).collect::<std::vec::Vec<_>>(), ["/usr/bin/perl", "/bin/bash", "/bin/sh"]);
-        assert_eq!(granted(&mac, "sha3-asm", alloc).len(), 1);
-        assert_eq!(granted(&mac, "zstd-sys", alloc).len(), 0);
+        assert_eq!(granted(&mac, "sha3-asm", &[], alloc).len(), 1);
+        assert_eq!(granted(&mac, "zstd-sys", &[], alloc).len(), 0);
         // A prefix of a listed package is not the package.
-        assert_eq!(granted(&mac, "sha3", alloc).len(), 0);
+        assert_eq!(granted(&mac, "sha3", &[], alloc).len(), 0);
         assert_eq!(host_tools(PIN, "aarch64-unknown-linux-gnu", alloc).expect("the Linux row").len(), 0);
         assert_eq!(host_tools(PIN, "x86_64-pc-windows-msvc", alloc).err(), Some(HostToolError::NoRow { target: "x86_64-pc-windows-msvc" }));
         println!("host tools: {} {} reads {} for {}", perl.name, perl.path, perl.reads, perl.needed_by);
+    }
+
+    /// `x86_64-unknown-linux-gnu`'s pkg-config goes to every script built from the `pkg-config`
+    /// crate (x11-dl's, alsa-sys's), whatever its own package, and to no other.
+    #[test]
+    fn a_tool_is_granted_through_the_package_that_starts_it() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let linux = host_tools(PIN, "x86_64-unknown-linux-gnu", alloc).expect("the Linux row");
+        let of = |package: &str, closure: &[&str]| granted(&linux, package, closure, alloc).iter().any(|tool| tool.name == "pkg-config");
+        assert!(of("x11-dl", &["pkg-config"]));
+        // openssl-src runs perl and make for each package that builds OpenSSL (openssl-sys).
+        let names = |closure: &[&str]| granted(&linux, "openssl-sys", closure, alloc).iter().map(|tool| (tool.name, tool.links_followed)).collect::<std::vec::Vec<_>>();
+        assert_eq!(names(&["cc", "openssl-src"]), [("make", true), ("perl", true)]);
+        assert_eq!(names(&["cc"]), []);
+        assert!(!of("x11-dl", &["cc", "pkg-config-lite"]));
+        assert!(!of("pkg-config", &[]), "the crate itself has no script that starts it");
     }
 
     /// The mark: a run granted a tool is filed under its own kind word, which `marked` tells
@@ -363,7 +409,7 @@ mod tests {
     fn the_pin_table_grants_tikv_jemalloc_sys_its_shell_tools() {
         let alloc = blaze_own::testing::heap().alloc();
         let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).expect("the macOS row");
-        let jemalloc = granted(&mac, "tikv-jemalloc-sys", alloc);
+        let jemalloc = granted(&mac, "tikv-jemalloc-sys", &[], alloc);
         let names: std::vec::Vec<&str> = jemalloc.iter().map(|t| t.name).collect();
         assert_eq!(names, ["hostname", "make", "nm", "sh", "uname"]);
         let row = |name: &str| *jemalloc.iter().find(|t| t.name == name).expect("a granted row");
@@ -391,7 +437,7 @@ mod tests {
         let out_dir: std::vec::Vec<&str> = jemalloc.iter().filter(|t| t.runs_out_dir).map(|t| t.name).collect();
         assert_eq!(out_dir, ["sh"]);
         assert!(runs_out_dir(&jemalloc));
-        let sha3 = granted(&mac, "sha3-asm", alloc);
+        let sha3 = granted(&mac, "sha3-asm", &[], alloc);
         assert_eq!(sha3.iter().map(|t| t.name).collect::<std::vec::Vec<_>>(), ["perl"]);
         assert!(!runs_out_dir(&sha3));
         println!("jemalloc tools: {}; runs out dir: {}", names.join(" "), out_dir.join(" "));

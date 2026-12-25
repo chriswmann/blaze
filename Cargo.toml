@@ -570,6 +570,7 @@ blaze-radix = { path = "crates/blaze-radix" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
 blaze-remote = { path = "crates/blaze-remote" }
+blaze-resolve = { path = "crates/blaze-resolve" } # Version selection for a workspace with no Cargo.lock, by cargo's rules, sans-IO, and the lock it comes to.
 # The request certificate, its slot and the client's own check, with no compiler in it.
 blaze-rng = { path = "crates/blaze-rng" }
 blaze-sha256 = { path = "crates/blaze-sha256" }

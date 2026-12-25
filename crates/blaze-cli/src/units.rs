@@ -109,6 +109,62 @@ impl Laid<'_> {
     }
 }
 
+/// blaze-manifest's `Layout` of the checkout at `root`, driven to its end: every manifest and
+/// listing it asks for is a row of `rows`, and each manifest's path and text (`None`: no such
+/// file) is given to `answered`. The inner error is what the layout refuses.
+pub(crate) fn read_layout<'l>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    rows: &mut Rows<'_>,
+    frame: &Frame,
+    alloc: Alloc<'l>,
+    answered: &mut dyn FnMut(&str, Option<&str>),
+) -> Result<Result<layout::Units<'l>, LayoutError<'l>>, CliError> {
+    // The workspace's own members read their test, example and bench targets, and the
+    // workspace's root `[patch.*]` and excluded/transitive path packages are discovered too;
+    // a fetched dependency's layout never reads either.
+    let mut layout = match Layout::new("", alloc) {
+        Ok(layout) => layout.with_test_targets().with_path_packages(),
+        Err(error) => return Ok(Err(error)),
+    };
+    for _ in 0..MOST_PASSES {
+        let needs = match layout.pass() {
+            Err(error) => return Ok(Err(error)),
+            Ok(Pass::Done(units)) => return Ok(Ok(units)),
+            Ok(Pass::Need(needs)) => needs,
+        };
+        for need in needs.iter() {
+            match need {
+                Need::Manifest(path) => {
+                    let path = path.as_str();
+                    let mut text = Bytes::new_in(frame, "a manifest");
+                    let found = sweep::read_manifest(cx, root, stamps, path, rows, &mut text)?;
+                    let text = match found {
+                        true => Some(core::str::from_utf8(text.as_slice()).map_err(|_| CliError::Text { what: "a manifest is not UTF-8" })?),
+                        false => None,
+                    };
+                    answered(path, text);
+                    if let Err(error) = layout.manifest(path, text) {
+                        return Ok(Err(error));
+                    }
+                }
+                Need::Listing(dir) => {
+                    let dir = dir.as_str();
+                    let listing = sweep::read_listing(cx, root, stamps, dir, rows, frame)?;
+                    let entries: Option<Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
+                        let mut entries = Vec::with_capacity_in(listing.dirs.len(), frame);
+                        entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
+                        entries
+                    });
+                    layout.listing(dir, entries.as_deref());
+                }
+            }
+        }
+    }
+    Err(CliError::Text { what: "the workspace's layout asked for more than 64 passes" })
+}
+
 /// Read the workspace's layout from the checkout's root: every manifest and listing it asks for
 /// is pushed onto `rows`.
 pub fn lay<'f, 'l>(
@@ -129,55 +185,14 @@ pub fn lay<'f, 'l>(
     let mut paths: Texts<&Frame> = Texts::new_in(frame);
     let mut texts: Texts<&Frame> = Texts::new_in(frame);
     let mut present: Vec<bool, &Frame> = Vec::new_in(frame);
-    let laid = (|| -> Result<Result<layout::Units<'l>, LayoutError<'l>>, CliError> {
-        // The workspace's own members read their test, example and bench targets, and the
-        // workspace's root `[patch.*]` and excluded/transitive path packages are discovered too;
-        // a fetched dependency's layout never reads either.
-        let mut layout = match Layout::new("", alloc) {
-            Ok(layout) => layout.with_test_targets().with_path_packages(),
-            Err(error) => return Ok(Err(error)),
-        };
-        for _ in 0..MOST_PASSES {
-            let needs = match layout.pass() {
-                Err(error) => return Ok(Err(error)),
-                Ok(Pass::Done(units)) => return Ok(Ok(units)),
-                Ok(Pass::Need(needs)) => needs,
-            };
-            for need in needs.iter() {
-                match need {
-                    Need::Manifest(path) => {
-                        let path = path.as_str();
-                        let mut text = Bytes::new_in(frame, "a manifest");
-                        let found = sweep::read_manifest(&cx, root, stamps, path, rows, &mut text)?;
-                        let text = match found {
-                            true => Some(core::str::from_utf8(text.as_slice()).map_err(|_| CliError::Text { what: "a manifest is not UTF-8" })?),
-                            false => None,
-                        };
-                        // A path asked again is answered once (the layout keeps the first).
-                        if !(0..paths.len()).any(|i| paths.text(i) == path) {
-                            paths.push(path);
-                            texts.push(text.unwrap_or(""));
-                            present.push(found);
-                        }
-                        if let Err(error) = layout.manifest(path, text) {
-                            return Ok(Err(error));
-                        }
-                    }
-                    Need::Listing(dir) => {
-                        let dir = dir.as_str();
-                        let listing = sweep::read_listing(&cx, root, stamps, dir, rows, frame)?;
-                        let entries: Option<Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
-                            let mut entries = Vec::with_capacity_in(listing.dirs.len(), frame);
-                            entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
-                            entries
-                        });
-                        layout.listing(dir, entries.as_deref());
-                    }
-                }
-            }
+    let laid = read_layout(&cx, root, stamps, rows, frame, alloc, &mut |path, text| {
+        // A path asked again is answered once (the layout keeps the first).
+        if !(0..paths.len()).any(|i| paths.text(i) == path) {
+            paths.push(path);
+            texts.push(text.unwrap_or(""));
+            present.push(text.is_some());
         }
-        Err(CliError::Text { what: "the workspace's layout asked for more than 64 passes" })
-    })()?;
+    })?;
     let mut members = Vec::new_in(frame);
     let mut path_roots: Vec<(&'f str, u8), &'f Frame> = Vec::new_in(frame);
     let mut member_deps: Vec<crate::unused_deps::MemberDeps<'f>, &'f Frame> = Vec::new_in(frame);
@@ -1653,6 +1668,7 @@ version = \"0.1.0\"
             let desc = || blaze_unit_graph::TargetDesc {
                 triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
                 cfg: blaze_own::Vec::new_in(heap.alloc()),
+                features: &[],
             };
             let graph = crate::graph::Graph::new(parts, lock, source, desc(), desc(), None, false, heap, frame);
             let mut dirs = blaze_own::Vec::new_in(heap.alloc());

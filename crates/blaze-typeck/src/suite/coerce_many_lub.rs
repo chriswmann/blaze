@@ -264,6 +264,32 @@ fn incompatible_elements_in_generic_slice_still_fail() {
     assert!(codes.contains(&DiagCode::IncompatibleArms), "expected E0308 IncompatibleArms, got {codes:?}");
 }
 
+/// A site one source of which is `!` and the other an open variable nothing decides (`if true {
+/// make() } else { diverge() }`, `fn make<T>() -> T`; the `match` of `Err(e)?;` is one) falls
+/// back to `!`. The control is the same `if` with no `!` source: its variable stays open, E0282.
+#[test]
+fn an_open_site_a_never_flowed_into_falls_back() {
+    let mut fx = Fx::new();
+    let (never, unit, p0) = (fx.never(), fx.unit(), fx.param(0));
+    fx.func("diverge", 0, &[], never, Vec::new());
+    fx.func("make", 1, &[], p0, Vec::new());
+    let f = fx.func("f", 0, &[], unit, Vec::new());
+    fx.finish();
+    for (other, clean) in [("diverge", true), ("make", false)] {
+        let mut b = Bb::new();
+        let cond = b.bool();
+        let make = b.path(&["make"]);
+        let open = b.call(make, &[]);
+        let other = b.path(&[other]);
+        let other = b.call(other, &[]);
+        let iff = b.e(Expr::If { cond, then: open, else_: Some(other) });
+        let st = b.semi(iff);
+        let root = b.block(&[st], None);
+        let c = check_body(&fx, &b, f, root, Plant::None, InferPlant::None);
+        assert_eq!(c.diags.is_empty(), clean, "{:?}", c.diags);
+    }
+}
+
 /// Positive 5: a defining RPIT body whose only return paths diverge (`fn f() -> impl Sized { diverge() }`
 /// and `if true { diverge() } else { return diverge(); }`) queues its hidden-type variable for
 /// diverging fallback, resolving the hidden type to `!` with zero diagnostics.

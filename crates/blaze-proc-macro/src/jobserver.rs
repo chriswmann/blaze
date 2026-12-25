@@ -34,6 +34,7 @@ use std::{
 };
 
 use blaze_build_script::Jobs;
+use blaze_build_script::env::Server;
 use blaze_core::lock::{Lock, LockGuard};
 
 /// The longest the jobserver's lock is waited for. It is held only for a few non-blocking
@@ -197,8 +198,12 @@ impl Jobserver {
     }
 
     /// What a native run is told ([`blaze_build_script::env::job_vars`]).
+    ///
+    /// Linux: the run finds it open at two numbers (native_script.rs `open_at`), the form every
+    /// make takes. No path of macOS's sandbox does that: by the fifo's path there.
     pub fn jobs(&self) -> Jobs<'_> {
-        Jobs::Shared { workers: self.workers, fifo: &self.fifo }
+        let server = if cfg!(target_os = "linux") { Server::Open } else { Server::Fifo(&self.fifo) };
+        Jobs::Shared { workers: self.workers, server }
     }
 
     /// The tokens the fifo holds at rest: `workers - 1`.

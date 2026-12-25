@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blaze_build_script::Outputs;
-use blaze_build_script::dep_paths::{self, DEPS_ROOT, DepMount, DepPathError, Producer, Sight};
+use blaze_build_script::dep_paths::{self, DEPS_ROOT, DepMount, DepPathError, MachinePaths, Producer, Sight};
 use blaze_build_script::env::DepMetadata;
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
@@ -373,7 +373,7 @@ pub struct Viewed<'a> {
 /// makes the mounts the plan names; `reader` is the tree the reading script is served. The
 /// wasm sight of [`resolve`].
 pub fn view<'a>(reader: &Tree, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Viewed<'a>, DepViewError> {
-    view_inner(reader, None, producers, deps, false, alloc)
+    view_inner(reader, None, producers, deps, false, MachinePaths::Refused, alloc)
 }
 
 /// Like [`view`], but permits producers whose `OUT_DIR` files are stored in the home's
@@ -386,13 +386,14 @@ pub fn view_with_area<'a>(
     deps: &[DepMetadata<'_>],
     alloc: Alloc<'a>,
 ) -> Result<Viewed<'a>, DepViewError> {
-    view_inner(reader, file_area, producers, deps, file_area.is_some(), alloc)
+    view_inner(reader, file_area, producers, deps, file_area.is_some(), MachinePaths::Refused, alloc)
 }
 
 /// Like [`view`], but permits native producers whose `OUT_DIR` files are stored in the
-/// home's content-addressed file area (keyed by `(name, sha256)`).
-pub fn view_with_stored<'a>(reader: &Tree, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Viewed<'a>, DepViewError> {
-    view_inner(reader, None, producers, deps, true, alloc)
+/// home's content-addressed file area (keyed by `(name, sha256)`): the keyed form of a native
+/// run's values. `machine` is what that run is laid with ([`native::lay_with_area`]).
+pub fn view_with_stored<'a>(reader: &Tree, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], machine: MachinePaths, alloc: Alloc<'a>) -> Result<Viewed<'a>, DepViewError> {
+    view_inner(reader, None, producers, deps, true, machine, alloc)
 }
 
 fn view_inner<'a>(
@@ -401,9 +402,10 @@ fn view_inner<'a>(
     producers: &[(&str, &DepProducer)],
     deps: &[DepMetadata<'_>],
     allow_stored: bool,
+    machine: MachinePaths,
     alloc: Alloc<'a>,
 ) -> Result<Viewed<'a>, DepViewError> {
-    let resolved = resolve(Sight::Wasm, producers, deps, alloc)?;
+    let resolved = resolve(Sight::Wasm, machine, producers, deps, alloc)?;
     let mut mounts: Vec<Mounted> = Vec::new();
     for &(mount, producer) in resolved.serve.iter() {
         mounts.push(mounted(mount, producer, reader, allow_stored, alloc)?);
@@ -427,8 +429,15 @@ pub(crate) struct Resolved<'p, 'a> {
 /// THE one resolution of a reader's `DEP_*` values (D112, brief N8): each value's tree (a
 /// producer's `OUT_DIR` tree or its served tree) and its place in it, written where a run of
 /// `sight` sees that tree. Used by the wasm sandbox ([`view`]) and the native run
-/// ([`native::lay`]) alike; a value under neither tree of any candidate is refused by name.
-pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepProducer)], deps: &[DepMetadata<'p>], alloc: Alloc<'a>) -> Result<Resolved<'p, 'a>, DepViewError> {
+/// ([`native::lay`]) alike; a value under neither tree of any candidate is refused by name,
+/// unless it names the machine and `machine` lets this run have it (D236): then as written.
+pub(crate) fn resolve<'p, 'a>(
+    sight: Sight<'_>,
+    machine: MachinePaths,
+    producers: &[(&'p str, &'p DepProducer)],
+    deps: &[DepMetadata<'p>],
+    alloc: Alloc<'a>,
+) -> Result<Resolved<'p, 'a>, DepViewError> {
     let mut values: AVec<'a, AString<'a>> = AVec::with_capacity_in(deps.len(), alloc);
     let mut serve: Vec<(DepMount<'p>, &'p DepProducer)> = Vec::new();
     for dep in deps {
@@ -451,6 +460,12 @@ pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepPr
             }
         }
         let Some((plan, producer)) = planned else {
+            if machine == MachinePaths::Traced && dep_paths::names_machine(dep.value) {
+                let mut value = AString::new_in(alloc);
+                value.push_str(dep.value);
+                values.push(value);
+                continue;
+            }
             return Err(DepViewError::Outside { links: dep.links.to_owned(), key: dep.key.to_owned(), path: dep.value.to_owned() });
         };
         for mount in plan.mounts.iter() {
@@ -1061,6 +1076,17 @@ mod tests {
             view(&reader_tree, &[("b", &b)], &unrelated, alloc).map(|_| ()),
             Err(DepViewError::Outside { links: "b".to_owned(), key: "include".to_owned(), path: "/target/debug/build/other-4444444444444444/out/include".to_owned() })
         );
+
+        // D236: a path of the machine is given as written, with no mount, to a run whose host
+        // reads are traced; to any other it is refused, and an unrelated script's OUT_DIR
+        // (a sandbox's path, not the machine's) is refused to both.
+        let system = [DepMetadata { links: "b", key: "include", value: "/usr/include" }];
+        let traced = view_with_stored(&reader_tree, &[("b", &b)], &system, MachinePaths::Traced, alloc).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(traced.values.iter().map(|v| v.as_str()).collect::<Vec<_>>(), ["/usr/include"]);
+        assert_eq!(traced.views.key(base), base, "nothing is mounted for a path of the machine");
+        for (deps, machine) in [(&system, MachinePaths::Refused), (&unrelated, MachinePaths::Traced)] {
+            assert!(matches!(view_with_stored(&reader_tree, &[("b", &b)], deps, machine, alloc).map(|_| ()), Err(DepViewError::Outside { .. })), "{deps:?} {machine:?}");
+        }
     }
 
     #[test]

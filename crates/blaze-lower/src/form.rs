@@ -1747,7 +1747,8 @@ impl LocalItem {
     }
 }
 
-/// What an attribute's meta is.
+/// What an attribute's meta is; for `#[unsafe(meta)]`, what the `meta` inside is
+/// ([`Attr::in_unsafe`] says it was wrapped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttrMeta {
     /// `#[path]`
@@ -1756,8 +1757,6 @@ pub enum AttrMeta {
     KeyValue,
     /// `#[path(tokens)]`
     Tokens,
-    /// `#[unsafe(..)]`
-    Unsafe,
 }
 
 /// An attribute kept as written: its path's range and its arguments' range (the token tree,
@@ -1769,7 +1768,12 @@ pub struct Attr {
     pub args: BodyRange,
     pub meta: AttrMeta,
     pub inner: bool,
+    /// Written `#[unsafe(..)]`; the path, arguments and meta are the inner attribute's.
+    pub in_unsafe: bool,
 }
+
+/// The row's flag bit of [`Attr::in_unsafe`] (0–1 are the meta, 2 is `inner`).
+pub(crate) const ATTR_IN_UNSAFE: u16 = 8;
 
 impl Attr {
     pub(crate) fn encode(self) -> Node {
@@ -1777,14 +1781,14 @@ impl Attr {
             AttrMeta::Path => 0,
             AttrMeta::KeyValue => 1,
             AttrMeta::Tokens => 2,
-            AttrMeta::Unsafe => 3,
         };
+        let in_unsafe = if self.in_unsafe { ATTR_IN_UNSAFE } else { 0 };
         Node {
             a: self.path.raw().start,
             b: self.path.raw().end,
             c: self.args.raw().start,
             d: self.args.raw().end,
-            ..Node::of(ROW_ATTR).with(meta | (self.inner as u16) << 2)
+            ..Node::of(ROW_ATTR).with(meta | (self.inner as u16) << 2 | in_unsafe)
         }
     }
 
@@ -1797,9 +1801,10 @@ impl Attr {
                 0 => AttrMeta::Path,
                 1 => AttrMeta::KeyValue,
                 2 => AttrMeta::Tokens,
-                _ => AttrMeta::Unsafe,
+                _ => return Err(bad("attrs", n.tag)),
             },
             inner: n.flags & 4 != 0,
+            in_unsafe: n.flags & ATTR_IN_UNSAFE != 0,
         })
     }
 }

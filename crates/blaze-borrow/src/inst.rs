@@ -110,6 +110,12 @@ pub enum Callee<'c> {
     /// A fn pointer, `dyn Fn*` or `F: Fn*` value of `owner`'s body: from the type's or the
     /// clause's column, in the owner's numbering, `binder` the one its signature is under.
     Value { kind: ValueKind, owner: ItemKey, binder: u32, inputs: &'c [Typed<'c>], output: Typed<'c> },
+    /// An `impl Fn*` value: the signature of the opaque `item`'s own `Fn*` clause, in the
+    /// opaque's numbering. Its `lifetimes` captured ones and its type parameters are what the
+    /// value's TYPE gives them (`GenericArgs`: `fn many<I>(..) -> impl FnMut(I) -> R<I>`, the
+    /// value a `Opaque(many::{opaque}, [&'x str])`), so each is read as an early-bound one;
+    /// `binder`'s variables are fresh at each call, as a [`Callee::Value`]'s are.
+    Opaque { item: ItemKey, lifetimes: u32, binder: u32, inputs: &'c [Typed<'c>], output: Typed<'c> },
 }
 
 impl Callee<'_> {
@@ -119,6 +125,7 @@ impl Callee<'_> {
             Callee::Fn(sig) | Callee::Method { sig, .. } | Callee::Operator { sig, .. } => sig.item,
             Callee::Ctor { adt, .. } => *adt,
             Callee::Closure { owner, .. } | Callee::Value { owner, .. } => *owner,
+            Callee::Opaque { item, .. } => *item,
         }
     }
 }
@@ -842,6 +849,30 @@ pub fn instantiate_into<'c, A: Allocator + Copy>(
     instantiate_into_buf(callee, generics, fresh, envs, inputs_out, clauses_out)
 }
 
+/// `binder`'s variables among a signature's columns, each made fresh once, in column order
+/// (inputs, then output), pushed after `late_start`; how many, or `None` past a u32.
+fn fresh_binder<'c, A: Allocator + Copy>(
+    envs: &mut Envs<'c, A>,
+    late_start: u32,
+    binder: u32,
+    inputs: &[Typed<'c>],
+    output: Typed<'c>,
+    fresh: &mut impl FnMut(Late) -> Origin,
+) -> Option<u32> {
+    let from = late_start as usize;
+    for t in inputs.iter().chain(core::iter::once(&output)) {
+        for r in t.col {
+            if let Region::Late { binder: b, var } = *r
+                && b == binder
+                && !envs.late.get(from..)?.iter().any(|&(x, v, _)| x == b && v == var)
+            {
+                envs.late.push((b, var, fresh(Late::Bound { binder: b, var })));
+            }
+        }
+    }
+    u32::try_from(envs.late.len() - from).ok()
+}
+
 pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
     callee: Callee<'c>,
     generics: GenericArgs<'_>,
@@ -859,6 +890,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             (sig.inputs, sig.output, sig.clauses, Some(Lifetimes::Params(sig.params)))
         }
         Callee::Ctor { lifetimes, fields, output, .. } => (fields, output, &[], Some(Lifetimes::Early(lifetimes))),
+        Callee::Opaque { lifetimes, inputs, output, .. } => (inputs, output, &[], Some(Lifetimes::Early(lifetimes))),
         Callee::Closure { inputs, output, .. } | Callee::Value { inputs, output, .. } => (inputs, output, &[], None),
     };
     let malformed = |node: PTy, what: Bad| Refused::Malformed { item, node, what };
@@ -894,13 +926,17 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             for a in generics.types {
                 envs.types.push(Some(Side::caller(*a)));
             }
+            let late_len = match callee {
+                Callee::Opaque { binder, .. } => fresh_binder(envs, late_start, binder, inputs, output, fresh).ok_or(malformed(output.ty, Bad::StepBound))?,
+                _ => 0,
+            };
             let id = EnvId(u32::try_from(envs.envs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?);
             envs.envs.push(EnvMeta {
                 mode: Mode::Item { bindable: false, gat_base: count },
                 regs_start,
                 regs_len: count,
                 late_start,
-                late_len: 0,
+                late_len,
                 types_start,
                 types_len,
             });
@@ -914,18 +950,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             let regs_start = u32::try_from(envs.regs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
             let late_start = u32::try_from(envs.late.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
             let types_start = u32::try_from(envs.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            // The binder's variables, fresh once each, in column order (inputs, then output).
-            for t in inputs.iter().chain(core::iter::once(&output)) {
-                for r in t.col {
-                    if let Region::Late { binder: b, var } = *r
-                        && b == binder
-                        && !envs.late[late_start as usize..].iter().any(|&(x, v, _)| x == b && v == var)
-                    {
-                        envs.late.push((b, var, fresh(Late::Bound { binder: b, var })));
-                    }
-                }
-            }
-            let late_len = u32::try_from(envs.late.len() - (late_start as usize)).map_err(|_| malformed(output.ty, Bad::StepBound))?;
+            let late_len = fresh_binder(envs, late_start, binder, inputs, output, fresh).ok_or(malformed(output.ty, Bad::StepBound))?;
             let id = EnvId(u32::try_from(envs.envs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?);
             envs.envs.push(EnvMeta {
                 mode: Mode::Owner { binder: Some(binder) },

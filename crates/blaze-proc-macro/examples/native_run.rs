@@ -97,7 +97,7 @@ fn main() -> ExitCode {
     // D71: the host tools the pin table grants this package (sha3-asm: perl), each by its
     // binary's digest in the key.
     let table_tools = host_tools::host_tools(blaze_pins::CLANG_JSON, TARGET, alloc).unwrap_or_else(|e| panic!("{e}"));
-    let tools = host_tools::granted(&table_tools, name, alloc);
+    let tools = host_tools::granted(&table_tools, name, &[], alloc);
     // Each tool under its name, then each program it starts under `<tool>+<path>`, as
     // native_unit keys them.
     // nm-row: each at its real path, a shelf row's under the shelf.
@@ -150,7 +150,7 @@ fn main() -> ExitCode {
         let area = format!("{}/files", out_dir.rsplit_once('/').map_or("", |(parent, _)| parent));
         std::fs::create_dir_all(&area).unwrap_or_else(|e| panic!("{area}: {e}"));
         // An example's run: no record is kept, so any key names its trees.
-        let script = NativeScript { key: blaze_ids::ContentId([7; 32]), program: script, c, env: &env, reads: &[], shown: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area };
+        let script = NativeScript { key: blaze_ids::ContentId([7; 32]), program: script, c, env: &env, reads: &[], copies: &[], shown: &[], folders: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area };
         let ran = match run_script(&script, alloc) {
             Ok(ran) => ran,
             Err(error) => {

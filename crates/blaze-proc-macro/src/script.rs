@@ -137,7 +137,7 @@ impl core::error::Error for RuntimeError {}
 /// The engine and linker build scripts run in, and the store their compiled modules are kept in.
 pub struct ScriptRuntime {
     engine: Engine,
-    linker: Linker<ScriptHost>,
+    pub(crate) linker: Linker<ScriptHost>,
     code_id: String,
     store: PathBuf,
 }
@@ -426,7 +426,8 @@ impl ScriptRuntime {
             blaze_core::fs::write_unsynced(&path, &code).map_err(|e| io(&path, e))?;
             (compiled, true)
         };
-        let pre = self.linker.instantiate_pre(&compiled).map_err(|e| failed(format!("{e:#}")))?;
+        let own = crate::guest_stops::linker_for(&self.linker, &compiled, Guest::BuildScript, |host: &mut ScriptHost| &mut host.stop).map_err(|e| failed(format!("{e:#}")))?;
+        let pre = own.as_ref().unwrap_or(&self.linker).instantiate_pre(&compiled).map_err(|e| failed(format!("{e:#}")))?;
         Ok(LoadedScript { pre, sha256, compiled: compiled_now })
     }
 

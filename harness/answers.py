@@ -24,6 +24,9 @@ TARGETS = [
     "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "x86_64-pc-windows-gnu",
     "wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2",
 ]
+# The targets whose `--print target-features` a build script asks: cpufeatures 0.3.2 names one of
+# these for its architecture, whatever the target it is built for.
+FEATURE_LISTS = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 CRATE_TYPES = ["bin", "lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"]
 # What changes the cfgs rustc prints beyond the target's own; blaze adds these itself.
 GIVEN = ("debug_assertions", "overflow_checks", "ub_checks", "panic=")
@@ -161,6 +164,8 @@ def write():
                 host: said(rust, ["-Z", "unstable-options", "--print", "target-spec-json", *t], nightly),
             },
         }
+        if target in FEATURE_LISTS:
+            data["targets"][target]["target_features"] = said(rust, ["--print", "target-features", *t])
     with open(DATA, "w") as out:
         json.dump(data, out, indent=1, sort_keys=True)
         out.write("\n")

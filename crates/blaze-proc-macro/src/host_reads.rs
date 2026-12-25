@@ -6,11 +6,12 @@
 //! [`host_file`] (links followed, as the run's opens followed them).
 
 use blaze_build_script::instr::SearchKind;
-use blaze_build_script::outputs::Outputs;
+use blaze_build_script::outputs::{HostLibrary, Outputs};
 use blaze_ids::ContentId;
 use blaze_native::Platform;
 use blaze_native::libraries::{self, Library, LibraryKind, Source};
 use blaze_native::soname::{SonameError, soname};
+use blaze_native::versions;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use bstd::procs::hermetic::{HostFile, TracedCall, TracedRead, host_file};
 
@@ -131,11 +132,12 @@ fn dylib_named(line: &str) -> Option<&str> {
 /// `OUT_DIR`) is not a host folder and is not looked in: the link reads those itself. Each path
 /// looked at is a host read added to `into` ([`OPENED`], answered as [`answer`] answers it, so
 /// the next command's recheck agrees), and the first file found gives the library's soname, its
-/// `DT_SONAME`, held in `outputs.sonames` (sorted, distinct). A library in no folder gets none,
+/// `DT_SONAME`, and the versions its names are referenced at (blaze-native versions.rs), held in
+/// `outputs.host_libraries` (sorted, distinct). A library in no folder gets none,
 /// and its absences are the reads: the link refuses it by name if it reaches it (a script may
 /// name a library it also builds into `OUT_DIR`, which the link takes first). The path found
 /// and why, when it gives no soname.
-pub fn sonames<'a>(outputs: &mut Outputs<'a>, platform: Platform, keyed: &[&str], pinned: &[&str], into: &mut impl Extend<Read>, alloc: Alloc<'a>) -> Result<(), (AString<'a>, Unlinked)> {
+pub fn host_libraries<'a>(outputs: &mut Outputs<'a>, platform: Platform, keyed: &[&str], pinned: &[&str], into: &mut impl Extend<Read>, alloc: Alloc<'a>) -> Result<(), (AString<'a>, Unlinked)> {
     let mut searched: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for (kind, folder) in outputs.link_search.iter() {
         if *kind != SearchKind::Framework && folder.starts_with('/') && !keyed.iter().any(|root| under(folder, root)) {
@@ -169,7 +171,10 @@ pub fn sonames<'a>(outputs: &mut Outputs<'a>, platform: Platform, keyed: &[&str]
                 HostFile::File => {
                     into.extend([Read { subject: [OPENED, path.as_str()].concat(), digest: Some(hasher.finish()) }]);
                     let stated = soname(platform, &bytes).map_err(|why| (String::from_str_in(&path, alloc), Unlinked::Soname(why)))?;
-                    outputs.sonames.push((String::from_str_in(name.as_str(), alloc), String::from_str_in(stated, alloc)));
+                    let mut versions = Vec::new_in(alloc);
+                    versions::of_library(platform, &bytes, &mut versions, alloc).map_err(|why| (String::from_str_in(&path, alloc), Unlinked::Soname(why)))?;
+                    let versions = String::from_utf8(versions).map_err(|_| (String::from_str_in(&path, alloc), Unlinked::Soname(SonameError::NotUtf8)))?;
+                    outputs.host_libraries.push(HostLibrary { name: String::from_str_in(name.as_str(), alloc), soname: String::from_str_in(stated, alloc), versions });
                     break;
                 }
                 HostFile::Folder | HostFile::Other => return Err((String::from_str_in(&path, alloc), Unlinked::NotAFile)),
@@ -180,7 +185,7 @@ pub fn sonames<'a>(outputs: &mut Outputs<'a>, platform: Platform, keyed: &[&str]
 }
 
 /// Whether `path` is `root` or under it, by whole names (`/usr/lib` is not under `/usr/li`).
-fn under(path: &str, root: &str) -> bool {
+pub(crate) fn under(path: &str, root: &str) -> bool {
     let root = root.trim_end_matches('/');
     path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -281,7 +286,7 @@ mod tests {
             outputs.link_search.push((kind, AString::from_str_in(folder, alloc)));
         }
         let mut reads = Vec::new_in(alloc);
-        assert!(sonames(&mut outputs, Platform::LinuxX86_64, &[keyed], &[src, bin], &mut reads, alloc).is_ok());
+        assert!(host_libraries(&mut outputs, Platform::LinuxX86_64, &[keyed], &[src, bin], &mut reads, alloc).is_ok());
         // One look a folder, in order, each at `<folder>/libssl.so`.
         let folders = [manifest, src, bin];
         assert!(reads.len() == folders.len());
@@ -289,6 +294,6 @@ mod tests {
             assert!(read.subject.strip_prefix(OPENED).and_then(|path| path.strip_prefix(folder)) == Some("/libssl.so"), "{}", read.subject);
         }
         assert!(reads.iter().all(|read| read.digest.is_none() && answer(&read.subject, alloc) == Ok(None)));
-        assert!(outputs.sonames.is_empty());
+        assert!(outputs.host_libraries.is_empty());
     }
 }

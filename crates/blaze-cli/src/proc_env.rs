@@ -37,17 +37,29 @@ use std::vec::Vec;
 
 use blaze_proc_macro::package_env::{PackageEnv, PackageEnvError};
 use blaze_proc_macro::sandbox::{Files, Package, SeenMismatch};
-use blaze_scope::crate_env::CrateEnv;
+use blaze_scope::crate_env::{CrateEnv, SeenRoot};
 
 /// The variables a proc macro called in the crate whose environment is `env` may read: every
 /// variable `env` holds (cargo's `CARGO_*` for crates, the crate's own `CARGO_CRATE_NAME` and
-/// `CARGO_BIN_NAME`, `OUT_DIR` and the build script's `rustc-env` pairs), unchanged, sorted by
-/// name as `CrateEnv::vars` gives them: the values `env!` reads in the crate. The path ones are
-/// checked against where the files are served by `Package::new` in [`unit_package`].
+/// `CARGO_BIN_NAME`, `OUT_DIR` and the build script's `rustc-env` pairs), unchanged but for a
+/// host build script's crate's root (D238), sorted by name as `CrateEnv::vars` gives them: the
+/// values `env!` reads in the crate. The path ones are checked against where the files are served by `Package::new` in [`unit_package`].
 pub(crate) fn unit_env(env: &CrateEnv<'_>) -> Vec<(String, String), Global> {
     let mut out = Vec::new_in(Global);
+    // A crate of a host build script names its package by a descriptor of the script's own
+    // process (D238), which is no folder of the macro's sandbox: the macro is given the root
+    // the crate is placed at, where its files are served.
+    let placed = match env.seen() {
+        SeenRoot::Script { .. } => Some(std::format!("{}", env.seen().placed())),
+        SeenRoot::Package | SeenRoot::Git { .. } | SeenRoot::Member { .. } => None,
+    };
     for (name, value) in env.vars() {
-        out.push((String::from(name), String::from(value)));
+        let value = match (name, &placed) {
+            ("CARGO_MANIFEST_DIR", Some(root)) => root.clone(),
+            ("CARGO_MANIFEST_PATH", Some(root)) => std::format!("{root}/Cargo.toml"),
+            _ => String::from(value),
+        };
+        out.push((String::from(name), value));
     }
     out
 }

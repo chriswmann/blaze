@@ -48,6 +48,8 @@ blaze_text::debug_variants!(git::WholeWhy {
 pub mod host_tools;
 pub mod instr;
 pub mod key;
+pub mod guest_stops;
+pub mod links_override;
 pub mod metadata_ask;
 pub mod native;
 pub mod outputs;
@@ -60,6 +62,7 @@ pub mod served;
 mod served_ban_tests;
 pub mod shelf_pins;
 pub mod toolchain;
+pub mod wasi64;
 
 #[cfg(test)]
 mod c_request_tests;

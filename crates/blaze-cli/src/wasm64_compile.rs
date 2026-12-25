@@ -46,9 +46,10 @@ use crate::native_script::{NativeEmitError, debugged, head};
 use blaze_proc_macro::module::{Exported, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
 use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
-use blaze_proc_macro::script_unit::{self, Setting};
+use blaze_proc_macro::script_slots;
+use blaze_proc_macro::script_unit::{self, GivenRun, Setting};
 use blaze_proc_macro::spawn_route::SpawnSetting;
-use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
+use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, ScriptSlot, SeenRoot};
 use blaze_scope::crate_scope::{Kept, Ready, Solved, resolve_kept};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Found, SourceTexts, Unread, aligned};
@@ -216,6 +217,85 @@ impl Hex64 {
     }
 }
 
+/// What the dependency build scripts a compile runs inside it may see of the machine, beside
+/// their text: what the compiled module's key holds for them (rule 21).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ProbeKind {
+    /// The derived facts' pins and the C probes' answerer.
+    Pinned,
+    /// Those, and the programs of the machine a script of the closure may start (D240: the
+    /// `pins/clang.json` `host_tools` rows with a `question`).
+    Machine,
+}
+
+impl ProbeKind {
+    pub(crate) const ALL: [ProbeKind; 2] = [ProbeKind::Pinned, ProbeKind::Machine];
+}
+
+/// The identity of one [`ProbeKind`] as this command found it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ProbeId {
+    pub(crate) kind: ProbeKind,
+    pub(crate) hex: Hex64,
+}
+
+impl ProbeId {
+    /// What a [`ProbeKind::Machine`] identity's text ends with in a record.
+    const MACHINE: u8 = b'm';
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.hex.as_str()
+    }
+
+    pub(crate) fn to_content_id(self) -> ContentId {
+        self.hex.to_content_id()
+    }
+
+    /// Adds it to a `MacroModule` record's payload, as [`ProbeId::of_payload`] reads it.
+    pub(crate) fn write_payload(&self, payload: &mut impl Extend<u8>) {
+        payload.extend(self.hex.as_str().bytes());
+        if self.kind == ProbeKind::Machine {
+            payload.extend([Self::MACHINE]);
+        }
+    }
+
+    /// The identity a record's payload holds; `None` when it is none [`ProbeId::write_payload`]
+    /// writes.
+    pub(crate) fn of_payload(payload: &[u8]) -> Option<ProbeId> {
+        let (kind, hex) = match payload.split_last() {
+            Some((&Self::MACHINE, hex)) => (ProbeKind::Machine, hex),
+            _ => (ProbeKind::Pinned, payload),
+        };
+        Some(ProbeId { kind, hex: Hex64::from_hex_bytes(hex)? })
+    }
+}
+
+/// The identities one command found, at most one a [`ProbeKind`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct ProbeIds([Option<Hex64>; 2]);
+
+impl ProbeIds {
+    pub(crate) fn set(&mut self, id: ProbeId) {
+        self.0[id.kind as usize] = Some(id.hex);
+    }
+
+    pub(crate) fn get(&self, kind: ProbeKind) -> Option<ProbeId> {
+        self.0[kind as usize].map(|hex| ProbeId { kind, hex })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = ProbeId> + use<'_> {
+        ProbeKind::ALL.into_iter().filter_map(|kind| self.get(kind))
+    }
+}
+
+impl From<ProbeId> for ProbeIds {
+    fn from(id: ProbeId) -> ProbeIds {
+        let mut ids = ProbeIds::default();
+        ids.set(id);
+        ids
+    }
+}
+
 /// C-probe state observable by a dependency build script during wasm64 self-compilation.
 /// Never includes diagnostic prose or machine paths (Rule 21).
 #[derive(Clone, Copy)]
@@ -260,8 +340,10 @@ impl DepProbeIdentity<'_> {
             h.update(&len.to_le_bytes());
             h.update(s.as_bytes());
         };
-        h.update(b"blaze-wasm64-dep-probes-v3\0");
+        h.update(b"blaze-wasm64-dep-probes-v4\0");
         feed_str(&mut h, self.host);
+        // What an overridden `links` package is told in place of its script's run (D237).
+        h.update(&blaze_build_script::links_override::id().0);
         match self.pins {
             Some(pins) => {
                 h.update(&[1]);
@@ -367,6 +449,18 @@ pub(crate) fn dep_probe_identity_from_setting(
     Ok(DepProbeIdentity { host, pins: spawn.pins.as_ref(), c_probe }.hex())
 }
 
+/// The [`ProbeKind::Machine`] identity: `pinned`, the [`ProbeKind::Pinned`] one, and each of
+/// `tools`, the programs of this machine a script run as a module may start (D240), sorted by
+/// name as their table is.
+pub(crate) fn machine_probe_identity(pinned: Hex64, tools: &[blaze_proc_macro::machine_tool::MachineTool]) -> Hex64 {
+    let mut hash = blaze_ids::Hasher::new("blaze dep-script probes with machine tools 1");
+    hash.part(pinned.as_str().as_bytes());
+    for tool in tools {
+        hash.part(tool.name().as_bytes()).part(&tool.id().0);
+    }
+    Hex64::from_bytes(hash.finish().0)
+}
+
 /// Verifies that the live probe/pin identity (`current`) still matches the frozen identity
 /// captured at keying time (`expected`), refusing publication on mid-compile drift (Rule 21).
 fn verify_dep_probe_unchanged(
@@ -413,16 +507,16 @@ pub(crate) fn revalidate_dep_probe_setting(
 fn revalidate_dep_probes(
     cx: &bstd::cx::Cx,
     probes: crate::scripts::CommandProbes<'_>,
-    expected: Hex64,
+    expected: ProbeId,
     unit_name: &str,
     alloc: Alloc<'_>,
 ) -> Result<(), SelfCompileError> {
-    let current = probes.dep_probe_identity_hex(cx).map_err(|e| {
+    let current = probes.dep_probe_identity(cx, expected.kind).map_err(|e| {
         let mut msg = blaze_own::String::new_in(alloc);
         let _ = write!(msg, "revalidating live C-probe identity of {unit_name}: {e}");
         SelfCompileError::Failed(msg.as_str().into())
     })?;
-    verify_dep_probe_unchanged(expected, current, unit_name, alloc)
+    verify_dep_probe_unchanged(expected.hex, current.hex, unit_name, alloc)
 }
 
 /// Folds `probes_hex` into an existing 64-hex `deps_hex` digest (Rule 21).
@@ -445,17 +539,20 @@ pub(crate) fn fold_dep_probes_opt<'f>(
     frame.alloc_str(folded.as_str())
 }
 
-/// Returns whether `root_unit`'s `wasm64-blaze-wasip1` dependency closure executes at least one
-/// dependency build script (`run_dep_build_script`).
-/// Requires `wasm_graph` to be present and contain `root_unit`; never silently falls back to
-/// scanning the host graph (Rule 3: a wasm64-only dep build script would otherwise be missed).
-pub(crate) fn unit_has_dep_build_scripts(
+/// What the compile of `root_unit` keys for the dependency build scripts it runs inside it
+/// (`run_dep_build_script`), those of a script's own dependencies included; `None` when it runs
+/// none.
+/// `wasm_graph` is the graph the unit is compiled from: the `wasm64-blaze-wasip1` one, or for a
+/// script compiled for the host (D235) `graph` itself. It must be present and contain
+/// `root_unit`; never silently falls back to scanning the host graph (Rule 3: a wasm64-only dep
+/// build script would otherwise be missed).
+pub(crate) fn dep_script_probes(
     graph: &UnitGraph<'_>,
     wasm_graph: Option<&UnitGraph<'_>>,
     root_unit: UnitId,
     is_proc_macro: bool,
     shared: blaze_own::SharedAlloc<'static>,
-) -> Result<bool, crate::scripts::ProbeSetupError> {
+) -> Result<Option<ProbeKind>, crate::scripts::ProbeSetupError> {
     let Some(wg) = wasm_graph else {
         return Err(crate::scripts::ProbeSetupError::from_str(
             crate::scripts::ProbeErrorKind::WasmGraphMissing,
@@ -489,6 +586,7 @@ pub(crate) fn unit_has_dep_build_scripts(
     visited.resize(active_graph.units.len(), false);
     let mut stack: AVec<'_, UnitId> = OwnVec::new_in(alloc);
     stack.push(active_root);
+    let mut found = None;
     while let Some(uid) = stack.pop() {
         let Some(slot) = visited.get_mut(uid.index()) else {
             continue;
@@ -500,8 +598,20 @@ pub(crate) fn unit_has_dep_build_scripts(
         let Some(u) = active_graph.units.get(uid.index()) else {
             continue;
         };
-        if !(uid == active_root && !is_proc_macro) && u.build_script.is_some() {
-            return Ok(true);
+        if !(uid == active_root && !is_proc_macro)
+            && let Some(script) = u.build_script
+        {
+            found.get_or_insert(ProbeKind::Pinned);
+            let tools = machine_tool_rows(active_graph, script, alloc).map_err(|why| {
+                let mut msg = blaze_own::String::new_in(shared);
+                let _ = write!(msg, "{why}");
+                crate::scripts::ProbeSetupError::new(crate::scripts::ProbeErrorKind::MachineTools, msg)
+            })?;
+            if !tools.is_empty() {
+                return Ok(Some(ProbeKind::Machine));
+            }
+            // Its own module is compiled inside this compile, over its dependencies' scripts.
+            stack.push(script);
         }
         for dep in u.deps.iter() {
             if active_graph
@@ -513,7 +623,22 @@ pub(crate) fn unit_has_dep_build_scripts(
             }
         }
     }
-    Ok(false)
+    Ok(found)
+}
+
+/// The rows of the programs of this machine that `script`, run as a module inside a compile, may
+/// start (D240): granted to it as a native script's tools are, and known by their `question`.
+fn machine_tool_rows<'a>(
+    graph: &UnitGraph<'_>,
+    script: UnitId,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, blaze_build_script::host_tools::HostTool<'static>>, blaze_build_script::host_tools::HostToolError<'static>> {
+    use blaze_build_script::host_tools;
+    let table = host_tools::host_tools(blaze_pins::CLANG_JSON, crate::graph::TRIPLE, alloc)?;
+    let name = graph.units.get(script.index()).map_or("", |unit| unit.name.as_str());
+    let mut tools = host_tools::granted(&table, name, &blaze_build_script::native::packages(graph, script, alloc), alloc);
+    tools.retain(|tool| tool.question.is_some());
+    Ok(tools)
 }
 
 /// Immutable inputs borrowed from the coordinator for on-demand wasm64 self-compilation.
@@ -551,7 +676,7 @@ pub(crate) struct CompileInputs<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct SelfCompileShared<'a> {
     pub(crate) shared: Option<crate::scripts::CommandProbes<'a>>,
-    pub(crate) expected_probes: Option<Hex64>,
+    pub(crate) expected_probes: Option<ProbeId>,
     pub(crate) sysroot: &'a crate::sysroot_records::SysrootRecords,
 }
 
@@ -566,7 +691,7 @@ impl<'a> SelfCompileShared<'a> {
         Self { shared: None, expected_probes: None, sysroot }
     }
 
-    fn with_expected(self, expected_probes: Option<Hex64>) -> Self {
+    fn with_expected(self, expected_probes: Option<ProbeId>) -> Self {
         Self { expected_probes, ..self }
     }
 }
@@ -1465,7 +1590,7 @@ pub(crate) fn compile_build_script(
     version: &str,
     features: &[&str],
     expected_deps: Option<&str>,
-    expected_probes: Option<Hex64>,
+    expected_probes: Option<ProbeId>,
 ) -> Result<std::string::String, SelfCompileError> {
     let Some(checkout) = inputs.checkout else {
         return Err(SelfCompileError::Failed(std::format!(
@@ -1509,9 +1634,16 @@ pub(crate) fn compile_build_script(
     )
 }
 
+/// What a published host build script is known by: its executable's digest, and the packages its
+/// code names the folders of (its `roots` file, D238).
+pub(crate) struct NativeBuilt {
+    pub(crate) bin_sha256: Hex64,
+    pub(crate) roots: std::string::String,
+}
+
 /// Compiles the build-script unit `script_id` (`package version features`) for the host (D235)
 /// and publishes its executable in `<store>/build-script/modules/<key>`, the record
-/// `script_unit::module_of_native_files` finds with `files` and `deps`; returns its `bin-sha256`.
+/// `script_unit::module_of_native_files` finds with `files` and `deps`; returns what it published.
 /// The identity's `files` line is computed here and must equal the asked `files` (the lookup's
 /// own), its `deps` line is the asked `deps`, the digest the lookup and the run key hold, and its
 /// code builder's lines are this command's (`script_modules::made_by`).
@@ -1526,7 +1658,8 @@ pub(crate) fn compile_native_build_script(
     features: &[&str],
     files: Option<&str>,
     deps: Option<&str>,
-) -> Result<Hex64, SelfCompileError> {
+    expected_probes: Option<ProbeId>,
+) -> Result<NativeBuilt, SelfCompileError> {
     let made = crate::script_modules::made_by(&inputs.producers);
     let words = inputs.heap.alloc();
     let refused = |what: &str| -> SelfCompileError {
@@ -1560,10 +1693,13 @@ pub(crate) fn compile_native_build_script(
         inputs.members,
         &inputs.producers,
         inputs.heap,
-        SelfCompileShared::from_inputs(inputs),
+        SelfCompileShared::from_inputs(inputs).with_expected(expected_probes),
         script_id,
         0,
     )?;
+    if let (Some(shared), Some(expected)) = (inputs.probes, expected_probes) {
+        revalidate_dep_probes(cx, shared, expected, package, words)?;
+    }
     let identity = text_in(alloc, |o| {
         o.str(script_unit::NATIVE_MODULE_HEADER).str("\nname ").str(package).str("\nversion ").str(version).str("\nfeatures ").join(want_sorted.iter(), ",").str("\n");
         if let Some(hex) = files {
@@ -1580,9 +1716,9 @@ pub(crate) fn compile_native_build_script(
     });
     let key = Hex64::from_bytes(blaze_sha256::digest(identity.as_bytes()));
     let bin_sha256 = Hex64::from_bytes(blaze_sha256::digest(&built.image));
-    publish_native_build_script(store, key, identity.as_str(), &built.image, bin_sha256, words)
+    publish_native_build_script(store, key, identity.as_str(), &built.image, bin_sha256, &built.roots, words)
         .map_err(|e| refused(text_in(alloc, |o| o.str("publishing its module: ").put_display(&e)).as_str()))?;
-    Ok(bin_sha256)
+    Ok(NativeBuilt { bin_sha256, roots: built.roots })
 }
 
 /// The files digest of path package `pkg_id`: `None` when it is no member or path package of
@@ -1725,7 +1861,7 @@ fn ensure_build_script_unit(
     let files_digest = member_script_files_digest(checkout, members, unit.package, unit.root.as_str(), unit.name.as_str(), heap.alloc())?;
     // Ensure we always classify and compile against the exact `wasm64-blaze-wasip1` graph:
     // if the caller did not supply a precomputed `wasm_graph`, resolve it once up front so both
-    // `unit_has_dep_build_scripts` and `compile_unit_to_wasm64` see the exact same WASI closure.
+    // `dep_script_probes` and `compile_unit_to_wasm64` see the exact same WASI closure.
     let resolved_wasm_frame = if wasm_graph.is_none() {
         Some(Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other).map_err(|_| {
             SelfCompileError::Failed("failed to reserve wasm64 resolution frame".into())
@@ -1754,19 +1890,20 @@ fn ensure_build_script_unit(
 
     let deps_digest = deps_digest_of(graph, effective_wasm_graph, lock, script_id, checkout, members)?;
     let (deps_digest, frozen_probes) = if let Some(shared) = dep_probes.shared {
-        let has_dep_scripts = unit_has_dep_build_scripts(graph, effective_wasm_graph, script_id, false, shared.shared()).map_err(|e| {
+        let dep_scripts = dep_script_probes(graph, effective_wasm_graph, script_id, false, shared.shared()).map_err(|e| {
             let mut msg = blaze_own::String::new_in(heap.alloc());
             let _ = write!(msg, "build-script wasm64 dep lookup of {}: {e}", unit.name.as_str());
             SelfCompileError::Failed(msg.as_str().into())
         })?;
-        if has_dep_scripts {
-            let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
+        if let Some(kind) = dep_scripts {
+            let probes_hex = shared.dep_probe_identity(cx, kind).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(heap.alloc());
                 let _ = write!(msg, "build-script dep probe identity of {}: {e}", unit.name.as_str());
                 SelfCompileError::Failed(msg.as_str().into())
             })?;
-            if let Some(expected) = dep_probes.expected_probes {
-                verify_dep_probe_unchanged(expected, probes_hex, unit.name.as_str(), heap.alloc())?;
+            // One of another kind is the enclosing compile's own.
+            if let Some(expected) = dep_probes.expected_probes.filter(|expected| expected.kind == kind) {
+                verify_dep_probe_unchanged(expected.hex, probes_hex.hex, unit.name.as_str(), heap.alloc())?;
             }
             let folded = fold_dep_probes_hex(deps_digest.as_deref().unwrap_or(""), probes_hex.as_str());
             (Some(folded.as_str().into()), Some(probes_hex))
@@ -1932,19 +2069,20 @@ fn ensure_proc_macro_unit(
         SelfCompileError::Failed(msg.as_str().into())
     })?;
     let (identity, frozen_probes) = if let Some(shared) = dep_probes.shared {
-        let has_dep_scripts = unit_has_dep_build_scripts(graph, Some(graph), pm_id, true, shared.shared()).map_err(|e| {
+        let dep_scripts = dep_script_probes(graph, Some(graph), pm_id, true, shared.shared()).map_err(|e| {
             let mut msg = blaze_own::String::new_in(heap.alloc());
             let _ = write!(msg, "proc-macro wasm64 dep lookup of {}: {e}", unit.name.as_str());
             SelfCompileError::Failed(msg.as_str().into())
         })?;
-        if has_dep_scripts {
-            let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
+        if let Some(kind) = dep_scripts {
+            let probes_hex = shared.dep_probe_identity(cx, kind).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(heap.alloc());
                 let _ = write!(msg, "proc-macro dep probe identity of {}: {e}", unit.name.as_str());
                 SelfCompileError::Failed(msg.as_str().into())
             })?;
-            if let Some(expected) = dep_probes.expected_probes {
-                verify_dep_probe_unchanged(expected, probes_hex, unit.name.as_str(), heap.alloc())?;
+            // One of another kind is the enclosing compile's own.
+            if let Some(expected) = dep_probes.expected_probes.filter(|expected| expected.kind == kind) {
+                verify_dep_probe_unchanged(expected.hex, probes_hex.hex, unit.name.as_str(), heap.alloc())?;
             }
             (identity.with_dep_probes(probes_hex.as_str()), Some(probes_hex))
         } else {
@@ -2022,7 +2160,7 @@ pub(crate) fn compile_proc_macro(
     store: &Path,
     inputs: CompileInputs<'_>,
     identity: &blaze_world::procs::MacroIdentity,
-    expected_probes: Option<Hex64>,
+    expected_probes: Option<ProbeId>,
 ) -> Result<std::string::String, SelfCompileError> {
     let Some(checkout) = inputs.checkout else {
         return Err(SelfCompileError::Failed(std::format!(
@@ -2096,13 +2234,13 @@ pub(crate) fn compile_proc_macro(
             Some(expected)
         }
         (Some(shared), None) => {
-            let has_dep_scripts = unit_has_dep_build_scripts(&decoded.graph, wasm_graph_ref, pm_id, true, shared.shared()).map_err(|e| {
+            let dep_scripts = dep_script_probes(&decoded.graph, wasm_graph_ref, pm_id, true, shared.shared()).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(inputs.heap.alloc());
                 let _ = write!(msg, "proc-macro wasm64 dep lookup of {}: {e}", identity.package);
                 SelfCompileError::Failed(msg.as_str().into())
             })?;
-            if has_dep_scripts {
-                Some(shared.dep_probe_identity_hex(cx).map_err(|e| {
+            if let Some(kind) = dep_scripts {
+                Some(shared.dep_probe_identity(cx, kind).map_err(|e| {
                     let mut msg = blaze_own::String::new_in(inputs.heap.alloc());
                     let _ = write!(msg, "proc-macro dep probe identity of {}: {e}", identity.package);
                     SelfCompileError::Failed(msg.as_str().into())
@@ -2236,6 +2374,10 @@ impl SelfTarget {
 struct Compiled {
     image: AVec<'static, u8>,
     macros: std::vec::Vec<Exported>,
+    /// A host build script's `roots` file: the packages its code was given the folder of
+    /// (`script_slots::written`, D238). Empty for a wasm module, whose sandbox serves its
+    /// package where its code names it.
+    roots: std::string::String,
 }
 
 struct TcUnit<'a> {
@@ -2376,8 +2518,74 @@ fn scan_wasm64_feature_rows<'a>(
     Ok(rows)
 }
 
+/// The files build script `script`'s package is served and what it sees as its root: a member's
+/// from the checkout, a fetched package's from its pack.
+fn script_files(
+    store: &Path,
+    graph: &UnitGraph<'_>,
+    lock: &Lock<'_>,
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
+    members: &[(LockId, &str, blaze_world::PathKind)],
+    frame: &Frame,
+    script: UnitId,
+) -> Result<(Tree, ScriptRoot), SelfCompileError> {
+    let unit = &graph.units[script.index()];
+    if let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == unit.package) {
+        let sr = ScriptRoot::member(dir)
+            .map_err(|e| std::format!("member root for {}: {e}", unit.name.as_str()))?;
+        return Ok((dir_tree(checkout), sr));
+    }
+    let erased = Erased::new(frame);
+    let alloc = erased.handle();
+    let pack_dir = PackDir { folder: store.join("sources"), frame };
+    let mut sources = StoreSources::new(
+        lock,
+        pack_dir,
+        PackView::open_source_put,
+        alloc,
+    )
+    .map_err(|e| std::format!("opening fetched sources for dep build script: {e}"))?;
+    let (view, dir) = sources
+        .files(unit.package)
+        .map_err(|e| std::format!("fetched files for {}: {e}", unit.name.as_str()))?;
+    let git = match &lock.packages[unit.package.index()].source {
+        // A git package is never taken for a registry crate (rule 3): a commit that is not
+        // 40 hex digits is refused by name, as scripts.rs `files_of` refuses it.
+        LockSource::Git { commit, .. } => Some(blaze_build_script::git::Oid::parse_hex(commit.as_bytes()).ok_or_else(|| {
+            std::format!("{}: the lock's commit `{commit}` is not 40 hex digits", unit.name.as_str())
+        })?),
+        _ => None,
+    };
+    // The one mount plan of a fetched package (D230, script_sandbox.rs `fetched_tree`).
+    Ok(fetched_tree(&view, dir.as_str(), git, &[], frame)
+        .map_err(|e| std::format!("the fetched tree of {}: {e}", unit.name.as_str()))?)
+}
+
+/// What `unit`, compiled for `target`, is told in place of its build script's run (D237);
+/// `None` when its script runs. Only for a module: the host's script finds the machine's own
+/// library.
+fn links_override_of(unit: &blaze_unit_graph::Unit<'_>, target: SelfTarget) -> Option<&'static blaze_build_script::links_override::LinksOverride> {
+    match target {
+        SelfTarget::Wasm64 => blaze_build_script::links_override::macro_side(unit.links.as_ref().map(|l| l.as_str())),
+        SelfTarget::Host => None,
+    }
+}
+
+/// [`links_override_of`] `unit` as the outputs record its script's run would have left.
+fn overridden_outputs(unit: &blaze_unit_graph::Unit<'_>, target: SelfTarget, alloc: Alloc<'_>) -> Result<Option<std::vec::Vec<u8>>, SelfCompileError> {
+    use blaze_build_script::{Outputs, instr::OutputLimits};
+    let Some(told) = links_override_of(unit, target) else { return Ok(None) };
+    // No run, so no folder: a file the crate includes from it is not found, by this name.
+    let outputs = Outputs::read(told.prints, "/blaze/links-override", OutputLimits::DEFAULT, alloc)
+        .map_err(|e| std::format!("the `links` override of {}: {e:?}", unit.name.as_str()))?;
+    let mut encoded: AVec<'_, u8> = OwnVec::new_in(alloc);
+    outputs.encode(&mut encoded);
+    Ok(Some(encoded.as_slice().to_vec()))
+}
+
 /// Runs a dependency crate's build script on `wasm64-blaze-wasip1` so crates like `proc-macro2`
 /// under `serde_derive` receive their exact `rustc-cfg` atoms and `OUT_DIR` files during compilation.
+/// `ran` holds the outputs records of the scripts run before it, by script.
 #[expect(clippy::too_many_arguments, reason = "dependency build-script execution on wasm64")]
 fn run_dep_build_script(
     cx: &bstd::cx::Cx,
@@ -2389,7 +2597,9 @@ fn run_dep_build_script(
     producers: &Producers,
     heap: &'static blaze_own::Heap,
     dep_probes: SelfCompileShared<'_>,
+    target: SelfTarget,
     bs_id: UnitId,
+    ran: &HashMap<UnitId, &[u8]>,
     tc_cfg: &[(std::string::String, Option<std::string::String>)],
     tc_names: &[std::string::String],
     tc_feature_rows: &[blaze_build_script::probe::Row],
@@ -2404,39 +2614,23 @@ fn run_dep_build_script(
     let alloc = erased.handle();
     let unit = &graph.units[bs_id.index()];
 
-    let (tree, root) = if let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == unit.package)
-    {
-        let sr = ScriptRoot::member(dir)
-            .map_err(|e| std::format!("member root for {}: {e}", unit.name.as_str()))?;
-        (dir_tree(checkout), sr)
-    } else {
-        let pack_dir = PackDir { folder: store.join("sources"), frame: &frame };
-        let mut sources = StoreSources::new(
-            lock,
-            pack_dir,
-            PackView::open_source_put,
-            alloc,
-        )
-        .map_err(|e| std::format!("opening fetched sources for dep build script: {e}"))?;
-        let (view, dir) = sources
-            .files(unit.package)
-            .map_err(|e| std::format!("fetched files for {}: {e}", unit.name.as_str()))?;
-        let git = match &lock.packages[unit.package.index()].source {
-            // A git package is never taken for a registry crate (rule 3): a commit that is not
-            // 40 hex digits is refused by name, as scripts.rs `files_of` refuses it.
-            LockSource::Git { commit, .. } => Some(blaze_build_script::git::Oid::parse_hex(commit.as_bytes()).ok_or_else(|| {
-                std::format!("{}: the lock's commit `{commit}` is not 40 hex digits", unit.name.as_str())
-            })?),
-            _ => None,
-        };
-        // The one mount plan of a fetched package (D230, script_sandbox.rs `fetched_tree`).
-        fetched_tree(&view, dir.as_str(), git, &[], &frame)
-            .map_err(|e| std::format!("the fetched tree of {}: {e}", unit.name.as_str()))?
-    };
+    let (tree, root) = script_files(store, graph, lock, checkout, members, &frame, bs_id)?;
+    // The runs its `links` dependencies' scripts made (or the overrides that stand for them):
+    // their metadata is this script's `DEP_<LINKS>_*`, as cargo gives it (`openssl`'s script
+    // reads the version openssl-sys found).
+    let mut given: std::vec::Vec<GivenRun<'_>> = std::vec::Vec::new();
+    for (up, links, direct) in script_unit::links_closure(graph, bs_id) {
+        let missing = |why: &str| std::format!("the build script of {} needs the run of its `links = \"{links}\"` dependency's: {why}", unit.name.as_str());
+        let bytes = ran.get(&up).ok_or_else(|| missing("not made before it"))?;
+        let outputs = OutputsRef::open(bytes).map_err(|why| missing(&std::format!("{why:?}")))?;
+        let (tree, root) = script_files(store, graph, lock, checkout, members, &frame, up)?;
+        given.push(GivenRun { script: up, links, outputs, tree, root, direct });
+    }
+    let served = script_unit::served_links(graph, bs_id, &given).map_err(|e| std::format!("links metadata of dep build script {}: {e}", unit.name.as_str()))?;
 
     let rt = ScriptRuntime::new(store).map_err(|e| std::format!("ScriptRuntime init: {e}"))?;
     let shipped = tc_names.iter().map(|s| s.as_str());
-    let rows = blaze_world::script_setting::pinned_table(WASM64_TARGET, shipped, alloc);
+    let rows = blaze_world::script_setting::pinned_table(target.triple(), shipped, alloc);
     let mut table: std::vec::Vec<blaze_build_script::probe::Row> = rows.as_slice().to_vec();
     table.extend_from_slice(tc_feature_rows);
     table.sort_unstable_by_key(|r| r.key);
@@ -2450,15 +2644,15 @@ fn run_dep_build_script(
     )?;
     let deps_digest = deps_digest_of(graph, Some(graph), lock, bs_id, checkout, members)?;
     let deps_digest = if let Some(shared) = dep_probes.shared {
-        let has_dep_scripts = unit_has_dep_build_scripts(graph, Some(graph), bs_id, false, shared.shared()).map_err(|e| {
+        let dep_scripts = dep_script_probes(graph, Some(graph), bs_id, false, shared.shared()).map_err(|e| {
             SelfCompileError::Failed(
                 bstd::mem::format_in!(&frame, "dep build-script wasm64 dep lookup of {}: {e}", unit.name.as_str())
                     .as_str()
                     .into(),
             )
         })?;
-        if has_dep_scripts {
-            let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
+        if let Some(kind) = dep_scripts {
+            let probes_hex = shared.dep_probe_identity(cx, kind).map_err(|e| {
                 SelfCompileError::Failed(
                     bstd::mem::format_in!(&frame, "dep build-script probe identity of {}: {e}", unit.name.as_str())
                         .as_str()
@@ -2489,13 +2683,23 @@ fn run_dep_build_script(
                         .into(),
                 )
             })?;
-            (cp, dep_script_spawn_setting(Some(sp)))
+            let mut setting = dep_script_spawn_setting(Some(sp));
+            let rows = machine_tool_rows(graph, bs_id, alloc).map_err(|e| std::format!("the host tools' table: {e}"))?;
+            if !rows.is_empty() {
+                // Its answers are in what is compiled here, so that must be keyed by it.
+                if dep_probes.expected_probes.is_none_or(|id| id.kind != ProbeKind::Machine) {
+                    return Err(std::format!("the build script of {} may start a program of this machine, and what is compiled over its outputs is not keyed by that program (rule 21)", unit.name.as_str()).into());
+                }
+                let known = shared.machine_tools(cx).map_err(|e| std::format!("the machine's programs for the build script of {}: {e}", unit.name.as_str()))?;
+                setting = setting.with_machine_tools(known.iter().filter(|tool| rows.iter().any(|row| row.name == tool.name())).cloned().collect());
+            }
+            (cp, setting)
         }
         None => (None, SpawnSetting::off()),
     };
     let setting = Setting {
         store,
-        target: WASM64_TARGET,
+        target: target.triple(),
         host: crate::graph::TRIPLE,
         table: Arc::new(table),
         probes: None,
@@ -2507,6 +2711,7 @@ fn run_dep_build_script(
         files_digest: files_digest.as_deref(),
         deps_digest: deps_digest.as_deref(),
         made: &made,
+        packages: &[],
     };
     let mut side_cfg: AVec<'_, CfgAtom<'_>> = OwnVec::with_capacity_in(tc_cfg.len(), alloc);
     for (k, v) in tc_cfg {
@@ -2517,7 +2722,9 @@ fn run_dep_build_script(
     }
     side_cfg.sort();
     side_cfg.dedup();
-    let prepared = script_unit::prepare_viewing_on(
+    let mut dep_producers: AVec<'_, _> = OwnVec::with_capacity_in(served.producers.len(), alloc);
+    dep_producers.extend(served.producers.iter().map(|(links, producer)| (*links, producer)));
+    let ran = script_unit::outputs_wasm_on(
         &rt,
         &setting,
         graph,
@@ -2525,14 +2732,11 @@ fn run_dep_build_script(
         Some(side_cfg.as_slice()),
         tree,
         root,
-        &[],
-        blaze_proc_macro::script_sandbox::dep_mount::DepViews::none(),
+        &served.deps,
+        dep_producers.as_slice(),
         alloc,
     )
-    .map_err(|e| std::format!("prepare dep build script {}: {e}", unit.name.as_str()))?;
-    let ran = rt
-        .run(&prepared.loaded, prepared.script, &prepared.env, alloc)
-        .map_err(|e| std::format!("run dep build script {}: {e}", unit.name.as_str()))?;
+    .map_err(|e| std::format!("run dep build script {}: {e}", unit.name.as_str()))?;
     if let (Some(shared), Some(expected)) = (dep_probes.shared, dep_probes.expected_probes) {
         revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
     }
@@ -3346,33 +3550,52 @@ fn compile_unit_in<'a>(
         OwnVec::new_in(alloc)
     };
     let mut dep_script_bytes: HashMap<UnitId, &[u8]> = HashMap::new();
-    // Run dependency build scripts in reverse DFS order (leaves/dependencies before dependents)
-    // so newly-included wasm64-target deps such as `libc/build.rs` execute cleanly before crates
-    // that depend on them.
+    // Each unit's script, in an order where a script comes after those whose `links` metadata it
+    // reads (`links_order`), and otherwise in reverse DFS order.
+    let mut dep_scripts: std::vec::Vec<(UnitId, UnitId)> = std::vec::Vec::new();
     for &uid in unit_order.iter().rev() {
         if uid == root_unit && mode == CompileMode::BuildScript {
             continue;
         }
         if let Some(bs_id) = graph.units.get(uid.index()).and_then(|u| u.build_script) {
-            let encoded = run_dep_build_script(
-                cx,
-                store,
-                graph,
-                lock,
-                checkout,
-                members,
-                producers,
-                heap,
-                dep_probes,
-                bs_id,
-                &tc_cfg_owned,
-                &tc_names,
-                tc_feature_rows.as_slice(),
-                depth,
-            )?;
-            let slice: &[u8] = bump.alloc_slice_copy(&encoded);
-            dep_script_bytes.insert(uid, slice);
+            dep_scripts.push((uid, bs_id));
         }
+    }
+    if dep_scripts.iter().any(|(_, script)| !script_unit::links_inputs(graph, *script).is_empty()) {
+        let order = script_unit::links_order(graph).map_err(|e| std::format!("the build scripts' order: {e}"))?;
+        let at: HashMap<UnitId, usize> = order.iter().enumerate().map(|(i, script)| (*script, i)).collect();
+        dep_scripts.sort_by_key(|(_, script)| at.get(script).copied());
+    }
+    // The outputs records by script, as a reader's `links` closure names them.
+    let mut ran: HashMap<UnitId, &[u8]> = HashMap::new();
+    for (uid, bs_id) in dep_scripts {
+        if let Some(told) = overridden_outputs(&graph.units[uid.index()], target, alloc)? {
+            let slice: &[u8] = bump.alloc_slice_copy(&told);
+            dep_script_bytes.insert(uid, slice);
+            ran.insert(bs_id, slice);
+            continue;
+        }
+        let encoded = run_dep_build_script(
+            cx,
+            store,
+            graph,
+            lock,
+            checkout,
+            members,
+            producers,
+            heap,
+            dep_probes,
+            target,
+            bs_id,
+            &ran,
+            &tc_cfg_owned,
+            &tc_names,
+            tc_feature_rows.as_slice(),
+            depth,
+        )?;
+        let slice: &[u8] = bump.alloc_slice_copy(&encoded);
+        dep_script_bytes.insert(uid, slice);
+        ran.insert(bs_id, slice);
     }
 
     // 4. Open fetched package packs for non-member crates in `unit_order`.
@@ -3411,6 +3634,12 @@ fn compile_unit_in<'a>(
         .position(|u| u.name == "proc_macro")
         .map(|i| tc_base + i);
 
+    // D238: a script that runs on the host itself names each package by its slot.
+    let slot_packages = match target {
+        SelfTarget::Host => script_slots::packages(graph, root_unit).map_err(|why| std::format!("{why}"))?,
+        SelfTarget::Wasm64 => std::vec::Vec::new(),
+    };
+
     // UnitGraph crates (`root_unit` at index 0 and its transitive dependencies).
     for (pos, &uid) in unit_order.iter().enumerate() {
         let u = &graph.units[uid.index()];
@@ -3443,6 +3672,13 @@ fn compile_unit_in<'a>(
                 let dir_s: &'a str = bump.alloc_str(dir.as_str());
                 (CrateOrigin::Pack { view, prefix: pfx, dir: dir_s }, pfx, SeenRoot::Package)
             };
+        let seen_root = match target {
+            SelfTarget::Wasm64 => seen_root,
+            SelfTarget::Host => {
+                let slot = slot_packages.iter().position(|&package| package == u.package).and_then(ScriptSlot::new);
+                seen_root.in_script(slot.ok_or_else(|| std::format!("{} {} is compiled into a build script and has no slot of its closure (script_slots.rs `packages`)", u.name.as_str(), u.version.as_str()))?)
+            }
+        };
 
         let root_path = bump.alloc_str(&std::format!("{prefix_str}{}", u.root.as_str()));
         let mut feats: OwnVec<&str, Bump<'_>> = OwnVec::with_capacity_in(u.features.len(), bump);
@@ -3862,6 +4098,23 @@ fn compile_unit_in<'a>(
         v.into_bump_slice()
     };
 
+    // The C functions the overridden `links` packages declare (D237): their library is not on
+    // this side, so the module imports each it reaches as a call that stops the macro by name.
+    let mut absent_c: AVec<'_, &'a str> = OwnVec::new_in(alloc);
+    for (krate, entry) in solved.iter().enumerate() {
+        let Some(&uid) = unit_order.get(krate) else { break };
+        let unit = &graph.units[uid.index()];
+        if links_override_of(unit, target).is_none() {
+            continue;
+        }
+        let Solved::Solved(scope) = entry else { continue };
+        let names = blaze_ladder::native_links::foreign_names(scope.names, bump)
+            .map_err(|e| std::format!("the C functions `{}` declares: {}", unit.name.as_str(), std::string::String::from_utf8_lossy(&e)))?;
+        absent_c.extend_from_slice(names.as_slice());
+    }
+    absent_c.sort_unstable();
+    absent_c.dedup();
+
     let load: &'a KeptRecords<'a> =
         blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(kept, frame));
     let log: &'a Log<'a> =
@@ -3887,6 +4140,7 @@ fn compile_unit_in<'a>(
             shim_idx,
             module_name,
             pm_crate_key,
+            absent_c.as_slice(),
             alloc,
             heap.alloc(),
         ),
@@ -3924,7 +4178,16 @@ fn compile_unit_in<'a>(
     })?;
     sources.unread.check(module_name)?;
     load.unread.check(module_name)?;
-    Ok(Compiled { image, macros: exported_macros })
+    // Read after the emit, the last that answers an `env!`: each package whose folder's path is
+    // in the image (D238).
+    let mut given = std::vec::Vec::new();
+    for env in sources.envs.iter().take(unit_order.len()) {
+        if let Some(SeenRoot::Script { slot, .. }) = env.as_ref().filter(|env| env.root_read()).map(CrateEnv::seen) {
+            given.push(slot);
+        }
+    }
+    let roots = script_slots::written(graph, &slot_packages, &mut given);
+    Ok(Compiled { image, macros: exported_macros, roots })
 }
 
 #[expect(clippy::too_many_arguments, reason = "ties NamesRecords<'n> lifetime cleanly to &records")]
@@ -3939,9 +4202,16 @@ fn emit_wasm64_from_records<'n>(
     shim_idx: Option<usize>,
     module_name: &str,
     pm_crate_key: Option<CrateItemKey>,
+    absent_c: &[&str],
     alloc: Alloc<'n>,
     heap_alloc: Alloc<'static>,
 ) -> Result<AVec<'static, u8>, SelfCompileError> {
+    let resolve_import = |c_name: &str| {
+        default_wasm64_import(c_name).or_else(|| {
+            let at = absent_c.binary_search(&c_name).ok()?;
+            Some((blaze_build_script::guest_stops::ABSENT_C_MODULE, *absent_c.get(at)?))
+        })
+    };
     let nr = NamesRecords { records, frame: infer_frame, lang_crates, body_sources: Some(body_sources) };
     let builder = wasm64_builder(tc_id, producers);
 
@@ -3979,7 +4249,7 @@ fn emit_wasm64_from_records<'n>(
                 |_| Some(SelfCompileGrant),
                 &mut maker,
                 &opts,
-                default_wasm64_import,
+                resolve_import,
                 &mut wasm_out,
                 heap_alloc,
             )
@@ -4058,7 +4328,7 @@ fn emit_wasm64_from_records<'n>(
                 |_| Some(SelfCompileGrant),
                 &mut maker,
                 &opts,
-                default_wasm64_import,
+                resolve_import,
                 &mut wasm_out,
                 heap_alloc,
             )
@@ -4201,9 +4471,9 @@ fn publish_build_script_module(
 }
 
 /// Publishes a build script's host executable as `<store>/build-script/modules/<key>`: its
-/// `identity`, `script.bin` (`0o555`) and `bin-sha256`, the files native lookups and runs read
-/// (blaze-proc-macro `script_unit::module_of_native_files`, `native_unit`).
-fn publish_native_build_script(store: &Path, key: Hex64, identity: &str, bin: &[u8], bin_sha256: Hex64, words: Alloc<'static>) -> Result<(), PublishModuleError> {
+/// `identity`, `script.bin` (`0o555`), `bin-sha256` and `roots`, the files native lookups and
+/// runs read (blaze-proc-macro `script_unit::module_of_native_files`, `script_slots`, `native_unit`).
+fn publish_native_build_script(store: &Path, key: Hex64, identity: &str, bin: &[u8], bin_sha256: Hex64, roots: &str, words: Alloc<'static>) -> Result<(), PublishModuleError> {
     let mut digest_line = [b'\n'; 65];
     let (hex, _newline) = digest_line.split_at_mut(64);
     hex.copy_from_slice(bin_sha256.as_str().as_bytes());
@@ -4212,7 +4482,7 @@ fn publish_native_build_script(store: &Path, key: Hex64, identity: &str, bin: &[
         "build-script",
         key.as_str(),
         "bin-sha256",
-        &[("identity", identity.as_bytes()), ("script.bin", bin), ("bin-sha256", &digest_line)],
+        &[("identity", identity.as_bytes()), ("script.bin", bin), ("bin-sha256", &digest_line), (script_slots::ROOTS_FILE, roots.as_bytes())],
         Some(("script.bin", words)),
     )
 }
@@ -5236,7 +5506,7 @@ fn main() {\n\
         // Run the record as a lookup finds it: published, its `script.bin` made `0o555`.
         let key = Hex64::from_bytes(blaze_sha256::digest(b"native build script test identity"));
         let digest = Hex64::from_bytes(blaze_sha256::digest(&compiled.image));
-        publish_native_build_script(&store_dir, key, "native build script test identity", &compiled.image, digest, heap.alloc())
+        publish_native_build_script(&store_dir, key, "native build script test identity", &compiled.image, digest, &compiled.roots, heap.alloc())
             .unwrap_or_else(|why| panic!("publishing the module: {why}"));
         let bin = store_dir.join("build-script/modules").join(key.as_str()).join("script.bin");
         let run = |out_dir: Option<&Path>| {
@@ -5814,12 +6084,12 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         assert!(!probes.c_probes_initialized());
         assert!(!probes.spawn_setting_initialized());
 
-        // Computing `dep_probe_identity_hex` for a unit with dep build scripts opens BOTH the
+        // Computing `dep_probe_identity` for a unit with dep build scripts opens BOTH the
         // shared `spawn_setting` and the shared `CProbeSetting` (to query the live answerer ID)
         // and coalesces subsequent `c_probes(&cx)` calls on the same `Once` instance.
         let id_hex = probes
-            .dep_probe_identity_hex(&cx)
-            .expect("dep_probe_identity_hex must succeed on supported host");
+            .dep_probe_identity(&cx, ProbeKind::Pinned)
+            .expect("dep_probe_identity must succeed on supported host");
         assert_eq!(id_hex.as_str().len(), 64);
         assert!(probes.c_probes_initialized());
         assert!(probes.spawn_setting_initialized());
@@ -5889,6 +6159,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             files_digest: None,
             deps_digest: None,
             made: &crate::script_modules::made_by(&Producers::for_tests(b"wasm64-compile-test")),
+            packages: &[],
         };
         assert!(
             setting.c_probes.is_some(),
@@ -5903,7 +6174,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         assert!(setting.spawn_setting.tools.is_empty());
 
         // Negative control 1: when `home` is `None`, `c_probes` must remain `Ok(None)` and
-        // `dep_probe_identity_hex` reflects disabled C probes (different from `home = Some(..)`).
+        // `dep_probe_identity` reflects disabled C probes (different from `home = Some(..)`).
         let env_no_home = crate::fetch::FetchEnv {
             clock: io.need_clock().expect("clock"),
             checkout: "",
@@ -5929,7 +6200,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             "SharedCommandProbes::c_probes with home=None must return Ok(None)"
         );
         assert_ne!(
-            no_home_probes.dep_probe_identity_hex(&cx).expect("no-home id"),
+            no_home_probes.dep_probe_identity(&cx, ProbeKind::Pinned).expect("no-home id"),
             id_hex,
             "Disabled C probes (home=None) must produce a different probe identity from home=Some(..)"
         );
@@ -5949,6 +6220,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             tools: Default::default(),
             userland: None,
             pins: spawn.pins.clone(),
+            machine_tools: Default::default(),
         };
         let sanitized = dep_script_spawn_setting(Some(&unhermetic));
         assert!(!sanitized.hvbox_allowed, "dep_script_spawn_setting must stay strictly hermetic");
@@ -6364,12 +6636,12 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let bs_src_a = crate::engine_scripts::script_module_task_source(
             bs_base,
             subject,
-            &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
+            &[(subject, crate::engine_scripts::PlannedProbe::Digest(ProbeId { kind: ProbeKind::Pinned, hex: hex_a }))],
         );
         let bs_src_b = crate::engine_scripts::script_module_task_source(
             bs_base,
             subject,
-            &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_b))],
+            &[(subject, crate::engine_scripts::PlannedProbe::Digest(ProbeId { kind: ProbeKind::Pinned, hex: hex_b }))],
         );
         assert_ne!(bs_src_a, bs_base);
         assert_ne!(bs_src_a, bs_src_b, "changing probe digest must change build-script MacroModule source");
@@ -6393,7 +6665,19 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
     }
 
     #[test]
-    fn unit_has_dep_build_scripts_distinguishes_units_with_and_without_dep_scripts() {
+    fn a_payload_says_which_identity_a_module_was_made_with() {
+        let hex = Hex64::from_bytes([0x3c; 32]);
+        for kind in ProbeKind::ALL {
+            let id = ProbeId { kind, hex };
+            let mut payload = std::vec::Vec::new();
+            id.write_payload(&mut payload);
+            assert_eq!(ProbeId::of_payload(&payload), Some(id));
+            assert_eq!(ProbeId::of_payload(&payload[1..]), None);
+        }
+    }
+
+    #[test]
+    fn dep_script_probes_distinguishes_units_with_and_without_dep_scripts() {
         let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
         let a = erased.handle();
@@ -6412,6 +6696,10 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         // 5: pm_plain (ProcMacro, depends on 0: plain_lib, no build script)
         // 6: pm_own_bs (ProcMacro, build_script = Some(1), depends on 0)
         // 7: pm_dep_ring (ProcMacro, depends on 2: ring_lib)
+        // 8: pyo3-build-config's script, 9: its library (what may start the machine's python3)
+        // 10: pyo3-ffi's script (depends on 9), 11: pyo3-ffi's library (build_script = 10)
+        // 12: a script that depends on 9 (python3 runs inside its own compile)
+        // 13: a proc macro that depends on 11 (inside the compile of a script inside its compile)
         let graph = make_graph(
             [
                 make_u(0, "plain_lib", UnitKind::Lib, None, &[]),
@@ -6422,6 +6710,12 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(4, "pm_plain", UnitKind::ProcMacro, None, &[("plain_lib", 0)]),
                 make_u(5, "pm_own_bs", UnitKind::ProcMacro, Some(1), &[("plain_lib", 0)]),
                 make_u(6, "pm_dep_ring", UnitKind::ProcMacro, None, &[("ring", 2)]),
+                make_u(7, "pyo3-build-config", UnitKind::BuildScript, None, &[]),
+                make_u(7, "pyo3-build-config", UnitKind::Lib, Some(8), &[]),
+                make_u(8, "pyo3-ffi", UnitKind::BuildScript, None, &[("pyo3_build_config", 9)]),
+                make_u(8, "pyo3-ffi", UnitKind::Lib, Some(10), &[]),
+                make_u(9, "bs_python", UnitKind::BuildScript, None, &[("pyo3_build_config", 9)]),
+                make_u(10, "pm_python", UnitKind::ProcMacro, None, &[("pyo3_ffi", 11)]),
             ]
             .into(),
             a,
@@ -6430,20 +6724,25 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let shared = blaze_own::testing::heap().shared();
         // Passing `None` for `wasm_graph` MUST return `Err(WasmGraphMissing)` rather than
         // silently scanning the host graph (wasm64 target-gated deps can differ from host).
-        let missing_wg = unit_has_dep_build_scripts(&graph, None, UnitId(3), false, shared)
+        let missing_wg = dep_script_probes(&graph, None, UnitId(3), false, shared)
             .expect_err("missing wasm_graph must return Err instead of scanning host graph");
         assert_eq!(missing_wg.kind, crate::scripts::ProbeErrorKind::WasmGraphMissing);
 
-        assert!(!unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(3), false, shared).expect("bs_plain"));
-        assert!(unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(4), false, shared).expect("bs_with_ring"));
-        assert!(!unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(5), true, shared).expect("pm_plain"));
-        assert!(unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(6), true, shared).expect("pm_own_bs"));
-        assert!(unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(7), true, shared).expect("pm_dep_ring"));
+        assert!(dep_script_probes(&graph, Some(&graph), UnitId(3), false, shared).expect("bs_plain").is_none());
+        assert!(dep_script_probes(&graph, Some(&graph), UnitId(4), false, shared).expect("bs_with_ring").is_some());
+        assert!(dep_script_probes(&graph, Some(&graph), UnitId(5), true, shared).expect("pm_plain").is_none());
+        assert!(dep_script_probes(&graph, Some(&graph), UnitId(6), true, shared).expect("pm_own_bs").is_some());
+        assert_eq!(dep_script_probes(&graph, Some(&graph), UnitId(7), true, shared).expect("pm_dep_ring"), Some(ProbeKind::Pinned));
+        // D240: a program of the machine is in the identity of what is compiled over its answers,
+        // however deep the script that starts it runs, and in no other's.
+        assert_eq!(dep_script_probes(&graph, Some(&graph), UnitId(12), false, shared).expect("bs_python"), Some(ProbeKind::Machine));
+        assert_eq!(dep_script_probes(&graph, Some(&graph), UnitId(13), true, shared).expect("pm_python"), Some(ProbeKind::Machine));
+        assert_eq!(dep_script_probes(&graph, Some(&graph), UnitId(8), false, shared).expect("pyo3-build-config's own script"), None);
 
         // When a `wasm_graph` is supplied and does NOT contain the requested root unit,
-        // `unit_has_dep_build_scripts` MUST return `Err(WasmRootMissing)` instead of falling back.
+        // `dep_script_probes` MUST return `Err(WasmRootMissing)` instead of falling back.
         let empty_wasm_graph = make_graph([make_u(0, "plain_lib", UnitKind::Lib, None, &[])].into(), a);
-        let bs_err = unit_has_dep_build_scripts(&graph, Some(&empty_wasm_graph), UnitId(4), false, shared)
+        let bs_err = dep_script_probes(&graph, Some(&empty_wasm_graph), UnitId(4), false, shared)
             .expect_err("missing BuildScript root in wasm_graph must return Err");
         assert_eq!(bs_err.kind, crate::scripts::ProbeErrorKind::WasmRootMissing);
         assert!(
@@ -6451,7 +6750,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             "error should name the missing build-script root: {}",
             bs_err.detail.as_str()
         );
-        let pm_err = unit_has_dep_build_scripts(&graph, Some(&empty_wasm_graph), UnitId(7), true, shared)
+        let pm_err = dep_script_probes(&graph, Some(&empty_wasm_graph), UnitId(7), true, shared)
             .expect_err("missing ProcMacro root in wasm_graph must return Err");
         assert_eq!(pm_err.kind, crate::scripts::ProbeErrorKind::WasmRootMissing);
         assert!(
@@ -6578,7 +6877,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         // rather than silently compiling/filing a different live probe identity under the planned
         // task key — while still keeping `pm-plain` unaffected.
         let stale_hex = Hex64(*b"0000000000000000000000000000000000000000000000000000000000000000");
-        let planned_stale = [(UnitId(4), crate::engine_scripts::PlannedProbe::Digest(stale_hex))];
+        let planned_stale = [(UnitId(4), crate::engine_scripts::PlannedProbe::Digest(ProbeId { kind: ProbeKind::Pinned, hex: stale_hex }))];
         let listed_drift = crate::macros::list(
             &cx,
             sections,
@@ -6708,7 +7007,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             assert_eq!(planned.proc_macros[0].0, pm_dup_subj);
             assert_eq!(planned.proc_macro_units.len(), 1, "{label}: only the dep-script unit gets a planned probe entry");
             assert_eq!(planned.proc_macro_units[0].0, expected_dep_uid);
-            let live_hex = planned.digest().expect("planned digest");
+            let live_hex = planned.verified().get(ProbeKind::Pinned).expect("planned digest");
 
             let encoded = blaze_unit_graph::record::encode(graph, &target, &target, a).expect("encode graph");
             let sections = crate::graph_payload::Sections {
@@ -7413,7 +7712,7 @@ dependencies = [
         let bs_src_a = crate::engine_scripts::script_module_task_source(
             crate::script_modules::part_source(graph_source, bs_subj, bs_closure),
             bs_subj,
-            &[(bs_subj, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
+            &[(bs_subj, crate::engine_scripts::PlannedProbe::Digest(ProbeId { kind: ProbeKind::Pinned, hex: hex_a }))],
         );
 
         let pm_reg_subj = crate::macros::subject_of("sqlx-macros", "0.9.0");
@@ -7487,9 +7786,9 @@ dependencies = [
 
         let make_planned = |bs_hex: Hex64, reg_hex: Hex64, ws_hex: Hex64| {
             let mut p = crate::engine_scripts::PlannedDepProbes::empty(frame);
-            p.script_modules.push((bs_subj, crate::engine_scripts::PlannedProbe::Digest(bs_hex)));
-            p.proc_macros.push((pm_reg_subj, crate::engine_scripts::PlannedProbe::Digest(reg_hex)));
-            p.proc_macros.push((pm_ws_subj, crate::engine_scripts::PlannedProbe::Digest(ws_hex)));
+            p.script_modules.push((bs_subj, crate::engine_scripts::PlannedProbe::Digest(ProbeId { kind: ProbeKind::Pinned, hex: bs_hex })));
+            p.proc_macros.push((pm_reg_subj, crate::engine_scripts::PlannedProbe::Digest(ProbeId { kind: ProbeKind::Pinned, hex: reg_hex })));
+            p.proc_macros.push((pm_ws_subj, crate::engine_scripts::PlannedProbe::Digest(ProbeId { kind: ProbeKind::Pinned, hex: ws_hex })));
             p.proc_macros.sort_unstable_by_key(|(s, _)| *s);
             p
         };
@@ -7580,9 +7879,9 @@ dependencies = [
         let pm_dep_ring_subj = crate::macros::subject(&graph.units[6]);
         let bs_plain_subj = ContentId::of("scoped-dep-probe-test", b"bs_plain");
         let bs_with_ring_subj = ContentId::of("scoped-dep-probe-test", b"bs_with_ring");
-        let wasm_scripts = [(bs_plain_subj, UnitId(3)), (bs_with_ring_subj, UnitId(4))];
+        let wasm_scripts = [(bs_plain_subj, UnitId(3), crate::scripts::RanAs::Wasm), (bs_with_ring_subj, UnitId(4), crate::scripts::RanAs::Native)];
 
-        // 1. Scoped closure excluding ALL macros and scripts -> zero probe init, `leaf_id() == None`.
+        // 1. Scoped closure excluding ALL macros and scripts -> zero probe init, no leaf.
         let holder_empty = crate::scripts::SharedCommandProbes::new();
         let empty_scope = crate::engine_scripts::ScopedModuleSets {
             script_modules: blaze_own::Vec::new_in(frame),
@@ -7600,12 +7899,12 @@ dependencies = [
         );
         assert!(planned_empty.proc_macros.is_empty());
         assert!(planned_empty.script_modules.is_empty());
-        assert_eq!(planned_empty.leaf_id(), None);
+        assert_eq!(planned_empty.leaves().next(), None);
         assert!(!holder_empty.c_probes_initialized());
         assert!(!holder_empty.spawn_setting_initialized());
 
         // 2. Scoped closure containing ONLY probe-free `pm_plain` & `bs_plain` (excluding
-        //    `pm_dep_ring` & `bs_with_ring`) -> zero probe init, `leaf_id() == None`.
+        //    `pm_dep_ring` & `bs_with_ring`) -> zero probe init, no leaf.
         let holder_plain = crate::scripts::SharedCommandProbes::new();
         let mut plain_macros = blaze_own::Vec::new_in(frame);
         plain_macros.push(pm_plain_subj);
@@ -7627,7 +7926,7 @@ dependencies = [
         );
         assert!(planned_plain.proc_macros.is_empty());
         assert!(planned_plain.script_modules.is_empty());
-        assert_eq!(planned_plain.leaf_id(), None, "out-of-scope probe-dependent macro/script must not record DepProbes leaf");
+        assert_eq!(planned_plain.leaves().next(), None, "out-of-scope probe-dependent macro/script must not record DepProbes leaf");
         assert!(!holder_plain.c_probes_initialized(), "out-of-scope macro/script must not initialize c_probes");
         assert!(!holder_plain.spawn_setting_initialized(), "out-of-scope macro/script must not initialize spawn_setting");
 
@@ -7653,7 +7952,7 @@ dependencies = [
         assert_eq!(planned_macro.proc_macros.len(), 1);
         assert_eq!(planned_macro.proc_macros[0].0, pm_dep_ring_subj);
         assert!(planned_macro.script_modules.is_empty());
-        assert!(planned_macro.leaf_id().is_some());
+        assert!(planned_macro.leaves().next().is_some());
         assert!(holder_macro.spawn_setting_initialized());
 
         // 4. Whole-workspace (`scoped_sets = None`) -> plans both `pm_dep_ring` and `bs_with_ring`.
@@ -7671,7 +7970,7 @@ dependencies = [
         assert_eq!(planned_whole.proc_macros.len(), 1);
         assert_eq!(planned_whole.script_modules.len(), 1);
         assert_eq!(planned_whole.script_modules[0].0, bs_with_ring_subj);
-        assert!(planned_whole.leaf_id().is_some());
+        assert!(planned_whole.leaves().next().is_some());
     }
 
     #[test]
@@ -7726,7 +8025,7 @@ dependencies = [
         };
         let shared_probes = crate::scripts::SharedCommandProbes::new();
         let probes = shared_probes.with_env(&fetch_env);
-        let live_hex = probes.dep_probe_identity_hex(&cx).expect("live hex");
+        let live_hex = probes.dep_probe_identity(&cx, ProbeKind::Pinned).expect("live hex");
 
         // Pre-populate a cached module record on disk for `live_hex` (tag B) so the cache-hit path
         // would succeed if `ensure_proc_macro_unit` skipped planned-probe drift validation!
@@ -7759,7 +8058,7 @@ dependencies = [
 
         // Now ask `ensure_proc_macro_unit` with a DIFFERENT planned probe tag A -> MUST refuse
         // drift BEFORE loading/returning the cached B module!
-        let planned_a = Hex64::from_bytes([0xaa; 32]);
+        let planned_a = ProbeId { kind: ProbeKind::Pinned, hex: Hex64::from_bytes([0xaa; 32]) };
         assert_ne!(planned_a, live_hex);
         let producers = blaze_ids::producer::Producers::for_tests(b"nested-pm-drift");
         let checkout = blaze_proc_macro::script_sandbox::RealRoot::resolve(tmp).expect("real root");

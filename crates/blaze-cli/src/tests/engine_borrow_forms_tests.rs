@@ -287,6 +287,8 @@ pub fn check_filter_assoc(mut f: FilterWrap<U8Iter, Owned>) -> MyOpt<u8> {
 /// real `blaze_proc_macro::comptime_patch::route` expansion through Blaze's own front2
 /// typechecker and borrow checker (no `rustc`), asserting 0 errors and complete checking, plus a
 /// negative control confirming the old `&Option<E> as &(dyn Error + 'static)` triggers E0605.
+/// sqlx-core's `#[source] BoxDynError`, an alias of a type that is no `Error` and dereferences to
+/// one (`HeldDynError`), is converted through thiserror's `AsDynError`.
 #[test]
 fn thiserror_option_source_unwraps_instead_of_casting_option() {
     use blaze_expand::{Delim, Edition, LitKind, ProcCall, ProcKind, Spacing, TokenKind, TokenStream, lex};
@@ -385,7 +387,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
             file: Ok("/workspace/src/lib.rs"),
             call_path: blaze_expand::CallPath::Written,
         };
-        let Ok(Route::Patch(prod)) = route("thiserror_impl", ProcKind::Derive, "Error", &call, Edition::E2021, alloc) else {
+        let Ok(Route::Patch(prod)) = route("thiserror-impl 2.0.12", ProcKind::Derive, "Error", &call, Edition::E2021, alloc) else {
             panic!("expected comptime patch expansion for:\n{src}");
         };
         render_stream(&prod.tokens)
@@ -394,6 +396,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
             .replace("::core::option::", " crate::mini_core::option::")
             .replace("::core::convert::", " crate::mini_core::convert::")
             .replace("::core::write!", " crate::mini_write!")
+            .replace("::thiserror::__private::", " crate::mini_thiserror::")
     };
 
     let resolve_impl = expand(r#"#[error("{code}")] pub struct ResolveError { pub code: u8, #[source] pub source: Option<IoErr> }"#);
@@ -409,6 +412,15 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
             Tuple(#[source] Option<IoErr>),
             #[error("plain")]
             Plain,
+        }
+    "#);
+    let held_impl = expand(r#"#[error("held")] pub struct HeldErr { #[source] pub source: HeldDynError }"#);
+    let held_enum_impl = expand(r#"
+        pub enum HeldEnum {
+            #[error("source")]
+            Source(#[source] HeldDynError),
+            #[error("maybe")]
+            Maybe(#[source] Option<HeldDynError>),
         }
     "#);
     let from_named_impl = expand(r#"#[error("from named")] pub struct FromOptNamed { #[from] pub source: Option<IoErr> }"#);
@@ -500,7 +512,69 @@ pub mod mini_core {{
     }}
 }}
 
+// thiserror's `aserror.rs` and `display.rs`, over the core above.
+pub mod mini_thiserror {{
+    use crate::mini_core::error::Error;
+    use crate::mini_core::fmt::Display;
+    pub trait AsDynError<'a> {{
+        fn as_dyn_error(&self) -> &(dyn Error + 'a);
+    }}
+    impl<'a, T: Error + 'a> AsDynError<'a> for T {{
+        fn as_dyn_error(&self) -> &(dyn Error + 'a) {{ self }}
+    }}
+    impl<'a> AsDynError<'a> for dyn Error + 'a {{
+        fn as_dyn_error(&self) -> &(dyn Error + 'a) {{ self }}
+    }}
+    pub trait AsDisplay<'a> {{
+        type Target: Display;
+        fn as_display(&'a self) -> Self::Target;
+    }}
+    impl<'a, T: Display + 'a> AsDisplay<'a> for &T {{
+        type Target = &'a T;
+        fn as_display(&'a self) -> Self::Target {{ *self }}
+    }}
+}}
+
+#[lang = "deref"]
+pub trait Deref {{
+    #[lang = "deref_target"]
+    type Target: ?Sized;
+    fn deref(&self) -> &Self::Target;
+}}
+impl<T: ?Sized> Deref for &T {{
+    type Target = T;
+    fn deref(&self) -> &T {{ *self }}
+}}
+
 pub use crate::mini_core::option::Option;
+
+impl crate::mini_core::fmt::Display for u8 {{
+    fn fmt(&self, _f: &mut crate::mini_core::fmt::Formatter<'_>) -> crate::mini_core::fmt::Result {{
+        crate::mini_core::fmt::Result::Ok(())
+    }}
+}}
+impl<T: crate::mini_core::fmt::Display + ?Sized> crate::mini_core::fmt::Display for &T {{
+    fn fmt(&self, f: &mut crate::mini_core::fmt::Formatter<'_>) -> crate::mini_core::fmt::Result {{
+        crate::mini_core::fmt::Display::fmt(*self, f)
+    }}
+}}
+
+// `Box<dyn Error>`: no `Error` itself, and dereferences to one. Its alias names no `dyn`.
+pub struct Held<T: ?Sized + 'static>(pub &'static T);
+impl<T: ?Sized> Deref for Held<T> {{
+    type Target = T;
+    fn deref(&self) -> &T {{ self.0 }}
+}}
+pub type HeldDynError = Held<dyn crate::mini_core::error::Error + 'static>;
+
+pub struct HeldErr {{ pub source: HeldDynError }}
+{held_impl}
+
+pub enum HeldEnum {{
+    Source(HeldDynError),
+    Maybe(Option<HeldDynError>),
+}}
+{held_enum_impl}
 
 pub struct IoErr;
 impl crate::mini_core::fmt::Display for IoErr {{

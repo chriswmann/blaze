@@ -325,6 +325,7 @@ fn main() {
         deps_digest: None,
         // The bootstrap's modules name no code builder; this example looks up only those.
         made: &blaze_proc_macro::script_unit::MadeBy::new(&blaze_ids::ContentId([0; 32]), "none"),
+        packages: &[],
     };
     let units = &graph.units;
     let mut trees: BTreeMap<LockId, (Tree, ScriptRoot)> = BTreeMap::new();

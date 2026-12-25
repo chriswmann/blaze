@@ -31,6 +31,7 @@ use blaze_build_script::{
     toolchain::{CInputs, c_env, depfile_reads, headers_digest, map_paths},
 };
 use blaze_core::wait::Deadline;
+use blaze_expand::seen::ScriptSlot;
 use blaze_ids::ContentId;
 use blaze_native::Platform;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
@@ -47,6 +48,11 @@ use bstd::{
     },
 };
 
+#[cfg(target_os = "linux")]
+use bstd::procs::hermetic::{OpenAt, OpenKind};
+#[cfg(target_os = "linux")]
+use blaze_build_script::env::{JOBS_READ, JOBS_WRITE};
+
 use crate::record::native_world;
 
 /// A confined workspace file list for certifying a native build script's reads: instead of
@@ -57,6 +63,14 @@ use crate::record::native_world;
 pub struct ConfinedFiles<'s> {
     pub workspace: &'s str,
     pub files: &'s [&'s str],
+}
+
+/// The real folder of one package of a script's closure, and the slot its code names it by.
+#[derive(Clone, Copy, Debug)]
+pub struct SlotFolder<'s> {
+    pub slot: ScriptSlot,
+    /// Canonical; the script's own package's is [`CInputs::package`].
+    pub folder: &'s str,
 }
 
 /// One script to run.
@@ -76,9 +90,18 @@ pub struct NativeScript<'s> {
     /// More folders it reads, read-only: its `links` dependencies' trees as laid for this run
     /// ([`crate::script_sandbox::dep_mount::native::lay`], brief N8).
     pub reads: &'s [&'s str],
+    /// Which of the folders it reads (`c.package`, `reads`) are private copies laid for this run
+    /// alone and thrown away after it, so it may write in them (D236, [`RootKind::Copy`]): a
+    /// fetched package's. Never a workspace folder, a shelf or a laid dependency.
+    pub copies: &'s [&'s str],
     /// More real folders its output may name, each with the text its record keeps instead (the
     /// laid trees, written as the wasm sight names them, brief N8): no path of this run is kept.
     pub shown: &'s [(&'s str, &'s str)],
+    /// The packages whose code asked where it is (D238), slots ascending: each folder open in
+    /// the script's process at its slot's number, read-only where it is not the script's own
+    /// package. What a dependency's folder holds is in [`NativeScript::key`]. Empty for nearly
+    /// every script.
+    pub folders: &'s [SlotFolder<'s>],
     /// The host tools it is granted (D71, [`blaze_build_script::host_tools::granted`]), each
     /// `path` the resolved real path: started by a `PATH` of exactly their folders, read and
     /// executed, their `reads` read-only. Empty for nearly every script.
@@ -162,7 +185,7 @@ pub enum NativeScriptError {
     /// ([`crate::host_reads::named`]).
     HostRead { program: blaze_own::fixed::FixedString<160>, path: blaze_own::fixed::FixedString<160>, why: &'static str },
     /// The host shared object `path` found for a `rustc-link-lib` the run printed gives no
-    /// soname (D235, [`crate::host_reads::sonames`]): `why` ([`crate::host_reads::Unlinked`]).
+    /// soname (D235, [`crate::host_reads::host_libraries`]): `why` ([`crate::host_reads::Unlinked`]).
     HostLibrary { program: blaze_own::fixed::FixedString<160>, path: blaze_own::fixed::FixedString<160>, why: &'static str },
     /// The run's target has no pinned host library folders (`pins/clang.json`
     /// `library_folders`), so the libraries it names cannot be looked for.
@@ -759,6 +782,20 @@ fn pinned_dsymutil_paths() -> Option<&'static (std::string::String, std::string:
         .as_ref()
 }
 
+/// The first instruction of `stdout` that still names a folder by a slot's number (D238), when
+/// one does: the number is the ended process's, so no reader of the record can open it. Not one
+/// that is text alone (a warning, an error) or whose files the run's key holds already
+/// (`rerun-if-changed`).
+fn names_a_slot(stdout: &[u8]) -> Option<std::string::String> {
+    use blaze_build_script::instr::{Instr, Line, parse};
+    stdout
+        .split(|&b| b == b'\n')
+        .filter(|line| !matches!(parse(line), Line::Plain | Line::Unknown { .. } | Line::Instr(_, Instr::RerunIfChanged(_) | Instr::Warning(_) | Instr::Error(_))))
+        .map(std::string::String::from_utf8_lossy)
+        .find(|line| ScriptSlot::named_in(line).is_some())
+        .map(std::borrow::Cow::into_owned)
+}
+
 /// Runs `script` confined and makes its record's outputs.
 pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<NativeScriptRun<'a>, NativeScriptError> {
     let c = &script.c;
@@ -887,8 +924,11 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     // their real paths: a shelf row's (nm-row: nm, the shelf's llvm-nm) under the shelf.
     for tool in script.host_tools {
         for program in tool.programs_in(c.shelf.dir, alloc) {
-            if Path::new(program.as_str()).exists() {
-                exec.push(program);
+            // A rule holds the file itself: a link's (`links_followed`) is the file it leads to.
+            match std::fs::canonicalize(program.as_str()) {
+                Ok(real) if tool.links_followed => exec.push(String::from_str_in(real.to_str().ok_or_else(|| NativeScriptError::Output { program: script.program.to_owned(), why: format!("the host tool {} is no UTF-8 path", real.display()) })?, alloc)),
+                Ok(_) => exec.push(program),
+                Err(_) => {}
             }
         }
     }
@@ -927,10 +967,14 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         reads.push(dev_bin);
     }
     reads.extend_from_slice(script.reads);
+    for open in script.folders.iter().filter(|open| open.slot != ScriptSlot::OWN) {
+        reads.push(open.folder);
+    }
+    // A folder of a tool's row that this machine has not (Debian's `/etc/perl`, Fedora's
+    // `/usr/share/perl5/vendor_perl`) has nothing to grant. The tool that looks into it finds
+    // nothing, and that look is a host read of the record as any other is.
     for tool in script.host_tools {
-        for folder in tool.read_folders() {
-            reads.push(folder);
-        }
+        reads.extend(tool.read_folders().filter(|folder| Path::new(folder).exists()));
     }
     let out_only = [c.out_dir];
     let exec_under: &[&str] = if runs_out_dir { &out_only } else { &[] };
@@ -948,7 +992,10 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         // One mount a spelling: a folder named twice (a tool's and the shelf's) is one root.
         // The fact shim's folder is a channel, not a root (below).
         if spellings.scan_for(folder).is_none() && Some(*folder) != facts_folder {
-            roots.push(Root { name: "a folder a native build script reads", kind: tree });
+            roots.push(match script.copies.contains(folder) {
+                true => Root { name: "the run's own copy of the package", kind: RootKind::Copy { tree: Digest(script.key.0) } },
+                false => Root { name: "a folder a native build script reads", kind: tree },
+            });
             spellings.push(folder);
         }
     }
@@ -1038,6 +1085,23 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         report: ReportSpec::WholeRoots,
     })
     .map_err(|error| NativeScriptError::Refused { program: program(), fault: error.fault })?;
+    #[cfg(target_os = "linux")]
+    let open_at = {
+        let mut open: AVec<'_, OpenAt<'_>> = Vec::with_capacity_in(script.folders.len() + 2, alloc);
+        if let Some(server) = script.jobs {
+            open.extend([JOBS_READ, JOBS_WRITE].map(|at| OpenAt { at, path: server.fifo(), kind: OpenKind::Channel }));
+        }
+        open.extend(script.folders.iter().map(|one| OpenAt { at: one.slot.descriptor(), path: one.folder, kind: OpenKind::Folder }));
+        open
+    };
+    #[cfg(target_os = "linux")]
+    let spec = spec.with_open_at(&open_at).map_err(|error| NativeScriptError::Refused { program: program(), fault: error.fault })?;
+    // No path of macOS names a file under a descriptor (`/dev/fd/<n>/x` is none), and D238 has
+    // no form there yet: refused, never run with a path that opens nothing (rule 3).
+    #[cfg(not(target_os = "linux"))]
+    if let Some(open) = script.folders.first() {
+        return Err(out_err(&format!("its code names a package's folder by `{}` (D238), which only Linux serves", open.slot)));
+    }
     let files = OutDir { root: output, folder: c.out_dir, package_root };
     // Lent before the child starts, ended after it and its process group are gone (the run
     // kills the group): a token it kept comes back by count (jobserver.rs).
@@ -1061,6 +1125,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     let mut keyed: AVec<'_, &str> = Vec::new_in(alloc);
     keyed.extend_from_slice(&[c.package, c.out_dir, c.shelf.dir]);
     keyed.extend_from_slice(script.reads);
+    keyed.extend(script.folders.iter().map(|open| open.folder));
     if let Some(confined) = script.confined {
         keyed.push(confined.workspace);
     }
@@ -1109,7 +1174,13 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     pairs.extend_from_slice(script.shown);
     pairs.push((c.out_dir, shown_out));
     pairs.push((c.package, shown_package));
+    // Its own package by its slot's number is the same folder (D238).
+    let own_slot = blaze_own::format_in!(alloc, "{}", ScriptSlot::OWN);
+    pairs.push((own_slot.as_str(), shown_package));
     let stdout = map_paths(&ran.stdout, &pairs, alloc);
+    if let Some(line) = names_a_slot(&stdout) {
+        return Err(out_err(&format!("it printed `{line}`: a path in the folder of a package it depends on (D238), which is not kept past the run")));
+    }
     let output_limits = OutputLimits { line: script.limits.line as usize, output: script.limits.output as usize };
     let mut outputs = Outputs::read(&stdout, shown_out, output_limits, alloc).map_err(|e| NativeScriptError::Output { program: program(), why: format!("{e:?}") })?;
     let file_limits = FileLimits { bytes: script.limits.out_dir_bytes, files: script.limits.out_dir_files as usize };
@@ -1157,7 +1228,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
             .map_err(|_| NativeScriptError::NoLibraryFolders { program: named(script.program), target: named(target) })?;
         let mut folders: AVec<'_, &str> = Vec::new_in(alloc);
         folders.extend(pinned);
-        crate::host_reads::sonames(&mut outputs, platform, &keyed, &folders, &mut host_reads, alloc)
+        crate::host_reads::host_libraries(&mut outputs, platform, &keyed, &folders, &mut host_reads, alloc)
             .map_err(|(path, why)| NativeScriptError::HostLibrary { program: named(script.program), path: named(path.as_str()), why: why.what() })?;
         host_reads.sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
         host_reads.dedup_by(|a, b| a.subject == b.subject);

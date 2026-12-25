@@ -443,7 +443,7 @@ blaze_sim::kind_test! {
                 #[expect(unsafe_code, reason = "pre_exec confinement entry between fork and exec, with its SAFETY")]
                 unsafe {
                     command.pre_exec(move || {
-                        let confine = blaze_sys::linux::confine::ChildConfine { ruleset: blaze_sys::Fd::new(ruleset), filter: &filter, limits: &limits, exec_fd: None, trace: None };
+                        let confine = blaze_sys::linux::confine::ChildConfine { ruleset: blaze_sys::Fd::new(ruleset), filter: &filter, limits: &limits, exec_fd: None, trace: None, folders: &[] };
                         blaze_sys::linux::confine::enter(&confine)
                             .map_err(|(_, errno)| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
                     });

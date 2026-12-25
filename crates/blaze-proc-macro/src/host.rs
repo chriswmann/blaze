@@ -290,7 +290,7 @@ struct Slot {
 /// The engine, its linker, and each module it loaded in this process.
 pub struct Runtime {
     engine: Engine,
-    linker: Linker<Host>,
+    pub(crate) linker: Linker<Host>,
     code_id: String,
     /// By the module's record key.
     slots: Mutex<BTreeMap<String, Arc<Slot>>>,
@@ -570,7 +570,8 @@ impl Runtime {
                 (loaded, true, len)
             }
         };
-        let pre = self.linker.instantiate_pre(&compiled).map_err(|e| compile(format!("{e:#}")))?;
+        let own = crate::guest_stops::linker_for(&self.linker, &compiled, Guest::Expansion, |host: &mut Host| &mut host.stop).map_err(|e| compile(format!("{e:#}")))?;
+        let pre = own.as_ref().unwrap_or(&self.linker).instantiate_pre(&compiled).map_err(|e| compile(format!("{e:#}")))?;
         let crate_name = format!("{} {}", module.name, module.version);
         Ok(Arc::new(Loaded { pre, crate_name, decls: module.decls.clone(), compiled: compiled_now, code_bytes, load_time: started.elapsed() }))
     }
@@ -671,6 +672,8 @@ pub struct Host {
     output_limit: usize,
     /// The reply to the last request, which the module reads with `reply`.
     reply: Vec<u8>,
+    /// What the last command the macro ran printed, as `reply` of its process shim reads it.
+    spawned: Vec<u8>,
     output: Option<Vec<u8>>,
     /// Why a call of the host stopped the module.
     stop: Option<Stop>,
@@ -827,7 +830,7 @@ fn imports<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
         })
     })?;
     refused_wasi::<W>(l)?;
-    refused_build_script::<W>(l)?;
+    cargo_answers::<W>(l)?;
     if W::WASI_MODULE == WASI_64 {
         refused_seed(l)?;
     }
@@ -926,16 +929,36 @@ fn refused_wasi<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
 /// `reply`) for proc-macro modules whose shared `wasm64-blaze-wasip1` `std::process` links them
 /// (e.g. `commonware-macros-impl`, `jsonrpsee-proc-macros`).
 ///
-/// The proc-macro sandbox permits no subprocesses (rule 9): `found` answers `0` (`NotFound`,
-/// matching `Command::spawn` on WASI), and `spawn`/`reply` stop with an explicit refusal error.
-fn refused_build_script<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
+/// The proc-macro sandbox starts no process (rule 9). `cargo` is found, and what a macro asks of
+/// it is answered here from the files the macro is shown ([`Sandbox::cargo`]) or stops the macro
+/// naming the command; every other program is not found (`NotFound`, as `Command::spawn` on
+/// WASI answers).
+fn cargo_answers<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
     let bs = W::BUILD_SCRIPT_MODULE;
-    l.func_wrap(bs, "found", |_: W::Ptr, _: W::Ptr| -> u32 { 0 })?;
-    l.func_wrap(bs, "spawn", |mut c: Caller<'_, Host>, _: W::Ptr, _: W::Ptr| -> wasmtime::Result<W::Ptr> {
-        with(&mut c, |_, _| Err(Stop("proc macros may not spawn subprocesses".to_owned())))
+    l.func_wrap(bs, "found", |mut c: Caller<'_, Host>, program: W::Ptr, len: W::Ptr| {
+        with(&mut c, |mem, _| Ok(u32::from(blaze_wasi::bytes(mem, program.into(), len.into())? == b"cargo")))
     })?;
-    l.func_wrap(bs, "reply", |mut c: Caller<'_, Host>, _: W::Ptr| -> wasmtime::Result<()> {
-        with(&mut c, |_, _| Err(Stop("proc macros may not spawn subprocesses".to_owned())))
+    l.func_wrap(bs, "spawn", |mut c: Caller<'_, Host>, request: W::Ptr, len: W::Ptr| {
+        with(&mut c, |mem, host| {
+            let request = blaze_wasi::bytes(mem, request.into(), len.into())?;
+            let asked = crate::spawn_route::decode_full(request).map_err(|why| Stop(format!("a process a proc macro asked for: {why}")))?;
+            let printed = host.sandbox.cargo(&asked.argv)?;
+            // The shim's reply: the exit code, then standard output and standard error, each
+            // length first.
+            host.spawned.clear();
+            host.spawned.extend_from_slice(&0u32.to_le_bytes());
+            host.spawned.extend_from_slice(&(printed.len() as u32).to_le_bytes());
+            host.spawned.extend_from_slice(printed.as_bytes());
+            host.spawned.extend_from_slice(&0u32.to_le_bytes());
+            Ok(W::len_out(host.spawned.len()))
+        })
+    })?;
+    l.func_wrap(bs, "reply", |mut c: Caller<'_, Host>, into: W::Ptr| {
+        with(&mut c, |mem, host| {
+            blaze_wasi::put(mem, into.into(), &host.spawned)?;
+            host.spawned.clear();
+            Ok(())
+        })
     })?;
     Ok(())
 }
@@ -1129,6 +1152,7 @@ impl Runtime {
             limiter: Limiter::new(limits.memory),
             output_limit: limits.output,
             reply: Vec::new(),
+            spawned: Vec::new(),
             output: None,
             stop: None,
             server_error: None,

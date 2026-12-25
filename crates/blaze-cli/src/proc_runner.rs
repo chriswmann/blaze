@@ -463,12 +463,12 @@ mod with_sandbox {
             // Isolate per-macro dependency-probe failures just like `Unidentified` above: a
             // failure on one dependent proc-macro never blocks unrelated proc-macros in this
             // runner; that crate gets no key here and its own `MacroModule` task reports the error.
-            let identity = match crate::wasm64_compile::unit_has_dep_build_scripts(graph, names.wasm_graph(), unit_id, true, side.heap.shared()) {
-                Ok(true) => match side.probes.dep_probe_identity_hex(cx) {
+            let identity = match crate::wasm64_compile::dep_script_probes(graph, names.wasm_graph(), unit_id, true, side.heap.shared()) {
+                Ok(Some(kind)) => match side.probes.dep_probe_identity(cx, kind) {
                     Ok(hex) => identity.with_dep_probes(hex.as_str()),
                     Err(_) => continue,
                 },
-                Ok(false) => identity,
+                Ok(None) => identity,
                 Err(_) => continue,
             };
             let (key, module) = identity.with_id(|id| (crate_key(&module_key(id)), read_module(&modules, id)));

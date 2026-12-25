@@ -35,7 +35,7 @@
 //!
 //! - a wasm run ([`Jobs::One`], it has no threads): `NUM_JOBS` `1`, no jobserver;
 //! - a native run ([`Jobs::Shared`]): `NUM_JOBS` the command's worker count and
-//!   `CARGO_MAKEFLAGS` naming the command's jobserver fifo exactly as cargo writes it
+//!   `CARGO_MAKEFLAGS` naming the command's jobserver exactly as cargo writes it
 //!   ([`makeflags`]), which the `jobserver` crate (`cc`'s `parallel`), cmake and make read
 //!   (`CARGO_MAKEFLAGS`, then `MAKEFLAGS`, then `MFLAGS`; `NUM_JOBS` only when none is set).
 
@@ -173,20 +173,41 @@ impl RunEnv<'_> {
 pub enum Jobs<'s> {
     /// One: a wasm run (it has no threads), or a native run given no jobserver (an example's).
     One,
-    /// A native run: the command's `workers` and its jobserver's fifo (an absolute path), which
-    /// holds the tokens the command lends its scripts' children.
-    Shared { workers: core::num::NonZeroU32, fifo: &'s str },
+    /// A native run: the command's `workers` and its jobserver, which holds the tokens the
+    /// command lends its scripts' children.
+    Shared { workers: core::num::NonZeroU32, server: Server<'s> },
 }
 
-/// `CARGO_MAKEFLAGS`' value for the jobserver fifo `fifo`, as cargo writes it (the `jobserver`
-/// crate's `Client::configure`: both spellings, for old and new make):
-/// `-j --jobserver-fds=fifo:<fifo> --jobserver-auth=fifo:<fifo>`.
-pub fn makeflags<'a>(fifo: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::with_capacity_in(2 * fifo.len() + 48, alloc);
-    out.push_str("-j --jobserver-fds=fifo:");
-    out.push_str(fifo);
-    out.push_str(" --jobserver-auth=fifo:");
-    out.push_str(fifo);
+/// How a native run's children reach the command's jobserver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Server<'s> {
+    /// By its fifo's absolute path: GNU make from 4.4 and the `jobserver` crate from 0.1.26.
+    Fifo(&'s str),
+    /// Open at the numbers [`JOBS_READ`] and [`JOBS_WRITE`], as cargo hands its own on unix: every
+    /// make since 3.79 takes it (Ubuntu 24.04's 4.3 stops at a path).
+    Open,
+}
+
+/// Where a run finds the jobserver open to read, and to write ([`Server::Open`]): two numbers,
+/// because the `jobserver` crate closes each; just below the first script slot
+/// ([`blaze_expand::seen::ScriptSlot::FIRST_DESCRIPTOR`]).
+pub const JOBS_READ: u16 = blaze_expand::seen::ScriptSlot::FIRST_DESCRIPTOR - 2;
+pub const JOBS_WRITE: u16 = JOBS_READ + 1;
+
+/// `CARGO_MAKEFLAGS`' value for `server`, as cargo writes it (the `jobserver` crate's
+/// `Client::configure`: both spellings, for old and new make):
+/// `-j --jobserver-fds=<server> --jobserver-auth=<server>`, where `<server>` is `fifo:<path>` or
+/// `<read>,<write>`.
+pub fn makeflags<'a>(server: Server<'_>, alloc: Alloc<'a>) -> AString<'a> {
+    let mut out = String::new_in(alloc);
+    for flag in ["-j --jobserver-fds=", " --jobserver-auth="] {
+        out.push_str(flag);
+        // Writing into a string cannot fail (`String`'s `fmt::Write` never errs).
+        _ = match server {
+            Server::Fifo(path) => core::fmt::Write::write_fmt(&mut out, format_args!("fifo:{path}")),
+            Server::Open => core::fmt::Write::write_fmt(&mut out, format_args!("{JOBS_READ},{JOBS_WRITE}")),
+        };
+    }
     out
 }
 
@@ -196,8 +217,8 @@ pub fn job_vars<'a>(jobs: Jobs<'_>, alloc: Alloc<'a>) -> AVec<'a, (&'static str,
     let mut out: AVec<'a, (&'static str, AString<'a>)> = Vec::with_capacity_in(2, alloc);
     match jobs {
         Jobs::One => out.push(("NUM_JOBS", String::from_str_in("1", alloc))),
-        Jobs::Shared { workers, fifo } => {
-            out.push(("CARGO_MAKEFLAGS", makeflags(fifo, alloc)));
+        Jobs::Shared { workers, server } => {
+            out.push(("CARGO_MAKEFLAGS", makeflags(server, alloc)));
             let mut count = String::with_capacity_in(10, alloc);
             // Writing into a string cannot fail (`String`'s `fmt::Write` never errs).
             _ = core::fmt::Write::write_fmt(&mut count, format_args!("{workers}"));

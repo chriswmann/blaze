@@ -35,6 +35,7 @@ use crate::engine_tasks::WHOLE;
 use crate::engine_units::{Discovered, Failure, Published, drive_task, published};
 use crate::fetch::FetchEnv;
 use crate::scripts::{Prepared, Ran};
+use crate::wasm64_compile::{ProbeId, ProbeIds, ProbeKind};
 use crate::work::{self, Did};
 
 /// Where the rule that refuses a task on this path is.
@@ -670,14 +671,14 @@ pub(crate) fn with_runner<R>(runner: &'static dyn ScriptRunner, work: impl FnOnc
 /// and on-miss compilation bind strictly to the planned digest (or report the planned refusal)
 /// instead of silently filing a drifted live result under the planned task key (Rule 21).
 pub(crate) enum PlannedProbe {
-    Digest(crate::wasm64_compile::Hex64),
+    Digest(crate::wasm64_compile::ProbeId),
     Failed(crate::scripts::ProbeSetupError),
 }
 
 impl PlannedProbe {
     pub(crate) fn source_hex(&self) -> crate::wasm64_compile::Hex64 {
         match self {
-            PlannedProbe::Digest(hex) => *hex,
+            PlannedProbe::Digest(id) => id.hex,
             PlannedProbe::Failed(err) => crate::wasm64_compile::probe_error_hex(err.kind),
         }
     }
@@ -692,6 +693,17 @@ pub(crate) struct PlannedDepProbes<'f> {
     /// with distinct feature sets or host-feature sides).
     pub(crate) proc_macro_units: Vec<(blaze_unit_graph::UnitId, PlannedProbe), &'f Frame>,
     pub(crate) script_modules: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    /// Each kind of identity a unit above asked for, as it was found.
+    asked: [Option<PlannedProbe>; 2],
+}
+
+impl PlannedProbe {
+    fn duplicate(&self) -> PlannedProbe {
+        match self {
+            PlannedProbe::Digest(id) => PlannedProbe::Digest(*id),
+            PlannedProbe::Failed(error) => PlannedProbe::Failed(error.duplicate()),
+        }
+    }
 }
 
 impl<'f> PlannedDepProbes<'f> {
@@ -700,32 +712,35 @@ impl<'f> PlannedDepProbes<'f> {
             proc_macros: Vec::new_in(frame),
             proc_macro_units: Vec::new_in(frame),
             script_modules: Vec::new_in(frame),
+            asked: [None, None],
         }
     }
 
-    /// Returns the verified 64-hex probe identity when this command planned at least one
-    /// probe-dependent `MacroModule` with a live digest (excluding `PlannedProbe::Failed`),
-    /// or `None` when no unit has a verified dependency-probe digest.
-    pub(crate) fn digest(&self) -> Option<crate::wasm64_compile::Hex64> {
-        for (_, entry) in self.proc_macros.iter().chain(self.script_modules.iter()) {
-            if let PlannedProbe::Digest(hex) = entry {
-                return Some(*hex);
+    /// The verified identities the planned modules hold (none that could not be made).
+    pub(crate) fn verified(&self) -> ProbeIds {
+        let mut ids = ProbeIds::default();
+        for entry in self.asked.iter().flatten() {
+            if let PlannedProbe::Digest(id) = entry {
+                ids.set(*id);
             }
         }
-        None
+        ids
     }
 
-    /// Returns the 32-byte probe identity recorded as a `LeafKind::DepProbes` certificate leaf
-    /// when this command planned at least one probe-dependent `MacroModule`, or `None` when no
-    /// unit in the workspace has dependency build scripts (zero overhead on unrelated workspaces).
-    pub(crate) fn leaf_id(&self) -> Option<ContentId> {
-        if let Some(hex) = self.digest() {
-            return Some(hex.to_content_id());
-        }
-        self.proc_macros
-            .first()
-            .or_else(|| self.script_modules.first())
-            .map(|(_, entry)| entry.source_hex().to_content_id())
+    /// The `LeafKind::DepProbes` certificate leaves: one a kind of identity a planned module
+    /// holds, or tried to. A unit whose dependency scripts could not be told at all leaves its
+    /// failure as the pinned kind's, which no later command's identity equals. None when no unit
+    /// of the workspace has dependency build scripts (zero overhead on unrelated workspaces).
+    pub(crate) fn leaves(&self) -> impl Iterator<Item = (ProbeKind, ContentId)> + use<'_, 'f> {
+        let untold = || {
+            let entries = self.proc_macros.iter().chain(self.script_modules.iter());
+            let mut failed = entries.map(|(_, entry)| entry).filter(|entry| matches!(entry, PlannedProbe::Failed(_)));
+            failed.next().filter(|_| self.asked.iter().all(Option::is_none))
+        };
+        ProbeKind::ALL.into_iter().filter_map(move |kind| {
+            let entry = self.asked.get(kind as usize)?.as_ref().or_else(|| if kind == ProbeKind::Pinned { untold() } else { None })?;
+            Some((kind, entry.source_hex().to_content_id()))
+        })
     }
 }
 
@@ -783,28 +798,28 @@ fn scoped_module_sets<'f>(
     ScopedModuleSets { script_modules, macro_modules }
 }
 
-/// Classifies in-scope proc-macro and `RanAs::Wasm` build-script units in `(graph, wasm_graph)`
-/// against `scoped_sets`, lazily computing `probes.dep_probe_identity_hex` ONLY when an in-scope
-/// unit has dependency build scripts.
+/// Classifies in-scope proc-macro and build-script units in `(graph, wasm_graph)`
+/// against `scoped_sets`, lazily computing each kind of `probes.dep_probe_identity` ONLY when an
+/// in-scope unit has dependency build scripts of that kind.
 #[expect(clippy::too_many_arguments, reason = "pure dep-probe classification over cx, graphs, flags, script units, scope, probes, and frame")]
 pub(crate) fn classify_dep_probe_tags<'f>(
     cx: &Cx,
     graph: &blaze_unit_graph::UnitGraph<'_>,
     wasm_graph: Option<&blaze_unit_graph::UnitGraph<'_>>,
     has_proc_macros: bool,
-    wasm_script_units: &[(ContentId, blaze_unit_graph::UnitId)],
+    script_units: &[(ContentId, blaze_unit_graph::UnitId, crate::scripts::RanAs)],
     scoped_sets: Option<&ScopedModuleSets<'_>>,
     probes: crate::scripts::CommandProbes<'_>,
     frame: &'f Frame,
 ) -> PlannedDepProbes<'f> {
     let mut planned = PlannedDepProbes::empty(frame);
-    let mut cached_probe: Option<Result<crate::wasm64_compile::Hex64, crate::scripts::ProbeSetupError>> = None;
-    let mut get_planned_probe = || -> PlannedProbe {
-        let res = cached_probe.get_or_insert_with(|| probes.dep_probe_identity_hex(cx));
-        match res {
-            Ok(hex) => PlannedProbe::Digest(*hex),
-            Err(err) => PlannedProbe::Failed(err.duplicate()),
-        }
+    let mut asked: [Option<PlannedProbe>; 2] = [None, None];
+    let mut get_planned_probe = |kind: ProbeKind| -> PlannedProbe {
+        let found = || match probes.dep_probe_identity(cx, kind) {
+            Ok(id) => PlannedProbe::Digest(id),
+            Err(err) => PlannedProbe::Failed(err),
+        };
+        asked[kind as usize].get_or_insert_with(found).duplicate()
     };
 
     // 1. Proc-macro `MacroModule` units in `graph` (filtered to `scoped_sets`). Classify EVERY
@@ -834,17 +849,13 @@ pub(crate) fn classify_dep_probe_tags<'f>(
             }
             let Ok(uid) = u32::try_from(idx) else { continue };
             let unit_id = blaze_unit_graph::UnitId(uid);
-            match crate::wasm64_compile::unit_has_dep_build_scripts(graph, wasm_graph, unit_id, true, probes.shared()) {
-                Ok(true) => {
-                    let entry = get_planned_probe();
-                    let unit_entry = match &entry {
-                        PlannedProbe::Digest(hex) => PlannedProbe::Digest(*hex),
-                        PlannedProbe::Failed(err) => PlannedProbe::Failed(err.duplicate()),
-                    };
-                    planned.proc_macro_units.push((unit_id, unit_entry));
+            match crate::wasm64_compile::dep_script_probes(graph, wasm_graph, unit_id, true, probes.shared()) {
+                Ok(Some(kind)) => {
+                    let entry = get_planned_probe(kind);
+                    planned.proc_macro_units.push((unit_id, entry.duplicate()));
                     merge_subject(subj, entry);
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => {
                     planned.proc_macro_units.push((unit_id, PlannedProbe::Failed(error.duplicate())));
                     merge_subject(subj, PlannedProbe::Failed(error));
@@ -853,34 +864,35 @@ pub(crate) fn classify_dep_probe_tags<'f>(
         }
     }
 
-    // 2. Build-script `MacroModule` tasks (`RanAs::Wasm` subjects, filtered to `scoped_sets`).
-    for &(subject, script_unit) in wasm_script_units {
+    // 2. Build-script `MacroModule` tasks (filtered to `scoped_sets`).
+    for &(subject, script_unit, ran_as) in script_units {
         if let Some(sets) = scoped_sets
             && sets.script_modules.binary_search(&subject).is_err()
         {
             continue;
         }
-        match crate::wasm64_compile::unit_has_dep_build_scripts(graph, wasm_graph, script_unit, false, probes.shared()) {
-            Ok(true) => planned.script_modules.push((subject, get_planned_probe())),
-            Ok(false) => {}
+        match crate::wasm64_compile::dep_script_probes(graph, crate::scripts::compiled_from(ran_as, graph, wasm_graph), script_unit, false, probes.shared()) {
+            Ok(Some(kind)) => planned.script_modules.push((subject, get_planned_probe(kind))),
+            Ok(None) => {}
             Err(error) => planned.script_modules.push((subject, PlannedProbe::Failed(error))),
         }
     }
+    planned.asked = asked;
     planned.proc_macros.sort_unstable_by_key(|(s, _)| *s);
     planned.proc_macro_units.sort_unstable_by_key(|(u, _)| *u);
     planned.script_modules.sort_unstable_by_key(|(s, _)| *s);
     planned
 }
 
-/// Computes deterministic dependency-probe tables for every proc-macro and `RanAs::Wasm`
+/// Computes deterministic dependency-probe tables for every proc-macro and
 /// build-script unit in `scoped` (or the whole workspace when `scoped` is `None`) whose
-/// `wasm64-blaze-wasip1` closure executes dependency build scripts (shared between both
+/// compile executes dependency build scripts (shared between both
 /// `ready_preflight` and phase setup in `engine_check.rs`, Rule 21):
-/// - Workspaces (or scoped closures) with zero in-scope proc-macro or `RanAs::Wasm` build-script
+/// - Workspaces (or scoped closures) with zero in-scope proc-macro or build-script
 ///   modules return immediately with zero store reads, zero graph decodes, and zero probe I/O.
 /// - Out-of-scope proc-macros and build scripts are skipped before dep-script classification, so
 ///   unrelated packages never trigger probe initialization or record `LeafKind::DepProbes`.
-/// - Units whose closure has no dependency build scripts never call `dep_probe_identity_hex`.
+/// - Units whose closure has no dependency build scripts never call `dep_probe_identity`.
 /// - Refused stored graphs are propagated cleanly (never downgraded to empty probe tags, Rule 3).
 #[expect(clippy::too_many_arguments, reason = "planning edge over cx, world, store, graph_key, scoped, probes, skip_fixture, and frame")]
 pub(crate) fn plan_dep_probe_tags_at<'f>(
@@ -906,11 +918,8 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
             (0..list.len()).any(|at| list.proc_macro(at))
         }
     };
-    let has_wasm_scripts = world.script_module_subjects().any(|s| {
-        scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok())
-            && world.script_module(s).is_some_and(|m| m.ran_as == crate::scripts::RanAs::Wasm)
-    });
-    if !has_proc_macros && !has_wasm_scripts {
+    let has_scripts = world.script_module_subjects().any(|s| scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok()));
+    if !has_proc_macros && !has_scripts {
         return Ok(planned);
     }
 
@@ -958,8 +967,8 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
         (None, None) => return Ok(planned),
     };
 
-    let mut wasm_script_units: Vec<(ContentId, blaze_unit_graph::UnitId), &'f Frame> = Vec::new_in(frame);
-    if has_wasm_scripts {
+    let mut script_units: Vec<(ContentId, blaze_unit_graph::UnitId, crate::scripts::RanAs), &'f Frame> = Vec::new_in(frame);
+    if has_scripts {
         let mut last = None;
         for subject in world.script_module_subjects() {
             if last == Some(subject) {
@@ -972,12 +981,9 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
                 continue;
             }
             let Some(module) = world.script_module(subject) else { continue };
-            if module.ran_as != crate::scripts::RanAs::Wasm {
-                continue;
-            }
             let Some(script_name) = world.script_of(module.crate_at) else { continue };
             let Some(run) = world.script_run(script_name.subject) else { continue };
-            wasm_script_units.push((subject, blaze_unit_graph::UnitId(run.unit)));
+            script_units.push((subject, blaze_unit_graph::UnitId(run.unit), module.ran_as));
         }
     }
     Ok(classify_dep_probe_tags(
@@ -985,7 +991,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
         graph,
         wasm_graph,
         has_proc_macros,
-        wasm_script_units.as_slice(),
+        script_units.as_slice(),
         scoped_sets.as_ref(),
         probes,
         frame,
@@ -1043,9 +1049,10 @@ pub(crate) fn plan_dep_probe_tags<'f>(
 /// A build-script module's key holds its lock-closure digest: `script_source(subject)` is its
 /// closure-keyed source (the request's `Names::script_module_source` over `graph_source`; a
 /// test's own). When no closure digests were kept this request (the ready setup does not walk
-/// the lock, `ScriptClosure::NotKept`), that module's key cannot be recomputed here, so the wake
-/// is refused by its name and the phase path re-keys it: a stated refusal, never a key compared
-/// without its closure (rule 21).
+/// the lock, `ScriptClosure::NotKept`), that module's key cannot be recomputed here: its stored
+/// record's payload says the identity it was made with (`script_modules::run`), and only that is
+/// compared. The rest of its key stands as a module's with no dependency scripts does, which
+/// this never looks at.
 pub(crate) fn ready_dep_probe_mismatch(
     cx: &Cx,
     script_source: impl Fn(ContentId) -> Result<ContentId, crate::names::ScriptClosure>,
@@ -1055,11 +1062,19 @@ pub(crate) fn ready_dep_probe_mismatch(
     planned: &PlannedDepProbes<'_>,
 ) -> Result<Option<Name>, CliError> {
     use blaze_engine::StoredPages as _;
-    for (subject, _) in planned.script_modules.iter() {
+    for (subject, entry) in planned.script_modules.iter() {
         let name = crate::script_modules::name(*subject);
         let closure_source = match script_source(*subject) {
             Ok(source) => source,
-            Err(crate::names::ScriptClosure::NotKept) => return Ok(Some(name)),
+            Err(crate::names::ScriptClosure::NotKept) => {
+                let header = stored.header(name).map_err(crate::engine_answer::page_error)?;
+                if let (PlannedProbe::Digest(today), Some(header)) = (entry, header)
+                    && made_with(cx, store, name, &header, *today)?
+                {
+                    continue;
+                }
+                return Ok(Some(name));
+            }
             Err(why) => return Err(crate::engine_check::EngineCheckError::ScriptClosure(why).into()),
         };
         let today_source = script_module_task_source(closure_source, *subject, planned.script_modules.as_slice());
@@ -1081,21 +1096,30 @@ pub(crate) fn ready_dep_probe_mismatch(
             continue;
         }
         // Workspace or `[patch.*]` path-dep proc-macros fold a non-empty `closure_digest` into
-        // `header.facts.source`; check the stored `MacroModule` record's 64-byte probe payload
+        // `header.facts.source`; check the stored `MacroModule` record's probe payload
         // written by `macros::run` to verify exact probe-tag agreement without parsing `Cargo.lock`.
-        if let PlannedProbe::Digest(today_hex) = entry
-            && !header.facts.failed
-            && let Some(rec_key) = header.record
-            && let Some(held) = store.get(cx, rec_key)?
-            && let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes)
-            && view.name == name
-            && view.payload == today_hex.as_str().as_bytes()
+        if let PlannedProbe::Digest(today) = entry
+            && made_with(cx, store, name, &header, *today)?
         {
             continue;
         }
         return Ok(Some(name));
     }
     Ok(None)
+}
+
+/// Whether the stored record of the `MacroModule` task `name`, whose row is `header`, was made
+/// with the identity `today`: its payload says it (`macros::run`, `script_modules::run`).
+fn made_with(cx: &Cx, store: &mut dyn crate::store::Store<'_>, name: Name, header: &blaze_engine::pages::Header, today: ProbeId) -> Result<bool, CliError> {
+    if header.facts.failed {
+        return Ok(false);
+    }
+    let Some(key) = header.record else { return Ok(false) };
+    let Some(held) = store.get(cx, key)? else { return Ok(false) };
+    Ok(match blaze_drive::record::open(held.bytes) {
+        Ok(blaze_drive::record::Stored::Whole(view)) => view.name == name && ProbeId::of_payload(view.payload) == Some(today),
+        _ => false,
+    })
 }
 
 /// Resolves a build-script `MacroModule` task's source: `closure_source` is the lookup's
@@ -1970,9 +1994,9 @@ impl<'f> ScriptsStage<'f> {
                 .ok()
                 .and_then(|at| self.planned_script_probes.get(at))
                 .map(|(_, entry)| entry);
-            let (deps, expected_probes) = if module.ran_as == crate::scripts::RanAs::Wasm {
-                match (
-                    crate::wasm64_compile::unit_has_dep_build_scripts(made.graph(), made.wasm_graph(), module.script_unit, false, handles.env.heap.shared()),
+            let compiled_from = crate::scripts::compiled_from(module.ran_as, made.graph(), made.wasm_graph());
+            let (deps, expected_probes) = match (
+                    crate::wasm64_compile::dep_script_probes(made.graph(), compiled_from, module.script_unit, false, handles.env.heap.shared()),
                     planned_entry,
                 ) {
                     (_, Some(PlannedProbe::Failed(error))) => {
@@ -1980,7 +2004,7 @@ impl<'f> ScriptsStage<'f> {
                         let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
                         return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                     }
-                    (Ok(true), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity_hex(cx) {
+                    (Ok(Some(kind)), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity(cx, kind) {
                         Ok(live_hex) if live_hex == *planned_hex => (
                             Some(crate::wasm64_compile::fold_dep_probes_opt(module.deps, planned_hex.as_str(), queue.jobs)),
                             Some(*planned_hex),
@@ -2003,7 +2027,7 @@ impl<'f> ScriptsStage<'f> {
                             return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                         }
                     },
-                    (Ok(true), None) => {
+                    (Ok(Some(_)), None) => {
                         let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity was not planned", rule: crate::script_modules::RULE } };
                         let words = bstd::mem::format_in!(
                             frame,
@@ -2013,7 +2037,7 @@ impl<'f> ScriptsStage<'f> {
                         );
                         return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                     }
-                    (Ok(false), Some(PlannedProbe::Digest(_))) => {
+                    (Ok(None), Some(PlannedProbe::Digest(_))) => {
                         let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity drifted after planning", rule: crate::script_modules::RULE } };
                         let words = bstd::mem::format_in!(
                             frame,
@@ -2023,16 +2047,13 @@ impl<'f> ScriptsStage<'f> {
                         );
                         return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                     }
-                    (Ok(false), None) => (module.deps, None),
+                    (Ok(None), None) => (module.deps, None),
                     (Err(error), _) => {
-                        let failed = TaskFailure { name, why: Why::Refused { what: "the build-script wasm64 dependency graph lookup failed", rule: crate::script_modules::RULE } };
+                        let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency graph lookup failed", rule: crate::script_modules::RULE } };
                         let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
                         return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                     }
-                }
-            } else {
-                (module.deps, None)
-            };
+                };
             let wanted = crate::script_modules::Wanted {
                 script_unit: module.script_unit,
                 ran_as: module.ran_as, package: module.package, version: module.version,

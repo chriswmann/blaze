@@ -1018,13 +1018,43 @@ pub struct HermeticSpec<'a> {
     budget: Budget,
     deadline: Deadline,
     streams: HermeticStreams,
+    stdin: Option<blaze_sys::Fd>,
     level: Level,
     report: ReportSpec<'a>,
     #[cfg(target_os = "linux")]
     arg0: Option<&'a str>,
     #[cfg(target_os = "linux")]
     verified_exec: Option<&'a VerifiedExec>,
+    #[cfg(target_os = "linux")]
+    open_at: &'a [OpenAt<'a>],
 }
+
+/// What the program finds already open ([`HermeticSpec::with_open_at`]), as does everything it
+/// starts: a folder, or a channel.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenAt<'a> {
+    pub at: u16,
+    /// Its absolute host spelling.
+    pub path: &'a str,
+    pub kind: OpenKind,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenKind {
+    /// A folder under a mount: its files are at `/proc/self/fd/<at>/..`, wherever the folder is
+    /// on the host, so a path compiled into the program names it with nothing of the machine.
+    Folder,
+    /// One of the spec's channels ([`HermeticOpts::channels`]), a fifo open to read and write:
+    /// a jobserver as GNU make before 4.4 takes it, by two numbers.
+    Channel,
+}
+
+/// The lowest number an [`OpenAt`] takes: past what any program picks for itself (the
+/// lowest free ones; a shell keeps its own from 10 to 255).
+#[cfg(target_os = "linux")]
+pub const LEAST_OPEN_AT: u16 = 1024;
 
 /// The fields of a [`HermeticSpec`], every one required.
 pub struct HermeticOpts<'a> {
@@ -1139,13 +1169,28 @@ impl<'a> HermeticSpec<'a> {
             budget: opts.budget,
             deadline: opts.deadline,
             streams: opts.streams,
+            stdin: None,
             level: opts.level,
             report: opts.report,
             #[cfg(target_os = "linux")]
             arg0: None,
             #[cfg(target_os = "linux")]
             verified_exec: None,
+            #[cfg(target_os = "linux")]
+            open_at: &[],
         })
+    }
+
+    /// What the program reads on its standard input: a file the caller opened and keeps open for
+    /// the run, whose bytes are the caller's to key (nothing of it is reported). Without this it
+    /// reads the end at once.
+    pub fn with_stdin(mut self, file: blaze_sys::Fd) -> Self {
+        self.stdin = Some(file);
+        self
+    }
+
+    pub(super) fn stdin(&self) -> Option<blaze_sys::Fd> {
+        self.stdin
     }
 
     /// Overrides the child's `argv[0]` on Linux (where `Landlock` launches the target directly via
@@ -1170,6 +1215,31 @@ impl<'a> HermeticSpec<'a> {
     pub fn with_verified_exec(mut self, exec: &'a VerifiedExec) -> Self {
         self.verified_exec = Some(exec);
         self
+    }
+
+    /// What the program finds open (nothing otherwise): numbers strictly ascending from
+    /// [`LEAST_OPEN_AT`], each a folder under a mount or one of the spec's channels, so an open
+    /// number grants nothing its root's rules or the channel do not.
+    #[cfg(target_os = "linux")]
+    pub fn with_open_at(mut self, opens: &'a [OpenAt<'a>]) -> Result<Self, HermeticError<'a>> {
+        let mut least = LEAST_OPEN_AT;
+        for (at, open) in opens.iter().enumerate() {
+            let granted = match open.kind {
+                OpenKind::Folder => open.path.starts_with('/') && mount_under(self.mounts, open.path.as_bytes()).is_some(),
+                OpenKind::Channel => self.channels.contains(&open.path),
+            };
+            if open.at < least || !granted {
+                return Err(HermeticError::new(self.program.name(), Fault::OpenAtRefused { at: at as u32 }));
+            }
+            least = open.at.saturating_add(1);
+        }
+        self.open_at = opens;
+        Ok(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn open_at(&self) -> &'a [OpenAt<'a>] {
+        self.open_at
     }
 
     #[cfg(target_os = "linux")]
@@ -1390,7 +1460,8 @@ pub struct TracedRead<'a> {
     pub path: blaze_own::AString<'a>,
 }
 
-/// The most paths one traced run reports (rule 18): past it the run is refused,
+/// The most distinct paths one traced run reports (rule 18; a path called again in the same way
+/// is one: an OpenSSL build looks its headers up over a million times): past it the run is refused,
 /// [`Fault::TracedOver`].
 pub const MOST_TRACED: u32 = 1 << 16;
 
@@ -1457,6 +1528,13 @@ pub enum Fault {
     HelperFolderOutside { at: u32 },
     /// A channel (`at`) under a mount, or not absolute ([`HermeticOpts::channels`]).
     ChannelUnderRoot { at: u32 },
+    /// Linux: what the program is to find open (`at`) is numbered below the least or not past
+    /// the one before it, or is a folder under no mount or no channel of the spec
+    /// (`HermeticSpec::with_open_at`).
+    OpenAtRefused { at: u32 },
+    /// Linux: this process holds so many files open that one opened for the child is numbered
+    /// `opened`, not below `first`, the number the child is to find its first at.
+    OpenAtCrowded { opened: i32, first: u16 },
     /// A host path in the plan is not one spelling of one absolute path, or holds a byte the
     /// profile cannot quote (a quote, a backslash, a control byte): `at` its rule.
     PathRefused { at: u32 },
@@ -1470,7 +1548,7 @@ pub enum Fault {
     ReadListFull(Full),
     Report(ReportError),
     OutputsOver { most: u32 },
-    /// A traced run looked up more than [`MOST_TRACED`] paths.
+    /// A traced run looked up more than [`MOST_TRACED`] distinct paths.
     TracedOver { most: u32 },
     /// The caller's files ([`RootFiles`]) failed.
     Files(FilesError),
@@ -1504,7 +1582,8 @@ impl Fault {
             | Fault::CwdUnmounted
             | Fault::NoOutputRoot
             | Fault::HelperFolderOutside { .. }
-            | Fault::ChannelUnderRoot { .. } => {
+            | Fault::ChannelUnderRoot { .. }
+            | Fault::OpenAtRefused { .. } => {
                 Rule::SandboxEverything
             }
             Fault::EnvSpelling { .. } | Fault::EnvNotSorted { .. } => Rule::DeterministicOutput,
@@ -1515,6 +1594,7 @@ impl Fault {
             | Fault::PlanOver { .. }
             | Fault::OutputsOver { .. }
             | Fault::TracedOver { .. }
+            | Fault::OpenAtCrowded { .. }
             | Fault::ReadListFull(_) => {
                 Rule::BoundedProgress
             }

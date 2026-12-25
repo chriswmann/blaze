@@ -61,6 +61,7 @@ blaze-sha256.workspace = true
 # Digests and keys as file names and text (records, the file area, shelf folders). Already below
 # blaze-std; no new crate is built.
 blaze-hex.workspace = true
+blaze-sys.workspace = true
 # A compiler probe's answer is read into a frame (spawn_route.rs `spawn_probe`).
 blaze-mem.workspace = true
 # The bridge's byte cursor (`wire.rs`).
@@ -75,6 +76,8 @@ blaze-unit-graph = { workspace = true, optional = true }
 # `module.rs`: a module key's lock closure walks the lock blaze-manifest's one reader read
 # (`lock::Lock`, sans-IO, on blaze-own; rule 30).
 blaze-manifest = { workspace = true, default-features = false }
+# `sandbox.rs`: whether a manifest has a `[workspace]` (a macro's `cargo locate-project`).
+blaze-toml.workspace = true
 # The source corrections (`blaze_fetch::correct`, D58): a corrected package's pin in a module's
 # closure names the row's digest, so the module key changes when the row does.
 blaze-fetch.workspace = true

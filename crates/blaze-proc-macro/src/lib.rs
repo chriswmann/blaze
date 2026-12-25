@@ -37,6 +37,8 @@ impl<T: ?Sized> ShareArc for std::sync::Arc<T> { #[inline] fn share_arc(&self) -
 
 // With `runtime`: running a module (the bridge, the host, the hook, build scripts).
 #[cfg(feature = "runtime")]
+mod guest_stops;
+#[cfg(feature = "runtime")]
 pub mod fact_pins;
 #[cfg(feature = "runtime")]
 pub mod hook;
@@ -46,6 +48,8 @@ pub mod host;
 pub mod host_reads;
 #[cfg(feature = "runtime")]
 pub mod jobserver;
+#[cfg(feature = "runtime")]
+pub mod machine_tool;
 #[cfg(feature = "runtime")]
 pub mod native_c;
 #[cfg(feature = "runtime")]
@@ -68,6 +72,8 @@ pub mod script;
 pub mod script_probes;
 #[cfg(feature = "runtime")]
 pub mod script_sandbox;
+#[cfg(feature = "runtime")]
+pub mod script_slots;
 #[cfg(feature = "runtime")]
 pub mod script_unit;
 #[cfg(feature = "runtime")]
@@ -96,5 +102,7 @@ mod script_probes_tests;
 mod script_tests;
 #[cfg(all(test, feature = "runtime"))]
 mod spawn_route_tests;
+#[cfg(all(test, feature = "runtime"))]
+mod wasi64_tests;
 #[cfg(all(test, feature = "runtime"))]
 mod tests;

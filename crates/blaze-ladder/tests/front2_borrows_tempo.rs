@@ -791,6 +791,60 @@ async fn call_rpitit_default(r: &RpititDefImpl, x: &u8) -> u8 {
     r.get(x).await
 }
 
+// GenericSelf(Alias), polars' `StringChunked::into_iter().flatten()`: `Flatten<Box<dyn
+// Iterator<Item = Option<&str>>>>: Iterator` needs `<Box<dyn ..> as Iterator>::Item:
+// IntoIterator`, whose `Item` is the object's own `Item = ..`, or its supertrait's.
+trait NamedIter: ExactSizeIterator + DoubleEndedIterator {}
+trait StrIter: Iterator<Item = Option<&'static str>> {}
+fn object_item_flattened<'a>(it: Box<dyn Iterator<Item = Option<&'a str>> + 'a>) -> usize {
+    it.flatten().count()
+}
+fn object_supertrait_item_flattened<'a>(it: Box<dyn NamedIter<Item = Option<&'a str>> + 'a>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for name in it.flatten() {
+        out.push(name);
+    }
+    out
+}
+fn object_header_item_flattened(it: Box<dyn StrIter>) -> usize {
+    it.flatten().count()
+}
+fn control_object_item_escapes<'a>(it: Box<dyn Iterator<Item = Option<&'a str>> + 'a>) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for name in it.flatten() {
+        out.push(name);
+    }
+    out
+}
+
+// A generic fn's `impl FnMut(I) -> ..` called where it is made (nom 7's `separated_list1(sep, f)(i)`):
+// the signature's `I`, `O` are the fn's own, given by the value's type.
+type Parsed<'a, O> = Result<(&'a str, O), ()>;
+fn digits(i: &str) -> Parsed<'_, u64> {
+    Ok((i, 0))
+}
+fn many<I, O, F>(mut f: F) -> impl FnMut(I) -> Result<(I, Vec<O>), ()>
+where
+    F: FnMut(I) -> Result<(I, O), ()>,
+{
+    move |i| {
+        let (rest, one) = f(i)?;
+        let mut all = Vec::new();
+        all.push(one);
+        Ok((rest, all))
+    }
+}
+fn opaque_of_a_generic_called_at_once(i: &str) -> Parsed<'_, Vec<u64>> {
+    many(digits)(i)
+}
+fn opaque_of_a_generic_called_through_a_local(i: &str) -> Parsed<'_, Vec<Vec<u64>>> {
+    let mut parse = many(opaque_of_a_generic_called_at_once);
+    parse(i)
+}
+fn control_opaque_of_a_generic_escapes(i: &str) -> Parsed<'static, Vec<u64>> {
+    many(digits)(i)
+}
+
 // Bucket 5: GenericSelf(Opaque) (async fn opaque passed to FutureExt / Future bound)
 trait FutExt: core::future::Future {
     fn poll_now(self: core::pin::Pin<&mut Self>) -> Option<Self::Output> {

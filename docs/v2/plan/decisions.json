@@ -1898,6 +1898,22 @@
    "why": "Issue 2 (chriswmann/blaze): openssl-sys cannot be checked. Its build script asks pkg-config, then runs `cc -E` over OpenSSL's headers and parses the output; as wasm, pkg-config is a derived fact that sees no `.pc` file and `cc -E` is deferred with empty output, so it fails however the fact is answered. Wasm's remaining advantages over native are a module identical across OSes, OS-independent isolation (both about macOS) and deterministic records shareable between machines (unranked here). Exact read tracing, the one that matters on a single machine, Linux gives natively with seccomp user notification. This reverses D215 and D92 for build scripts on this fork.",
    "recommended": "First prove blaze builds openssl-sys's and cc's build scripts as native x86-64 binaries (the Sota x86-64 selector's coverage), then the x86_64 `linux-host` sysroot, native placement in every mode, real pkg-config and clang in the sandbox, per-file read tracing, and linking libssl and libcrypto.",
    "state": "decided by the fork's owner 2026-12-07; built 2026-12-07: the Sota x86-64 selector builds openssl-sys's build script with no stubs, and a native script is self-compiled on a store miss into `script.bin` (blaze-cli wasm64_compile.rs `compile_native_build_script`, native_script.rs). Not built: native placement in every mode (every script still runs in `Mode::Check`), the `linux-host` sysroot, real spawns in the sandbox, per-file read tracing"
+  },
+  {
+   "id": "D236",
+   "date": "2026-12-25",
+   "decision": "Two rules of the build-script sandbox give way for a native run whose reads are traced (D235), because real crates need them. (1) A `links` script may hand an absolute machine path to its dependents in `DEP_<links>_<key>`: the dependent's own run is traced, so what it reads there is held in its key per file. An untraced run still refuses it. (2) A script that writes into its own package's folder writes into a private copy of the package made for that run, dropped after it; the fetched source is never changed, and a run that changed a file its package came with is refused by name, since the crate is compiled from the package as fetched.",
+   "why": "The owner's own projects (2026-12-24): a -sys crate found by the machine's pkg-config passes its include folder on, and several published build scripts write beside their sources. Refusing either stopped the project; allowing the write in place would change a record every project shares.",
+   "recommended": "Keep both to traced native runs.",
+   "state": "built 2026-12-25 (blaze-build-script dep_paths.rs `MachinePaths`, blaze-roots `RootKind::Copy`, blaze-proc-macro native_unit.rs)"
+  },
+  {
+   "id": "D237",
+   "date": "2026-12-25",
+   "decision": "A package compiled into a proc macro whose build script looks for a C library on the machine (openssl-sys) is described by a pinned `links` override, cargo's own mechanism (`[target.<triple>.<links>]`), stated once in blaze for the macro side's target (blaze-build-script links_override.rs): its script is not run, and its cfgs and metadata are those of one stated version of the library. The library is absent: each C function its package declares and the module reaches is imported from `blaze_absent_c`, and a call of one stops the macro naming the function. The host side is untouched: there the script runs over the machine's library.",
+   "why": "The owner's own project: `sqlx` with `tls-native-tls` puts openssl-sys in sqlx-macros' own dependency tree, to compile a derive that opens no connection. A macro module is sandboxed and links no C (rule 9), so there is nothing for the script to find, and reading the machine's OpenSSL would make a macro's module differ from machine to machine (rule 21).",
+   "recommended": "One entry for each library met, with the library's upstream defaults. Rejected: running such a script against the machine's headers (the module is no longer a function of its sources); stub functions that return a value (rule 3).",
+   "state": "built 2026-12-25 (blaze-build-script links_override.rs, blaze-ladder run/wasm64.rs, blaze-proc-macro guest_stops.rs, blaze-cli wasm64_compile.rs `links_override_of`): one entry, `openssl`. With it, a macro's dependency's script is given its `links` dependencies' metadata, as cargo gives it"
   }
  ]
 }

@@ -36,9 +36,10 @@ deleted, as no command reached it: blaze-resolve (cargo's resolver: the package 
 Cargo.lock written, versions, features), blaze-source (source ids, interning,
 rustc-stable-hash's SipHasher128) and blaze-manifest's cargo layer (the `cargo` feature:
 `cargo metadata`, `.cargo/config.toml`, profiles, `cargo config get`, their fixtures). The tree
-before 2544cddab3 holds them. Consequence: nothing in the tree can make or update a Cargo.lock,
-only read one (blaze-manifest's `lock`). To wire it again: a resolver on the new item layer over blaze-fetch's index rows
-(`crates/blaze-fetch/src/index`), writing the lock with blaze-toml.
+before 2544cddab3 holds them. Since 2026-12-25 a workspace with no Cargo.lock gets one: a new
+blaze-resolve, a sans-IO core over blaze-fetch's index rows (`crates/blaze-fetch/src/index`), and its
+driver, blaze-cli lock_write.rs (design/lock-policy.md). Updating a lock that is there is still
+not built.
 
 Since 2026-11-27 (decisions.json D223) nothing of blaze's own code is outside the one workspace:
 `crates/harness`'s crates, `crates/blaze-shell` and the site's wasm crates are members, and

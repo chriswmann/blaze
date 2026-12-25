@@ -54,14 +54,14 @@ pub(super) trait Confiner {
 }
 
 /// The child's streams as the spec captures them: a pipe for what is kept, `/dev/null` else;
-/// never an inherited one.
+/// never an inherited one. Its input is the file the spec names, or `/dev/null`.
 pub(super) fn streams_of(spec: &HermeticSpec<'_>) -> Streams {
     let output = |capture| match capture {
         Capture::Null => Output::Null,
         Capture::Keep { .. } => Output::Pipe,
     };
     let streams = spec.streams();
-    Streams { stdin: Input::Null, stdout: output(streams.stdout), stderr: output(streams.stderr) }
+    Streams { stdin: spec.stdin().map_or(Input::Null, Input::Open), stdout: output(streams.stdout), stderr: output(streams.stderr) }
 }
 
 /// The run spec every backend starts with: its own group (one kill reaches what it starts) and

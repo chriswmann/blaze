@@ -349,10 +349,15 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// The locked package dependency entry `e` of `id` names. A `path` dependency outside the
     /// layout's folder ([`DepSource::OutsideAnchor`]) whose entry nothing answered is
     /// [`UnitError::PathOutsideAnchor`]: no source can answer it, so it is never asked for.
+    ///
+    /// A registry package's `path` is not followed (the cargo book, "Multiple locations": the
+    /// version is what a published package uses; encoding-index-tradchinese's `../tests`): its
+    /// entry is the registry's, and the store answers it like any other.
     fn locked(&self, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
         let child = self.locked_entry(id, package, e)?;
         if let Some(dep) = package.deps.get(e)
             && let DepSource::OutsideAnchor { path } = &dep.source
+            && !matches!(self.lock.package(id).source, LockSource::Registry { .. })
             && matches!(self.answers.get(child.index()), Some(Answer::Pending))
         {
             return Err(UnitError::PathOutsideAnchor {
@@ -562,6 +567,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let id = node_id(n);
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
                 st.visited[n as usize] = true;
+                let platform = if node_side(n) == Side::Host { self.host } else { self.target };
+                for (name, feature) in platform.features {
+                    if package.name.as_str() == *name && package.feature(feature).is_some() {
+                        st.work.push(Work::Value(n, V::Feature(feature), "the target"));
+                    }
+                }
                 for (e, dep) in package.deps.iter().enumerate() {
                     if !dep.optional && self.passes(id, package, node_side(n), e) {
                         st.work.push(Work::Edge(n, e as u32));

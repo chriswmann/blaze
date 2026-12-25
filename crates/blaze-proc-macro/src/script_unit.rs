@@ -69,6 +69,10 @@ pub struct Setting<'s> {
     /// What this command's code builder is ([`MadeBy`]): a module blaze compiled is this
     /// script's only when its identity names it.
     pub made: &'s MadeBy,
+    /// The packages the script depends on whose folders its host module names
+    /// ([`crate::script_slots::asked`], D238), each with its files: a run of a module that names
+    /// one not here is refused, naming it. Empty for nearly every script.
+    pub packages: &'s [crate::script_slots::SlotPackage],
 }
 
 /// What made a module record blaze's own builders compile (rule 21): the code builder's
@@ -730,10 +734,11 @@ const SHIM: &[u8] = include_bytes!("../guest/script_process.rs");
 /// (Rule 21), invalidating pre-v8 wasm64 build-script modules.
 pub const WASM_MODULE_HEADER: &str = "blaze build-script module wasm64 8";
 
-/// Current native host build-script module identity header (`blaze build-script module 3`): kept
-/// at v3 so existing Tier-2 native host records remain usable without re-bootstrapping while
-/// still selecting one version cleanly (no `Ambiguous` collisions).
-pub const NATIVE_MODULE_HEADER: &str = "blaze build-script module 3";
+/// Current native host build-script module identity header (`blaze build-script module 4`): one
+/// version is selected cleanly (no `Ambiguous` collisions). v4 names each crate's package by its
+/// slot and holds a `roots` file (D238, [`crate::script_slots`]): a v3 module names it by
+/// `/package`, which is no folder of the machine it runs on.
+pub const NATIVE_MODULE_HEADER: &str = "blaze build-script module 4";
 
 /// Native host build-script module identity header written by the native bootstrap builder
 /// (`blaze build-script module native 1`, D69). Accepted by native lookups alongside
@@ -1012,15 +1017,7 @@ pub fn outputs_viewing_on<'a>(
         return Err(UnitScriptError::NotAScript { unit: script });
     }
     match placed(graph, script, alloc) {
-        Runner::Wasm => {
-            let file_area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
-            let viewed = dep_mount::view_with_area(&tree, Some(&file_area), producers, deps, alloc)
-                .map_err(|why| UnitScriptError::DepView { package: package(unit), why })?;
-            let seen: Vec<DepMetadata<'_>> =
-                deps.iter().zip(viewed.values.iter()).map(|(dep, value)| DepMetadata { links: dep.links, key: dep.key, value: value.as_str() }).collect();
-            let prepared = prepare_viewing_on(runtime, setting, graph, script, side_cfg, tree, root, &seen, viewed.views, alloc)?;
-            runtime.run(&prepared.loaded, prepared.script, &prepared.env, alloc).map_err(UnitScriptError::Script)
-        }
+        Runner::Wasm => outputs_wasm_on(runtime, setting, graph, script, side_cfg, tree, root, deps, producers, alloc),
         Runner::Native { .. } if side_cfg.is_some() && setting.target != setting.host => {
             Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() })
         }
@@ -1029,6 +1026,32 @@ pub fn outputs_viewing_on<'a>(
             native_outputs(setting, graph, script, serves, because, tree, root, deps, producers, alloc).map_err(UnitScriptError::Native)
         }
     }
+}
+
+/// [`outputs_viewing_on`]'s wasm run, for a caller whose script runs as a module whatever
+/// [`placed`] says: a dependency's script of a macro's own compile (blaze-cli
+/// wasm64_compile.rs), whose target is the module's.
+#[allow(clippy::too_many_arguments)]
+pub fn outputs_wasm_on<'a>(
+    runtime: &ScriptRuntime,
+    setting: &Setting<'_>,
+    graph: &UnitGraph<'_>,
+    script: UnitId,
+    side_cfg: Option<&[CfgAtom<'_>]>,
+    tree: Tree,
+    root: ScriptRoot,
+    deps: &[DepMetadata<'_>],
+    producers: &[(&str, &DepProducer)],
+    alloc: Alloc<'a>,
+) -> Result<ScriptRun<'a>, UnitScriptError> {
+    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
+    let file_area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
+    let viewed = dep_mount::view_with_area(&tree, Some(&file_area), producers, deps, alloc)
+        .map_err(|why| UnitScriptError::DepView { package: package(unit), why })?;
+    let seen: Vec<DepMetadata<'_>> =
+        deps.iter().zip(viewed.values.iter()).map(|(dep, value)| DepMetadata { links: dep.links, key: dep.key, value: value.as_str() }).collect();
+    let prepared = prepare_viewing_on(runtime, setting, graph, script, side_cfg, tree, root, &seen, viewed.views, alloc)?;
+    runtime.run(&prepared.loaded, prepared.script, &prepared.env, alloc).map_err(UnitScriptError::Script)
 }
 
 /// One run a reading script is served of: a script of its `links` closure ([`links_closure`]),

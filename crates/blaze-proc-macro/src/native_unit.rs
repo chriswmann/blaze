@@ -10,6 +10,7 @@
 use std::{path::Path, time::Duration};
 
 use blaze_build_script::{
+    dep_paths::MachinePaths,
     env::{DepMetadata, Given, PackageFacts},
     host_tools::{self, HostTool},
     key::{self, CMode, HostToolKey, KeyInputs, RunLimits, RunnerKey},
@@ -17,6 +18,7 @@ use blaze_build_script::{
     probe::Table,
     toolchain::{self, CInputs, Shelf, Sysroot},
 };
+use blaze_expand::seen::ScriptSlot;
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, String as OwnString, Vec};
@@ -24,17 +26,19 @@ use blaze_unit_graph::{UnitGraph, UnitId};
 use bstd::{
     fs::Durable,
     mem::{Bytes, TASK_FRAME},
+    procs::hermetic::Hermetic,
 };
 
 use crate::{
     native_facts,
-    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, listed_under, remove, run_script, walk_tree},
+    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, SlotFolder, listed_under, remove, run_script, walk_tree},
     record::native_world,
     script::ScriptRun,
     script_sandbox::{
         NOT_A_FILE, Read, Tree, TreeRead, answer_now,
         dep_mount::{self, DepProducer, native::LayError},
     },
+    script_slots::{self, PackageAt, SlotsError},
 };
 
 /// The deployment target every native script compiles for: its one home is blaze-build-script
@@ -110,6 +114,8 @@ pub enum NativeUnitError {
     PinTable { package: String, why: String },
     /// A host tool's path in the pin table is not its resolved real path (D71).
     ToolNotReal { package: String, tool: String, path: String, real: String },
+    /// A host tool the script is granted is not on this machine.
+    ToolMissing { package: String, tool: String, path: String },
     /// The shelf's folder is not named by a SHA-256.
     Shelf { shelf: String },
     /// The package's or the run's folder could not be made or read.
@@ -125,6 +131,10 @@ pub enum NativeUnitError {
     AskedRefused { package: String, asked: crate::native_facts::Asked },
     /// A `links` dependency's metadata could not be resolved or laid for the run (brief N8).
     DepLinks { package: String, why: LayError },
+    /// The packages its code names the folders of could not be read from its module (D238).
+    Slots { package: String, why: SlotsError },
+    /// Its code names the folder of `dependency` (D238), whose files the command did not hand.
+    NoFolder { package: String, dependency: String },
 }
 
 impl core::fmt::Display for NativeUnitError {
@@ -142,6 +152,7 @@ impl core::fmt::Display for NativeUnitError {
             NativeUnitError::Lookup(error) => write!(f, "{error}"),
             NativeUnitError::Read { path, why } => write!(f, "{path}: {why}"),
             NativeUnitError::PinTable { package, why } => write!(f, "the native build script of {package}: {why}"),
+            NativeUnitError::ToolMissing { package, tool, path } => write!(f, "the native build script of {package} runs the program `{tool}`, and this machine has no {path}: install it"),
             NativeUnitError::ToolNotReal { package, tool, path, real } => write!(
                 f,
                 "{}: host tool `{tool}` of {package}'s build script is at {path}, whose real path is {real}: the grant takes only a resolved path (D71)",
@@ -151,6 +162,10 @@ impl core::fmt::Display for NativeUnitError {
             NativeUnitError::Files { package, folder, why } => write!(f, "{folder} (the native build script of {package}): {why}"),
             NativeUnitError::Run(error) => write!(f, "{error}"),
             NativeUnitError::DepLinks { package, why } => write!(f, "the native build script of {package}: {why}"),
+            NativeUnitError::Slots { package, why } => write!(f, "the native build script of {package}: {why}"),
+            NativeUnitError::NoFolder { package, dependency } => {
+                write!(f, "the native build script of {package} names the folder of {dependency}, a package it depends on (D238), and the command handed none of its files")
+            }
             NativeUnitError::Facts { package, why } => write!(f, "the native build script of {package}: {why}"),
             NativeUnitError::FactRefused { package, refused, run } => write!(
                 f,
@@ -325,6 +340,45 @@ pub(crate) fn fresh_folder(work: &str, rel: &str, files: &[(String, std::vec::Ve
     Ok(folder)
 }
 
+/// When `path` last changed (its `ctime`, which no program can set).
+fn changed_at(path: &str) -> std::io::Result<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.ctime(), meta.ctime_nsec()))
+}
+
+/// Why a run's private copy of a fetched package (`files`, laid under `folder` before `laid_at`)
+/// cannot be thrown away (D236): the script changed or removed a file the package came with.
+/// The crate is compiled from the package's own text, so the change would be lost without a
+/// word where cargo compiles the changed file. A file it added is no such loss: a crate that
+/// names it is told it is missing. Only a file whose `ctime` is not before `laid_at` is read
+/// again, so a run that wrote nothing costs one look per file.
+fn copy_changed(folder: &str, files: &[(String, std::vec::Vec<u8>)], laid_at: (i64, i64)) -> Option<String> {
+    for (name, bytes) in files {
+        let path = format!("{folder}/{name}");
+        let same = match changed_at(&path) {
+            Ok(at) if at < laid_at => true,
+            Ok(_) => std::fs::read(&path).is_ok_and(|now| now == *bytes),
+            Err(_) => false,
+        };
+        if !same {
+            return Some(format!("the script changed `{name}`, a file its package came with: the crate is compiled from the package as fetched, so the change would be lost (D236)"));
+        }
+    }
+    None
+}
+
+/// A fetched package whose record holds a submodule it does not populate is refused: its folder
+/// laid without it would answer a read there with nothing.
+fn no_submodule(submodules: &[(String, [u8; 20])], package: &str) -> Result<(), NativeUnitError> {
+    let Some((sub, commit)) = submodules.first() else { return Ok(()) };
+    Err(NativeUnitError::Files {
+        package: package.to_owned(),
+        folder: sub.clone(),
+        why: format!("package contains unpopulated git submodule `{sub}` at commit {}; native build-script materialization refuses unpopulated submodules", hex(commit)),
+    })
+}
+
 /// `script`'s outputs, run native and confined. `serves` is the unit it serves (its cfg is the
 /// script's `CARGO_CFG_*`), `because` the toolchain-class unit that made it native (for the
 /// error when no setting is given).
@@ -362,6 +416,8 @@ pub fn native_outputs<'a>(
     let module = std::fs::canonicalize(&module).map_err(|e| NativeUnitError::Read { path: module.display().to_string(), why: e.to_string() })?;
     let module = module.to_str().ok_or_else(|| NativeUnitError::Read { path: module.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
     let program = format!("{module}/script.bin");
+    // D238: the packages whose folders its code names, each opened for the run at its slot.
+    let asked_slots = script_slots::asked(Path::new(&module), graph, script).map_err(|why| NativeUnitError::Slots { package: pkg(), why })?;
     let module_digest = blaze_sha256::digest(&read_file(&module, "script.bin")?);
 
     // The same environment as the wasm path: the unit's features, the served unit's cfg.
@@ -372,7 +428,9 @@ pub fn native_outputs<'a>(
     // below), as a wasm reader's key does; the run is given the values as IT sees them (laid
     // below). A value under neither of a producer's trees is refused here, naming it.
     let dep_error = |why: LayError| NativeUnitError::DepLinks { package: pkg(), why };
-    let viewed = dep_mount::view_with_stored(&tree, producers, deps, alloc).map_err(|e| dep_error(LayError::View(e)))?;
+    // D236: a path of the machine is passed as written where the run's host reads are traced.
+    let machine = if Hermetic::traces() { MachinePaths::Traced } else { MachinePaths::Refused };
+    let viewed = dep_mount::view_with_stored(&tree, producers, deps, machine, alloc).map_err(|e| dep_error(LayError::View(e)))?;
     let mut keyed: AVec<'a, DepMetadata<'_>> = Vec::new_in(alloc);
     for (dep, value) in deps.iter().zip(viewed.values.iter()) {
         keyed.push(DepMetadata { links: dep.links, key: dep.key, value: value.as_str() });
@@ -383,7 +441,7 @@ pub fn native_outputs<'a>(
     // D71: the host tools the table grants this package, each at its real path, by digest.
     let pin = |why: String| NativeUnitError::PinTable { package: pkg(), why };
     let table = host_tools::host_tools(CLANG_JSON, setting.host, alloc).map_err(|e| pin(e.to_string()))?;
-    let tools: AVec<'a, HostTool<'_>> = host_tools::granted(&table, name, alloc);
+    let tools: AVec<'a, HostTool<'_>> = host_tools::granted(&table, name, &native::packages(graph, script, alloc), alloc);
     // Every granted program is keyed at its real path: the tool under its name, then each
     // program it starts under `<tool>+<path>` (sorted after the tool's own name, in the table's
     // sorted order); a shelf row's program (nm-row: nm, the shelf's llvm-nm) under the shelf.
@@ -401,11 +459,18 @@ pub fn native_outputs<'a>(
     let mut tool_keys: AVec<'a, HostToolKey<'_>> = Vec::new_in(alloc);
     for (name, program, tool) in programs.iter() {
         let program = program.as_str();
-        let real = std::fs::canonicalize(program).map_err(|e| NativeUnitError::Read { path: program.to_owned(), why: e.to_string() })?;
-        if real.as_os_str() != program {
+        let real = match std::fs::canonicalize(program) {
+            Ok(real) => real,
+            // Not on this machine: the tool finds none either (`links_followed`).
+            Err(why) if tool.links_followed && program != tool.path && why.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Err(NativeUnitError::ToolMissing { package: pkg(), tool: tool.name.to_owned(), path: program.to_owned() }),
+            Err(why) => return Err(NativeUnitError::Read { path: program.to_owned(), why: why.to_string() }),
+        };
+        if real.as_os_str() != program && !tool.links_followed {
             return Err(NativeUnitError::ToolNotReal { package: pkg(), tool: tool.name.to_owned(), path: program.to_owned(), real: real.display().to_string() });
         }
-        let (dir, file) = program.rsplit_once('/').unwrap_or(("/", program));
+        let read = real.to_str().ok_or_else(|| NativeUnitError::Read { path: program.to_owned(), why: "it leads to a path that is not UTF-8".to_owned() })?;
+        let (dir, file) = read.rsplit_once('/').unwrap_or(("/", read));
         let digest = blaze_sha256::digest(&read_file(if dir.is_empty() { "/" } else { dir }, file)?);
         tool_keys.push(HostToolKey::of(tool, name.as_str(), digest));
     }
@@ -444,6 +509,23 @@ pub fn native_outputs<'a>(
     let mut scratch: AVec<'_, u8> = Vec::new_in(alloc);
     // What the producers serve is in the key, as for a wasm reader (rule 21).
     let base: ContentId = viewed.views.key(key::base(&inputs, &mut scratch));
+    // D238: a package it depends on whose folder it opens is an input no other part holds (the
+    // module is its code alone). The dependencies' digest names each one's source: a lock pin,
+    // or a path package's own files.
+    let base = match asked_slots.iter().any(|(slot, _)| *slot != ScriptSlot::OWN) {
+        false => base,
+        true => {
+            let deps = setting.deps_digest.ok_or_else(|| NativeUnitError::Files {
+                package: pkg(),
+                folder: module.clone(),
+                why: "its code names the folder of a package it depends on, and the command gave no digest of its dependencies to key it by (rule 21)".to_owned(),
+            })?;
+            let mut hasher = blaze_ids::Hasher::new("blaze native build script over the folders of its dependencies 1");
+            hasher.update(&base.0);
+            hasher.update(deps.as_bytes());
+            hasher.finish()
+        }
+    };
     // The package on disk (a workspace member's folder as it is; a fetched package written out
     // under its private run folder) and a private empty `OUT_DIR`. Each invocation uses its own
     // unique `run_key` (`<key_hex>-<cmd_id>-<seq>`) from the command's jobserver so concurrent
@@ -472,17 +554,7 @@ pub fn native_outputs<'a>(
             (pkg_real, Some(ws_real), None, None)
         }
         Tree::Mem { files, submodules, .. } => {
-            if let Some((sub, commit)) = submodules.first() {
-                let mut hex = blaze_own::AString::new_in(alloc);
-                for byte in commit {
-                    let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-                }
-                return Err(NativeUnitError::Files {
-                    package: pkg(),
-                    folder: sub.as_str().to_owned(),
-                    why: format!("package contains unpopulated git submodule `{sub}` at commit {hex}; native build-script materialization refuses unpopulated submodules"),
-                });
-            }
+            no_submodule(submodules, &pkg())?;
             let pkg_rel = blaze_own::format_in!(alloc, "pkg/{}", run_key.as_str());
             let dir = fresh_folder(native.work, pkg_rel.as_str(), files, &pkg(), alloc)?;
             work_guard.push_dir(pkg_rel);
@@ -530,7 +602,7 @@ pub fn native_outputs<'a>(
     // Brief N8: the producers' trees laid read-only under this run's own folder, each value as
     // this run sees it; what the script prints under them is kept in the record's form.
     let deps_rel = blaze_own::format_in!(alloc, "deps/{}", run_key.as_str());
-    let laid = dep_mount::native::lay_with_area(native.work, deps_rel.as_str(), Some(Path::new(&area)), producers, deps, alloc).map_err(dep_error)?;
+    let laid = dep_mount::native::lay_with_area(native.work, deps_rel.as_str(), Some(Path::new(&area)), producers, deps, machine, alloc).map_err(dep_error)?;
     work_guard.push_dir(deps_rel);
     let mut run_deps: AVec<'a, DepMetadata<'_>> = Vec::new_in(alloc);
     for (dep, value) in deps.iter().zip(laid.values.iter()) {
@@ -553,6 +625,50 @@ pub fn native_outputs<'a>(
     for (real, shown) in laid.shown.iter() {
         dep_shown.push((real.as_str(), shown.as_str()));
     }
+    // D236: a fetched package's folder is a private copy, thrown away after the run, so the
+    // script may write in it as it may in cargo's (qdrant-client writes test files there).
+    let copied = match &tree {
+        Tree::Mem { files, .. } => Some((written_root.as_deref().unwrap_or(package_dir.as_str()), &files[..])),
+        Tree::Dir(_) => None,
+    };
+    let mut copies: AVec<'a, &str> = Vec::new_in(alloc);
+    if let Some((folder, _)) = copied {
+        copies.push(folder);
+        if folder != package_dir.as_str() {
+            copies.push(&package_dir);
+        }
+    }
+    // D238: each package its code names the folder of, opened where its files are: its own, a
+    // path package's own folder, or a fetched one's tree laid for this run alone (read-only: a
+    // dependency's files are shared with its other readers in cargo's build too).
+    let mut slot_dirs: AVec<'a, (ScriptSlot, AString<'a>)> = Vec::with_capacity_in(asked_slots.len(), alloc);
+    work_guard.push_dir(blaze_own::format_in!(alloc, "slots/{}", run_key.as_str()));
+    for (slot, package) in asked_slots.iter() {
+        if *slot == ScriptSlot::OWN {
+            slot_dirs.push((*slot, OwnString::from_str_in(&package_dir, alloc)));
+            continue;
+        }
+        let dependency = || graph.units.iter().find(|unit| unit.package == *package).map_or_else(|| format!("slot {}", slot.at()), |unit| format!("{} {}", unit.name.as_str(), unit.version.as_str()));
+        let handed = setting.packages.iter().find(|handed| handed.slot == *slot).ok_or_else(|| NativeUnitError::NoFolder { package: pkg(), dependency: dependency() })?;
+        let dir = match &handed.at {
+            PackageAt::Folder(dir) => OwnString::from_str_in(dir, alloc),
+            PackageAt::Fetched { tree: Tree::Mem { files, submodules, .. }, root } => {
+                no_submodule(submodules, &dependency())?;
+                let rel = blaze_own::format_in!(alloc, "slots/{}/{}", run_key.as_str(), slot.at());
+                let dir = fresh_folder(native.work, rel.as_str(), files, &dependency(), alloc)?;
+                match root.seen().folder() {
+                    "" => OwnString::from_str_in(&dir, alloc),
+                    folder => blaze_own::format_in!(alloc, "{dir}/{folder}"),
+                }
+            }
+            PackageAt::Fetched { tree: Tree::Dir(_), .. } => return Err(NativeUnitError::NoFolder { package: pkg(), dependency: dependency() }),
+        };
+        slot_dirs.push((*slot, dir));
+    }
+    let mut slot_folders: AVec<'a, SlotFolder<'_>> = Vec::with_capacity_in(slot_dirs.len(), alloc);
+    for (slot, dir) in slot_dirs.iter() {
+        slot_folders.push(SlotFolder { slot: *slot, folder: dir.as_str() });
+    }
     let run = NativeScript {
         key: base,
         files: &area,
@@ -560,7 +676,9 @@ pub fn native_outputs<'a>(
         c,
         env: &run_env,
         reads: &dep_reads,
+        copies: &copies,
         shown: &dep_shown,
+        folders: &slot_folders,
         host_tools: &tools,
         facts: Some(&facts),
         jobs: Some(native.jobs),
@@ -568,7 +686,14 @@ pub fn native_outputs<'a>(
         limits: RunLimits::STANDARD,
         deadline: native.deadline,
     };
+    let laid_at = copied.map(|_| changed_at(&out_dir)).transpose().map_err(|e| NativeUnitError::Files { package: pkg(), folder: out_dir.clone(), why: e.to_string() })?;
     let ran = run_script(&run, alloc);
+    if ran.is_ok()
+        && let (Some((folder, files)), Some(laid_at)) = (copied, laid_at)
+        && let Some(why) = copy_changed(folder, files, laid_at)
+    {
+        return Err(NativeUnitError::Files { package: pkg(), folder: folder.to_owned(), why });
+    }
     let asked = native_facts::reads(&facts, pins, alloc).map_err(facts_error)?;
     let ran = match ran {
         Ok(ran) => ran,
@@ -995,7 +1120,32 @@ mod tests {
     use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
     use edition::PackageEdition;
 
-    use super::{NativeKeyParts, placed, runner_key, sdk_version};
+    use super::{NativeKeyParts, changed_at, copy_changed, placed, runner_key, sdk_version};
+
+    /// D236: a run may add files to its private copy of a package; one that changes or removes a
+    /// file the package came with is refused, naming the file. A rewrite of the same bytes is no
+    /// change.
+    #[test]
+    fn a_private_copy_refuses_only_a_change_to_the_packages_own_files() {
+        let dir = std::env::temp_dir().join(format!("blaze-private-copy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let folder = dir.to_str().unwrap();
+        let files = [("Cargo.toml".to_owned(), b"[package]".to_vec()), ("src/lib.rs".to_owned(), b"pub fn f() {}".to_vec())];
+        for (name, bytes) in &files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let laid_at = changed_at(folder).unwrap();
+        assert_eq!(copy_changed(folder, &files, laid_at), None);
+        std::fs::write(dir.join("src/generated.rs"), "").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        assert_eq!(copy_changed(folder, &files, laid_at), None);
+        std::fs::write(dir.join("src/lib.rs"), "pub fn g() {}").unwrap();
+        assert!(copy_changed(folder, &files, laid_at).is_some_and(|why| why.contains("`src/lib.rs`")));
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}").unwrap();
+        std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
+        assert!(copy_changed(folder, &files, laid_at).is_some_and(|why| why.contains("`Cargo.toml`")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn t(s: &str) -> Text<'static> {
         Text::from_str_in(s, blaze_own::testing::heap().alloc())

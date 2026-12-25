@@ -1,0 +1,36 @@
+[package]
+name = "blaze-resolve"
+description = "Version selection for a workspace that has no Cargo.lock, by cargo's rules, sans-IO: from the local packages' manifests and the registry's index records, the packages chosen, and the Cargo.lock that says them"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# `String`, `Vec`, `BTreeMap`: every owner in the caller's allocator.
+blaze-own.workspace = true
+# The registry's versions, read in place (`IndexView`).
+blaze-fetch.workspace = true
+# Versions and requirements, under cargo's limits.
+blaze-semver.workspace = true
+# The refusals in words (`Show`).
+blaze-text.workspace = true
+# A lock's keys and strings, spelled as cargo spells them.
+blaze-toml.workspace = true
+
+[dev-dependencies]
+# `blaze_own::testing`: the tests' heap (no `Alloc::global()`).
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+# The written lock, read back by the one reader of it.
+blaze-manifest = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

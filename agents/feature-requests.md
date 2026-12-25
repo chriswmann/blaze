@@ -1185,3 +1185,70 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   sub-32-bit width silently takes the 64-bit form. A typed width (`enum OpWidth { B8, B16,
   B32, B64 }`) that each arm must match on whole would have made the 8- and 16-bit cases
   visible where they were missing.
+
+## 2026-12-25 — what 25 ordinary repositories needed on x86_64 (surveyed with `blaze check .`)
+Each was a program the pinned nightly takes and blaze refused. The gap is named by the public
+crate that showed it.
+- **Fixed: a folder with no `Cargo.lock` was refused.** blaze resolves and writes it
+  (`crates/blaze-resolve`, `blaze-cli` `lock_write.rs`, `docs/v2/plan/design/lock-policy.md`); in CI a missing lock still stops.
+- **Fixed: `links` metadata naming the machine** (the include folder a `-sys` crate found by
+  pkg-config) is given to a native run whose host reads are traced (D236).
+- **Fixed: a script that writes in its own package's folder** runs over a private copy
+  (`RootKind::Copy`), refused only where it changed a file of the package.
+- **Fixed: rustc probes of older dtolnay crates** (anyhow 1.0.86 and 1.0.94, thiserror 1.0.50,
+  proc-macro2 1.0.86 to 1.0.103, num-traits 0.2.17) had no row, so any project a year behind
+  stopped. **Missing**: the table is written by hand, a row for each release of each crate. blaze can check
+  the probe's text itself against its own std (the question is "does this compile"), and the
+  table then goes.
+- **Fixed: `#[unsafe(no_mangle)]`, `#[unsafe(export_name = ..)]` and `#[unsafe(link_section = ..)]`**
+  lost what was inside the `unsafe(..)`. `AttrMeta::Unsafe` took the place of the inner form. A
+  wrapper is a flag beside the form (`Attr::in_unsafe`), never one more variant of it.
+- **Fixed: `Err(e)?;` as a statement** left its type undecided (E0282): a `CoerceMany` site with
+  a `!` source now falls back as other diverging variables do.
+- **Fixed: getrandom 0.2 in a proc macro** (rand, through rstest's tree) is `compile_error!` on a
+  wasm target it does not know. The target turns on its `custom` feature and wasi_rt answers
+  `__getrandom_custom`.
+- **Fixed: `&array - means` of ndarray** was refused by the borrow check as `Unconstrained`: an
+  impl's projection clauses were related in the order written, one of them before the clause
+  that binds its subject. They are now related in the order they bind.
+- **Fixed: `Self::Output` in `impl IndexMut<&K> for S`** had no regions (`ProjectionBoundArgs`),
+  so its body's borrows were not checked: the supertrait's argument now takes its lifetimes from
+  the impl's header (`super_arg_regions`). Still refused by name: a supertrait that itself
+  declares a lifetime (`SelfSupertrait`), and one whose argument a header writes with its own
+  lifetime (`trait Sub: Super<&'static T>`).
+- **Fixed: proc-macro-crate before 3.3** (rstest 0.23) needs `CARGO` set. It is `cargo`, and the
+  macro's host answers `cargo locate-project --workspace` from the files the macro is shown.
+  Leaving it unset had been a rule whose reason ("skips the call") held only for later releases.
+- **Fixed: a `let`'s closure under an `if` or a block** was not handed its written type.
+  `typeck_tests::let_closure` failed on it before this work and nothing ran the test: the merge gate
+  runs a few crates' tests. **Missing**: every crate's tests that pass on x86_64 in the gate, with
+  the failing ones in `harness/known-failures.toml`.
+- **Fixed: `it.flatten()` on `Box<dyn Iterator<Item = Option<&str>>>`** (a polars string column)
+  was refused by the borrow check as `GenericSelf(Alias)`: the rows for an impl's nested bounds
+  were normalised through where-clauses and item bounds, never through a trait object's own
+  `Item = ..`.
+- **Fixed: thiserror's built-in expansion went by a type's spelling** (declining `dyn`, `Path`,
+  `anyhow`), so sqlx-core's `#[source] BoxDynError`, an alias of `Box<dyn Error + Send + Sync>`,
+  was cast and refused (E0605). It calls thiserror's own `AsDynError` and `AsDisplay`, in the
+  module that release names. **Missing**: a check that no comptime patch decides anything by a
+  type's spelling that the real macro decides by its type.
+- **Fixed: openssl-sys inside a proc macro** (sqlx-macros with `tls-native-tls`) looked for a
+  library the macro sandbox never holds. A pinned `links` override describes it (D237), and a
+  call of an OpenSSL function stops the macro naming it. **Missing**: an entry for each other
+  library that looks at the machine (`libsqlite3-sys` without `bundled`, `libz-sys`), when met.
+- **Fixed: a macro's dependencies' scripts were given no `DEP_<LINKS>_*`**, silently: a script that
+  only reads the variable if it is there (openssl's) chose the wrong cfgs and nothing said so.
+- **Fixed: calling a generic fn's `impl FnMut(I) -> ..` where it is made** (nom 7's
+  `separated_list1(sep, f)(input)`) was refused by the borrow check as `CalleeValueUnknown`: the
+  opaque's signature names the fn's type parameters, and the call did not give them.
+- **Fixed: an `.await` in a loop whose condition indexes through a `Deref`** (sqlx-mysql 0.8.2's
+  `wait_until_ready`: `packet[0]` of a `Packet: Deref<Target = Bytes>`) was refused as a slot read
+  after a suspension: the wide pointer's two words are two stores, neither of which ended the
+  bytes of the turn before. A coroutine's temporaries now begin their storage where they are
+  made (`Walk::temp_slot`, `slot_live`), and the split ends the old bytes there.
+- **Red before this work: `simplify::sound_tests::co_optimize_regions_is_sound`** (blaze-lir): the
+  pass, with the `apple_silicon` settings, leaves a use its value does not dominate. Replay tape
+  `0*2 2 0 1 1 0 1 0 5 0*3 2 1`.
+- **Mistake: installing a system package during a survey** changed a pinned host input under a
+  running check, which stopped by name ("live C-probe answerer or derived-fact pin identity
+  changed"). The refusal was right; do not change the machine while a check runs.

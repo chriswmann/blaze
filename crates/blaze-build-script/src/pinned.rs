@@ -285,6 +285,238 @@ const PROC_MACRO2_094_SPAN: &str = "// This code exercises the surface area that
 /// proc-macro2 1.0.94's probe arguments (no `--cfg=procmacro2_build_probe`, unlike 1.0.107).
 const PROC_MACRO2_094: &[&str] = &["--edition=2021", "--crate-type=lib", "--cap-lints=allow", DTOLNAY_EMIT];
 
+/// anyhow 1.0.86's `build/probe.rs`, exactly (its build.rs passes no `--cfg`, unlike 1.0.98 and
+/// later).
+const ANYHOW_1086_PROBE: &str = r#"// This code exercises the surface area that we expect of the Error generic
+// member access API. If the current toolchain is able to compile it, then
+// anyhow is able to provide backtrace support.
+
+#![feature(error_generic_member_access)]
+
+use std::backtrace::Backtrace;
+use std::error::{self, Error, Request};
+use std::fmt::{self, Debug, Display};
+
+struct MyError(Thing);
+struct Thing;
+
+impl Debug for MyError {
+    fn fmt(&self, _formatter: &mut fmt::Formatter) -> fmt::Result {
+        unimplemented!()
+    }
+}
+
+impl Display for MyError {
+    fn fmt(&self, _formatter: &mut fmt::Formatter) -> fmt::Result {
+        unimplemented!()
+    }
+}
+
+impl Error for MyError {
+    fn provide<'a>(&'a self, request: &mut Request<'a>) {
+        request.provide_ref(&self.0);
+    }
+}
+
+const _: fn(&dyn Error) -> Option<&Backtrace> = |err| error::request_ref::<Backtrace>(err);
+
+// Include in sccache cache key.
+const _: Option<&str> = option_env!("RUSTC_BOOTSTRAP");
+"#;
+
+/// anyhow 1.0.94's `build/probe.rs`, exactly: 1.0.86's with the error traits named in `core`.
+const ANYHOW_1094_PROBE: &str = r#"// This code exercises the surface area that we expect of the Error generic
+// member access API. If the current toolchain is able to compile it, then
+// anyhow is able to provide backtrace support.
+
+#![feature(error_generic_member_access)]
+
+use core::error::{self, Error, Request};
+use core::fmt::{self, Debug, Display};
+use std::backtrace::Backtrace;
+
+struct MyError(Thing);
+struct Thing;
+
+impl Debug for MyError {
+    fn fmt(&self, _formatter: &mut fmt::Formatter) -> fmt::Result {
+        unimplemented!()
+    }
+}
+
+impl Display for MyError {
+    fn fmt(&self, _formatter: &mut fmt::Formatter) -> fmt::Result {
+        unimplemented!()
+    }
+}
+
+impl Error for MyError {
+    fn provide<'a>(&'a self, request: &mut Request<'a>) {
+        request.provide_ref(&self.0);
+    }
+}
+
+const _: fn(&dyn Error) -> Option<&Backtrace> = |err| error::request_ref::<Backtrace>(err);
+
+// Include in sccache cache key.
+const _: Option<&str> = option_env!("RUSTC_BOOTSTRAP");
+"#;
+
+/// The arguments of anyhow's probe before 1.0.98 and of thiserror's from 1.0.63.
+const DTOLNAY_2018: &[&str] = &["--edition=2018", "--crate-type=lib", "--cap-lints=allow", DTOLNAY_EMIT];
+
+/// thiserror 1.0.50's `PROBE` (a text of its build.rs, written to `OUT_DIR/probe.rs`), exactly.
+const THISERROR_1050_PROBE: &str = r#"
+    #![feature(error_generic_member_access)]
+
+    use std::error::{Error, Request};
+    use std::fmt::{self, Debug, Display};
+
+    struct MyError(Thing);
+    struct Thing;
+
+    impl Debug for MyError {
+        fn fmt(&self, _formatter: &mut fmt::Formatter) -> fmt::Result {
+            unimplemented!()
+        }
+    }
+
+    impl Display for MyError {
+        fn fmt(&self, _formatter: &mut fmt::Formatter) -> fmt::Result {
+            unimplemented!()
+        }
+    }
+
+    impl Error for MyError {
+        fn provide<'a>(&'a self, request: &mut Request<'a>) {
+            request.provide_ref(&self.0);
+        }
+    }
+"#;
+
+/// proc-macro2 1.0.86's `build/probe.rs`, exactly.
+const PROC_MACRO2_086_SPAN: &str = r#"// This code exercises the surface area that we expect of Span's unstable API.
+// If the current toolchain is able to compile it, then proc-macro2 is able to
+// offer these APIs too.
+
+#![feature(proc_macro_span)]
+
+extern crate proc_macro;
+
+use core::ops::{Range, RangeBounds};
+use proc_macro::{Literal, Span};
+
+pub fn byte_range(this: &Span) -> Range<usize> {
+    this.byte_range()
+}
+
+pub fn join(this: &Span, other: Span) -> Option<Span> {
+    this.join(other)
+}
+
+pub fn subspan<R: RangeBounds<usize>>(this: &Literal, range: R) -> Option<Span> {
+    this.subspan(range)
+}
+
+// Include in sccache cache key.
+const _: Option<&str> = option_env!("RUSTC_BOOTSTRAP");
+"#;
+
+/// proc-macro2 1.0.101's and 1.0.103's `src/probe/proc_macro_span.rs`, exactly.
+const PROC_MACRO2_101_SPAN: &str = r#"// This code exercises the surface area that we expect of Span's unstable API.
+// If the current toolchain is able to compile it, then proc-macro2 is able to
+// offer these APIs too.
+
+#![cfg_attr(procmacro2_build_probe, feature(proc_macro_span))]
+
+extern crate proc_macro;
+
+use core::ops::{Range, RangeBounds};
+use proc_macro::{Literal, Span};
+use std::path::PathBuf;
+
+pub fn byte_range(this: &Span) -> Range<usize> {
+    this.byte_range()
+}
+
+pub fn start(this: &Span) -> Span {
+    this.start()
+}
+
+pub fn end(this: &Span) -> Span {
+    this.end()
+}
+
+pub fn line(this: &Span) -> usize {
+    this.line()
+}
+
+pub fn column(this: &Span) -> usize {
+    this.column()
+}
+
+pub fn file(this: &Span) -> String {
+    this.file()
+}
+
+pub fn local_file(this: &Span) -> Option<PathBuf> {
+    this.local_file()
+}
+
+pub fn join(this: &Span, other: Span) -> Option<Span> {
+    this.join(other)
+}
+
+pub fn subspan<R: RangeBounds<usize>>(this: &Literal, range: R) -> Option<Span> {
+    this.subspan(range)
+}
+
+// Include in sccache cache key.
+#[cfg(procmacro2_build_probe)]
+const _: Option<&str> = option_env!("RUSTC_BOOTSTRAP");
+"#;
+
+/// proc-macro2 1.0.101's and 1.0.103's `src/probe/proc_macro_span_file.rs`, exactly.
+const PROC_MACRO2_101_SPAN_FILE: &str = r#"// The subset of Span's API stabilized in Rust 1.88.
+
+extern crate proc_macro;
+
+use proc_macro::Span;
+use std::path::PathBuf;
+
+pub fn file(this: &Span) -> String {
+    this.file()
+}
+
+pub fn local_file(this: &Span) -> Option<PathBuf> {
+    this.local_file()
+}
+"#;
+
+/// proc-macro2 1.0.101's and 1.0.103's `src/probe/proc_macro_span_location.rs`, exactly.
+const PROC_MACRO2_101_SPAN_LOCATION: &str = r#"// The subset of Span's API stabilized in Rust 1.88.
+
+extern crate proc_macro;
+
+use proc_macro::Span;
+
+pub fn start(this: &Span) -> Span {
+    this.start()
+}
+
+pub fn end(this: &Span) -> Span {
+    this.end()
+}
+
+pub fn line(this: &Span) -> usize {
+    this.line()
+}
+
+pub fn column(this: &Span) -> usize {
+    this.column()
+}
+"#;
+
 /// The crates most rows rest on.
 const STD: &[&str] = &["core", "std"];
 const CORE: &[&str] = &["core"];
@@ -379,7 +611,7 @@ pub const TEMPO: &[Known] = &[
     },
     Known {
         probe: "thiserror 1.0.69: error_generic_member_access (std)",
-        args: &["--edition=2018", "--crate-type=lib", "--cap-lints=allow", DTOLNAY_EMIT],
+        args: DTOLNAY_2018,
         snippet: THISERROR_1_PROBE,
         accepted: true,
         why: ERROR_GENERIC_MEMBER_ACCESS,
@@ -387,7 +619,7 @@ pub const TEMPO: &[Known] = &[
     },
     Known {
         probe: "thiserror 2.0.21: error_generic_member_access (core, no_std)",
-        args: &["--edition=2018", "--crate-type=lib", "--cap-lints=allow", DTOLNAY_EMIT],
+        args: DTOLNAY_2018,
         snippet: THISERROR_2_PROBE,
         accepted: true,
         why: ERROR_GENERIC_MEMBER_ACCESS,
@@ -461,6 +693,127 @@ pub const TEMPO: &[Known] = &[
         snippet: EYRE_0612_TRACK_CALLER_PROBE,
         accepted: true,
         why: "core/src/panic/location.rs:184 `pub const fn caller`, #[stable(feature = \"track_caller\", since = \"1.46.0\")], re-exported as std::panic::Location",
+        needs: STD,
+    },
+    // 2026-12-25: older versions that lock files still pin. Each read against `library/`.
+    Known {
+        probe: "anyhow 1.0.86: error_generic_member_access with std::backtrace (build/probe.rs)",
+        args: DTOLNAY_2018,
+        snippet: ANYHOW_1086_PROBE,
+        accepted: true,
+        why: "as anyhow 1.0.104's: core/src/error.rs `Error::provide` (260), `request_ref` (473) and `Request` (588) under error_generic_member_access, which the probe's #![feature] turns on, and std::error re-exports them; std::backtrace::Backtrace is stable since 1.65.0",
+        needs: STD,
+    },
+    Known {
+        probe: "anyhow 1.0.94: error_generic_member_access with std::backtrace (build/probe.rs)",
+        args: DTOLNAY_2018,
+        snippet: ANYHOW_1094_PROBE,
+        accepted: true,
+        why: "as anyhow 1.0.104's: core/src/error.rs `Error::provide` (260), `request_ref` (473) and `Request` (588) under error_generic_member_access, which the probe's #![feature] turns on; std::backtrace::Backtrace is stable since 1.65.0",
+        needs: STD,
+    },
+    Known {
+        probe: "thiserror 1.0.50: error_generic_member_access (std; its build.rs's `PROBE`)",
+        args: &["--edition=2018", "--crate-type=lib", "--emit=metadata"],
+        snippet: THISERROR_1050_PROBE,
+        accepted: true,
+        why: ERROR_GENERIC_MEMBER_ACCESS,
+        needs: STD,
+    },
+    Known {
+        probe: "proc-macro2 1.0.86: proc_macro_span (build/probe.rs)",
+        args: PROC_MACRO2_094,
+        snippet: PROC_MACRO2_086_SPAN,
+        accepted: true,
+        why: "proc_macro/src/lib.rs: Span::byte_range (661), Span::join (716) and Literal::subspan (1584) under the unstable proc_macro_span, which the probe's #![feature] turns on",
+        needs: PROC_MACRO,
+    },
+    Known {
+        probe: "proc-macro2 1.0.101 and 1.0.103: proc_macro_span (src/probe/proc_macro_span.rs)",
+        args: PROC_MACRO2,
+        snippet: PROC_MACRO2_101_SPAN,
+        accepted: true,
+        why: "proc_macro/src/lib.rs: Span::byte_range (661), Span::join (716) and Literal::subspan (1584) under the unstable proc_macro_span, which the probe's cfg_attr turns on; start/end/line/column (667-689) stable as proc_macro_span_location and file/local_file (698, 708) as proc_macro_span_file, since 1.88.0",
+        needs: PROC_MACRO,
+    },
+    Known {
+        probe: "proc-macro2 1.0.101 and 1.0.103: proc_macro_span_file (src/probe/proc_macro_span_file.rs)",
+        args: PROC_MACRO2,
+        snippet: PROC_MACRO2_101_SPAN_FILE,
+        accepted: true,
+        why: "proc_macro/src/lib.rs: Span::file (698) and Span::local_file (708), #[stable(feature = \"proc_macro_span_file\", since = \"1.88.0\")]",
+        needs: PROC_MACRO,
+    },
+    Known {
+        probe: "proc-macro2 1.0.101 and 1.0.103: proc_macro_span_location (src/probe/proc_macro_span_location.rs)",
+        args: PROC_MACRO2,
+        snippet: PROC_MACRO2_101_SPAN_LOCATION,
+        accepted: true,
+        why: "proc_macro/src/lib.rs: Span::start (667), end (673), line (681), column (689), #[stable(feature = \"proc_macro_span_location\", since = \"1.88.0\")]",
+        needs: PROC_MACRO,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `f64::to_int_unchecked`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = unsafe { 1f64.to_int_unchecked::<i32>() }; }",
+        accepted: true,
+        why: "core/src/num/f64.rs:1199 `pub unsafe fn to_int_unchecked<Int>`, #[stable(feature = \"float_approx_unchecked_to\", since = \"1.44.0\")]",
+        needs: STD,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `u32::reverse_bits`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = 1u32.reverse_bits(); }",
+        accepted: true,
+        why: "core/src/num/uint_macros.rs:823 `pub const fn reverse_bits`, #[stable(feature = \"reverse_bits\", since = \"1.37.0\")]",
+        needs: STD,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `u32::trailing_ones`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = 1u32.trailing_ones(); }",
+        accepted: true,
+        why: "core/src/num/uint_macros.rs:224 `pub const fn trailing_ones`, #[stable(feature = \"leading_trailing_ones\", since = \"1.46.0\")]",
+        needs: STD,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `u32::div_euclid`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = 1u32.div_euclid(1u32); }",
+        accepted: true,
+        why: "core/src/num/uint_macros.rs:3733 `pub const fn div_euclid`, #[stable(feature = \"euclidean_division\", since = \"1.38.0\")]",
+        needs: STD,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `f64::copysign`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = 1f64.copysign(-1f64); }",
+        accepted: true,
+        why: "core/src/num/f64.rs:1802 `pub const fn copysign`, #[stable(feature = \"copysign\", since = \"1.35.0\")]",
+        needs: STD,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `f64::is_subnormal`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = 1f64.is_subnormal(); }",
+        accepted: true,
+        why: "core/src/num/f64.rs:742 `pub const fn is_subnormal`, #[stable(feature = \"is_subnormal\", since = \"1.53.0\")]",
+        needs: STD,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `u32::to_ne_bytes`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = 1u32.to_ne_bytes(); }",
+        accepted: true,
+        why: "core/src/num/uint_macros.rs:4065 `pub const fn to_ne_bytes`, #[stable(feature = \"int_to_from_bytes\", since = \"1.32.0\")]",
+        needs: STD,
+    },
+    Known {
+        probe: "num-traits 0.2.17 (autocfg): `f64::to_ne_bytes`",
+        args: AUTOCFG,
+        snippet: "pub fn probe() { let _ = 3.14f64.to_ne_bytes(); }",
+        accepted: true,
+        why: "core/src/num/f64.rs:1443 `pub const fn to_ne_bytes`, #[stable(feature = \"float_to_from_bytes\", since = \"1.40.0\")]",
         needs: STD,
     },
 ];

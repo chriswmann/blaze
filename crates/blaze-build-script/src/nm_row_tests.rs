@@ -74,11 +74,11 @@ fn the_nm_row_is_the_shelf_llvm_nm() {
 fn the_script_env_has_nm_from_the_table() {
     let alloc = blaze_own::testing::heap().alloc();
     let mac = host_tools(PIN, MAC, alloc).expect("the macOS row");
-    let jemalloc = granted(&mac, "tikv-jemalloc-sys", alloc);
+    let jemalloc = granted(&mac, "tikv-jemalloc-sys", &[], alloc);
     let env = tool_env(&jemalloc, SHELF, alloc);
     let pairs: std::vec::Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     assert_eq!(pairs, [("NM", "/h/.blaze/v2/toolchain/clang/5d3179db/bin/llvm-nm")]);
-    let sha3 = granted(&mac, "sha3-asm", alloc);
+    let sha3 = granted(&mac, "sha3-asm", &[], alloc);
     assert_eq!(tool_env(&sha3, SHELF, alloc).len(), 0);
     let folders = path_folders(&jemalloc, alloc);
     assert_eq!(&folders[..], ["/Applications/Xcode.app/Contents/Developer/usr/bin", "/bin", "/usr/bin"]);

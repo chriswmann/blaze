@@ -1160,6 +1160,9 @@ thread_local! {
 }
 
 #[cfg(feature = "fetch")]
+pub(crate) use net::{STEP_MOST_NS, failure, https_client};
+
+#[cfg(feature = "fetch")]
 mod net {
     //! The machine and its IO: blaze-http's driver thread for HTTPS + optional parallel LAN peer
     //! HTTP/UDP race, the records' files, the command's clock.
@@ -1190,7 +1193,7 @@ mod net {
 
     const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
     /// How long one step waits when no deadline is due: the machine's own bound.
-    const STEP_MOST_NS: u64 = 1_000_000_000;
+    pub(crate) const STEP_MOST_NS: u64 = 1_000_000_000;
     /// Steps past which a unit that has not settled is a hang (rule 18): the machine's requests
     /// each end by their deadline (`Limits::REAL.ask_ns`, each tried once, D172), so a unit
     /// settles within that many seconds' steps: the advert's and the pack's for a git unit, a
@@ -1215,7 +1218,7 @@ mod net {
 
     /// Why HTTPS is not set up: each names what.
     #[derive(Clone, Debug)] // clone: an error's words, once a unit that needed them
-    pub(super) enum Untrusted {
+    pub(crate) enum Untrusted {
         /// The machine's trust anchors could not be read or made into rustls's roots
         /// (`blaze_http::roots::system`): its words name every place looked. Not lasting: the
         /// machine's store or the environment may change before the next command.
@@ -1743,12 +1746,8 @@ mod net {
         // The two clients and the thread, made again only for the one start with no probe
         // socket below.
         let spawn = |udp_bind: Option<SocketAddr>, events: blaze_core::chan::Sender<FetchEvent>| {
-            let wan_cfg = blaze_http::Config::new(ConfigOpts {
-                tls: tls.clone(), // clone: a refcount on rustls's config, one per client
-                user_agent: USER_AGENT,
-                timeout: Duration::from_secs(60),
-                alloc,
-            });
+            // clone: a refcount on rustls's config, one per client
+            let wan_cfg = wan_config(tls.clone(), alloc);
             let mut peer_cfg = blaze_http::Config::new(ConfigOpts {
                 tls: peer_tls.clone(), // clone: a refcount on rustls's config, one per client
                 user_agent: USER_AGENT,
@@ -1783,13 +1782,31 @@ mod net {
         }
     }
 
+    /// The client of the registries over HTTPS.
+    fn wan_config(tls: blaze_http::Tls, alloc: SharedAlloc<'static>) -> blaze_http::Config<'static> {
+        blaze_http::Config::new(ConfigOpts { tls, user_agent: USER_AGENT, timeout: Duration::from_secs(60), alloc })
+    }
+
+    /// A client of the registries alone, on a driver thread of its own: what the index is read
+    /// through before there is a lock to fetch (lock_write.rs).
+    pub(crate) fn https_client(env: &FetchEnv<'_>) -> Result<Handle, Untrusted> {
+        #[cfg(test)]
+        if !super::NETWORK.get() {
+            return Err(Untrusted::Driver(std::string::String::from("no network in this test (fetch.rs `NETWORK`)")));
+        }
+        let places = blaze_http::roots::Places { cert_file: env.cert_file.map(std::ffi::OsStr::new), cert_dir: env.cert_dir.map(std::ffi::OsStr::new) };
+        let tls = blaze_http::roots::system(places, env.heap.alloc()).map_err(|setup| Untrusted::Tls(setup.to_string()))?;
+        Handle::spawn(blaze_http::Client::new(wan_config(tls, env.heap.shared())), Limits::REAL.in_flight_most as usize)
+            .map_err(|error| Untrusted::Driver(error.to_string()))
+    }
+
     fn key_of(ask: Ask) -> u64 {
         u64::from(ask.unit) << 32 | u64::from(ask.seq)
     }
 
     /// What a blaze-http error is to the machine: only no connection, a broken one and no
     /// answer in time are transient.
-    fn failure(kind: &Kind<'_>) -> NetFailure {
+    pub(crate) fn failure(kind: &Kind<'_>) -> NetFailure {
         match kind {
             Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
             Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,

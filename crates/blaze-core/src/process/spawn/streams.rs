@@ -52,7 +52,8 @@ pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>
     let plan = Plan::named(program, start.arg0)?;
     let stdin_child = match start.streams.stdin {
         Input::Null => open(c"/dev/null", blaze_sys::posix::io::OpenFlags::READ)?,
-        Input::Inherit => inherited(0)?,
+        Input::Inherit => copied(0)?,
+        Input::Open(file) => copied(file.raw())?,
     };
     let (stdout, stdout_child) = output(start.streams.stdout, 1)?;
     let (stderr, stderr_child) = output(start.streams.stderr, 2)?;
@@ -92,17 +93,18 @@ fn output(chosen: Output, own: RawFd) -> io::Result<(Option<OwnedFd>, OwnedFd)> 
             Ok((Some(read), write))
         }
         Output::Null => Ok((None, open(c"/dev/null", blaze_sys::posix::io::OpenFlags::WRITE)?)),
-        Output::Inherit => Ok((None, inherited(own)?)),
+        Output::Inherit => Ok((None, copied(own)?)),
     }
 }
 
-/// A copy of this process's descriptor `own` (0, 1 or 2) past 2, closed on exec.
-fn inherited(own: RawFd) -> io::Result<OwnedFd> {
+/// A copy of this process's descriptor `own` (0, 1 or 2, or an [`Input::Open`]) past 2, closed
+/// on exec.
+fn copied(own: RawFd) -> io::Result<OwnedFd> {
     // On a closed `own` the call fails with EBADF, which is returned.
-    let copied = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true)
+    let copy = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true)
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: the call made it; owned once from here, handed from blaze-sys's owner.
-    Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })
+    Ok(unsafe { OwnedFd::from_raw_fd(copy.into_raw()) })
 }
 
 #[cfg(test)]

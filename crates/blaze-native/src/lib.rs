@@ -39,6 +39,7 @@ pub mod soname;
 pub mod synthetic;
 pub mod tbd;
 pub mod unwind;
+pub mod versions;
 
 /// The platform a native object is built for: it fixes the one object format accepted
 /// (Mach-O on macOS, ELF on Linux) and the architecture.

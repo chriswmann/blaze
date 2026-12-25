@@ -9,7 +9,9 @@
 //! 2. each resource limit (`prlimit64` on the child itself): CPU seconds, address space,
 //!    no core file.
 //! 3. `landlock_restrict_self` over the ruleset made in the parent.
-//! 4. the seccomp filter, last, so the calls above are not filtered.
+//! 4. each folder the program finds already open (`dup3` to the number the spec names it by),
+//!    past the last use of the descriptors above.
+//! 5. the seccomp filter, last, so the calls above are not filtered.
 //!
 //! What this holds and what it does not is the bstd backend's doc (blaze-std
 //! procs/hermetic/landlock.rs). The filter is built here from a [`Filter`] description, so its
@@ -112,6 +114,18 @@ pub struct ChildConfine<'a> {
     /// When the child's reads are traced (D235, [`super::trace`]): the trace filter
     /// ([`build_trace`]) and the child's end of the socket its listener is sent over.
     pub trace: Option<TraceHandoff<'a>>,
+    /// The folders the program finds open, `at` ascending; each `folder` numbered below the
+    /// first `at` (the parent checks it), so no copy closes one still to be copied.
+    pub folders: &'a [FolderAt],
+}
+
+/// A folder the parent opened (`O_PATH`, closed on exec), or a fifo it opened to read and write,
+/// and the number the program finds it open at: `/proc/self/fd/<at>` is then the folder, in the
+/// program and in what it starts.
+#[derive(Clone, Copy)]
+pub struct FolderAt {
+    pub folder: Fd,
+    pub at: u16,
 }
 
 /// What a traced child installs and where it sends the listener.
@@ -129,6 +143,8 @@ pub enum Step {
     Landlock,
     /// The trace filter's install or its listener's hand-off to the parent.
     Trace,
+    /// A folder's copy to its number, or the limit of open files that number needs.
+    Folder,
     Seccomp,
 }
 
@@ -153,7 +169,26 @@ pub fn enter(confine: &ChildConfine<'_>) -> Result<(), (Step, Errno)> {
         sent.map_err(|errno| (Step::Trace, errno))?;
         closed.map_err(|errno| (Step::Trace, errno))?;
     }
+    open_folders(confine.folders).map_err(|errno| (Step::Folder, errno))?;
     super::seccomp_filter(confine.filter, super::SeccompFlags::NONE).map_err(|errno| (Step::Seccomp, errno))?;
+    Ok(())
+}
+
+/// Each folder open at its number in this process, kept over `execve`. A number past the soft
+/// limit of open files is `EBADF`, so a lower one is raised to hold the last of them, never past
+/// the hard limit (the kernel's refusal).
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn open_folders(folders: &[FolderAt]) -> Result<(), Errno> {
+    let Some(last) = folders.last() else { return Ok(()) };
+    let least = u64::from(last.at) + 1;
+    let now = super::host::prlimit64(0, super::host::Resource::NOFILE, None)?;
+    if now.rlim_cur < least {
+        super::host::prlimit64(0, super::host::Resource::NOFILE, Some(&super::host::Rlimit { rlim_cur: least, rlim_max: now.rlim_max }))?;
+    }
+    for folder in folders {
+        super::fdctl::dup3(folder.folder, Fd::new(i32::from(folder.at)), false)?;
+    }
     Ok(())
 }
 
@@ -1110,7 +1145,7 @@ pub fn enter_test_sandbox(
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
     let filter_slice = build_test(&mut filter);
     let limits = [(Resource::Core, Rlimit { soft: 0, hard: 0 })];
-    let confine = ChildConfine { ruleset: ruleset.fd(), filter: filter_slice, limits: &limits, exec_fd: None, trace: None };
+    let confine = ChildConfine { ruleset: ruleset.fd(), filter: filter_slice, limits: &limits, exec_fd: None, trace: None, folders: &[] };
     enter(&confine).map_err(|(step, errno)| TestConfineError::Enter { step, errno })?;
     Ok(temp_mount)
 }

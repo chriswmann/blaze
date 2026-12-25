@@ -1056,7 +1056,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                 // The subslice: a wide pointer of its own, past the prefix,
                                 // `len - (count - 1)` long.
                                 Some(r) if j == i64::from(r) => {
-                                    let w = self.b.slot(16, 3, SlotKind::Temp);
+                                    let w = self.temp_slot(16, 3);
                                     let wa = self.b.slot_addr(w);
                                     let off = self.b.iconst(Ty::I64, (j * stride) as u128);
                                     let from = self.b.ptr_add(Flags::NONE, data, off);

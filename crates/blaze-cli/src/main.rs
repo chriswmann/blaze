@@ -37,6 +37,7 @@ mod jit_exec;
 mod job_texts;
 mod launcher_stub;
 mod lints;
+mod lock_write;
 mod macro_files;
 mod macros;
 mod proc_callers;
@@ -228,6 +229,8 @@ pub enum CliError {
     /// SDK resolution failed while following a saved `cc-probe` read, preserving the full
     /// `SdkRefused` diagnostic (path, xcrun status, or underlying I/O error).
     Sdk(blaze_own::String<blaze_own::SharedAlloc<'static>>),
+    /// The workspace has no `Cargo.lock` and none was made, in words (lock_write.rs).
+    LockUnresolved(blaze_own::String<blaze_own::SharedAlloc<'static>>),
     /// The program did not run: the stage and the function it stopped at (program.rs's form;
     /// the request names the command in [`CliError::Ran`]).
     /// Its one form: the program's manifest refused ([`ManifestRefused`]); every constructor is
@@ -381,7 +384,7 @@ impl fmt::Display for CliError {
                 }
                 Ok(())
             }
-            CliError::Sdk(why) => write!(f, "{why}"),
+            CliError::Sdk(why) | CliError::LockUnresolved(why) => write!(f, "{why}"),
             CliError::Program(error) => write!(f, "the program: {error}"),
             CliError::Ran { command, error } => write!(f, "blaze {command}: {error}"),
             CliError::OwnProcess(error) => write!(f, "{error}"),

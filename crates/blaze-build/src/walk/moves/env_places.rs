@@ -211,7 +211,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                     self.b.ptr_add(Flags::INBOUNDS, addr, off)
                                 }
                             };
-                            let slot = self.b.slot(16, 3, SlotKind::Temp);
+                            let slot = self.temp_slot(16, 3);
                             let to = self.b.slot_addr(slot);
                             self.b.store(Flags::NONE, tail, to, 0, MemAttrs::aligned(3));
                             self.b.store(Flags::NONE, meta, to, 8, MemAttrs::aligned(3));
@@ -749,7 +749,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         if value {
                             self.push_val(V::Place(w, woff), None);
                         } else {
-                            let slot = self.b.slot(16, 3, SlotKind::Temp);
+                            let slot = self.temp_slot(16, 3);
                             let to = self.b.slot_addr(slot);
                             let addr = self.b.load(Ty::PTR, Flags::NONE, w, woff, MemAttrs::aligned(3));
                             let meta = self.b.load(Ty::I64, Flags::NONE, w, woff + 8, MemAttrs::aligned(3));

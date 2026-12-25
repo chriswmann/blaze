@@ -2120,23 +2120,23 @@ mod tests {
         // stay on the ordinary compiler route (`Deferred` in check mode, `Executor` in build mode).
         let probe_args = ["-c", "-Wshadow", "-o", "/out/flag_check", "/out/flag_check.c"];
         assert!(matches!(
-            crate::spawn_route::route_with_stdin("cc", &probe_args, false, blaze_build_script::CMode::Deferred, true, true),
+            crate::spawn_route::route_with_stdin("cc", &probe_args, false, blaze_build_script::CMode::Deferred, true, false, true),
             crate::spawn_route::Route::Fact(blaze_build_script::facts::Fact::CcProbe { .. })
         ));
         assert!(matches!(
-            crate::spawn_route::route_with_stdin("cc", &probe_args, true, blaze_build_script::CMode::Deferred, true, true),
+            crate::spawn_route::route_with_stdin("cc", &probe_args, true, blaze_build_script::CMode::Deferred, true, false, true),
             crate::spawn_route::Route::Deferred
         ));
         assert!(matches!(
-            crate::spawn_route::route_with_stdin("cc", &probe_args, true, blaze_build_script::CMode::Built, true, true),
+            crate::spawn_route::route_with_stdin("cc", &probe_args, true, blaze_build_script::CMode::Built, true, false, true),
             crate::spawn_route::Route::Executor
         ));
         assert!(matches!(
-            crate::spawn_route::route_with_stdin("/opt/gcc/bin/gcc", &probe_args, false, blaze_build_script::CMode::Built, true, true),
+            crate::spawn_route::route_with_stdin("/opt/gcc/bin/gcc", &probe_args, false, blaze_build_script::CMode::Built, true, false, true),
             crate::spawn_route::Route::Executor
         ));
         assert!(matches!(
-            crate::spawn_route::route_with_stdin("/missing/cc", &probe_args, false, blaze_build_script::CMode::Built, true, true),
+            crate::spawn_route::route_with_stdin("/missing/cc", &probe_args, false, blaze_build_script::CMode::Built, true, false, true),
             crate::spawn_route::Route::Executor
         ));
         assert_eq!(

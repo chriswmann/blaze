@@ -118,6 +118,20 @@ impl CallRule for OneRule {
     }
 }
 
+/// Whose parameters the signature of a called VALUE is written in ([`Lower::call_value_one`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Numbering<'s> {
+    /// The enclosing fn's: `Region::Param(i)` is its lifetime `i` (`self.universal`, exported as
+    /// `External::OwnerParam(i)` inside nested flows), `PNode::Param(p)` its type parameter.
+    Owner,
+    /// A foreign declaration's (a struct field's): each `Region::Param(i)` it names is given
+    /// here, from the callee place's own origins.
+    Seeded(&'s [(Region, Origin)]),
+    /// The opaque `item`'s: the value's type is `Opaque(item, types)`, and `slots` are its
+    /// place's origins, `lifetimes` captured ones and then each type argument's.
+    Opaque { item: ItemKey, lifetimes: u32, types: &'s [PTy], slots: &'s [Origin] },
+}
+
 /// Reusable scratch buffers for `Lower::call_one` and `Lower::call_value_one`, retaining
 /// capacities across calls in one body so repeated calls do not leak ~15 temporary `Vec`s per call
 /// into the bump frame.
@@ -1487,11 +1501,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
 
     /// Relates a call through an `Fn*` callable (`F: Fn*(..)` or `dyn Fn*(..)`) using
     /// `blaze_borrow::Callee::Value` so associated types like `Self::Item<'_>` normalize through
-    /// the same one-rule engine as direct calls. When `owner_numbered` is true, `Region::Param(i)`
-    /// refers to the enclosing fn's lifetime parameters (`self.universal`, exported as
-    /// `External::OwnerParam(i)` inside nested flows); otherwise `Region::Param(i)` comes from a
-    /// foreign declaration (e.g. a struct field) and must be supplied in `seed` from the callee
-    /// place's own origins. Returns `Ok(true)` when handled cleanly, `Ok(false)` to let the caller
+    /// the same one-rule engine as direct calls. `numbering` says whose parameters the signature
+    /// is written in. Returns `Ok(true)` when handled cleanly, `Ok(false)` to let the caller
     /// fall back or refuse.
     #[expect(clippy::too_many_arguments, reason = "laid callable signature, call operands, destination and site")]
     pub(crate) fn call_value_one(
@@ -1499,8 +1510,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         args_tup: PTy,
         args_slots: &[Region],
         out_match: Option<(PTy, &[Region])>,
-        owner_numbered: bool,
-        seed: &[(Region, Origin)],
+        numbering: Numbering<'_>,
         args: &[Val],
         dest: Place,
         dest_ty: TyD,
@@ -1543,6 +1553,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     self.body_slots(v.ty.ty, &mut sc.bodies, e)?;
                 }
                 self.body_slots(dest_ty.ty, &mut sc.bodies, e)?;
+                if let Numbering::Opaque { types, .. } = numbering {
+                    for &t in types {
+                        self.body_slots(t, &mut sc.bodies, e)?;
+                    }
+                }
             }
             let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
             let owner = self.body.owner;
@@ -1572,21 +1587,46 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
                 sc.body_rows.push((t, start, len));
             }
-            let Ok(lifetimes) = self.fresh_slots(&mut sc.col, 0, owner, e) else { return Ok(false) };
+            // The value's own slots, as its opaque type lays them: the captured lifetimes, then
+            // each type argument's ([`Numbering::Opaque`]).
+            let lifetimes = match numbering {
+                Numbering::Owner | Numbering::Seeded(_) => {
+                    let Ok(none) = self.fresh_slots(&mut sc.col, 0, owner, e) else { return Ok(false) };
+                    none
+                }
+                Numbering::Opaque { lifetimes, types, slots, .. } => {
+                    let Some(start) = u32::try_from(sc.col.len()).ok() else { return Ok(false) };
+                    sc.col.extend_from_slice(slots);
+                    let Some(captured) = SlotRange::new(Slot::new(start), SlotCount::new(lifetimes)) else { return Ok(false) };
+                    let mut used = lifetimes;
+                    for &t in types {
+                        self.note_params(t, e, &mut sc.seen)?;
+                        let Ok(n) = caller.count(t) else { return Ok(false) };
+                        let Some(at) = start.checked_add(used).and_then(|s| SlotRange::new(Slot::new(s), n)) else { return Ok(false) };
+                        sc.types.push(Arg { ty: t, at });
+                        used += n.get();
+                    }
+                    // A value whose slots are not its type's is not read as if they were.
+                    if usize::try_from(used).ok() != Some(slots.len()) {
+                        return Ok(false);
+                    }
+                    captured
+                }
+            };
             let static_ = self.universal(Region::Static);
             let regions = facts.regions();
             let mut seeded_uni: Vec<(Region, Origin), A> = Vec::new_in(self.alloc);
-            let (own_opt, bounds): (Option<_>, &[ClauseView<'_>]) = if owner_numbered {
+            let (own_opt, bounds): (Option<_>, &[ClauseView<'_>]) = if let Numbering::Seeded(seed) = numbering {
+                seeded_uni.push((Region::Static, static_));
+                seeded_uni.extend_from_slice(seed);
+                (None, &[])
+            } else {
                 let Ok(own) = facts.sig(owner) else { return Ok(false) };
                 for i in 0..own.params().count() {
                     self.universal(Region::Param(i));
                 }
                 let Ok(b) = regions.clauses(owner) else { return Ok(false) };
                 (Some(own), b)
-            } else {
-                seeded_uni.push((Region::Static, static_));
-                seeded_uni.extend_from_slice(seed);
-                (None, &[])
             };
             for &p in sc.seen.iter() {
                 self.param_origin(p);
@@ -1598,8 +1638,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 // `args_tup` so `well_formed` stays valid and skip relating `output` to `dest`.
                 None => Typed { ty: args_tup, col: args_slots },
             };
-            let callee = Callee::Value { kind: blaze_borrow::ValueKind::Bound, owner, binder, inputs: &inputs, output };
-            let uni: &[(Region, Origin)] = if owner_numbered { &self.uni } else { &seeded_uni };
+            let callee = match numbering {
+                Numbering::Owner | Numbering::Seeded(_) => Callee::Value { kind: blaze_borrow::ValueKind::Bound, owner, binder, inputs: &inputs, output },
+                Numbering::Opaque { item, lifetimes, .. } => Callee::Opaque { item, lifetimes, binder, inputs: &inputs, output },
+            };
+            let uni: &[(Region, Origin)] = if matches!(numbering, Numbering::Seeded(_)) { &seeded_uni } else { &self.uni };
             let who = CallOwner {
                 item: owner,
                 uni,
@@ -1615,7 +1658,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: false };
             let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
-            let generics = GenericArgs { lifetimes, types: &[] };
+            let generics = GenericArgs { lifetimes, types: &sc.types };
             let call_res = if out_match.is_some() {
                 blaze_borrow::call_in(&mut cx, callee, generics, &sc.args, dest_arg, &mut sc.borrow)
             } else {

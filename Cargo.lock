@@ -799,10 +799,12 @@ dependencies = [
  "blaze-meter",
  "blaze-native",
  "blaze-own",
+ "blaze-pins",
  "blaze-proc-macro",
  "blaze-producers",
  "blaze-remote",
  "blaze-report",
+ "blaze-resolve",
  "blaze-run",
  "blaze-scope",
  "blaze-screen",
@@ -1912,6 +1914,8 @@ dependencies = [
  "blaze-spawn",
  "blaze-std",
  "blaze-surface",
+ "blaze-sys",
+ "blaze-toml",
  "blaze-toolchain",
  "blaze-typeck",
  "blaze-unit-graph",
@@ -2045,6 +2049,19 @@ dependencies = [
  "blaze-toml",
  "blaze-unicode",
  "stdx",
+]
+
+[[package]]
+name = "blaze-resolve"
+version = "0.0.0"
+dependencies = [
+ "blaze-fetch",
+ "blaze-manifest",
+ "blaze-own",
+ "blaze-semver",
+ "blaze-sim",
+ "blaze-text",
+ "blaze-toml",
 ]
 
 [[package]]

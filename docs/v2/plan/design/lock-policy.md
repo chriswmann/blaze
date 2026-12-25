@@ -1,13 +1,17 @@
 ---
 status: plan
-summary: "Two kinds of lock. Lock files (not built): CI refuses any change to them, naming each move, why and the fix; locally a build writes them but never silently; `blaze.lock` beside `Cargo.lock` pins the blaze release and its nightly, the index's newest publish time and every pinned native input's digests; `lock = required` refuses locally too. In-memory locks (D179, built): when a `Lock` earns its place, the `#[blaze::lock_exception]` attribute, the lint and the ratchet, the contention record and its `locks:` section, and what every lock in shipped code becomes."
+summary: "Two kinds of lock. Lock files (built: a missing `Cargo.lock` is resolved and written, or refused in CI): CI refuses any change to them, naming each move, why and the fix; locally a build writes them but never silently; `blaze.lock` beside `Cargo.lock` pins the blaze release and its nightly, the index's newest publish time and every pinned native input's digests; `lock = required` refuses locally too. In-memory locks (D179, built): when a `Lock` earns its place, the `#[blaze::lock_exception]` attribute, the lint and the ratchet, the contention record and its `locks:` section, and what every lock in shipped code becomes."
 date: 2026-11-04
 ---
 # Lock policy
 
-The lock-file design Andrew approved on 2026-11-04 is not built: blaze reads `Cargo.lock`
-(`crates/blaze-manifest/src/lock.rs`) but writes neither it nor `blaze.lock`, has no `blaze lock`,
-and nothing reads `lock = "required"` (root `Cargo.toml` sets it). The design follows.
+Of the lock-file design approved on 2026-11-04, one case is built (2026-12-25): a workspace with
+no `Cargo.lock` that depends on crates.io gets one written, and is refused in CI (rules 1 and 2;
+`crates/blaze-resolve` chooses, `crates/blaze-cli/src/lock_write.rs` drives it). Dependencies from
+git or another registry, a `[patch]` with no `path` and `[replace]` are refused there by name.
+A lock that is there is read (`crates/blaze-manifest/src/lock.rs`) and never changed. There is no
+`blaze.lock`, no `blaze lock`, no `--locked`, and nothing reads `lock = "required"` (root
+`Cargo.toml` sets it). The design follows.
 
 The last section, "A lock earns its place" (D179), is about the other kind of lock: the
 in-memory `Lock` and `ReadLock` of blaze-core, when one is allowed, how its waits are recorded,

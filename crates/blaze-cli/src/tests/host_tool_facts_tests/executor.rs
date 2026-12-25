@@ -29,6 +29,7 @@ fn executor_receipts_require_the_same_request_and_current_tool_grant() {
         userland: Some(ContentId([3; 32])),
         tools: vec![tool("probe", b"first image"), tool("sh", b"shell")],
         pins: None,
+        machine_tools: Vec::new(),
     };
     let grant = setting.executor_id(alloc).expect("a complete executor grant");
     let key = "0123456789abcdef".repeat(4);

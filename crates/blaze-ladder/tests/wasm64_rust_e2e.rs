@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
-use blaze_export::wasm64::{Wasm64Opts, check_wasm64};
+use blaze_export::wasm64::{Wasm64Opts, check_wasm64, imports_func};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::Hasher;
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
@@ -597,6 +597,223 @@ fn extern_weak_missing_static_resolves_to_zero_while_strong_fails() {
         err.to_string().contains("MISSING_STRONG_SYM"),
         "expected unresolved error naming MISSING_STRONG_SYM, got: {err}",
     );
+}
+
+const ABSENT_C_PROGRAM: &str = r#"
+#![no_core]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for i32 {}
+impl Copy for usize {}
+impl<T> Copy for *const T {}
+
+unsafe extern "C" {
+    fn absent_called(x: i32, p: *const u8) -> i32;
+    fn absent_named(x: i32);
+}
+
+#[inline(never)]
+fn address_only() -> usize {
+    absent_called as unsafe extern "C" fn(i32, *const u8) -> i32 as usize
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> i32 {
+    let named = absent_named as unsafe extern "C" fn(i32) as usize;
+    let both = address_only();
+    unsafe { absent_called(1, both as *const u8) }
+}
+"#;
+
+/// A C function of a library this side has not (D237), where the resolver says so: the module
+/// links, importing it from `ABSENT_C_MODULE` with the signature of its direct call (the fn that
+/// only takes its address comes first or last, as the walk has it), and one never called directly
+/// with none. Control: the same program under the resolver without the names is refused naming one.
+#[test]
+fn absent_c_functions_are_imported_by_name_only_where_the_resolver_says_so() {
+    use blaze_build_script::guest_stops::ABSENT_C_MODULE;
+    let b = builder();
+    let f = fixture(ABSENT_C_PROGRAM);
+    let entry = item_named(&f, ItemKind::Function, "main");
+    let mut store = MemoryStore::new_in(alloc());
+    let mut walk_maker = Maker::new(reader(&f), Some(entry), &b, alloc());
+    let (walk, _) = walk_records(entry, &EveryItem, &mut store, &b, &producer(), &mut walk_maker, alloc()).unwrap_or_else(|e| panic!("walk_records: {e}"));
+    let main_sym = walk.symbol(0);
+    let opts = Wasm64BuildOpts {
+        module_name: "absent_c",
+        start_symbol: Some(main_sym),
+        exports: &[(main_sym, "main")],
+        export_globals: &[],
+        include_blaze_host_v1: false,
+        opts: Wasm64Opts::DEFAULT,
+    };
+    let link = |absent: &[&str]| {
+        let mut maker = Maker::<TestGrant, SecondCheck>::of_start(reader(&f), Some(entry), MakerStart::ByRule, SecondCheck, &b, None, alloc());
+        let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
+        let resolve = |name: &str| default_wasm64_import(name).or_else(|| Some((ABSENT_C_MODULE, *absent.iter().find(|a| **a == name)?)));
+        compile_walk_to_wasm64(&walk, |_| Some(TestGrant), &mut maker, &opts, resolve, &mut wasm, alloc()).map(|_| wasm)
+    };
+    let wasm = link(&["absent_called", "absent_named"]).unwrap_or_else(|e| panic!("links: {e}"));
+    let checked = check_wasm64(&wasm).unwrap_or_else(|e| panic!("valid: {e}"));
+    assert_eq!(checked.import_count, 2, "each once, however often it is named");
+    for name in ["absent_called", "absent_named"] {
+        assert_eq!(imports_func(&wasm, ABSENT_C_MODULE, name), Ok(true), "{name}");
+    }
+
+    let refused = link(&["absent_named"]).err().expect("a name the resolver does not know is refused");
+    assert!(refused.to_string().contains("absent_called"), "{refused}");
+}
+
+const TWICE_DECLARED_PROGRAM: &str = r#"
+#![no_core]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for i32 {}
+impl Copy for i64 {}
+impl Copy for usize {}
+
+mod narrow {
+    unsafe extern "C" {
+        pub fn poll_oneoff(subs: i32, events: i32, count: i32, stored: i32) -> i32;
+        pub fn fd_close(fd: i32) -> i32;
+        pub fn absent(x: i32) -> i32;
+    }
+}
+
+mod wide {
+    unsafe extern "C" {
+        pub fn poll_oneoff(subs: usize, events: usize, count: usize, stored: usize) -> i32;
+        pub fn fd_close(fd: i32) -> i32;
+        pub fn absent(x: i64) -> i32;
+    }
+}
+
+#[inline(never)]
+fn narrow_calls() -> i32 {
+    unsafe {
+        narrow::absent(1);
+        narrow::fd_close(3);
+        narrow::poll_oneoff(1, 2, 3, 4)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> i32 {
+    let _narrow = narrow_calls();
+    unsafe {
+        wide::absent(1);
+        wide::fd_close(3);
+        wide::poll_oneoff(1, 2, 3, 4)
+    }
+}
+"#;
+
+/// Two crates declare one C function: the `wasi` crate 0.11 gives `poll_oneoff` 32-bit pointers
+/// and std's runtime 64-bit ones (sqlx-macros through mio). The call
+/// with the host's types is the host's, the other stops the guest by name (`MISTYPED_C_MODULE`);
+/// one both declare alike is one import; an absent C function is an import for each declaration.
+#[test]
+fn a_c_function_declared_twice_is_the_hosts_only_with_the_hosts_types() {
+    use blaze_build_script::guest_stops::{ABSENT_C_MODULE, MISTYPED_C_MODULE};
+    use blaze_build_script::wasi64::WASI64_MODULE;
+    let b = builder();
+    let f = fixture(TWICE_DECLARED_PROGRAM);
+    let root = item_named(&f, ItemKind::Function, "main");
+    let start = fn_symbol_of_item(root, alloc()).expect("a symbol");
+    let mut maker = Maker::<TestGrant, SecondCheck>::of_start(reader(&f), Some(root), MakerStart::ByRule, SecondCheck, &b, None, alloc());
+    let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
+    let opts = Wasm64BuildOpts {
+        module_name: "twice",
+        start_symbol: Some(start),
+        exports: &[(start, "main")],
+        export_globals: &[],
+        include_blaze_host_v1: false,
+        opts: Wasm64Opts::DEFAULT,
+    };
+    let resolve = |name: &str| default_wasm64_import(name).or_else(|| (name == "absent").then_some((ABSENT_C_MODULE, "absent")));
+    compile_items_to_wasm64(&[root], &[], |_| Some(TestGrant), &mut maker, &opts, resolve, &mut wasm, alloc()).unwrap_or_else(|e| panic!("links: {e}"));
+    assert_eq!(check_wasm64(&wasm).unwrap_or_else(|e| panic!("valid: {e}")).import_count, 5);
+    for (module, name) in [(WASI64_MODULE, "poll_oneoff"), (WASI64_MODULE, "fd_close"), (MISTYPED_C_MODULE, "poll_oneoff(i32, i32, i32, i32) -> (i32)"), (ABSENT_C_MODULE, "absent")] {
+        assert_eq!(imports_func(&wasm, module, name), Ok(true), "{module} {name}");
+    }
+    let other = ["absent(i32) -> (i32)", "absent(i64) -> (i32)"];
+    assert_eq!(other.iter().filter(|name| imports_func(&wasm, ABSENT_C_MODULE, name) == Ok(true)).count(), 1);
+}
+
+const UNBUILT_PROGRAM: &str = r#"
+#![no_core]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for i32 {}
+impl Copy for i64 {}
+impl Copy for usize {}
+
+#[inline(never)]
+fn called(x: i32, y: i64) -> i64 {
+    x.no_such_method(y)
+}
+
+#[inline(never)]
+fn address_only(x: i32) -> i32 {
+    x.no_such_method()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> i32 {
+    let _named = address_only as fn(i32) -> i32 as usize;
+    let _made = called(1, 2);
+    3
+}
+"#;
+
+/// A function whose body does not build is an import that names it (D239), with the signature of
+/// its direct call, and the module links. Control: the same body as the module's root refuses
+/// the module, naming what is wrong.
+#[test]
+fn a_function_that_does_not_build_is_imported_by_name_and_a_root_refuses() {
+    use blaze_build_script::guest_stops::UNBUILT_FN_MODULE;
+    let b = builder();
+    let f = fixture(UNBUILT_PROGRAM);
+    let link = |root: &str| {
+        let root = item_named(&f, ItemKind::Function, root);
+        let start = fn_symbol_of_item(root, alloc()).expect("a symbol");
+        let mut maker = Maker::<TestGrant, SecondCheck>::of_start(reader(&f), Some(root), MakerStart::ByRule, SecondCheck, &b, None, alloc());
+        let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
+        let opts = Wasm64BuildOpts {
+            module_name: "unbuilt",
+            start_symbol: Some(start),
+            exports: &[(start, "main")],
+            export_globals: &[],
+            include_blaze_host_v1: false,
+            opts: Wasm64Opts::DEFAULT,
+        };
+        compile_items_to_wasm64(&[root], &[], |_| Some(TestGrant), &mut maker, &opts, default_wasm64_import, &mut wasm, alloc()).map(|out| (out, wasm))
+    };
+    let (out, wasm) = link("main").unwrap_or_else(|e| panic!("links: {e}"));
+    assert_eq!((out.func_count, out.unbuilt_count), (1, 2));
+    assert_eq!(check_wasm64(&wasm).unwrap_or_else(|e| panic!("valid: {e}")).import_count, 2);
+    let text = String::from_utf8_lossy(&wasm);
+    for named in [UNBUILT_FN_MODULE, "called: ", "address_only: ", "no_such_method"] {
+        assert!(text.contains(named), "{named}");
+    }
+
+    let refused = link("called").err().expect("a root that does not build refuses the module");
+    assert!(refused.to_string().contains("no_such_method"), "{refused}");
 }
 
 const EXTERN_WEAK_PRESENT_FN_PROGRAM: &str = r#"

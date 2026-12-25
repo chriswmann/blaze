@@ -1946,6 +1946,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         match res {
             Some(slot) => {
+                self.begin_temp_slot(slot);
                 let to = (self.b.slot_addr(slot), 0);
                 self.store(v, repr, to)?;
                 self.end_temp_val(v);
@@ -2111,10 +2112,29 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         (i, fp, tp, header, exit)
     }
 
+    /// A fresh temporary slot, whose address the caller takes next. In a coroutine's body its
+    /// storage is begun here (`slot_live`): one made in a loop holds nothing of the turn before,
+    /// so an `.await` in the loop keeps none of it (blaze-lir coroutine_region.rs
+    /// `reached_after`, which sees no end of the old bytes in two stores of a half each: a wide
+    /// pointer's words).
+    pub(super) fn temp_slot(&mut self, size: u32, align: u8) -> SlotId {
+        let slot = self.b.slot(size, align, SlotKind::Temp);
+        self.begin_temp_slot(slot);
+        slot
+    }
+
+    /// Begins the storage of the temporary `slot` at the point that next writes it
+    /// ([`Walk::temp_slot`]'s rule, for a slot made before the branches that write it).
+    fn begin_temp_slot(&mut self, slot: SlotId) {
+        if self.co.is_some() {
+            self.b.slot_live(slot);
+        }
+    }
+
     /// A fresh slot for `repr`.
     fn temp(&mut self, repr: Repr) -> (Value, i32) {
         let (size, align) = self.size_align(repr);
-        let slot = self.b.slot(size, align, SlotKind::Temp);
+        let slot = self.temp_slot(size, align);
         self.name_temp(slot);
         (self.b.slot_addr(slot), 0)
     }

@@ -7,7 +7,7 @@
 //!   process's own descriptor 1 or 2: `blaze run`'s program writes to the command's terminal or
 //!   pipe), [`Output::Pipe`] (a pipe whose read end is given once with the child,
 //!   [`Started::stdout`]: `blaze test` reads it by deadline) or [`Output::Null`]
-//!   (`/dev/null`). Standard input is [`Input::Inherit`] or [`Input::Null`]. Nothing is
+//!   (`/dev/null`). Standard input is [`Input::Inherit`], [`Input::Null`] or [`Input::Open`]. Nothing is
 //!   chosen for the caller: a [`RunLink`] names all three.
 //! - **`argv[0]`.** `arg0`, where given, is the child's `argv[0]` (the program it runs is still
 //!   `command.program`): the run parent starts the launcher under the binary target's name.
@@ -26,6 +26,9 @@ pub enum Input {
     Inherit,
     /// `/dev/null`: a read sees the end at once.
     Null,
+    /// A copy of this descriptor of the caller's, which it keeps open until the start returns:
+    /// a file whose bytes the child is to read, from where the descriptor stands.
+    Open(blaze_sys::Fd),
 }
 
 /// Where one of a linked child's standard output and error goes.

@@ -64,8 +64,23 @@ impl core::fmt::Display for PinError<'_> {
     }
 }
 
-/// The text of the object that follows `"key":` at or after `from`, up to its matching close,
-/// with braces counted by a loop (no recursion); `None` when absent.
+/// The bytes of the string `text` starts with, its quotes included; `None` when it does not end.
+fn string_len(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, byte) in text.bytes().enumerate().skip(1) {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The text of the value that follows `"key":` at or after `from`: an object up to its matching
+/// close, with braces counted by a loop (no recursion), a string with its quotes, or a number;
+/// `None` when absent.
 pub(crate) fn object<'t>(text: &'t str, key: &str, from: usize) -> Option<(&'t str, usize)> {
     let mut at = from;
     loop {
@@ -76,6 +91,9 @@ pub(crate) fn object<'t>(text: &'t str, key: &str, from: usize) -> Option<(&'t s
             let colon = text.get(after..)?.trim_start();
             let colon = colon.strip_prefix(':')?.trim_start();
             let start = text.len() - colon.len();
+            if colon.starts_with('"') {
+                return Some((colon.get(..string_len(colon)?)?, start));
+            }
             if !colon.starts_with('{') {
                 return Some((&text[start..start + colon.find([',', '}', '\n']).unwrap_or(colon.len())], start));
             }

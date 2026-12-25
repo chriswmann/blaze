@@ -11,6 +11,8 @@
 //!   folder: an undeclared file beside them is refused by the OS, so a run without a report
 //!   cannot read what its read list does not hold);
 //! - the output root: read and write, its whole folder;
+//! - a copy root (a tree laid for this run alone and thrown away after it): read and write, its
+//!   whole folder;
 //! - the backend's system set (the loader, the system libraries: `system`), read, each whole;
 //!   they are outside every root, so their identity is the toolchain's and the host's (the
 //!   lane's message says what is and is not in a key for them);
@@ -47,6 +49,8 @@ pub enum Why {
     /// A path that carries neither input nor output (a jobserver's fifo, a log folder).
     Channel,
     TreeRoot(RootId),
+    /// A private copy of a tree, thrown away after the run ([`RootKind::Copy`]).
+    CopyRoot(RootId),
     PackageFile(RootId),
     Output(RootId),
     System,
@@ -109,6 +113,7 @@ impl<'a> Plan<'a> {
             };
             match root.kind {
                 RootKind::Tree { .. } => plan.push(&[mount], true, Access::Read, Why::TreeRoot(id))?,
+                RootKind::Copy { .. } => plan.push(&[mount], true, Access::Write, Why::CopyRoot(id))?,
                 RootKind::Output => plan.push(&[mount], true, Access::Write, Why::Output(id))?,
                 RootKind::Package { .. } => {
                     opts.files.package_files(id, &mut |path, _digest, _len| {

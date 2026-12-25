@@ -22,6 +22,8 @@ use blaze_wasi::{Answer, Dirent, Errno, Fdstat, Filestat, Filetype, Open, ROOT_F
 
 use crate::package_env::{EnvAnswer, EnvRefused, PackageEnv};
 
+/// WASI preview 1 `RIGHTS_FD_READ` (bit 1).
+const RIGHT_FD_READ: u64 = 1 << 1;
 /// WASI preview 1 `RIGHTS_PATH_OPEN` (bit 13).
 const RIGHT_PATH_OPEN: u64 = 1 << 13;
 /// WASI preview 1 `RIGHTS_PATH_FILESTAT_GET` (bit 18).
@@ -624,6 +626,49 @@ impl Sandbox {
         };
         self.record(format!("env:{name}"), value.as_deref().map(|it| digest(it.as_bytes())));
         Ok(value)
+    }
+
+    /// What the command `argv` of the macro prints. The macro's `CARGO` is no program (rule 1),
+    /// and one question asked of it is answered here: `cargo locate-project --workspace` of the
+    /// calling package (`proc-macro-crate`, which reads the workspace's dependencies there). As
+    /// cargo finds it, the nearest manifest with a `[workspace]`, from the package's own up to
+    /// the root the files are served at, else the package's own. Each manifest looked at is a
+    /// recorded read. Any other command stops the macro, named.
+    pub fn cargo(&mut self, argv: &[String]) -> Result<String, Stop> {
+        let own = format!("{}/Cargo.toml", self.package.cwd());
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let asked = match words.as_slice() {
+            ["cargo", "locate-project", "--workspace", "--message-format=plain", manifest] => manifest.strip_prefix("--manifest-path="),
+            _ => None,
+        };
+        if asked != Some(own.as_str()) {
+            return Err(self.refuse(format!("a proc macro ran `{}`: blaze runs no cargo, and answers a macro only `cargo locate-project --workspace` of the package it is called in", argv.join(" "))));
+        }
+        let mut dir = self.package.cwd();
+        loop {
+            let at = format!("{dir}/Cargo.toml");
+            if self.is_workspace(&at)? {
+                return Ok(at + "\n");
+            }
+            match dir.rfind('/') {
+                Some(cut) if cut > 0 => dir.truncate(cut),
+                _ => return Ok(own + "\n"),
+            }
+        }
+    }
+
+    /// Whether the manifest `path` is there with a `[workspace]`; the read is the macro's, so it
+    /// is recorded with its others.
+    fn is_workspace(&mut self, path: &str) -> Result<bool, Stop> {
+        let how = Open { dirflags: 1, oflags: 0, rights_base: RIGHT_FD_READ, rights_inheriting: 0, fdflags: 0 };
+        let Ok(fd) = self.open(ROOT_FD, path.as_bytes(), how)? else { return Ok(false) };
+        let text = self.opened(fd).map(|file| core::mem::take(&mut file.bytes)).unwrap_or_default();
+        let _ = self.close(fd)?;
+        let Ok(text) = core::str::from_utf8(&text) else { return Err(self.refuse(format!("`{path}` is not UTF-8"))) };
+        match blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, std::alloc::Global) {
+            Ok(doc) => Ok(doc.root().get("workspace").is_some()),
+            Err(why) => Err(self.refuse(format!("`{path}`: {why}"))),
+        }
     }
 
     /// A `track_path` of the macro: the file's digest, recorded like an open.
@@ -1250,6 +1295,36 @@ mod dir_fd_tests {
         );
         let sandbox = Sandbox::new(Arc::clone(&pkg));
         (pkg, sandbox)
+    }
+
+    /// A member's `cargo locate-project --workspace` prints the workspace's manifest and a
+    /// registry package's its own; each manifest looked at is a recorded read, so a member that
+    /// becomes its own workspace is asked again. Any other command stops the macro, named.
+    #[test]
+    fn a_macro_s_cargo_locates_the_workspace_and_answers_nothing_else() {
+        let ask = |words: &[&str]| words.iter().map(|it| (*it).to_owned()).collect::<Vec<String>>();
+        let locate = |manifest: &str| ask(&["cargo", "locate-project", "--workspace", "--message-format=plain", &format!("--manifest-path={manifest}")]);
+        let tree = make_workspace("cargo");
+        let (pkg, mut sandbox) = member_sandbox(&tree);
+        assert_eq!(sandbox.cargo(&locate("/workspace/crates/m/Cargo.toml")).map_err(|e| e.0), Ok("/workspace/Cargo.toml\n".to_owned()));
+        for read in &sandbox.reads {
+            assert_eq!(answer_now(&pkg, &read.subject).expect("a known subject"), read.digest, "{}", read.subject);
+        }
+        let own = sandbox.reads.iter().find(|it| it.subject.ends_with("crates/m/Cargo.toml")).expect("the member's manifest is a read");
+        std::fs::write(tree.ws.join("crates/m/Cargo.toml"), b"[package]\nname = \"m\"\n[workspace]\n").expect("file");
+        assert_ne!(answer_now(&pkg, &own.subject).expect("a known subject"), own.digest, "a member made its own workspace is asked again");
+        let (_, mut sandbox) = member_sandbox(&tree);
+        assert_eq!(sandbox.cargo(&locate("/workspace/crates/m/Cargo.toml")).map_err(|e| e.0), Ok("/workspace/crates/m/Cargo.toml\n".to_owned()));
+
+        let listed = [("Cargo.toml".to_owned(), ListedBytes::Static(&b"[package]\nname = \"r\"\n"[..]))];
+        let registry = Package::new(Files::Listed(Arc::from(listed)), PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
+        let mut sandbox = Sandbox::new(Arc::new(registry));
+        assert_eq!(sandbox.cargo(&locate("/package/Cargo.toml")).map_err(|e| e.0), Ok("/package/Cargo.toml\n".to_owned()));
+
+        for (refused, words) in [("cargo metadata", ask(&["cargo", "metadata"])), ("/etc/Cargo.toml", locate("/etc/Cargo.toml"))] {
+            let why = sandbox.cargo(&words).expect_err("answered").0;
+            assert!(why.contains(refused), "{why}");
+        }
     }
 
     /// Positive: open a directory via `ROOT_FD`, iterate `fd_readdir`, then call `path_stat` and

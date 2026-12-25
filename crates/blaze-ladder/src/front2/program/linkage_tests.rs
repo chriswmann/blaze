@@ -73,7 +73,6 @@ fn unknown_and_malformed_values_are_refused() {
     for (meta, bad) in [
         (AttrMeta::Tokens, "(\"weak\")"),
         (AttrMeta::Path, ""),
-        (AttrMeta::Unsafe, "\"weak\""),
         (AttrMeta::KeyValue, "weak"),
         (AttrMeta::KeyValue, "1"),
         (AttrMeta::KeyValue, "\"weak"),

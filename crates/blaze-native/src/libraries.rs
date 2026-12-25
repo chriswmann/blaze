@@ -16,8 +16,8 @@
 //! - Linux: glibc's sonames, a fixed table. A name outside it is the host's shared object
 //!   `lib<name>.so` ([`Source::Host`], D235): its soname is a FACT OF THAT FILE, its `DT_SONAME`
 //!   ([`crate::soname`]), never guessed from the name. The build script's run that names the
-//!   library reads it in the host's library folders (blaze-proc-macro `host_reads::sonames`, each
-//!   file a host read of the run's key) and its outputs record holds `name -> soname`; the link
+//!   library reads it in the host's library folders (blaze-proc-macro `host_reads::host_libraries`, each
+//!   file a host read of the run's key) and its outputs record holds its soname and versions; the link
 //!   takes it from there ([`host_linked`]). `stdc++` waits on the owner (`Undecided`).
 //!
 //! A [`Linked`] is the proof a library was resolved: the resolver and the writers take it, and
@@ -27,6 +27,7 @@ use core::fmt;
 
 use crate::Platform;
 use crate::tbd::{self, TbdError};
+use crate::versions::Versions;
 
 /// How a library is named: a plain shared library (`dylib`, the default kind) or a macOS
 /// framework.
@@ -84,6 +85,7 @@ pub struct Linked<'a> {
     library: Library<'a>,
     platform: Platform,
     install: &'a str,
+    versions: Versions<'a>,
 }
 
 impl<'a> Linked<'a> {
@@ -100,6 +102,12 @@ impl<'a> Linked<'a> {
     /// The install name (macOS) or soname (Linux): the text a load command holds.
     pub fn install(&self) -> &'a str {
         self.install
+    }
+
+    /// The names a reference must state the version of (a host's shared object states them;
+    /// glibc's are [`crate::versions::wanted`]'s own table).
+    pub fn versions(&self) -> Versions<'a> {
+        self.versions
     }
 }
 
@@ -132,10 +140,11 @@ pub fn host_file(name: &str) -> [&str; 3] {
 }
 
 /// The library a [`Source::Host`] names on `platform`, linked under `soname`: the `DT_SONAME`
-/// its shared object states ([`crate::soname::soname`]), read by the build script's run that
+/// its shared object states ([`crate::soname::soname`]), with the versions its names are
+/// referenced at ([`crate::versions::of_library`]), both read by the build script's run that
 /// named it and held in that run's record.
-pub fn host_linked<'a>(library: Library<'a>, platform: Platform, soname: &'a str) -> Linked<'a> {
-    Linked { library, platform, install: soname }
+pub fn host_linked<'a>(library: Library<'a>, platform: Platform, soname: &'a str, versions: Versions<'a>) -> Linked<'a> {
+    Linked { library, platform, install: soname, versions }
 }
 
 /// The SDK's text stub of one library: [`StubPath::folder`] under the SDK's root, then
@@ -167,7 +176,7 @@ impl<'a> StubPath<'a> {
     /// The library linked as the stub `bytes` states (its install name, borrowed from them).
     pub fn linked(self, bytes: &'a [u8]) -> Result<Linked<'a>, TbdError> {
         let stub = tbd::read(bytes)?;
-        Ok(Linked { library: self.library, platform: Platform::MacosArm64, install: stub.install_name })
+        Ok(Linked { library: self.library, platform: Platform::MacosArm64, install: stub.install_name, versions: Versions::NONE })
     }
 }
 
@@ -215,7 +224,7 @@ pub fn source(platform: Platform, library: Library<'_>) -> Result<Source<'_>, Li
                 return Err(LibraryError::Undecided { name: library.name, question: STDCXX_QUESTION });
             }
             match find(LINUX, library.name) {
-                Some(soname) => Ok(Source::Linked(Linked { library, platform, install: soname })),
+                Some(soname) => Ok(Source::Linked(Linked { library, platform, install: soname, versions: Versions::NONE })),
                 None if !file_name_ok(library.name) => Err(LibraryError::Name { kind: library.kind, name: library.name }),
                 None => Ok(Source::Host { library, platform }),
             }

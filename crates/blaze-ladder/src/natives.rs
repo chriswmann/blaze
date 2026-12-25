@@ -73,6 +73,7 @@ use blaze_native::descriptor::{self, DescriptorError, Names};
 use blaze_native::layout::{self, LAYOUT_VERSION, Layout, LayoutError};
 use blaze_native::libraries::{self, Library, LibraryError, LibraryKind, Linked, Source};
 use blaze_native::resolve::{self, Input, InputKind, Origin, ResolveError, Wanted};
+use blaze_native::versions::Versions;
 use blaze_own::{AVec, Alloc, BVec, Bump};
 
 use crate::front2::links::{CrateLinks, LinkKind};
@@ -150,9 +151,12 @@ pub enum NativeError<'a> {
     Unread { package: &'a str, library: Library<'a> },
     /// A Linux library outside glibc's table (blaze-native `Source::Host`) whose soname no build
     /// script's record in the closure holds: no run found its `lib<N>.so` in the host's library
-    /// folders (blaze-proc-macro `host_reads::sonames`, D235), or it is named only by a `#[link]`
+    /// folders (blaze-proc-macro `host_reads::host_libraries`, D235), or it is named only by a `#[link]`
     /// of a crate with no script.
     NoSoname { package: &'a str, library: Library<'a> },
+    /// The versions a build script's record holds for a host library are not in the form its run
+    /// writes (blaze-native `Versions::read`).
+    Versions { package: &'a str, library: Library<'a> },
     Resolve(ResolveError<'a>),
     Layout(LayoutError<'a>),
     Write(DylibError<'a>),
@@ -211,9 +215,12 @@ fn bind<'a>(asked: &[Asked<'a>], installs: &[Linked<'a>], crates: &[CrateNative<
             Source::Host { library, platform } => {
                 let own = crates.iter().filter(|c| c.package == one.package);
                 let others = crates.iter().filter(|c| c.package != one.package);
-                let found = own.chain(others).filter_map(|c| c.outputs.as_ref()).find_map(|(_, outputs)| outputs.sonames().find(|(name, _)| *name == library.name));
+                let found = own.chain(others).filter_map(|c| c.outputs.as_ref()).find_map(|(_, outputs)| outputs.host_libraries().find(|it| it.name == library.name));
                 match found {
-                    Some((_, soname)) => libraries::host_linked(library, platform, soname),
+                    Some(it) => {
+                        let versions = Versions::read(it.versions).ok_or(NativeError::Versions { package: one.package, library })?;
+                        libraries::host_linked(library, platform, it.soname, versions)
+                    }
                     None => return Err(NativeError::NoSoname { package: one.package, library }),
                 }
             }
@@ -432,7 +439,7 @@ fn parse_link_lib<'a>(package: &'a str, line: &'a str) -> Result<Request<'a>, Na
 /// The crate's archive search directories, relative to its OUT_DIR, in print order. A search
 /// path under OUT_DIR is searched for archives; an absolute one elsewhere is a host folder,
 /// where no archive is looked for (its shared libraries were looked for by the script's run,
-/// blaze-proc-macro host_reads.rs `sonames`, and reach the link as `Source::Host`); a relative
+/// blaze-proc-macro host_reads.rs `host_libraries`, and reach the link as `Source::Host`); a relative
 /// one, or one with `..`, is `SearchOutsideOutDir`.
 fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut AVec<'a, &'a str>) -> Result<(), NativeError<'a>> {
     let out_dir = outputs.out_dir();
@@ -633,10 +640,11 @@ fn key_of(inputs: &NativeInputs<'_, '_>, line: &LinkLine<'_>, linked: &[Linked<'
             h.part(name.as_bytes());
         }
     }
-    // What the load commands name: each library's install name, in load order.
+    // What the load commands name: each library's install name, in load order, and the versions
+    // its names are referenced at.
     count(&mut h, linked.len());
     for library in linked {
-        h.part(library.install().as_bytes());
+        h.part(library.install().as_bytes()).part(library.versions().text().as_bytes());
     }
     h.finish()
 }

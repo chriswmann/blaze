@@ -31,6 +31,7 @@ pub mod check;
 mod commands;
 pub mod eh_out;
 pub mod elf;
+mod elf_versions;
 pub mod error;
 pub mod export;
 pub mod input;

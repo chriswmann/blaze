@@ -1,6 +1,6 @@
 //! The soname of a Linux shared library (NATIVE.md 3.5, D235): the `DT_SONAME` entry of an ELF
 //! shared object's dynamic section, the name its readers' `DT_NEEDED` carries. Sans-IO: the
-//! caller reads the file (blaze-proc-macro `host_reads::sonames`) and hands its bytes here.
+//! caller reads the file (blaze-proc-macro `host_reads::host_libraries`) and hands its bytes here.
 //!
 //! From the System V gABI ("Object Files", "Dynamic Linking"):
 //!
@@ -47,7 +47,7 @@ pub enum SonameError {
     NoDynamic,
     /// A shared object whose dynamic section has no `DT_SONAME`.
     None,
-    /// The soname is not UTF-8.
+    /// The soname, or a versioned symbol's name or version, is not UTF-8 text of one word.
     NotUtf8,
 }
 
@@ -66,55 +66,90 @@ fn machine(platform: Platform) -> Option<u16> {
     }
 }
 
+/// One section of a shared object: its bytes, and `sh_link`.
+pub(crate) struct Section<'a> {
+    pub bytes: &'a [u8],
+    link: usize,
+    /// Its header's offset in the file.
+    header: usize,
+}
+
+/// An ELF shared object of a platform, its section headers' place checked.
+pub(crate) struct Shared<'a> {
+    bytes: &'a [u8],
+    shoff: usize,
+    shnum: usize,
+}
+
+impl<'a> Shared<'a> {
+    pub(crate) fn open(platform: Platform, bytes: &'a [u8]) -> Result<Shared<'a>, SonameError> {
+        let want = machine(platform).ok_or(ReadError::WrongFormat { want: platform })?;
+        if bytes.get(0..4) != Some(&MAGIC_BYTES[..]) || u8_at(bytes, 4)? != ELFCLASS64 || u8_at(bytes, 5)? != ELFDATA2LSB {
+            return Err(ReadError::WrongFormat { want: platform }.into());
+        }
+        let e_type = u16_at(bytes, 0x10)?;
+        if e_type != ET_DYN {
+            return Err(SonameError::NotShared { e_type });
+        }
+        let e_machine = u16_at(bytes, 0x12)?;
+        if e_machine != want {
+            return Err(SonameError::Machine { e_machine });
+        }
+        let shoff = index(u64_at(bytes, 0x28)?, 0x28)?;
+        let shentsize = usize::from(u16_at(bytes, 0x3a)?);
+        let shnum = usize::from(u16_at(bytes, 0x3c)?);
+        if shentsize != SHDR {
+            return Err(ReadError::Unsupported { what: "e_shentsize", value: u32::from(u16_at(bytes, 0x3a)?), at: 0x3a }.into());
+        }
+        if shnum == 0 && shoff != 0 {
+            return Err(ReadError::Unsupported { what: "extended section numbering (e_shnum 0)", value: 0, at: 0x3c }.into());
+        }
+        Ok(Shared { bytes, shoff, shnum })
+    }
+
+    /// The first section of type `kind`.
+    pub(crate) fn section(&self, kind: u32) -> Result<Option<Section<'a>>, SonameError> {
+        for i in 0..self.shnum {
+            let at = offset(self.shoff, i, SHDR, 0x28)?;
+            if u32_at(self.bytes, at + 4)? == kind {
+                let link = usize::try_from(u32_at(self.bytes, at + 0x28)?).map_err(|_| ReadError::Truncated { at: at32(at + 0x28) })?;
+                return Ok(Some(Section { bytes: self.at(at)?, link, header: at }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The bytes of the section `section.link` names: its string table.
+    pub(crate) fn linked(&self, section: &Section<'_>) -> Result<&'a [u8], SonameError> {
+        if section.link >= self.shnum {
+            return Err(ReadError::Malformed { what: "a section's sh_link names no section", at: at32(section.header + 0x28) }.into());
+        }
+        self.at(offset(self.shoff, section.link, SHDR, section.header + 0x28)?)
+    }
+
+    /// The bytes of the section whose header is at `at` (`sh_offset`, `sh_size`).
+    fn at(&self, at: usize) -> Result<&'a [u8], SonameError> {
+        Ok(slice(self.bytes, index(u64_at(self.bytes, at + 0x18)?, at + 0x18)?, index(u64_at(self.bytes, at + 0x20)?, at + 0x20)?)?)
+    }
+}
+
 /// The `DT_SONAME` of the ELF shared object `bytes` built for `platform`, borrowed from them.
 pub fn soname(platform: Platform, bytes: &[u8]) -> Result<&str, SonameError> {
-    let want = machine(platform).ok_or(ReadError::WrongFormat { want: platform })?;
-    if bytes.get(0..4) != Some(&MAGIC_BYTES[..]) || u8_at(bytes, 4)? != ELFCLASS64 || u8_at(bytes, 5)? != ELFDATA2LSB {
-        return Err(ReadError::WrongFormat { want: platform }.into());
-    }
-    let e_type = u16_at(bytes, 0x10)?;
-    if e_type != ET_DYN {
-        return Err(SonameError::NotShared { e_type });
-    }
-    let e_machine = u16_at(bytes, 0x12)?;
-    if e_machine != want {
-        return Err(SonameError::Machine { e_machine });
-    }
-    let shoff = index(u64_at(bytes, 0x28)?, 0x28)?;
-    let shentsize = usize::from(u16_at(bytes, 0x3a)?);
-    let shnum = usize::from(u16_at(bytes, 0x3c)?);
-    if shentsize != SHDR {
-        return Err(ReadError::Unsupported { what: "e_shentsize", value: u32::from(u16_at(bytes, 0x3a)?), at: 0x3a }.into());
-    }
-    if shnum == 0 && shoff != 0 {
-        return Err(ReadError::Unsupported { what: "extended section numbering (e_shnum 0)", value: 0, at: 0x3c }.into());
-    }
-    for at in (0..shnum).map(|i| offset(shoff, i, SHDR, 0x28)) {
-        let at = at?;
-        if u32_at(bytes, at + 4)? != SHT_DYNAMIC {
-            continue;
+    let shared = Shared::open(platform, bytes)?;
+    let dynamic = shared.section(SHT_DYNAMIC)?.ok_or(SonameError::NoDynamic)?;
+    let table = shared.linked(&dynamic)?;
+    for entry in dynamic.bytes.chunks_exact(DYN) {
+        let tag = u64_at(entry, 0)?;
+        if tag == DT_NULL {
+            break;
         }
-        let dynamic = slice(bytes, index(u64_at(bytes, at + 0x18)?, at + 0x18)?, index(u64_at(bytes, at + 0x20)?, at + 0x20)?)?;
-        let link = usize::try_from(u32_at(bytes, at + 0x28)?).map_err(|_| ReadError::Truncated { at: at32(at + 0x28) })?;
-        if link >= shnum {
-            return Err(ReadError::Malformed { what: "the dynamic section's sh_link names no section", at: at32(at + 0x28) }.into());
+        if tag == DT_SONAME {
+            let strx = u32::try_from(u64_at(entry, 8)?).map_err(|_| ReadError::Malformed { what: "DT_SONAME's offset is past 4 GiB", at: at32(dynamic.header) })?;
+            let name = name_at(table, strx, dynamic.header)?;
+            return core::str::from_utf8(name).map_err(|_| SonameError::NotUtf8);
         }
-        let table_at = offset(shoff, link, SHDR, at + 0x28)?;
-        let table = slice(bytes, index(u64_at(bytes, table_at + 0x18)?, table_at + 0x18)?, index(u64_at(bytes, table_at + 0x20)?, table_at + 0x20)?)?;
-        for entry in dynamic.chunks_exact(DYN) {
-            let tag = u64_at(entry, 0)?;
-            if tag == DT_NULL {
-                break;
-            }
-            if tag == DT_SONAME {
-                let strx = u32::try_from(u64_at(entry, 8)?).map_err(|_| ReadError::Malformed { what: "DT_SONAME's offset is past 4 GiB", at: at32(at) })?;
-                let name = name_at(table, strx, at)?;
-                return core::str::from_utf8(name).map_err(|_| SonameError::NotUtf8);
-            }
-        }
-        return Err(SonameError::None);
     }
-    Err(SonameError::NoDynamic)
+    Err(SonameError::None)
 }
 
 #[cfg(test)]

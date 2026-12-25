@@ -153,12 +153,13 @@ fn linux_arm64_no_c_input_writes_elf_so() {
 }
 
 /// The outputs record of a script that printed `rustc-link-lib=ssl`, holding `soname` for it
-/// when its run found the host's `libssl.so` (blaze-proc-macro `host_reads::sonames`).
+/// when its run found the host's `libssl.so` (blaze-proc-macro `host_reads::host_libraries`).
 fn ssl_record<'a>(soname: Option<&str>, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let mut outputs = blaze_build_script::outputs::Outputs::new_in("/out", alloc);
     outputs.link_libs.push(blaze_own::AString::from_str_in("ssl", alloc));
     if let Some(soname) = soname {
-        outputs.sonames.push((blaze_own::AString::from_str_in("ssl", alloc), blaze_own::AString::from_str_in(soname, alloc)));
+        let text = |it| blaze_own::AString::from_str_in(it, alloc);
+        outputs.host_libraries.push(blaze_build_script::outputs::HostLibrary { name: text("ssl"), soname: text(soname), versions: text("") });
     }
     let mut bytes = AVec::new_in(alloc);
     outputs.encode(&mut bytes);

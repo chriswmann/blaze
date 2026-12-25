@@ -1125,6 +1125,53 @@ fn main() {}
     all_clean("inherent by name", &got);
 }
 
+/// A discriminant may cast the other variants of its own enum (the Reference, "Enumerations",
+/// "Casting" and "Constant evaluation": each discriminant is a constant of its own):
+/// `enumflags2::bitflags` gives each variant with no value the next free bit, from a cast of
+/// every flag before it (atspi-common's `Interface`, and its 46-variant `State`), and a variant
+/// may name one after it. The lengths are what the values are: a wrong one does not check.
+#[test]
+fn a_discriminant_casts_the_variants_of_its_own_enum() {
+    const TEXT: &str = "const fn next(used: u128) -> u128 { 1 << used.trailing_ones() }
+#[repr(u32)]
+enum Flag { A = next(0) as u32, B = next((Flag::A as u128)) as u32, C = next((Flag::A as u128) | (Flag::B as u128)) as u32, D }
+#[repr(i8)]
+enum Other { Last = Self::Low as i8 + Self::High as i8 * 2, High = 6, Low = -5 }
+fn flag() -> [u8; 4] { [0; Flag::C as usize] }
+fn implicit() -> [u8; 5] { [0; Flag::D as usize] }
+fn later() -> [u8; 7] { [0; Other::Last as usize] }
+fn wrong() -> [u8; 8] { [0; Flag::C as usize] }
+fn main() {}
+";
+    let got = check_fns(TEXT, &["flag", "implicit", "later"]);
+    all_clean("own variants", &got);
+    let got = check_fns(TEXT, &["wrong"]);
+    assert!(got.iter().all(|(_, o)| o != "clean"), "a length that is not the discriminant's: {got:?}");
+
+    // 40 flags, the last over 39 casts.
+    let mut many = std::string::String::from("const fn next(used: u128) -> u128 { 1 << used.trailing_ones() }\n#[repr(u64)]\nenum Many {");
+    for i in 0..40 {
+        let used: std::vec::Vec<_> = (0..i).map(|j| std::format!("(Many::F{j} as u128)")).collect();
+        let used = if used.is_empty() { "0".to_string() } else { used.join(" | ") };
+        many.push_str(&std::format!("F{i} = next({used}) as u64, "));
+    }
+    many.push_str("}\nfn last() -> [u8; 39] { [0; (Many::F39 as u64).trailing_zeros() as usize] }\nfn main() {}\n");
+    all_clean("many flags", &check_fns(&many, &["last"]));
+}
+
+/// Variants whose discriminants wait for each other have no value (E0391): the head is refused
+/// by name, and the check ends.
+#[test]
+fn discriminants_that_need_each_other_are_refused() {
+    const TEXT: &str = "enum E { A = E::B as isize, B = E::A as isize + 1 }
+fn cast(e: E) -> isize { e as isize }
+fn main() {}
+";
+    let got = check_fns(TEXT, &["cast"]);
+    let shown = std::format!("{got:?}");
+    assert!(shown.contains("E0391"), "{shown}");
+}
+
 /// A trait impl whose associated type's array length evaluates a constant that proves the
 /// impl's own trait (either as a supertrait, like `itoa`'s `trait Integer: private::Sealed`
 /// where `impl private::Sealed for i128` defines `type Buffer = [MaybeUninit<u8>;

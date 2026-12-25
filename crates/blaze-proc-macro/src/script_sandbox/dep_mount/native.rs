@@ -33,7 +33,7 @@ use core::{fmt, time::Duration};
 use std::path::Path;
 
 use blaze_build_script::{
-    dep_paths::{DepMount, Sight},
+    dep_paths::{DepMount, MachinePaths, Sight},
     env::DepMetadata,
 };
 use blaze_own::{AString, AVec, Alloc};
@@ -102,16 +102,25 @@ impl core::error::Error for LayError {}
 /// run's own (`deps/<run key>`), emptied first. `producers` are the reading script's `links`
 /// producers, each with its `links`.
 pub fn lay<'a>(work: &str, rel: &str, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Laid<'a>, LayError> {
-    lay_with_area(work, rel, None, producers, deps, alloc)
+    lay_with_area(work, rel, None, producers, deps, MachinePaths::Refused, alloc)
 }
 
 /// Like [`lay`], also materializing stored `OUT_DIR` files from `file_area` (hardlinked,
-/// falling back to copy) when `file_area` is `Some`.
-pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Laid<'a>, LayError> {
+/// falling back to copy) when `file_area` is `Some`. `machine` says whether the run's reads of
+/// the machine are traced, so that it may be given a path of it (D236).
+pub fn lay_with_area<'a>(
+    work: &str,
+    rel: &str,
+    file_area: Option<&Path>,
+    producers: &[(&str, &DepProducer)],
+    deps: &[DepMetadata<'_>],
+    machine: MachinePaths,
+    alloc: Alloc<'a>,
+) -> Result<Laid<'a>, LayError> {
     let work = work.trim_end_matches('/');
     let rel = rel.trim_matches('/');
     let root = format!("{work}/{rel}");
-    let resolved = resolve(Sight::Native { root: &root }, producers, deps, alloc)?;
+    let resolved = resolve(Sight::Native { root: &root }, machine, producers, deps, alloc)?;
 
     // Each folder once, sorted: (where the native run sees it, where the wasm sight does, its
     // inline files, its stored files). Two pairs under one tree share it.

@@ -42,6 +42,12 @@
 //! `Self` that is generic or not an ADT (`impl<T> W<T> { fn f() -> [u8; Self::N] }` needs an
 //! unevaluated const term in blaze-typeck's type form, which has none: owed), an absolute path.
 //! More than [`MOST_LEAVES`] leaves in one store is refused by name (rule 18).
+//!
+//! A second kind of leaf is a variant of the enum whose own discriminant is being read
+//! (`B = E::A as u8 | 2`, which `enumflags2::bitflags` writes for every variant with no value of
+//! its own): the row that would answer it is the one being made. The Reference, "Enumerations",
+//! "Casting": the cast's value is the variant's discriminant, so `E::A` before an `as` is written
+//! as that value in the discriminant's type ([`OwnVariants`], heads.rs `discriminants`).
 
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
@@ -66,8 +72,48 @@ pub const MOST_LEAVES: usize = 512;
 const MOST_SEGS: usize = 8;
 
 /// The most candidate paths read in one expression (rule 18): past it the head is refused by
-/// name ([`Stop::Full`]).
-const MOST_IN_TEXT: usize = 32;
+/// name ([`Stop::Full`]). An `enumflags2` flag names every flag before it, at most 127 in a
+/// `u128`.
+const MOST_IN_TEXT: usize = 256;
+
+/// The enum whose discriminants are being read: its variants and the values known so far.
+#[derive(Clone, Copy)]
+pub struct OwnVariants<'v> {
+    /// The enum's checker key.
+    pub adt: ItemKey,
+    /// Its discriminant type's node (an integer).
+    pub ty: PNode,
+    pub variants: &'v [tc::Variant],
+    /// Each variant's discriminant, in the variants' order; `None` where it is not known yet.
+    pub values: &'v [Option<i128>],
+}
+
+impl OwnVariants<'_> {
+    /// The variant `c` casts, if it is one of this enum's: `E::A` or `Self::A` with `as` after it.
+    fn cast(&self, resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>, text: &str, c: &Candidate<'_>) -> Option<usize> {
+        let after = text.get(c.end..)?.trim_start().strip_prefix("as")?;
+        if after.bytes().next().is_some_and(ident_byte) {
+            return None;
+        }
+        let (prefix, name) = (&c.segs[..c.n - 1], Name::of(c.segs[c.n - 1]));
+        if prefix != ["Self"] {
+            let found = resolve(false, prefix).ok()?;
+            if found.consumed as usize != prefix.len() || !matches!(found.kind, Kind::Enum) || checker_of(found.key) != self.adt {
+                return None;
+            }
+        }
+        self.variants.iter().position(|v| v.name == name)
+    }
+
+    /// The first variant of this enum that `text` casts and whose value is not known yet.
+    pub fn unknown(&self, resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>, text: &str, alloc: Alloc<'_>) -> Result<Option<usize>, Stop> {
+        let mut found = Vec::new_in(alloc);
+        if !candidates(text, &mut found) {
+            return Err(Stop::Full);
+        }
+        Ok(found.iter().filter_map(|c| self.cast(resolve, text, c)).find(|&v| self.values.get(v).copied().flatten().is_none()))
+    }
+}
 
 /// Where one leaf is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,10 +340,9 @@ fn read_path<'t>(text: &'t str, i: usize, allow_brace: bool) -> (usize, Option<(
 /// an absolute path, and a number's suffix are none. Inside an `if`/`while`/`match` header
 /// (Rust's no-struct expression grammar), a trailing `{` opens the branch block rather than
 /// a struct literal, so paths like `if Self::ENABLE { ... }` are still recognized.
-fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]) -> Option<usize> {
+fn candidates<'t>(text: &'t str, out: &mut Vec<Candidate<'t>, Alloc<'_>>) -> bool {
     let b = text.as_bytes();
     let mut i = 0usize;
-    let mut count = 0usize;
     let mut paren_depth = 0u32;
     let mut no_struct_depth: Option<u32> = None;
     while i < b.len() {
@@ -349,11 +394,10 @@ fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]
                     if ne > ns && b.get(ns).is_some_and(|&x| ident_start(x)) && !call && inner_n < MOST_SEGS {
                         let mut segs = inner;
                         segs[inner_n] = text.get(ns..ne).unwrap_or("");
-                        if count == MOST_IN_TEXT {
-                            return None;
+                        if out.len() == MOST_IN_TEXT {
+                            return false;
                         }
-                        out[count] = Some(Candidate { start: i, end: ne, segs, n: inner_n + 1 });
-                        count += 1;
+                        out.push(Candidate { start: i, end: ne, segs, n: inner_n + 1 });
                         i = ne;
                         continue;
                     }
@@ -375,16 +419,15 @@ fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]
             if n == 1 && matches!(segs[0], "if" | "while" | "match") {
                 no_struct_depth = Some(paren_depth);
             } else if n >= 2 {
-                if count == MOST_IN_TEXT {
-                    return None;
+                if out.len() == MOST_IN_TEXT {
+                    return false;
                 }
-                out[count] = Some(Candidate { start: i, end, segs, n });
-                count += 1;
+                out.push(Candidate { start: i, end, segs, n });
             }
         }
         i = end.max(i + 1);
     }
-    Some(count)
+    true
 }
 
 /// The type a candidate's prefix names, if it is one a leaf is answered for: its checker key
@@ -419,27 +462,64 @@ pub fn substitute<'a, H: Heads + ?Sized>(
     text: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop> {
-    substitute_mapped(heads, resolve, self_adt, text, alloc, None)
+    substitute_mapped(heads, resolve, self_adt, None, text, alloc, None)
 }
 
 /// [`substitute`], optionally recording each leaf replacement's byte mapping into `edits`
-/// so head-level anonymous constants keep their enclosing item's block coordinates.
+/// so head-level anonymous constants keep their enclosing item's block coordinates. `own`: the
+/// enum whose discriminant `text` is, each of whose variants cast in it has a value by now
+/// ([`OwnVariants::unknown`]).
 pub fn substitute_mapped<'a, H: Heads + ?Sized>(
     heads: &H,
     resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>,
     self_adt: Option<ItemKey>,
+    own: Option<OwnVariants<'_>>,
     text: &str,
     alloc: Alloc<'a>,
     mut edits: Option<&mut blaze_own::AVec<'static, super::anon::TextEdit>>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop> {
     let Some(table) = heads.inherent_leaves() else { return Ok(None) };
-    let mut found: [Option<Candidate<'_>>; MOST_IN_TEXT] = [const { None }; MOST_IN_TEXT];
-    let Some(count) = candidates(text, &mut found) else { return Err(Stop::Full) };
+    let mut found = Vec::new_in(alloc);
+    if !candidates(text, &mut found) {
+        return Err(Stop::Full);
+    }
     let mut out = String::new_in(alloc);
     let mut copied = 0usize;
     let mut first_need: Option<LibKey> = None;
     let mut any = false;
-    for c in found[..count].iter().flatten() {
+    // Writes the literal `bits` of `ty` where `c` stands: `false` when one of them has no text.
+    let mut put = |c: &Candidate<'_>, ty: PNode, bits: u128| {
+        let Some(before) = text.get(copied..c.start) else { return false };
+        out.push_str(before);
+        let sub_start = out.len();
+        if !super::const_qpath::push_literal(&mut out, ty, bits) {
+            return false;
+        }
+        if let Some(edits) = edits.as_deref_mut()
+            && let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
+                u32::try_from(sub_start),
+                u32::try_from(out.len()),
+                u32::try_from(c.start),
+                u32::try_from(c.end),
+            )
+        {
+            edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+        }
+        copied = c.end;
+        any = true;
+        true
+    };
+    for c in found.iter() {
+        if let Some(own) = own
+            && let Some(variant) = own.cast(resolve, text, c)
+        {
+            let Some(value) = own.values.get(variant).copied().flatten() else { return Err(Stop::Cycle { start: c.start, end: c.end }) };
+            // The bits a signed type's literal is read from are cut to its width (`push_literal`).
+            if !put(c, own.ty, value as u128) {
+                return Ok(None);
+            }
+            continue;
+        }
         let (prefix, name) = (&c.segs[..c.n - 1], c.segs[c.n - 1]);
         let Some((adt, lib)) = leaf_type(heads, resolve, self_adt, prefix) else { continue };
         let need = need_key(adt, name);
@@ -447,25 +527,9 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
         match state {
             Some(State::Answered(ty)) => {
                 let Some(bits) = heads.const_bits(need) else { continue };
-                let Some(before) = text.get(copied..c.start) else { return Ok(None) };
-                out.push_str(before);
-                let sub_start = out.len();
-                if !super::const_qpath::push_literal(&mut out, ty, bits) {
+                if !put(c, ty, bits) {
                     return Ok(None);
                 }
-                let sub_end = out.len();
-                if let Some(edits) = edits.as_deref_mut()
-                    && let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
-                        u32::try_from(sub_start),
-                        u32::try_from(sub_end),
-                        u32::try_from(c.start),
-                        u32::try_from(c.end),
-                    )
-                {
-                    edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
-                }
-                copied = c.end;
-                any = true;
             }
             Some(State::NotLeaf) => {}
             Some(State::Running) => return Err(Stop::Cycle { start: c.start, end: c.end }),

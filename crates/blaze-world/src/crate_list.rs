@@ -434,6 +434,9 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
                 env_flags |= ENV_MEMBER;
                 dir
             }
+            // A world's crates run nowhere at their own root: only a host build script's own
+            // compile gives its crates one (D238), and it makes no list.
+            SeenRoot::Script { .. } => return Err(ListError::Form { what: "a crate of a host build script (D238) is in a world", at: rows.len() }),
         };
         rows.extend_from_slice(&text(dir, &mut heap)?);
         if env.build_script {

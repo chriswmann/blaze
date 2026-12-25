@@ -63,9 +63,9 @@ pub struct LeftPackage<'p> {
 /// (`crates/y/x.json`) is this folder joined with it: the form [`IncludePlace::path`] has.
 pub fn served_tree<'p>(package: &'p str, seen: SeenRoot<'_>) -> Option<&'p str> {
     let package = package.trim_end_matches('/');
-    match seen {
-        SeenRoot::Package | SeenRoot::Git { dir: "" } | SeenRoot::Member { dir: "" } => Some(package),
-        SeenRoot::Git { dir } | SeenRoot::Member { dir } => package.strip_suffix(dir)?.strip_suffix('/'),
+    match seen.folder() {
+        "" => Some(package),
+        dir => package.strip_suffix(dir)?.strip_suffix('/'),
     }
 }
 
@@ -85,12 +85,13 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
         }
     };
     // The folder the path is spelled from and the bound it may not leave.
-    let (base, dir, origin) = match seen {
+    let (base, dir, origin) = match seen.map(SeenRoot::placed) {
         Some(seen @ SeenRoot::Member { dir }) => (served_tree(package, seen)?, dir, SourceOrigin::Workspace),
         // A git dependency's tree is its fetched repository (D230), as Cargo's checkout is:
         // `include!` may leave the package and stays in the repository's bound.
         Some(seen @ SeenRoot::Git { dir }) => (served_tree(package, seen)?, dir, SourceOrigin::GitCheckout),
-        Some(SeenRoot::Package) | None => (package, "", SourceOrigin::Package),
+        // `placed` never gives a script's slot: the bound is the package's either way.
+        Some(SeenRoot::Package | SeenRoot::Script { .. }) | None => (package, "", SourceOrigin::Package),
     };
     let target = include_target(ReadRoot { origin, package: dir }, folder, written, alloc).ok()?;
     let mut own = dir.split('/').filter(|segment| !segment.is_empty());

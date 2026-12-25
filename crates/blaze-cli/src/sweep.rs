@@ -28,6 +28,7 @@ use bstd::path::Path;
 
 use crate::CliError;
 use crate::home::{self, Older};
+use crate::wasm64_compile::ProbeKind;
 use crate::work::Unread;
 
 /// Files in the runner's fact mount use absolute logical names. Checkout file observations
@@ -463,13 +464,24 @@ pub enum LeafKind {
     DepProbes = 11,
 }
 
-/// Virtual path name of the single `LeafKind::DepProbes` row in a pointer's leaf table.
-pub(crate) const DEP_PROBES_LEAF: &str = "wasm64-dep-probes";
+/// The virtual path of the `LeafKind::DepProbes` row of `kind` in a pointer's leaf table: one a
+/// kind the command's modules hold.
+pub(crate) const fn dep_probes_leaf(kind: ProbeKind) -> &'static str {
+    match kind {
+        ProbeKind::Pinned => "wasm64-dep-probes",
+        ProbeKind::Machine => "wasm64-dep-probes-machine",
+    }
+}
 
-/// Records the active dependency-probe identity leaf onto `rows` (`POST_GRAPH_MACRO` so it
+/// The kind of the row at `path` ([`dep_probes_leaf`]).
+pub(crate) fn dep_probes_kind(path: &str) -> Option<ProbeKind> {
+    ProbeKind::ALL.into_iter().find(|kind| dep_probes_leaf(*kind) == path)
+}
+
+/// Records the dependency-probe identity leaf of `kind` onto `rows` (`POST_GRAPH_MACRO` so it
 /// invalidates certificates and ready wakes on drift without invalidating `Stood` graph read-back).
-pub(crate) fn record_dep_probes(rows: &mut Rows<'_>, id: ContentId) {
-    rows.push(LeafKind::DepProbes, POST_GRAPH_MACRO, DEP_PROBES_LEAF, None, id);
+pub(crate) fn record_dep_probes(rows: &mut Rows<'_>, kind: ProbeKind, id: ContentId) {
+    rows.push(LeafKind::DepProbes, POST_GRAPH_MACRO, dep_probes_leaf(kind), None, id);
 }
 
 impl LeafKind {
@@ -1270,7 +1282,7 @@ impl<S: Stamps> Follow<S> {
         marked: Option<&[bool]>,
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
-        dep_probes: Option<&dyn Fn() -> Result<ContentId, CliError>>,
+        dep_probes: Option<&dyn Fn(ProbeKind) -> Result<ContentId, CliError>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
         self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, dep_probes, frame)
@@ -1306,7 +1318,7 @@ impl<S: Stamps> Follow<S> {
         marked: Option<&[bool]>,
         mut served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
-        dep_probes: Option<&dyn Fn() -> Result<ContentId, CliError>>,
+        dep_probes: Option<&dyn Fn(ProbeKind) -> Result<ContentId, CliError>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
         let cx = cx.span("sweep: stat each path the last answer read, and read only what its stamp does not prove");
@@ -1399,7 +1411,7 @@ impl<S: Stamps> Follow<S> {
                 }
                 LeafKind::DepProbes => {
                     let id = match dep_probes {
-                        Some(resolve) => resolve()?,
+                        Some(resolve) => resolve(dep_probes_kind(path).ok_or(CliError::Text { what: "a dependency-probe leaf row of no kind (sweep.rs `dep_probes_leaf`)" })?)?,
                         None => ContentId([0; 32]),
                     };
                     (old.flags, None, id)

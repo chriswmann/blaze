@@ -12,7 +12,7 @@
 #![blaze::sans_io]
 
 use blaze_own::{AVec, Alloc, Vec};
-use blaze_unit_graph::{UnitGraph, UnitId};
+use blaze_unit_graph::{Unit, UnitGraph, UnitId};
 
 /// The crates that make a build script start a compiler or load libclang: `cc` (a C or C++
 /// compiler and `ar`), `cmake` (cmake, then the compiler), `bindgen` and `clang-sys` (libclang
@@ -55,19 +55,41 @@ pub fn runner(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Runner
     closure(graph, script, alloc).runner
 }
 
-/// What `script`'s dependency closure says: native when a unit of a package named in
-/// [`TOOLCHAIN_CLASS`] or [`NO_WASM_CLASS`] is in it, else wasm; and its least
-/// [`NO_WASM_CLASS`] unit. The walk keeps its own stack (no recursion) and visits each unit once.
-pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closure {
+/// Each unit `script` depends on, directly or not, given to `each` once. The walk keeps its own
+/// stack (no recursion).
+fn each_dependency<'g, 'u>(graph: &'g UnitGraph<'u>, script: UnitId, alloc: Alloc<'_>, each: &mut dyn FnMut(UnitId, &'g Unit<'u>)) {
     let count = graph.units.len();
     let mut seen: AVec<'_, bool> = Vec::with_capacity_in(count, alloc);
-    for _ in 0..count {
-        seen.push(false);
-    }
+    seen.resize(count, false);
     let mut stack: AVec<'_, UnitId> = Vec::new_in(alloc);
-    for dep in graph.units[script.0 as usize].deps.iter() {
-        stack.push(dep.unit);
+    if let Some(unit) = graph.units.get(script.index()) {
+        stack.extend(unit.deps.iter().map(|dep| dep.unit));
     }
+    while let Some(at) = stack.pop() {
+        let (Some(unit), Some(seen)) = (graph.units.get(at.index()), seen.get_mut(at.index())) else { continue };
+        if core::mem::replace(seen, true) {
+            continue;
+        }
+        each(at, unit);
+        stack.extend(unit.deps.iter().map(|dep| dep.unit));
+    }
+}
+
+/// The names of the packages `script` is built from (its dependency closure, without its own),
+/// sorted, each once: what a host tool's `used_through` is looked up in
+/// ([`crate::host_tools::granted`]).
+pub fn packages<'g, 'a>(graph: &'g UnitGraph<'_>, script: UnitId, alloc: Alloc<'a>) -> AVec<'a, &'g str> {
+    let mut names: AVec<'a, &'g str> = Vec::new_in(alloc);
+    each_dependency(graph, script, alloc, &mut |_, unit| names.push(unit.name.as_str()));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// What `script`'s dependency closure says: native when a unit of a package named in
+/// [`TOOLCHAIN_CLASS`] or [`NO_WASM_CLASS`] is in it, else wasm; and its least
+/// [`NO_WASM_CLASS`] unit.
+pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closure {
     let least = |held: Option<UnitId>, at: UnitId| {
         Some(match held {
             Some(found) if found.0 < at.0 => found,
@@ -76,13 +98,7 @@ pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closu
     };
     let mut because: Option<UnitId> = None;
     let mut no_wasm: Option<UnitId> = None;
-    while let Some(at) = stack.pop() {
-        let index = at.0 as usize;
-        if seen[index] {
-            continue;
-        }
-        seen[index] = true;
-        let unit = &graph.units[index];
+    each_dependency(graph, script, alloc, &mut |at, unit| {
         let name = unit.name.as_str();
         let cannot_be_wasm = NO_WASM_CLASS.binary_search(&name).is_ok();
         if cannot_be_wasm {
@@ -91,10 +107,7 @@ pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closu
         if cannot_be_wasm || TOOLCHAIN_CLASS.binary_search(&name).is_ok() {
             because = least(because, at);
         }
-        for dep in unit.deps.iter() {
-            stack.push(dep.unit);
-        }
-    }
+    });
     let runner = match because {
         Some(because) => Runner::Native { because },
         None => Runner::Wasm,

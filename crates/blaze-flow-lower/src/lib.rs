@@ -9167,7 +9167,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 _ => break,
             }
         }
-        let PNode::Opaque(op_key, _) = self.node(t, e)? else { return Ok(false) };
+        let PNode::Opaque(op_key, op_args) = self.node(t, e)? else { return Ok(false) };
         let Ok(clauses) = facts.regions().clauses(op_key) else { return Ok(false) };
         let arity = crate::one_call::FactsArity { facts };
         let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
@@ -9221,6 +9221,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
         }
         let Some((args_tup, args_slots)) = args_match else { return Ok(false) };
+        // An opaque of a generic fn (`fn many<I, O, F>(f: F) -> impl FnMut(I) -> R<I, O>`): its
+        // signature names the fn's type parameters, which the value's type gives.
+        let types = self.list(op_args, e)?;
+        if R::ONE && !types.is_empty() {
+            let Ok(lifetimes) = facts.regions().opaque_captures(op_key) else { return Ok(false) };
+            let At::Place(cp) = callee_val.at else { return Ok(false) };
+            let pi = self.info(cp);
+            let mut slots: Vec<Origin, A> = Vec::new_in(self.alloc);
+            if !pi.exact || peel_skip > pi.len {
+                return Ok(false);
+            }
+            for k in pi.start + peel_skip..pi.start + pi.len {
+                let Some(&o) = self.origs.get(k as usize) else { return self.refuse(Form::Malformed, e) };
+                slots.push(o);
+            }
+            let numbering = one_call::Numbering::Opaque { item: op_key, lifetimes, types, slots: &slots };
+            return self.call_value_one(args_tup, args_slots, out_match, numbering, args, dest, dest_ty, e);
+        }
         // Seed any captured `Region::Param(i)` from the opaque place's own lifetime slots.
         let mut seed: Vec<(Region, Origin), A> = Vec::new_in(self.alloc);
         let needs_param = args_slots.iter().any(|r| matches!(r, Region::Param(_)))
@@ -9324,7 +9342,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         dest_ty: TyD,
         e: ExprId,
     ) -> Result<bool, Refusal> {
-        if R::ONE && self.call_value_one(args_tup, args_slots, out_match, owner_numbered, seed, args, dest, dest_ty, e)? {
+        let numbering = if owner_numbered { one_call::Numbering::Owner } else { one_call::Numbering::Seeded(seed) };
+        if R::ONE && self.call_value_one(args_tup, args_slots, out_match, numbering, args, dest, dest_ty, e)? {
             return Ok(true);
         }
         let mut ends: Vec<u32, A> = Vec::new_in(self.alloc);

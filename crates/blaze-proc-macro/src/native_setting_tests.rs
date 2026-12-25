@@ -155,6 +155,7 @@ fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>, made: &'s cra
         files_digest: None,
         deps_digest: None,
         made,
+        packages: &[],
     }
 }
 

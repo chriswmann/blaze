@@ -44,6 +44,7 @@ use crate::engine_tasks::{Outlined, Tasks, WHOLE};
 use crate::fetch::FetchEnv;
 use crate::phases::Phases;
 use crate::sweep::{self, FromMeta, Rows};
+use crate::wasm64_compile::{ProbeId, ProbeIds, ProbeKind};
 use crate::work::{self, Job, Unread};
 use crate::{CliError, print};
 
@@ -961,6 +962,14 @@ fn edge_at<'l, R>(
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
     };
+    // Before anything reads the layout: a workspace with no lock gets one, and is then any other.
+    // `why` asks about an answer there is already, and a simulated world has no registry.
+    if why.is_none() && !cx.is_simulated() {
+        let ci = crate::lock_write::in_ci(var("CI")?, var("TF_BUILD")?);
+        let fetches = place.fetch_env(phases.clock().clone(), blaze_toolchain::PINNED, fs.clone(), heap);
+        crate::lock_write::ensure(cx, &root, &fetches, ci, err, frame)?;
+        phases.mark_cx(cx, "open checkout: the workspace has a Cargo.lock, or one was written", frame);
+    }
     let terminal = out.is_terminal();
     // `detect` reads its variables through an infallible lookup; a refused read is kept (the
     // first one) and returned once it is done, never read as unset.
@@ -2429,8 +2438,9 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
     scope: CheckScope<'_>,
     probes: &crate::scripts::SharedCommandProbes,
     frame: &Frame,
-) -> Result<Option<crate::wasm64_compile::Hex64>, CliError> {
+) -> Result<ProbeIds, CliError> {
     use crate::store::Store as _;
+    let mut ids = ProbeIds::default();
     let scoped_root = crate::engine_answer::scoped_root_name(checkout, scope, frame);
     let whole_root = crate::engine_answer::root_name(checkout, frame);
     let roots: [&str; 2] = [scoped_root.as_str(), whole_root.as_str()];
@@ -2444,10 +2454,13 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
             for i in 0..ptr.leaves.len() {
                 let leaf = ptr.leaves.row(i);
                 if leaf.kind == sweep::LeafKind::DepProbes {
-                    let hex = crate::wasm64_compile::Hex64::from_bytes(leaf.id.0);
-                    probes.publish_checked_dep_probe_hex(hex);
-                    return Ok(Some(hex));
+                    let kind = sweep::dep_probes_kind(ptr.leaves.path(i)).ok_or(CliError::Text { what: "a dependency-probe leaf row of no kind (sweep.rs `dep_probes_leaf`)" })?;
+                    ids.set(ProbeId { kind, hex: crate::wasm64_compile::Hex64::from_bytes(leaf.id.0) });
                 }
+            }
+            if ids != ProbeIds::default() {
+                probes.publish_checked_probes(ids);
+                return Ok(ids);
             }
         }
     }
@@ -2481,26 +2494,17 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
         if view.payload.is_empty() {
             continue;
         }
-        let Some(hex) = crate::wasm64_compile::Hex64::from_hex_bytes(view.payload) else {
+        let Some(id) = ProbeId::of_payload(view.payload) else {
             return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::PayloadMalformed }
             .into());
         };
-        probes.publish_checked_dep_probe_hex(hex);
-        return Ok(Some(hex));
+        ids.set(id);
+        if ids.iter().count() == ProbeKind::ALL.len() {
+            break;
+        }
     }
-    Ok(None)
-}
-
-/// Publishes (or clears when `None`) the verified dependency-probe identity snapshot captured
-/// during a certificate sweep into `command_probes` right before returning a certificate hit.
-pub(crate) fn apply_cert_dep_probe_snapshot(
-    command_probes: &crate::scripts::SharedCommandProbes,
-    cert_hex: Option<crate::wasm64_compile::Hex64>,
-) {
-    match cert_hex {
-        Some(hex) => command_probes.publish_checked_dep_probe_hex(hex),
-        None => command_probes.clear_checked_dep_probe_hex(),
-    }
+    probes.publish_checked_probes(ids);
+    Ok(ids)
 }
 
 /// Opens a pinned engine answer `Standing` directly from `cert` (`standing.root`) in `store_home`
@@ -2888,10 +2892,11 @@ fn try_test_selection_from_stored<'f>(
             if pkg.is_empty() {
                 continue;
             }
-            let dir = match list.env_facts(at).seen {
+            let dir = match list.env_facts(at).seen.placed() {
                 blaze_scope::crate_env::SeenRoot::Member { dir } => dir,
                 // Not a member's tree: a dependency (registry or git) has no member dir.
-                blaze_scope::crate_env::SeenRoot::Package | blaze_scope::crate_env::SeenRoot::Git { .. } => continue,
+                // `placed` never gives a host script's slot.
+                blaze_scope::crate_env::SeenRoot::Package | blaze_scope::crate_env::SeenRoot::Git { .. } | blaze_scope::crate_env::SeenRoot::Script { .. } => continue,
             };
             members.push((pkg, dir));
         }
@@ -4291,21 +4296,20 @@ fn checking<'f, 's: 'f>(
     // (workspaces with probe-dependent `MacroModule`s): validates live derived-fact pins / SDK /
     // Linux clang closure BEFORE accepting a certificate and captures the verified digest so the
     // certificate-hit branch can publish it into `command_probes` for start-time `RunProcs`.
-    let cert_dep_probe_hex: core::cell::Cell<Option<crate::wasm64_compile::Hex64>> = core::cell::Cell::new(None);
-    let resolve_dep_probes = |env: &FetchEnv<'_>| -> Result<blaze_ids::ContentId, CliError> {
+    let cert_dep_probes: core::cell::Cell<ProbeIds> = core::cell::Cell::new(ProbeIds::default());
+    let resolve_dep_probes = |env: &FetchEnv<'_>, kind: ProbeKind| -> Result<blaze_ids::ContentId, CliError> {
         let resolved_sdk = match lazy_sdk {
             Some(lazy) => lazy.resolve_on_demand(cx, Some(opened.home.dir()), wall_ns),
             None => env.sdk,
         };
-        let tag = match command_probes.with_env(env).with_sdk(resolved_sdk).dep_probe_identity_hex(cx) {
-            Ok(hex) => {
-                cert_dep_probe_hex.set(Some(hex));
-                hex
+        let tag = match command_probes.with_env(env).with_sdk(resolved_sdk).dep_probe_identity(cx, kind) {
+            Ok(id) => {
+                let mut found = cert_dep_probes.get();
+                found.set(id);
+                cert_dep_probes.set(found);
+                id.hex
             }
-            Err(err) => {
-                cert_dep_probe_hex.set(None);
-                crate::wasm64_compile::probe_error_hex(err.kind)
-            }
+            Err(err) => crate::wasm64_compile::probe_error_hex(err.kind),
         };
         Ok(tag.to_content_id())
     };
@@ -4337,7 +4341,7 @@ fn checking<'f, 's: 'f>(
             Some(lazy) => lazy.sdk_digest(cx, Some(opened.home.dir()), wall_ns),
             None => Ok(blaze_build_script::facts::sdk_id_digest("")),
         };
-        let dep_probes_fn = || resolve_dep_probes(&env);
+        let dep_probes_fn = |kind| resolve_dep_probes(&env, kind);
         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
         let follow_began = phases.clock().now();
         let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &pointer.leaves, marked.as_deref(), script_sweep.as_mut(), Some(&sdk_digest_fn), Some(&dep_probes_fn), frame)?;
@@ -4407,7 +4411,7 @@ fn checking<'f, 's: 'f>(
                 }
             };
             if (own_certifies && (whole_clean_cert || scoped_filtered.is_some())) || adopted.is_some() {
-                apply_cert_dep_probe_snapshot(command_probes, cert_dep_probe_hex.get());
+                command_probes.publish_checked_probes(cert_dep_probes.get());
                 // The certificate's print and commit, then its profile, each in a call of its own
                 // (rule 54: no stage's temporaries in this frame).
                 let cert_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
@@ -4493,8 +4497,8 @@ fn checking<'f, 's: 'f>(
             Some(lazy) => lazy.sdk_digest(cx, Some(opened.home.dir()), wall_ns),
             None => Ok(blaze_build_script::facts::sdk_id_digest("")),
         };
-        cert_dep_probe_hex.set(None);
-        let dep_probes_fn = || resolve_dep_probes(&env);
+        cert_dep_probes.set(ProbeIds::default());
+        let dep_probes_fn = |kind| resolve_dep_probes(&env, kind);
         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
         let follow_began = phases.clock().now();
         let (whole_followed, whole_statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &whole_ptr.leaves, whole_marked.as_deref(), None, Some(&sdk_digest_fn), Some(&dep_probes_fn), frame)?;
@@ -4525,7 +4529,7 @@ fn checking<'f, 's: 'f>(
                 }
             };
             if whole_clean_cert || scoped_filtered.is_some() {
-                apply_cert_dep_probe_snapshot(command_probes, cert_dep_probe_hex.get());
+                command_probes.publish_checked_probes(cert_dep_probes.get());
                 let whole_view_slot = if scoped_filtered.is_some() {
                     None
                 } else {
@@ -4647,7 +4651,7 @@ fn checking<'f, 's: 'f>(
                             Some(lazy) => lazy.sdk_digest(cx, Some(opened.home.dir()), wall_ns),
                             None => Ok(blaze_build_script::facts::sdk_id_digest("")),
                         };
-                        let dep_probes_fn = || resolve_dep_probes(&env);
+                        let dep_probes_fn = |kind| resolve_dep_probes(&env, kind);
                         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
                         let follow_began = phases.clock().now();
                         let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &new_ptr.leaves, None, script_sweep.as_mut(), Some(&sdk_digest_fn), Some(&dep_probes_fn), frame)?;
@@ -4933,11 +4937,7 @@ fn checking<'f, 's: 'f>(
             }
             let entering_tasks = crate::engine_ready_edit::entering_tasks(last_stored, &tools, &pre_files, &woken, alloc)?;
             drop(pre_files);
-            if let Some(hex) = ready_dep_probes.digest() {
-                command_probes.publish_checked_dep_probe_hex(hex);
-            } else {
-                command_probes.clear_checked_dep_probe_hex();
-            }
+            command_probes.publish_checked_probes(ready_dep_probes.verified());
             phases.mark_cx(cx, "ready wake (the entering names from the stored pages, admitted, their tasks)", frame);
             Ok(Ok(blaze_own::Box::new_in(
                 CheckedSetup {
@@ -5145,14 +5145,10 @@ fn checking<'f, 's: 'f>(
                     )?,
                     _ => crate::engine_scripts::PlannedDepProbes::empty(frame),
                 };
-                if let Some(dep_probes_id) = planned_dep_probes.leaf_id() {
-                    sweep::record_dep_probes(&mut rows, dep_probes_id);
+                for (kind, id) in planned_dep_probes.leaves() {
+                    sweep::record_dep_probes(&mut rows, kind, id);
                 }
-                if let Some(hex) = planned_dep_probes.digest() {
-                    command_probes.publish_checked_dep_probe_hex(hex);
-                } else {
-                    command_probes.clear_checked_dep_probe_hex();
-                }
+                command_probes.publish_checked_probes(planned_dep_probes.verified());
                 let _cx = cx.span(STAGES_PLAN_SPAN);
                 let preserved_names = match (scoped.as_ref(), stored.as_ref()) {
                     (Some(strict), Some(last_stored)) => preserve_standing_sibling_names(

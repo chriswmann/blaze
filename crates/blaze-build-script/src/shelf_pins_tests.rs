@@ -110,3 +110,14 @@ fn a_tool_with_no_row_cannot_be_granted() {
     assert_eq!(host_tools(not_program.as_str(), "t", alloc).err(), refused);
     println!("shelf grants: nm is bin/llvm-nm; no row, not a program: refused");
 }
+
+/// A string of the table is read to its closing quote: a comma, a brace or an escaped quote in
+/// it ends nothing, and the field after it is still found.
+#[test]
+fn a_string_value_ends_at_its_quote() {
+    let row = r#"{"question": "import a, b; f('x}') \"y\"", "size": 12, "next": "z"}"#;
+    assert_eq!(crate::toolchain::scalar(row, "question"), Some(r#"import a, b; f('x}') \"y\""#));
+    assert_eq!(crate::toolchain::scalar(row, "size"), Some("12"));
+    assert_eq!(crate::toolchain::scalar(row, "next"), Some("z"));
+    assert_eq!(crate::toolchain::scalar(r#"{"question": "no end"#, "question"), None);
+}

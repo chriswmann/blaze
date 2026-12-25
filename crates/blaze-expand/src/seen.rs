@@ -9,7 +9,13 @@
 //!   repository, a fact of the commit the lock pins, so the root is still the same in every
 //!   workspace;
 //! - a workspace member sees [`WORKSPACE_ROOT`]`/<member dir>`, with its workspace above it;
-//!   the member's directory is in its crate key (rule 21), and member records are not shared.
+//!   the member's directory is in its crate key (rule 21), and member records are not shared;
+//! - a crate of a build script compiled to run on the host itself (decision D238) sees the
+//!   folder at one descriptor of the script's process, `/proc/self/fd/<n>` ([`ScriptSlot`]):
+//!   the script RUNS there, so the text it was compiled with must open its files
+//!   (`Path::new(env!("CARGO_MANIFEST_DIR")).join("openssl")`), and the three constants above
+//!   name no folder of the machine. The number is the crate's place in the script's closure,
+//!   so the text still says nothing of the machine, and two crates never share one.
 //!
 //! This is the value USER CODE sees. Where the host reads a crate's files (a tree number, a
 //! pack, the checkout) is the caller's path space and never this (rule 76: two types, so one is
@@ -46,7 +52,87 @@ pub enum SeenRoot<'a> {
     /// A workspace member at `dir` under the workspace: `/`-separated, no `.`, `..`, leading or
     /// trailing `/`; empty for the workspace's root package. Made by [`SeenRoot::member`].
     Member { dir: &'a str },
+    /// A crate of a build script compiled for the host (D238): its own code names its package
+    /// at `slot`; whatever serves its files to someone else (a proc macro it calls, an include's
+    /// bound, `file!()`) takes them where `placed` says. Made by [`SeenRoot::in_script`].
+    Script { slot: ScriptSlot, placed: Placed<'a> },
 }
+
+/// Where a crate of a host build script ([`SeenRoot::Script`]) is placed apart from its slot:
+/// the root it would see in any other compile.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Placed<'a> {
+    /// [`SeenRoot::Package`].
+    Package,
+    /// [`SeenRoot::Git`].
+    Git { dir: &'a str },
+    /// [`SeenRoot::Member`].
+    Member { dir: &'a str },
+}
+
+/// One crate's place in a host build script's closure (D238): the descriptor its package's
+/// folder is open at while the script runs, the script's own crate at 0.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ScriptSlot(u16);
+
+impl ScriptSlot {
+    /// The most crates one script's closure has slots for.
+    pub const MOST: u16 = 1000;
+    /// The descriptor of slot 0. Past any number a script or what it starts opens or picks for
+    /// itself (they take the lowest free ones; a shell keeps its own at 10 to 255), past what
+    /// `blaze` itself has open when it starts one, and under the smallest hard limit a Linux
+    /// kernel gives by default (4096).
+    pub const FIRST_DESCRIPTOR: u16 = 3000;
+    /// The script's own crate.
+    pub const OWN: ScriptSlot = ScriptSlot(0);
+
+    /// The slot of the crate at `at` in the closure; `None` past [`ScriptSlot::MOST`].
+    pub const fn new(at: usize) -> Option<ScriptSlot> {
+        if at < Self::MOST as usize { Some(ScriptSlot(at as u16)) } else { None }
+    }
+
+    /// The crate's place in the closure.
+    pub const fn at(self) -> u16 {
+        self.0
+    }
+
+    /// The descriptor its package's folder is open at.
+    pub const fn descriptor(self) -> u16 {
+        Self::FIRST_DESCRIPTOR + self.0
+    }
+
+    /// The part of `written` after this slot's text: `Some("")` for the root itself,
+    /// `Some("/openssl/e.c")` below it; `None` for any other path (another slot's too:
+    /// `/proc/self/fd/30001` is not under `/proc/self/fd/3000`).
+    pub fn after(self, written: &str) -> Option<&str> {
+        let rest = written.strip_prefix(SCRIPT_ROOTS)?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let (number, rest) = rest.split_at_checked(digits)?;
+        (number.parse() == Ok(self.descriptor()) && (rest.is_empty() || rest.starts_with('/'))).then_some(rest)
+    }
+
+    /// The first slot whose folder `text` names, anywhere in it: a text that outlives the
+    /// script's process (a line it printed) opens nothing there.
+    pub fn named_in(text: &str) -> Option<ScriptSlot> {
+        text.match_indices(SCRIPT_ROOTS).find_map(|(at, root)| {
+            let rest = text.get(at + root.len()..)?;
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let number: u16 = rest.get(..digits)?.parse().ok()?;
+            ScriptSlot::new(usize::from(number.checked_sub(Self::FIRST_DESCRIPTOR)?))
+        })
+    }
+}
+
+impl fmt::Display for ScriptSlot {
+    /// The folder's path in the script's process.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{SCRIPT_ROOTS}{}", self.descriptor())
+    }
+}
+
+/// Where a process's descriptors are paths of its own (proc(5), `/proc/pid/fd/`): each a link
+/// the kernel follows to the open folder itself, in the script and in what it starts.
+const SCRIPT_ROOTS: &str = "/proc/self/fd/";
 
 /// A git package's directory that is not a plain path under its repository
 /// ([`SeenRoot::git`]).
@@ -106,6 +192,29 @@ impl<'a> SeenRoot<'a> {
         }
     }
 
+    /// The root of the same crate in a script compiled for the host, at `slot` of its closure.
+    /// A crate already in one keeps its placing and takes the slot.
+    pub const fn in_script(self, slot: ScriptSlot) -> SeenRoot<'a> {
+        let placed = match self {
+            SeenRoot::Package => Placed::Package,
+            SeenRoot::Git { dir } => Placed::Git { dir },
+            SeenRoot::Member { dir } => Placed::Member { dir },
+            SeenRoot::Script { placed, .. } => placed,
+        };
+        SeenRoot::Script { slot, placed }
+    }
+
+    /// Where the crate's files are served to anything but the running script itself: a crate of
+    /// a host script's placing, else the root as it is. Never [`SeenRoot::Script`].
+    pub const fn placed(self) -> SeenRoot<'a> {
+        match self {
+            SeenRoot::Script { placed: Placed::Package, .. } => SeenRoot::Package,
+            SeenRoot::Script { placed: Placed::Git { dir }, .. } => SeenRoot::Git { dir },
+            SeenRoot::Script { placed: Placed::Member { dir }, .. } => SeenRoot::Member { dir },
+            other => other,
+        }
+    }
+
     /// Where a sandbox (a build script's, a proc macro's) serves the tree the crate's package
     /// is in: a registry dependency's tree is its package, served at [`PACKAGE_ROOT`]; a git
     /// dependency's is its repository, served at [`REPO_ROOT`]; a member's tree is its
@@ -114,9 +223,9 @@ impl<'a> SeenRoot<'a> {
     /// `/repo` itself.
     pub const fn mount(&self) -> &'static str {
         match self {
-            SeenRoot::Package => PACKAGE_ROOT,
-            SeenRoot::Git { .. } => REPO_ROOT,
-            SeenRoot::Member { .. } => WORKSPACE_ROOT,
+            SeenRoot::Package | SeenRoot::Script { placed: Placed::Package, .. } => PACKAGE_ROOT,
+            SeenRoot::Git { .. } | SeenRoot::Script { placed: Placed::Git { .. }, .. } => REPO_ROOT,
+            SeenRoot::Member { .. } | SeenRoot::Script { placed: Placed::Member { .. }, .. } => WORKSPACE_ROOT,
         }
     }
 
@@ -125,8 +234,8 @@ impl<'a> SeenRoot<'a> {
     /// for the workspace's root package, else the git package's or the member's dir.
     pub const fn folder(&self) -> &'a str {
         match *self {
-            SeenRoot::Package => "",
-            SeenRoot::Git { dir } | SeenRoot::Member { dir } => dir,
+            SeenRoot::Package | SeenRoot::Script { placed: Placed::Package, .. } => "",
+            SeenRoot::Git { dir } | SeenRoot::Member { dir } | SeenRoot::Script { placed: Placed::Git { dir } | Placed::Member { dir }, .. } => dir,
         }
     }
 
@@ -146,22 +255,26 @@ impl<'a> SeenRoot<'a> {
     /// its tree's root (dir `""`: every path of the tree is under it); for a member or a git
     /// package, every path not its dir nor under it (`crates/app2/x` is outside `crates/app`).
     pub fn left_package(&self, in_tree: &str) -> bool {
-        match *self {
-            SeenRoot::Package | SeenRoot::Member { dir: "" } | SeenRoot::Git { dir: "" } => false,
-            SeenRoot::Git { dir } | SeenRoot::Member { dir } => !(in_tree == dir || in_tree.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))),
+        match self.folder() {
+            "" => false,
+            dir => !(in_tree == dir || in_tree.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))),
         }
     }
 
     /// The part of the absolute `written` path under this root: `Some("data/x.txt")` for
     /// `/package/data/x.txt` when the crate sees `/package`. `None` when `written` is not under
-    /// it (any other absolute path names the machine: an include of it stays refused).
+    /// it (any other absolute path names the machine: an include of it stays refused). A crate
+    /// of a host script takes both spellings: its slot's, which its own `env!` gave, and its
+    /// placing's, which a proc macro it calls was given.
     pub fn under<'w>(&self, written: &'w str) -> Option<&'w str> {
-        let rest = match *self {
-            SeenRoot::Package => written.strip_prefix(PACKAGE_ROOT)?,
-            SeenRoot::Git { dir } | SeenRoot::Member { dir } => {
-                let rest = written.strip_prefix(self.mount())?;
-                if dir.is_empty() { rest } else { rest.strip_prefix('/')?.strip_prefix(dir)? }
-            }
+        let slotted = match *self {
+            SeenRoot::Script { slot, .. } => slot.after(written),
+            SeenRoot::Package | SeenRoot::Git { .. } | SeenRoot::Member { .. } => None,
+        };
+        let rest = match (slotted, self.folder()) {
+            (Some(rest), _) => rest,
+            (None, "") => written.strip_prefix(self.mount())?,
+            (None, dir) => written.strip_prefix(self.mount())?.strip_prefix('/')?.strip_prefix(dir)?,
         };
         let rest = rest.strip_prefix('/')?;
         (!rest.is_empty()).then_some(rest)
@@ -173,8 +286,8 @@ impl<'a> SeenRoot<'a> {
     /// (a git one's too) `<name>-<version>/<path>` (says which crate, stable, already in its
     /// key). D96 (4).
     pub fn write_shown(&self, package: (&str, &str), path: &str, out: &mut impl fmt::Write) -> fmt::Result {
-        match *self {
-            SeenRoot::Package | SeenRoot::Git { .. } => write!(out, "{}-{}/{path}", package.0, package.1),
+        match self.placed() {
+            SeenRoot::Package | SeenRoot::Git { .. } | SeenRoot::Script { .. } => write!(out, "{}-{}/{path}", package.0, package.1),
             SeenRoot::Member { dir: "" } => out.write_str(path),
             SeenRoot::Member { dir } => write!(out, "{dir}/{path}"),
         }
@@ -188,6 +301,7 @@ impl fmt::Display for SeenRoot<'_> {
             SeenRoot::Package => f.write_str(PACKAGE_ROOT),
             SeenRoot::Git { dir: "" } | SeenRoot::Member { dir: "" } => f.write_str(self.mount()),
             SeenRoot::Git { dir } | SeenRoot::Member { dir } => write!(f, "{}/{dir}", self.mount()),
+            SeenRoot::Script { slot, .. } => write!(f, "{slot}"),
         }
     }
 }
@@ -196,7 +310,7 @@ impl fmt::Display for SeenRoot<'_> {
 mod tests {
     use core::fmt::{self, Write};
 
-    use super::SeenRoot;
+    use super::{ScriptSlot, SeenRoot};
 
     /// A fixed buffer to write into (the crate is `no_std`).
     struct Buf {
@@ -313,5 +427,32 @@ mod tests {
         let member = SeenRoot::member("crates/app").expect("a plain dir");
         assert_eq!(text(&shown(|b| SeenRoot::Package.write_shown(("serde", "1.0.0"), "src/lib.rs", b))), "serde-1.0.0/src/lib.rs");
         assert_eq!(text(&shown(|b| member.write_shown(("app", "0.1.0"), "src/lib.rs", b))), "crates/app/src/lib.rs");
+    }
+
+    /// D238: a crate of a build script compiled for the host names its package by its slot's
+    /// descriptor, and is still placed where it was for whatever serves its files. An absolute
+    /// include is taken in both spellings; another slot's path, or a longer number, is not its
+    /// own. CONTROL (rule 23): have `ScriptSlot::after` take four digits and look at nothing past
+    /// them, and the `30011` assertion fails.
+    #[test]
+    fn a_crate_of_a_host_script_sees_its_slot_and_keeps_its_placing() {
+        let slot = ScriptSlot::new(1).expect("a slot");
+        let member = SeenRoot::member("crates/app").expect("a plain dir").in_script(ScriptSlot::OWN);
+        let dep = SeenRoot::Package.in_script(slot);
+        assert_eq!((text(&shown(|b| write!(b, "{member}"))), text(&shown(|b| write!(b, "{dep}")))), ("/proc/self/fd/3000", "/proc/self/fd/3001"));
+        assert_eq!(dep.under("/proc/self/fd/3001/openssl/e.c"), Some("openssl/e.c"));
+        assert_eq!(dep.under("/package/openssl/e.c"), Some("openssl/e.c"), "as a proc macro it calls was told");
+        assert_eq!(member.under("/workspace/crates/app/x.json"), Some("x.json"));
+        assert_eq!(dep.under("/proc/self/fd/3000/openssl/e.c"), None, "another crate's slot");
+        assert_eq!(dep.under("/proc/self/fd/30011/e.c"), None, "a longer number");
+        assert_eq!(dep.under("/proc/self/fd/3001"), None, "the root itself names no file");
+        assert_eq!((dep.mount(), dep.folder()), ("/package", ""));
+        assert_eq!((member.mount(), member.folder(), member.placed()), ("/workspace", "crates/app", SeenRoot::Member { dir: "crates/app" }));
+        assert!(member.left_package("README.md") && !member.left_package("crates/app/x.json"));
+        assert_eq!(text(&shown(|b| member.write_shown(("app", "0.1.0"), "build.rs", b))), "crates/app/build.rs");
+        assert_eq!(ScriptSlot::named_in("cargo:rustc-link-search=native=/proc/self/fd/3001/lib"), Some(slot));
+        assert_eq!(ScriptSlot::named_in("/proc/self/fd/7 then /proc/self/fd/30011/x and /package/lib"), None);
+        assert_eq!(ScriptSlot::new(usize::from(ScriptSlot::MOST)), None);
+        assert_eq!(ScriptSlot::new(usize::from(ScriptSlot::MOST) - 1).map(ScriptSlot::descriptor), Some(3999));
     }
 }

@@ -178,6 +178,8 @@ pub enum Line<'a, 's> {
 pub enum PrintKind<'s> {
     /// `cfg`: the target's cfgs, one a line.
     Cfg,
+    /// `target-features`: the features rustc and its back end name for the target.
+    TargetFeatures,
     /// Anything else (`target-list`, `sysroot`, ...): the checker answers or says why not.
     Other(&'s str),
 }
@@ -186,6 +188,7 @@ impl<'s> PrintKind<'s> {
     pub fn text(self) -> &'s str {
         match self {
             PrintKind::Cfg => "cfg",
+            PrintKind::TargetFeatures => "target-features",
             PrintKind::Other(what) => what,
         }
     }
@@ -217,7 +220,11 @@ pub fn read_line<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Line<'a, 
             if what.contains('=') {
                 return Err(Refused { at: at_of(args, what), why: Why::PrintToFile });
             }
-            let what = if what == "cfg" { PrintKind::Cfg } else { PrintKind::Other(what) };
+            let what = match what {
+                "cfg" => PrintKind::Cfg,
+                "target-features" => PrintKind::TargetFeatures,
+                other => PrintKind::Other(other),
+            };
             Ok(Line::Print { what, target })
         }
         Ask::Compile(mut compile) => {

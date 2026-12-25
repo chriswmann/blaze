@@ -1313,6 +1313,12 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// expression (`N + 1`, `size_of::<T>()`) needs the constant evaluator to run over a
     /// generic expression: [`Why::ConstPath`] naming its text.
     pub(super) fn const_term(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, text: &str, r: Range, want: &dyn Fn(&mut PortableTys<'_>) -> Result<PTy, Why>) -> Result<PTy, Why> {
+        self.const_term_over(tys, env, None, text, r, want)
+    }
+
+    /// [`Builder::const_term`] of a written discriminant, which may cast the variants of its own
+    /// enum (`own`) whose values are known.
+    pub(super) fn const_term_over(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, own: Option<super::const_inherent::OwnVariants<'_>>, text: &str, r: Range, want: &dyn Fn(&mut PortableTys<'_>) -> Result<PTy, Why>) -> Result<PTy, Why> {
         let mut text = text.trim();
         if let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
             text = inner.trim();
@@ -1354,7 +1360,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let need_edits = orig_owner.is_some() || active_marks.is_some();
         let mut inherent_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
         // The substituted text is kept in the allocator of the type table this call holds.
-        let substituted = match super::const_inherent::substitute_mapped(self.heads, &inherent_resolve, self_adt, text, tys.alloc(), inherent_edits.as_mut()) {
+        let substituted = match super::const_inherent::substitute_mapped(self.heads, &inherent_resolve, self_adt, own, text, tys.alloc(), inherent_edits.as_mut()) {
             Ok(done) => done,
             Err(super::const_inherent::Stop::Need(need)) => return Err(Why::NeedConst(need, r)),
             Err(super::const_inherent::Stop::Failed { start, end, need }) => {
@@ -3395,12 +3401,13 @@ type Laid = Result<u32, RegionRefusal>;
 
 /// What a projection written `X::Name` is read through ([`Builder::projection_slots`]): the
 /// bounds on the type parameter `X` in this item, or, in a trait, the trait itself (`Self`),
-/// or, in a trait impl, the impl's trait with `Self` the impl's self type (`SelfImpl`).
+/// or, in a trait impl, the impl's trait with its arguments, `Self` the impl's self type first
+/// (`SelfImpl`).
 #[derive(Clone, Copy)]
 enum Through<'t> {
     Param(&'t str),
     SelfTrait(LibKey),
-    SelfImpl(LibKey),
+    SelfImpl(LibKey, List),
 }
 
 /// Takes the soft answer of a step, or returns it.
@@ -4223,7 +4230,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 SelfTy::Trait(tr) if self_path => Some(Through::SelfTrait(tr)),
                 // In a trait impl `Self::Name` is the projection `<SelfTy as Tr>::Name` (the
                 // erased walk's `path_ty`): laid as one, `Self`'s slots the impl's self type's.
-                SelfTy::Ty(_, Some((tr, _))) if self_path => Some(Through::SelfImpl(tr)),
+                SelfTy::Ty(_, Some((tr, args))) if self_path => Some(Through::SelfImpl(tr, args)),
                 _ => None,
             };
             if let Some(through) = through {
@@ -4872,7 +4879,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             // (heads_regions.rs `header_trait`: the trait's lifetimes, each elided one a fresh
             // parameter of the impl, then `Self`'s, then the arguments'), numbered as `Self`'s
             // (the members' container group); `Self`'s and the arguments' slots are put below.
-            Through::SelfImpl(tr) => {
+            Through::SelfImpl(tr, _) => {
                 if self.heads.checker(tr) != trait_ && trait_count != 0 {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::SelfSupertrait, r)));
                 }
@@ -4972,13 +4979,23 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         };
         let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
         let mut binders = 0u32;
-        let impl_trait_own = matches!(through, Through::SelfImpl(tr) if self.heads.checker(tr) == trait_);
+        let impl_trait_own = matches!(through, Through::SelfImpl(tr, _) if self.heads.checker(tr) == trait_);
+        // `Self::Name` of a supertrait in an impl of its subtrait: `impl IndexMut<&K> for S { fn
+        // index_mut(..) -> &mut Self::Output }` is `<S as Index<&K>>::Output`, the `&K` and its
+        // lifetime the header's.
+        let super_args = match through {
+            Through::SelfImpl(tr, given) if !impl_trait_own => match s.impl_trait.as_deref() {
+                Some(col) => self.super_arg_regions(tys, (tr, given), col, trait_, &arity, r, alloc)?,
+                None => None,
+            },
+            _ => None,
+        };
         let mut col_off = trait_count as usize;
         for (i, &a) in list[..lead].iter().enumerate() {
             let sub = soft!(subtree(tys.view(), a, &arity, alloc));
             // In an impl the first is `Self`, the impl's self type: its slots are the regions
             // the container hands its members (as a bare `Self` is laid in `path_regions`).
-            if i == 0 && matches!(through, Through::SelfImpl(_)) {
+            if i == 0 && matches!(through, Through::SelfImpl(..)) {
                 let Some(given) = s.self_slots.as_ref() else {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::SelfUnknown, r)));
                 };
@@ -4996,9 +5013,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 } else if let Some((bs, be)) = param_bound_col {
                     s.param_bound_regions.get(bs..be).and_then(|col| col.get(col_off..col_off + sub.slots as usize))
                 } else {
-                    None
+                    super_args.as_ref().and_then(|given| given.get(i)?.as_deref())
                 };
                 if let Some(given) = from_col
+                    && given.len() == sub.slots as usize
                     && !given.iter().any(|g| matches!(g, Region::Late { .. }))
                 {
                     slots.extend(given.iter().map(|&g| Slot::quiet(SlotKind::Given(g))));
@@ -5026,6 +5044,79 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         s.scratch.clear();
         s.scratch.extend_from_slice(&slots);
         Ok(Ok(binders))
+    }
+
+    /// The regions of each argument (`Self` first) that a trait impl of `tr` with the arguments
+    /// `args` gives the supertrait `trait_`: `col` is the impl's trait column (`tr`'s lifetimes,
+    /// then each argument's regions), read through the supertraits as written on each header, a
+    /// parameter there standing for what it was given. An argument holding a lifetime a header
+    /// itself writes (`trait Sub: Super<&'static T>`) has none here. `None` where the column is
+    /// not of these arguments, or two ways up give different regions.
+    #[expect(clippy::type_complexity, reason = "each argument's regions, where known")]
+    #[expect(clippy::too_many_arguments, reason = "the impl's trait, the supertrait sought and where it is written")]
+    fn super_arg_regions<'s, F: tc::regions::Arity>(
+        &self,
+        tys: &PortableTys<'_>,
+        (tr, args): (LibKey, List),
+        col: &[Region],
+        trait_: ItemKey,
+        arity: &F,
+        r: Range,
+        alloc: Alloc<'s>,
+    ) -> Result<Option<Vec<Option<Vec<Region, Alloc<'s>>>, Alloc<'s>>>, Why> {
+        const MOST_SUPERS: usize = 256;
+        let past = || program(format!("a list outside the table"), r);
+        let Some(own) = declared_lifetimes(self.heads, self.resolver.names, self.heads.checker(tr), Declared::Trait) else { return Ok(None) };
+        let mut at = own as usize;
+        let mut given = Vec::new_in(alloc);
+        for &a in tys.view().list(args).map_err(|_| past())? {
+            let Ok(sub) = subtree(tys.view(), a, arity, alloc) else { return Ok(None) };
+            let Some(regions) = col.get(at..at + sub.slots as usize) else { return Ok(None) };
+            at += regions.len();
+            let mut one = Vec::with_capacity_in(regions.len(), alloc);
+            one.extend_from_slice(regions);
+            given.push(Some(one));
+        }
+        if at != col.len() {
+            return Ok(None);
+        }
+        let mut todo = Vec::new_in(alloc);
+        todo.push((tr, given));
+        let mut found: Option<Vec<Option<Vec<Region, Alloc<'s>>>, Alloc<'s>>> = None;
+        for _ in 0..MOST_SUPERS {
+            let Some((t, given)) = todo.pop() else { return Ok(found) };
+            if self.heads.checker(t) == trait_ {
+                if found.as_ref().is_some_and(|it| *it != given) {
+                    return Ok(None);
+                }
+                found = Some(given);
+                continue;
+            }
+            for &(st, written) in self.heads.trait_supers(t).ok_or(Why::Need(t))? {
+                let mut up = Vec::new_in(alloc);
+                for &w in tys.view().list(written).map_err(|_| past())? {
+                    let mut one: Option<Vec<Region, Alloc<'s>>> = Some(Vec::new_in(alloc));
+                    let walked = each_slot_node(tys.view(), w, arity, alloc, &mut |_, node, own| {
+                        let put = match node {
+                            PNode::Param(p) => given.get(p as usize).and_then(|it| it.as_deref()),
+                            _ if own == 0 => return Ok(()),
+                            _ => None,
+                        };
+                        match put {
+                            Some(regions) => one.iter_mut().for_each(|out| out.extend_from_slice(regions)),
+                            None => one = None,
+                        }
+                        Ok(())
+                    });
+                    if walked.is_err() {
+                        return Ok(None);
+                    }
+                    up.push(one);
+                }
+                todo.push((st, up));
+            }
+        }
+        Err(Why::Unsupported("a supertrait tree past 256 traits", r))
     }
 
     /// The slots of the qualified projection `made` (`<T as Tr<'a>>::Name`, the alias node),

@@ -21,11 +21,13 @@
 
 use blaze_code::record::Symbol;
 use blaze_ids::Hasher;
+use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Image, Region};
 use blaze_own::{AString, AVec, Alloc, Vec};
 
 use crate::bytes;
 use crate::eh_out::EhSections;
+use crate::elf_versions::{self, DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM};
 use crate::error::ExportError;
 use crate::input::Platform;
 use crate::layout::{FixTo, Laid, Plan};
@@ -87,8 +89,9 @@ pub(crate) const DF_BIND_NOW: u64 = 0x8;
 const DF_STATIC_TLS: u64 = 0x10;
 /// `DF_1_NOW | DF_1_PIE`.
 const DF_1: u64 = 0x1 | 0x0800_0000;
-/// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
-const DYN_COUNT: u64 = 15;
+/// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`),
+/// with room for the version tables'.
+const DYN_COUNT: u64 = 15 + elf_versions::DYN_ENTRIES;
 
 pub(crate) const R_AARCH64_ABS64: u64 = 257;
 pub(crate) const R_AARCH64_GLOB_DAT: u64 = 1025;
@@ -102,6 +105,8 @@ const R_AARCH64_TLSDESC: u64 = 1031;
 /// the same, one ELF layout for both.
 #[derive(Clone, Copy)]
 pub(crate) struct ElfArch {
+    /// The platform as blaze-native names it.
+    pub native: NativePlatform,
     pub machine: u16,
     pub interp: &'static str,
     pub relative: u64,
@@ -113,6 +118,7 @@ pub(crate) struct ElfArch {
 
 impl ElfArch {
     pub const ARM64: ElfArch = ElfArch {
+        native: NativePlatform::LinuxArm64,
         machine: 183, // EM_AARCH64
         interp: INTERP,
         relative: R_AARCH64_RELATIVE,
@@ -122,6 +128,7 @@ impl ElfArch {
         tlsdesc: R_AARCH64_TLSDESC,
     };
     pub const X86_64: ElfArch = ElfArch {
+        native: NativePlatform::LinuxX86_64,
         machine: 62, // EM_X86_64
         interp: "/lib64/ld-linux-x86-64.so.2",
         relative: 8,  // R_X86_64_RELATIVE
@@ -420,6 +427,8 @@ pub fn write_native_par<'a, R: ExportRunner>(
 
     // The meta load: symbols, names, hash, relocations, and (if needed for alignment) TLS `.tdata`.
     let mut meta: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut versions = elf_versions::Imports::new_in(arch.native, native.map_or(&[], |m| m.linked), alloc);
+    let too_many = |_| ExportError::TooLarge { what: "the symbol versions an ELF file names", len: u64::MAX };
     let dynsym_at = 0u64;
     meta.extend_from_slice(&[0u8; 24]);
     let mut dynstr: AVec<'_, u8> = Vec::new_in(alloc);
@@ -445,6 +454,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
         };
         // `Elf64_Sym`: st_name, st_info, st_other, st_shndx (SHN_UNDEF), st_value, st_size.
         let info = if import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
+        versions.import(import.name.as_bytes(), import.weak).map_err(too_many)?;
         bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
         bytes::u8(&mut meta, info);
         bytes::u8(&mut meta, 0);
@@ -458,6 +468,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     if let Some(m) = native {
         for imp in m.imports.iter() {
             let bind = if imp.weak { STB_WEAK } else { STB_GLOBAL };
+            versions.import(imp.name, imp.weak).map_err(too_many)?;
             bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
             bytes::u8(&mut meta, (bind << 4) | STT_NOTYPE);
             bytes::u8(&mut meta, 0);
@@ -468,9 +479,20 @@ pub fn write_native_par<'a, R: ExportRunner>(
             dynstr.push(0);
         }
     }
+    let version_tables = versions.tables(&mut dynstr, alloc).map_err(too_many)?;
     let dynstr_at = u64_of(meta.len(), "meta offset")?;
     meta.extend_from_slice(&dynstr);
     bytes::pad(&mut meta, 8);
+    let mut version_entries: AVec<'_, (u64, u64)> = Vec::new_in(alloc);
+    if let Some(tables) = &version_tables {
+        version_entries.push((DT_VERSYM, meta_at + u64_of(meta.len(), "meta offset")?));
+        meta.extend_from_slice(&tables.versym);
+        bytes::pad(&mut meta, 8);
+        version_entries.push((DT_VERNEED, meta_at + u64_of(meta.len(), "meta offset")?));
+        meta.extend_from_slice(&tables.verneed);
+        bytes::pad(&mut meta, 8);
+        version_entries.push((DT_VERNEEDNUM, tables.files));
+    }
     let hash_at = u64_of(meta.len(), "meta offset")?;
     let total_syms = 1usize + kept.len() + native.map_or(0, |m| m.imports.len());
     let nsyms = u32_of(total_syms, "DT_HASH nchain")?;
@@ -593,7 +615,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     }
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
-    let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(17 + extra_needed.len(), alloc);
+    let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(20 + extra_needed.len(), alloc);
     dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
     dyn_entries.push((DT_NEEDED, u64::from(needed_libm)));
     for &at in extra_needed.iter() {
@@ -607,6 +629,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
         dyn_entries.push((DT_INIT_ARRAY, vaddr));
         dyn_entries.push((DT_INIT_ARRAYSZ, len));
     }
+    dyn_entries.extend_from_slice(&version_entries);
     let dt_flags = if native.is_some_and(|m| m.static_tls) { DF_BIND_NOW | DF_STATIC_TLS } else { DF_BIND_NOW };
     dyn_entries.extend_from_slice(&[
         (DT_HASH, meta_at + hash_at),

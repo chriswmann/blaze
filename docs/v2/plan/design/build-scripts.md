@@ -200,6 +200,23 @@ the command's jobserver fifo (`-j --jobserver-fds=fifo:P --jobserver-auth=fifo:P
 text), which holds workers minus one tokens: the script's own worker is its implicit token
 (blaze-proc-macro `jobserver.rs`).
 
+**A `links` value that names the machine** (D236): a native run whose host reads are traced is
+given a `DEP_<links>_<key>` under neither of its producer's trees as written (the include
+folder pkg-config named): the value is in its key, and each file it opens there is a read of its
+record. Any other run refuses it by name (`dep_paths::MachinePaths`).
+
+**A native registry script's package folder** (D236) is a private copy of the unpacked package,
+laid for that one run and thrown away after it: a script that writes beside its sources
+(`cc`'s depfiles, a generated header) works as it does under cargo, and nothing it writes is an
+input or an output. A run that changed one of the package's own files is refused, named.
+
+**The script of a package compiled INTO a proc macro** (D237) runs as a module, given its `links`
+dependencies' metadata like any other. One that looks for a C library on the machine is not run:
+a pinned `links` override (blaze-build-script `links_override.rs`) states what it would have
+said of one version of the library. The macro has no C library, so a C function such a package
+declares is imported from `blaze_absent_c`, and calling it stops the macro naming it
+(blaze-proc-macro `guest_stops.rs`).
+
 **What it may do.** Read files under `/workspace` (each read tracked: path and digest), write
 only under `OUT_DIR`, print to stdout (the instructions) and stderr (dropped). No network; the
 clock reads a fixed time and randomness is zeros (the macro sandbox's rules), so a run is a

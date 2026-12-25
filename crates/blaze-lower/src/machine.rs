@@ -1989,13 +1989,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 };
                 let path = path.map_or(Range::new(r.start, r.start), |p| p.range);
                 let args = args.map_or(Range::new(r.end, r.end), |a| a.range);
-                let a = Attr { path: BodyRange::building(path), args: BodyRange::building(args), meta, inner: false };
+                let a = Attr { path: BodyRange::building(path), args: BodyRange::building(args), meta, inner: false, in_unsafe: false };
                 self.push_node(V::Row(ROW_ATTR), a.encode(), r);
             }
             UNSAFE_META => {
                 for i in f.base as usize..self.vals.len() {
                     if self.vals[i].v == V::Row(ROW_ATTR) {
-                        self.vals[i].node.flags = (self.vals[i].node.flags & !3) | 3;
+                        // The inner attribute's form stays: `unsafe(export_name = "f")` is still
+                        // `path = value`.
+                        self.vals[i].node.flags |= ATTR_IN_UNSAFE;
                     }
                 }
                 self.keep(f, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));

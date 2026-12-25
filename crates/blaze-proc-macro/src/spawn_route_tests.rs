@@ -86,6 +86,7 @@ fn kind(routed: &Route<'_>) -> &'static str {
         Route::Fact(Fact::CompilerVersion { .. }) => "fact compiler",
         Route::Fact(Fact::CcProbe { .. }) => "fact probe",
         Route::Deferred => "deferred",
+        Route::Machine => "machine",
         Route::Executor => "executor",
         Route::Refused => "refused",
     }
@@ -327,6 +328,7 @@ fn a_model_executor_answers_and_its_files_land_in_out_dir() {
         tools: vec![PinnedTool { name: "perl".to_owned(), digest: [7; 32], guest_path: "/usr/bin/perl".to_owned() }],
         userland: Some(ContentId([9; 32])),
         pins: None,
+        machine_tools: Vec::new(),
     };
     let spawner: Arc<dyn Executor + Send + Sync> = Arc::clone(&model) as Arc<dyn Executor + Send + Sync>;
     let mut sandbox = ScriptSandbox::new(script(CMode::Built, Some(spawner), setting));

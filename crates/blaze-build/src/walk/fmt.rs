@@ -69,7 +69,6 @@
 use core::alloc::Allocator;
 
 use blaze_lir::builder::MemAttrs;
-use blaze_lir::func::SlotKind;
 use blaze_lir::{Flags, Ty};
 use blaze_typeck::{AdjustKind, Expr, ExprId, FmtTrait, FmtUse, List, Mutbl, Name, PNode};
 
@@ -508,7 +507,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let (stride, align) = self.size_align(arg_repr);
         let count = u32::try_from(uses_of.len()).map_err(|_| malformed("more `format_args!` placeholders than fit"))?;
         let total = stride.checked_mul(count).ok_or(unsupported(e, "a `format_args!` argument array past 4 GiB"))?;
-        let slot = self.b.slot(total, align, SlotKind::Temp);
+        let slot = self.temp_slot(total, align);
         let arr = self.b.slot_addr(slot);
         if self.live {
             self.hold_copy_temp(e, (arr, 0))?;

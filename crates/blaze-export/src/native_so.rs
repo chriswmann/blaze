@@ -64,7 +64,8 @@
 //! by bucket; within a bucket the image's name order): `STT_FUNC` in Text, `STT_TLS` in the
 //! template (value: offset in the template), `STT_OBJECT` elsewhere; each with its section's
 //! index. Imports are bound by the default lookup among the libraries the image needs and the
-//! global scope (NATIVE.md 3.5: no symbol versions, so the bytes depend on no machine's libraries).
+//! global scope (NATIVE.md 3.5), at a version only where a name's first one is other code than its
+//! default (elf_versions.rs), so the bytes depend on no machine's libraries but those it names.
 //!
 //! Determinism (NATIVE.md 3.10): the bytes are a function of the image and the soname: no path
 //! but the sonames, every table in a fixed order, no time, no build id of the machine.
@@ -75,6 +76,7 @@ use blaze_native::layout::Layout;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::bytes;
+use crate::elf_versions;
 use crate::elf::{
     self, DF_BIND_NOW, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, EHDR, PF_R,
     PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD, ElfArch,
@@ -403,7 +405,10 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     }
     let mut dynsym: AVec<'_, u8> = Vec::new_in(alloc);
     dynsym.extend_from_slice(&[0u8; SYM as usize]);
+    let mut versions = elf_versions::Imports::new_in(image.platform, &image.libraries, alloc);
+    let too_many = |_| SoError::TooLarge { what: "the symbol versions a shared object names", len: u64::MAX };
     for import in image.imports.iter() {
+        versions.import(import.name, import.weak).map_err(too_many)?;
         let name = intern(&mut dynstr, import.name)?;
         let bind = if import.weak { STB_WEAK } else { STB_GLOBAL };
         sym(&mut dynsym, name, (bind << 4) | STT_NOTYPE, 0, 0);
@@ -436,7 +441,9 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         };
         let name = intern(&mut dynstr, name)?;
         sym(&mut dynsym, name, (STB_GLOBAL << 4) | kind, shndx, value);
+        versions.export();
     }
+    let version_tables = versions.tables(&mut dynstr, alloc).map_err(too_many)?;
 
     // `.gnu.hash`: header, bloom words, buckets, chains (glibc's `_dl_setup_hash` reads it so).
     let mut bloom: AVec<'_, u64> = Vec::new_in(alloc);
@@ -486,6 +493,15 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     meta.extend_from_slice(&dynsym);
     let dynstr_at = meta.len() as u64;
     meta.extend_from_slice(&dynstr);
+    let mut version_entries: AVec<'_, (u64, u64)> = Vec::new_in(alloc);
+    if let Some(tables) = &version_tables {
+        bytes::pad(&mut meta, 8);
+        version_entries.push((elf_versions::DT_VERSYM, meta.len() as u64));
+        meta.extend_from_slice(&tables.versym);
+        bytes::pad(&mut meta, 8);
+        version_entries.push((elf_versions::DT_VERNEED, meta.len() as u64));
+        meta.extend_from_slice(&tables.verneed);
+    }
     let meta_len = meta.len() as u64;
     let meta_off = up(init_end, 8);
     let meta_vaddr = up(image.end, page) + meta_off % page;
@@ -509,6 +525,12 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     dynamic(&mut dyn_bytes, DT_RELASZ, rela_len);
     dynamic(&mut dyn_bytes, DT_RELAENT, RELA);
     dynamic(&mut dyn_bytes, DT_RELACOUNT, relative.len() as u64);
+    for &(tag, at) in version_entries.iter() {
+        dynamic(&mut dyn_bytes, tag, meta_vaddr + at);
+    }
+    if let Some(tables) = &version_tables {
+        dynamic(&mut dyn_bytes, elf_versions::DT_VERNEEDNUM, tables.files);
+    }
     dynamic(&mut dyn_bytes, DT_FLAGS, flags);
     dynamic(&mut dyn_bytes, DT_FLAGS_1, DF_1_NOW);
     dynamic(&mut dyn_bytes, DT_NULL, 0);

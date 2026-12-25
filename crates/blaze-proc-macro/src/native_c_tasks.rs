@@ -614,7 +614,8 @@ pub fn tree_tools<'a>(package: &str, host: &'static str, shelf: &str, bump: blaz
     let alloc = bump.alloc();
     let words = |text: std::string::String| String::from_str_in(&text, alloc);
     let table = host_tools::host_tools(blaze_pins::CLANG_JSON, host, alloc).map_err(|e| words(format!("the host tools' table: {e}")))?;
-    let tools: AVec<'a, HostTool<'static>> = host_tools::granted(&table, package, alloc);
+    // A tree's steps are the package's own; a tool its script starts through a crate is the run's.
+    let tools: AVec<'a, HostTool<'static>> = host_tools::granted(&table, package, &[], alloc);
     let mut keys: blaze_own::BVec<'a, HostToolKey<'a>> = Vec::new_in(bump);
     for tool in tools.iter() {
         for (at, program) in tool.programs_in(shelf, alloc).into_iter().enumerate() {

@@ -282,13 +282,23 @@ pub struct TargetDesc<'a> {
     pub triple: Text<'a>,
     /// Sorted.
     pub cfg: AVec<'a, CfgAtom<'a>>,
+    /// Features this target itself turns on, as `(package, feature)`: a package built for it
+    /// has the feature on where it declares one of that name ([`TargetDesc::turning_on`]).
+    pub features: &'static [(&'static str, &'static str)],
 }
 
 impl<'a> TargetDesc<'a> {
     pub fn new(triple: &str, mut cfg: AVec<'a, CfgAtom<'a>>, alloc: Alloc<'a>) -> TargetDesc<'a> {
         cfg.sort();
         cfg.dedup();
-        TargetDesc { triple: String::from_str_in(triple, alloc), cfg }
+        TargetDesc { triple: String::from_str_in(triple, alloc), cfg, features: &[] }
+    }
+
+    /// The target with `features` on: what a target needs where a package chooses its backend by
+    /// a feature and not by a cfg.
+    pub fn turning_on(mut self, features: &'static [(&'static str, &'static str)]) -> TargetDesc<'a> {
+        self.features = features;
+        self
     }
 
     fn has(&self, name: &str, value: Option<&str>) -> bool {
