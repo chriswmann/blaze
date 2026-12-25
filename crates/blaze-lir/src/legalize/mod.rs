@@ -15,7 +15,10 @@
 //!   compiler_builtins' `#[no_mangle]` routine for it ([`SoftFloat`]), bound by the caller
 //!   ([`QuadRoutines`]); a missing one is [`LegalizeError::NoRoutine`].
 //!
-//! What the tiers must still take after this pass: `f16` and `f128` values that are only moved
+//! What the tiers must still take after this pass: a target intrinsic's own vectors, which are
+//! its instruction's registers: they are made from their lanes, and taken apart, through a
+//! stack slot, so each is a `load` read by the intrinsic or its result read by a `store`; `f16`
+//! and `f128` values that are only moved
 //! (loaded, stored, selected, passed, bitcast), `fpext f16 -> f32` and `fptrunc f32 -> f16`,
 //! and `i128` bit operations.
 //!
@@ -50,7 +53,7 @@ pub use quad::SoftFloat;
 
 /// The version of what [`legalize`] emits: part of the key of every Reference and Fast tier
 /// record made from its output.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Where the program's own compiler_builtins routines are: the function's `refs` row of each
 /// one the caller bound (`builtins_shim`, INTRINSICS.md 3.5), `None` for one it did not.
@@ -202,6 +205,9 @@ pub(super) struct Out<'v, 'r, 'a> {
     /// Per pending use: the input value and the lane.
     pending: Vec<(u32, u32), Alloc<'a>>,
     holes: Vec<Hole, Alloc<'a>>,
+    /// The output's slot vectors pass through memory by (vector.rs `Out::spare`), [`NONE`]
+    /// until one does.
+    spare: u32,
     /// The `locs` word of the input instruction being rewritten.
     loc: u32,
     stats: Legalized,
@@ -231,6 +237,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             lanes: Vec::new_in(alloc),
             pending: Vec::new_in(alloc),
             holes: Vec::new_in(alloc),
+            spare: NONE,
             loc: 0,
             stats: Legalized::default(),
         }
@@ -579,6 +586,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         let first = |k: usize| self.ty_of(self.word(inst, k)).is_vector();
         match op {
             Op::Extract | Op::Bitmask | Op::Bitcast | Op::Store | Op::MaskedStore | Op::Scatter => first(0),
+            Op::TargetIntrinsic => self.intrinsic_reads_vector(inst),
             Op::ReduceAdd
             | Op::ReduceMul
             | Op::ReduceAnd
@@ -746,7 +754,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                     for k in 0..n {
                         let value = words[at + 1 + k];
                         if self.ty_of(value).is_vector() {
-                            return Err(self.refuse(inst, "a vector argument or result of a call, `return`, `asm!` or target intrinsic (its ABI)"));
+                            return Err(self.refuse(inst, "a vector argument or result of a call, `return` or `asm!` (its ABI)"));
                         }
                         let renamed = self.get(value, 0);
                         self.push_value(renamed);

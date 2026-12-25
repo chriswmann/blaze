@@ -5,6 +5,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_lir::x86_target::{Form, Map, Prefix, Row};
 use blaze_own::Vec;
 
 pub(crate) type XReg = u8;
@@ -875,6 +876,83 @@ pub(crate) fn cvtsi2s<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst: XRe
     buf.push(if double { 0xf2 } else { 0xf3 });
     buf.push(rex(true, dst, 0, src));
     buf.extend_from_slice(&[0x0f, 0x2a, modrm(3, dst, src)]);
+}
+
+/// `cvttsd2si` / `cvttss2si` (`trunc`: `F2`/`F3 0F 2C /r`) or `cvtsd2si` / `cvtss2si` (`2D`, rounded
+/// by MXCSR): the double or single in `src`'s low lane as a signed 32- or 64-bit integer.
+pub(crate) fn cvts2si<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, trunc: bool, w64: bool, dst: XReg, src: XReg) {
+    buf.push(if double { 0xf2 } else { 0xf3 });
+    emit_rex(buf, w64, dst, 0, src);
+    buf.extend_from_slice(&[0x0f, if trunc { 0x2c } else { 0x2d }, modrm(3, dst, src)]);
+}
+
+/// A 128-bit instruction of the `66 0F 38` map (SSE4.2's `pcmpgtq` is `37`).
+pub(crate) fn sse_0f38<A: Allocator>(buf: &mut Vec<u8, A>, opc: u8, dst: XReg, src: XReg) {
+    buf.push(0x66);
+    emit_rex(buf, false, dst, 0, src);
+    buf.extend_from_slice(&[0x0f, 0x38, opc, modrm(3, dst, src)]);
+}
+
+/// A 128-bit instruction of the `66 0F 3A` map with an immediate (SSE4.1's `roundsd` is `0B`).
+pub(crate) fn sse_0f3a<A: Allocator>(buf: &mut Vec<u8, A>, opc: u8, dst: XReg, src: XReg, imm8: u8) {
+    buf.push(0x66);
+    emit_rex(buf, false, dst, 0, src);
+    buf.extend_from_slice(&[0x0f, 0x3a, opc, modrm(3, dst, src), imm8]);
+}
+
+/// An x86-64 instruction of LIR's table (blaze-lir x86_target.rs), its operands registers: `reg` and
+/// `rm` go in ModRM, and `apart` (a VEX form's third operand, else 0) in VEX's `vvvv`.
+pub(crate) fn target_rr<A: Allocator>(buf: &mut Vec<u8, A>, row: &Row, reg: XReg, apart: XReg, rm: XReg) {
+    if row.vex {
+        let map = match row.map {
+            Map::M0F => 1,
+            Map::M38 => 2,
+            Map::M3A => 3,
+        };
+        let pp = match row.prefix {
+            Prefix::None => 0,
+            Prefix::P66 => 1,
+            Prefix::F3 => 2,
+            Prefix::F2 => 3,
+        };
+        emit_vex3(buf, row.wide, reg, 0, rm, map, apart, false, pp);
+        buf.extend_from_slice(&[row.opcode, modrm(3, reg, rm)]);
+        return;
+    }
+    // `crc32 r32, r/m16`: the operand-size prefix, before the mandatory one.
+    if matches!(row.form, Form::Ints(_, 16)) {
+        buf.push(0x66);
+    }
+    target_prefix(buf, row);
+    emit_rex(buf, row.wide, reg, 0, rm);
+    target_opcode(buf, row);
+    buf.push(modrm(3, reg, rm));
+}
+
+/// [`target_rr`] with the memory at `base` as its `rm` operand and `digit` in ModRM's `reg`.
+pub(crate) fn target_mem<A: Allocator>(buf: &mut Vec<u8, A>, row: &Row, digit: u8, base: XReg) {
+    target_prefix(buf, row);
+    emit_rex(buf, row.wide, 0, 0, base);
+    target_opcode(buf, row);
+    emit_mem_base_disp(buf, digit, base, 0);
+}
+
+fn target_prefix<A: Allocator>(buf: &mut Vec<u8, A>, row: &Row) {
+    match row.prefix {
+        Prefix::None => {}
+        Prefix::P66 => buf.push(0x66),
+        Prefix::F3 => buf.push(0xf3),
+        Prefix::F2 => buf.push(0xf2),
+    }
+}
+
+fn target_opcode<A: Allocator>(buf: &mut Vec<u8, A>, row: &Row) {
+    match row.map {
+        Map::M0F => buf.push(0x0f),
+        Map::M38 => buf.extend_from_slice(&[0x0f, 0x38]),
+        Map::M3A => buf.extend_from_slice(&[0x0f, 0x3a]),
+    }
+    buf.push(row.opcode);
 }
 
 /// `shld dst, src, cl` (`REX.W 0F A5 /r`) or `shrd` (`0F AD`): `dst` shifted by `cl` (mod 64),

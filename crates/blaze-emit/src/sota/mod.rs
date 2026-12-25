@@ -49,6 +49,7 @@ pub mod module;
 mod regalloc;
 mod release_opts;
 pub mod sme2;
+mod x64_float;
 mod x86_64;
 
 pub use module::{CompiledModuleFn, ModuleFn, SotaModuleOpts, SotaModuleOut, compile_module_a64};
@@ -854,9 +855,28 @@ impl Tier for Sota {
                 }
             }
             Arch::X86_64 => {
-                x86_64::emit_sota_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
+                // A function with a vector operation the selector holds no form for has its vectors
+                // made scalar lanes, all of them (blaze-lir legalize), and the lanes selected.
+                let view = opt_verified.view();
+                let mut lanes = None;
+                if !x86_64::vectors_held(&view, x86_64::Sets::of(&view, machine.features)) {
+                    let mut func = view.to_func_in(alloc);
+                    blaze_lir::legalize::legalize(&mut func, &NoQuad, alloc).map_err(|why| crate::tier::legalize_refused(TierName::Sota, why))?;
+                    lanes = Some(func);
+                }
+                x86_64::emit_sota_x64(lanes.as_ref().map_or(view, |func| func.view()), names, self.call_mode, machine.features, alloc)
             }
         }
+    }
+}
+
+/// No `f128` routine: what reaches the x86-64 selector had its `f128` operations made calls before
+/// the mid-end ([`needs_pre_sota_legalize`]).
+struct NoQuad;
+
+impl blaze_lir::legalize::QuadRoutines for NoQuad {
+    fn routine(&self, _: blaze_lir::legalize::SoftFloat) -> Option<blaze_lir::func::RefId> {
+        None
     }
 }
 

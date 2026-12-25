@@ -134,3 +134,43 @@ fn f128_add_becomes_call() {
     let refused = legalize(&mut unbound, &NoRoutines, heap().alloc());
     assert_eq!(refused, Err(LegalizeError::NoRoutine(SoftFloat::AddTf3)));
 }
+
+/// A masked load leaves no vector, and a target intrinsic keeps only its own: each operand is a
+/// `load` and its result a value a `store` reads. What the scalar code computes is the x86-64
+/// selector's test (blaze-emit x64_vector_run_tests.rs): the evaluator has no vectors.
+#[test]
+fn masked_accesses_and_intrinsic_vectors() {
+    use crate::builder::MemAttrs;
+    let v4 = Ty::vector(Scalar::I32, 4).expect("<4 x i32>");
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (p, q) = (b.param(Ty::PTR), b.param(Ty::PTR));
+    let (x, y) = (b.load(v4, Flags::NONE, p, 0, MemAttrs::default()), b.load(v4, Flags::NONE, q, 0, MemAttrs::default()));
+    let on = b.icmp(crate::IntCond::Ult, x, y);
+    let got = b.masked_load(Op::MaskedLoad, v4, p, on, y, MemAttrs::default());
+    b.store(Flags::NONE, got, q, 0, MemAttrs::default());
+    let bytes = crate::x86_target::VECTOR;
+    let (xb, yb) = (b.convert(Op::Bitcast, Flags::NONE, bytes, x), b.convert(Op::Bitcast, Flags::NONE, bytes, y));
+    let sum = b.binary(Op::Add, Flags::NONE, xb, yb);
+    let two = b.sig(Conv::C, Variadic::No, &[Param::of(bytes), Param::of(bytes)], &[Param::of(bytes)]);
+    let id = b.intrinsic("blaze.x86.pshufb", two);
+    let shuffled = b.target_intrinsic(id, &[sum, xb]);
+    b.store(Flags::NONE, shuffled, p, 0, MemAttrs::default());
+    b.ret(&[]);
+    let mut func = b.finish_checked().expect("builds");
+    legalize(&mut func, &NoRoutines, heap().alloc()).expect("masked accesses and intrinsics legalize");
+    let view = func.view();
+    let vectors = (0..view.len()).filter(|&i| Ty(view.tys[i]).is_vector()).map(|i| view.op(i));
+    let mut kinds = [0usize; 2];
+    for op in vectors {
+        match op {
+            Op::Load => kinds[0] += 1,
+            Op::TargetIntrinsic => kinds[1] += 1,
+            other => panic!("a vector `{}` is left:\n{}", other.name(), print(view)),
+        }
+    }
+    assert_eq!(kinds, [2, 1], "two operands loaded, one result:\n{}", print(view));
+}

@@ -242,6 +242,10 @@ mod unwind_tests;
 mod x64_record_tests;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod x64_run_tests;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x64_float_run_tests;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x64_vector_run_tests;
 
 #[cfg(test)]
 mod reloc_tests;

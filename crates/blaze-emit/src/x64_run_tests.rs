@@ -5,9 +5,9 @@ use blaze_text::{Writes, show_with};
 use blaze_own::Alloc;
 
 /// The tests' allocator (blaze-own's testing heap).
-type A = Alloc<'static>;
+pub(crate) type A = Alloc<'static>;
 
-fn heap() -> A {
+pub(crate) fn heap() -> A {
     blaze_own::testing::heap().alloc()
 }
 
@@ -34,7 +34,7 @@ impl Names for NoNames {
     }
 }
 
-const X86_64_LINUX: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
+pub(crate) const X86_64_LINUX: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
 
 /// `f(dst, src_or_byte, len) -> ptr`: `op` (memcpy or memset) of `len` bytes, then `dst` returned,
 /// so a value held in `rdi` across the operation is seen to survive it.
@@ -752,27 +752,33 @@ fn wide_ops(ops: &[Op]) -> Func<A> {
     b.finish_checked().expect("builds")
 }
 
-/// 128-bit add, sub, and, or, xor and mul, and shifts by amounts across the word boundary,
-/// match Rust's wrapping operations; the operands arrive in two register pairs.
+/// 128-bit add, sub, and, or, xor, mul, min and max, and shifts and rotates by amounts across
+/// the word boundary, match Rust's wrapping operations; the operands arrive in two register pairs.
 #[test]
 fn i128_arithmetic_matches_rust() {
     let ops = [Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor, Op::Mul];
     let exec = placed(&wide_ops(&ops));
-    let shifts = placed(&wide_ops(&[Op::Shl, Op::Lshr, Op::Ashr]));
+    let shifts = placed(&wide_ops(&[Op::Shl, Op::Lshr, Op::Ashr, Op::Rotl, Op::Rotr]));
+    let ordered = placed(&wide_ops(&[Op::Umin, Op::Umax, Op::Smin, Op::Smax]));
     // SAFETY: emitted System V functions of two 128-bit integers and a pointer, no result.
     let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(exec.code_address() as usize) };
     let g = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(shifts.code_address() as usize) };
+    let h = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128, *mut u128)>(ordered.code_address() as usize) };
     let values: [u128; 8] = [0, 1, u128::MAX, 1 << 64, (1 << 64) - 1, 1 << 127, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 3];
     for &a in &values {
         for &bv in &values {
             let mut out = [0u128; 6];
             f(a, bv, out.as_mut_ptr());
             bstd::test::assert_eq!(out, [a.wrapping_add(bv), a.wrapping_sub(bv), a & bv, a | bv, a ^ bv, a.wrapping_mul(bv)], show_with(|o| _ = o.str("0x").hex(a).str(" ").str("0x").hex(bv)));
+            let mut out = [0u128; 4];
+            h(a, bv, out.as_mut_ptr());
+            let (sa, sb) = (a.cast_signed(), bv.cast_signed());
+            bstd::test::assert_eq!(out, [a.min(bv), a.max(bv), sa.min(sb).cast_unsigned(), sa.max(sb).cast_unsigned()], show_with(|o| _ = o.str("0x").hex(a).str(" ").str("0x").hex(bv)));
         }
         for n in [0u32, 1, 31, 63, 64, 65, 100, 127] {
-            let mut out = [0u128; 3];
+            let mut out = [0u128; 5];
             g(a, u128::from(n), out.as_mut_ptr());
-            bstd::test::assert_eq!(out, [a << n, a >> n, ((a as i128) >> n) as u128], show_with(|o| _ = o.str("0x").hex(a).str(" by ").int(n)));
+            bstd::test::assert_eq!(out, [a << n, a >> n, ((a as i128) >> n) as u128, a.rotate_left(n), a.rotate_right(n)], show_with(|o| _ = o.str("0x").hex(a).str(" by ").int(n)));
         }
     }
 }
@@ -1398,13 +1404,66 @@ fn vector_shifts_match_lir() {
     }
 }
 
-fn placed_on(func: &Func<A>, machine: Machine) -> Executable {
+pub(crate) fn placed_on(func: &Func<A>, machine: Machine) -> Executable {
     let alloc = blaze_own::testing::heap().alloc();
     let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
     let emitted = Sota::standalone().emit(verified, &NoNames, machine, alloc).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
     assert!(emitted.relocs.is_empty(), "the function names nothing outside itself");
     let code = emitted.code;
     Executable::written(code.len(), 0, |out, _| out.copy_from_slice(&code)).expect("the code maps")
+}
+
+/// [`placed_on`] for a function that calls C routines: each call's GOT slot is a word of the data
+/// beside the code, holding this process's own routine of that name.
+pub(crate) fn linked_on(func: &Func<A>, machine: Machine) -> Executable {
+    unsafe extern "C" {
+        fn fmod(x: f64, y: f64) -> f64;
+        fn fmodf(x: f32, y: f32) -> f32;
+        fn fma(x: f64, y: f64, z: f64) -> f64;
+        fn fmaf(x: f32, y: f32, z: f32) -> f32;
+        fn __fixdfti(x: f64) -> i128;
+        fn __fixsfti(x: f32) -> i128;
+        fn __fixunsdfti(x: f64) -> u128;
+        fn __fixunssfti(x: f32) -> u128;
+        fn __floattidf(x: i128) -> f64;
+        fn __floattisf(x: i128) -> f32;
+        fn __floatuntidf(x: u128) -> f64;
+        fn __floatuntisf(x: u128) -> f32;
+    }
+    let alloc = blaze_own::testing::heap().alloc();
+    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
+    let emitted = Sota::standalone().emit(verified, &NoNames, machine, alloc).unwrap_or_else(|e| panic!("x86-64 emits: {e:?}"));
+    let routine = |target: u32| -> usize {
+        let symbol = emitted.targets[target as usize].symbol;
+        let &(_, start, len) = emitted.names.iter().find(|row| row.0 == symbol).expect("a routine's name");
+        match &emitted.text[start as usize..(start + len) as usize] {
+            b"fmod" => fmod as usize,
+            b"fmodf" => fmodf as usize,
+            b"fma" => fma as usize,
+            b"fmaf" => fmaf as usize,
+            b"__fixdfti" => __fixdfti as usize,
+            b"__fixsfti" => __fixsfti as usize,
+            b"__fixunsdfti" => __fixunsdfti as usize,
+            b"__fixunssfti" => __fixunssfti as usize,
+            b"__floattidf" => __floattidf as usize,
+            b"__floattisf" => __floattisf as usize,
+            b"__floatuntidf" => __floatuntidf as usize,
+            b"__floatuntisf" => __floatuntisf as usize,
+            other => panic!("a routine the tests do not link: {}", core::str::from_utf8(other).unwrap_or("?")),
+        }
+    };
+    assert!(!emitted.relocs.is_empty(), "the function calls a routine");
+    Executable::written(emitted.code.len(), 8 * emitted.relocs.len(), |code, slots| {
+        code.copy_from_slice(&emitted.code);
+        for (reloc, slot) in emitted.relocs.iter().zip(slots.chunks_exact_mut(8)) {
+            assert!(reloc.kind == blaze_tier::RelocKind::GotPc32 && !reloc.in_relro, "a routine's GOT slot");
+            slot.copy_from_slice(&(routine(reloc.target) as u64).to_le_bytes());
+            let field = &mut code[reloc.at as usize..][..4];
+            let distance = slot.as_ptr() as i64 + reloc.addend - field.as_ptr() as i64;
+            field.copy_from_slice(&i32::try_from(distance).expect("the slot in reach").to_le_bytes());
+        }
+    })
+    .expect("the code maps")
 }
 
 fn call4(exec: &Executable, a: u64, b: u64, c: u64, d: u64) -> u64 {

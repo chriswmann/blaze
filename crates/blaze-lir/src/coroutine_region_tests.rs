@@ -548,3 +548,69 @@ fn overlapping_named_slots_allowed_when_disjoint_and_refused_when_conflicting() 
         "conflicting named slots sharing bytes must be rejected with NamesOverlap, got {err:?}"
     );
 }
+
+/// `let mut kept = upvar; loop { let wide = (kept, kept); if wide.0 == 0 { return wide.1 } kept
+/// -= 1; suspend }`, `wide` a builder's 16-byte temporary written by two 8-byte stores in each
+/// turn before the suspend, as a wide pointer's words are; `begun`: its storage is begun
+/// (`slot_live`) where the turn makes it. Gives the body, the saved slot and the temporary.
+fn wide_in_a_loop(begun: bool) -> (Func<TestHeap>, SlotId, SlotId) {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    own_sig(&mut b);
+    let [entry, head, work, done, cancel, unresumed] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+    let (kept, wide) = (b.slot(8, 3, SlotKind::Named), b.slot(16, 3, SlotKind::Temp));
+    b.begin(entry);
+    let (state, _cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let at = b.slot_addr(kept);
+    let upvar = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+    b.store(Flags::NONE, upvar, at, 0, MemAttrs::default());
+    b.jump((head, &[]));
+    b.begin(head);
+    let at = b.slot_addr(kept);
+    let left = b.load(Ty::I64, Flags::NONE, at, 0, MemAttrs::default());
+    if begun {
+        b.slot_live(wide);
+    }
+    let w = b.slot_addr(wide);
+    b.store(Flags::NONE, left, w, 0, MemAttrs::default());
+    b.store(Flags::NONE, left, w, 8, MemAttrs::default());
+    let first = b.load(Ty::I64, Flags::NONE, w, 0, MemAttrs::default());
+    let second = b.load(Ty::I64, Flags::NONE, w, 8, MemAttrs::default());
+    let zero = b.iconst(Ty::I64, 0);
+    let more = b.icmp(IntCond::Ult, zero, first);
+    b.br(Flags::NONE, more, (work, &[]), (done, &[second]));
+    b.begin(work);
+    let one = b.iconst(Ty::I64, 1);
+    let next = b.binary(Op::Sub, Flags::NONE, left, one);
+    b.store(Flags::NONE, next, at, 0, MemAttrs::default());
+    let pending = b.iconst(Ty::I64, u128::from(PENDING));
+    b.suspend(0, head, cancel, &[pending, pending]);
+    b.begin(done);
+    let out = b.param(Ty::I64);
+    let ready = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready, out]);
+    b.begin(cancel);
+    b.cancelled();
+    b.begin(unresumed);
+    b.cancelled();
+    (b.finish_checked().expect("the body is LIR"), kept, wide)
+}
+
+/// A temporary each turn of a loop writes in two halves and reads before the turn's suspend
+/// (`while packet[0] == x { .. .await }`, the wide pointer of a `Deref::deref`): begun where the
+/// turn makes it, nothing of the turn before is read, so it stays on the poll's stack.
+/// Control, the cause removed: with its storage not begun, no one store ends the old bytes, so
+/// it counts as reached after the suspend and is refused by name.
+#[test]
+fn a_wide_temporary_begun_in_each_turn_of_a_loop_is_not_kept() {
+    let shape = Shape { unresumed: Block(5), ..SHAPE };
+    let (func, kept, wide) = wide_in_a_loop(true);
+    let split = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), TestHeap).expect("the begun temporary needs no name");
+    assert!(split.layout.fields.iter().all(|f| f.what != Saved::Slot(wide)), "{:?}", split.layout.fields);
+    if let Err(broke) = agree(func.view(), shape, &split, [2, 9]) {
+        panic!("{broke}");
+    }
+
+    let (func, kept, wide) = wide_in_a_loop(false);
+    let got = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), TestHeap).err();
+    assert_eq!(got, Some(CoroutineError::UnnamedAcrossSuspend { slot: wide.0 }));
+}

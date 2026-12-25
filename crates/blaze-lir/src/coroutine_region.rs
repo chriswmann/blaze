@@ -73,7 +73,8 @@ pub fn split_in<A: Allocator + Clone>(
 ///
 /// An unescaped slot (one whose `slot_addr` never leaves its own loads, stores, and bulk
 /// memory ops) is reached after a suspension only if a path from some suspend's resume or
-/// cancel target reaches a read of the slot before any full-slot overwrite or `slot_dead`.
+/// cancel target reaches a read of the slot before any full-slot overwrite, `slot_dead`, or
+/// `slot_live` (storage that begins holds no earlier bytes).
 /// Thus a non-dropping loop local written and read only before `.await` — and overwritten on
 /// the next iteration after resume — is not falsely treated as live across the suspension.
 pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bool, A> {
@@ -248,7 +249,7 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                         }
                     }
                 }
-                Op::SlotDead => {
+                Op::SlotLive | Op::SlotDead => {
                     if let Some(s) = view.data.get(at).copied().and_then(|d| usize::try_from(d).ok()) {
                         bit_clear(&mut cur, s);
                     }

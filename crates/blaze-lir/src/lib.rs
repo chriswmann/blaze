@@ -107,6 +107,8 @@ pub mod simplify;
 pub mod summary;
 pub mod ty;
 pub mod verify;
+/// The x86-64 instructions `target_intrinsic` names: one row each, with its encoding.
+pub mod x86_target;
 
 pub use builder::{BuildError, Builder, DataPosition, Full, Requests, RequestsOnly, Sink};
 pub use func::PositionField;

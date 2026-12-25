@@ -5,8 +5,11 @@
 //! (LLVM LangRef, "bitcast .. to": "as if the value had been stored to memory and read back
 //! as type ty2"; both targets in scope, aarch64 and x86-64, are little-endian).
 //!
-//! What is refused by name: masked and gathered accesses (their lanes are conditional, and the
-//! pass makes no blocks), volatile vector accesses (one access may not become several),
+//! A masked or gathered access makes no blocks either: each lane's address is chosen by its mask
+//! bit, the lane's own or one in a stack slot ([`Out::spare`]), so a lane that is off reads its
+//! pass-through value, or writes where nothing reads.
+//!
+//! What is refused by name: volatile vector accesses (one access may not become several),
 //! vectors of `i1` in memory, a lane index past the end, pointer vectors' arithmetic, and a
 //! vector crossing an ABI (a call's argument or result, a `return`, the function's own
 //! parameter). An `asm!` operand is the one ABI rewritten: a vector of 64 or 128 bits passes
@@ -16,8 +19,13 @@ use super::{LegalizeError, Out};
 use crate::{
     Flags, Op, Ty,
     flags::IntCond,
+    func::{NONE, SlotKind, SlotRec},
     ty::Scalar,
 };
+
+/// The size of the slot vectors pass through memory by ([`Out::spare`]): one vector of the widest
+/// kind, or four of 16 bytes.
+const SPARE_BYTES: u32 = 64;
 
 impl Out<'_, '_, '_> {
     /// Input `inst`, an operation with a vector result or a vector operand, unrolled.
@@ -167,9 +175,10 @@ impl Out<'_, '_, '_> {
                 self.stats.scalarized += 1;
             }
             Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter => {
-                return Err(self.refuse(inst, "a masked or gathered vector access (its lanes are conditional; legalize makes no blocks)"));
+                self.masked(inst, op, ty)?;
             }
             Op::Asm => self.asm(inst, ty)?,
+            Op::TargetIntrinsic => self.target_intrinsic(inst, ty)?,
             _ if lane_by_lane(op) => self.lane_by_lane(inst, op, flags, ty)?,
             _ => return Err(self.refuse(inst, "a vector operation legalize does not scalarize")),
         }
@@ -344,6 +353,153 @@ impl Out<'_, '_, '_> {
             self.raw(Op::Store, flags, Ty::NONE, start, lane_attrs);
         }
         self.stats.scalarized += 1;
+        Ok(())
+    }
+
+    /// The address of the one slot vectors pass through memory by: [`SPARE_BYTES`], aligned to 16.
+    /// Every use writes what it reads, and nothing of it is live from one input instruction to
+    /// the next.
+    fn spare(&mut self) -> u32 {
+        if self.spare == NONE {
+            self.spare = self.func.slots.len() as u32;
+            self.func.slots.push(SlotRec { size: SPARE_BYTES, align: 4, kind: SlotKind::Temp as u8, pad: [0; 2] });
+        }
+        self.raw(Op::SlotAddr, 0, Ty::PTR, self.spare, 0)
+    }
+
+    /// `load ty` at `ptr + offset`, aligned to one byte.
+    fn load_at(&mut self, ty: Ty, ptr: u32, offset: u32) -> u32 {
+        let start = self.extra_at();
+        self.push_value(ptr);
+        self.push_word(offset);
+        self.raw(Op::Load, 0, ty, start, 0)
+    }
+
+    /// `store value` at `ptr + offset`, aligned to one byte.
+    fn store_at(&mut self, value: u32, ptr: u32, offset: u32) {
+        let start = self.extra_at();
+        self.push_value(value);
+        self.push_value(ptr);
+        self.push_word(offset);
+        self.raw(Op::Store, 0, Ty::NONE, start, 0);
+    }
+
+    /// A masked load or store, a gather or a scatter (op.rs has each one's operands), lane by
+    /// lane.
+    fn masked(&mut self, inst: usize, op: Op, ty: Ty) -> Result<(), LegalizeError> {
+        let (reads, one_address) = (matches!(op, Op::MaskedLoad | Op::Gather), matches!(op, Op::MaskedLoad | Op::MaskedStore));
+        let (value, address, mask) = match reads {
+            true => (self.word(inst, 2), self.word(inst, 0), self.word(inst, 1)),
+            false => (self.word(inst, 0), self.word(inst, 1), self.word(inst, 2)),
+        };
+        let vector = self.ty_of(value);
+        let size = self.lane_bytes(inst, vector)?;
+        if size * vector.lanes() > SPARE_BYTES {
+            return Err(self.refuse(inst, "a masked or gathered access of a vector of more than 64 bytes"));
+        }
+        let spare = self.spare();
+        let mut lanes = [0u32; SPARE_BYTES as usize];
+        for k in 0..vector.lanes() {
+            let (off, _) = self.lane_offset(inst, 0, k, size)?;
+            let by = self.iconst(Ty::I64, u128::from(off));
+            let other = self.emit(Op::PtrAdd, 0, Ty::PTR, 0, &[spare, by]);
+            let own = match one_address {
+                true => {
+                    let base = self.get(address, 0);
+                    self.emit(Op::PtrAdd, 0, Ty::PTR, 0, &[base, by])
+                }
+                false => self.get(address, k),
+            };
+            let (on, lane) = (self.get(mask, k), self.get(value, k));
+            if reads {
+                self.store_at(lane, other, 0);
+            }
+            let at = self.emit(Op::Select, 0, Ty::PTR, 0, &[on, own, other]);
+            match reads {
+                true => lanes[k as usize] = self.load_at(vector.lane(), at, 0),
+                false => self.store_at(lane, at, 0),
+            }
+        }
+        if reads {
+            self.begin_lanes(inst);
+            for &lane in &lanes[..ty.lanes() as usize] {
+                self.push_lane(lane);
+            }
+        } else {
+            self.stats.scalarized += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether target intrinsic `inst` takes a vector operand (mod.rs `reads_vector`).
+    pub(super) fn intrinsic_reads_vector(&self, inst: usize) -> bool {
+        let view = self.view;
+        let at = view.data[inst] as usize + 1;
+        let n = view.extra[at] as usize;
+        view.extra[at + 1..at + 1 + n].iter().any(|&value| self.ty_of(value).is_vector())
+    }
+
+    /// A target intrinsic with vector operands or a vector result: the same call over the same
+    /// types. Each vector operand is stored lane by lane into 16 bytes of the spare slot of its
+    /// own and loaded whole; a vector result is stored whole and its lanes loaded.
+    fn target_intrinsic(&mut self, inst: usize, ty: Ty) -> Result<(), LegalizeError> {
+        const EACH: u32 = 16;
+        const MOST: usize = (SPARE_BYTES / EACH) as usize;
+        let view = self.view;
+        let at = view.data[inst] as usize;
+        let (id, n) = (view.extra[at], view.extra[at + 1] as usize);
+        let mut renamed = [0u32; MOST];
+        if n > renamed.len() {
+            return Err(self.refuse(inst, "a target intrinsic of vectors with more than four operands"));
+        }
+        let spare = self.spare();
+        for k in 0..n {
+            let value = view.extra[at + 2 + k];
+            let vector = self.ty_of(value);
+            renamed[k] = match vector.is_vector() {
+                true => {
+                    let size = self.lane_bytes(inst, vector)?;
+                    if size * vector.lanes() > EACH {
+                        return Err(self.refuse(inst, "a target intrinsic's vector of more than 16 bytes"));
+                    }
+                    let base = EACH * k as u32;
+                    for lane in 0..vector.lanes() {
+                        let it = self.get(value, lane);
+                        self.store_at(it, spare, base + lane * size);
+                    }
+                    self.load_at(vector, spare, base)
+                }
+                false => self.get(value, 0),
+            };
+        }
+        let start = self.extra_at();
+        self.push_word(id);
+        self.push_word(n as u32);
+        for &value in &renamed[..n] {
+            self.push_value(value);
+        }
+        let made = self.raw(Op::TargetIntrinsic, view.flags[inst], ty, start, view.attrs[inst]);
+        match ty.is_vector() {
+            true => {
+                let size = self.lane_bytes(inst, ty)?;
+                if size * ty.lanes() > EACH {
+                    return Err(self.refuse(inst, "a target intrinsic's vector of more than 16 bytes"));
+                }
+                self.store_at(made, spare, 0);
+                let mut lanes = [0u32; EACH as usize];
+                for lane in 0..ty.lanes() {
+                    lanes[lane as usize] = self.load_at(ty.lane(), spare, lane * size);
+                }
+                self.begin_lanes(inst);
+                for &lane in &lanes[..ty.lanes() as usize] {
+                    self.push_lane(lane);
+                }
+            }
+            false => {
+                self.set(inst, made);
+                self.stats.scalarized += 1;
+            }
+        }
         Ok(())
     }
 
