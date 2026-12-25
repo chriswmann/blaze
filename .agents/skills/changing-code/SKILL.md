@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures, one concept in one home, the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, whole ports of shared signatures, one concept in one home, the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -9,7 +9,7 @@ description: "How a change that spans the tree is made: a type before a lint bef
 
 ## fix-through-blaze-lints (rule 13)
 
-Merged into rule 72, `edit-rust-by-syntax` (`changing-code` skill).
+Retired on 2026-12-25 by the repository owner; nothing replaces it.
 
 ## whole-ports (rule 24)
 
@@ -44,11 +44,11 @@ schedulers, two evaluators) are a bug. Before writing a helper (hex, hashing, an
 a codec, a table), find its home in `tools/homes.txt`; a new home adds its row. Code that replaces
 other code adds its `tools/switches.txt` row in the same change; the change deleting the old path
 removes it. On duplicated logic, spawn a subagent to extract one shared crate, sweep callers, ban
-the copies with a `replacement` (`edit-rust-by-syntax`) and land it; never merely file an issue.
-Gate checks: `homes-check`, `switches-check`, `orphans-check` (a library crate nothing depends on is
-listed with a reason in `tools/ratchets/orphans.txt`) and `dups check` (`tools/ratchets/dups.txt`).
-CLIs use `bstd::cli`, never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is the one source for `blaze` and
-`blaze-shell` completions.
+the copies with a `replacement` and land it; never merely file an issue. Gate checks: `homes-check`,
+`switches-check`, `orphans-check` (a library crate nothing depends on is listed with a reason in
+`tools/ratchets/orphans.txt`) and `dups check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`,
+never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is the one source for `blaze` and `blaze-shell`
+completions.
 
 ## guard-the-cause (rule 54)
 
@@ -181,29 +181,7 @@ Merged into rule 62, `sota-first` (`changing-code` skill).
 
 ## edit-rust-by-syntax (rule 72)
 
-Every change to a `.rs` file goes through the agent's edit tools (Edit, or Write after a Read) or a
-tool that parses Rust: an astlog rules file for a change of many sites (below), and `ast-grep`
-(`ast-grep run --lang rust --pattern '<pattern>' --rewrite '<rewrite>' <paths>`) for a syntax-only
-shape across many files, scoped to the paths named, with the diff read afterward. Never `cat <<EOF >
-x.rs`, `sed -i`, `perl -pi`, `awk`, `rg --replace` written back, or a Python, TypeScript or shell
-script that writes Rust as strings: they write what the quoting made of the text, miss what the
-pattern did not foresee, and leave nothing a reviewer can check against intent. A checked-in
-generator of Rust (a build script, a script that writes a table) is code itself, reviewed as code,
-and exempt. A lane brief says this in one line. Reach for astlog first for any change of many sites,
-and for the question before it. astlog (tools/astlog) is a Datalog over syntax trees: a rules file
-under tools/astlog/rules/ matches Rust code patterns with captures and joins them by tree position,
-by value or recursively; its joins with what the front end knows (types, resolution) come back on
-the new item layer. Before a refactor, a query lists every site the change must touch, the hard ones
-included, so they are known up front and not found by breaking the build; then the same file's
-`(rewrite ..)` actions make the edit (the diff read), and the file is checked in so the change can
-be run again and reviewed against intent. Do not write a one-off script that loops over compile
-errors, and do not hand a mechanical change of many sites to lanes to make by hand: write the rule.
-Where blaze cannot yet check a crate, say so, fix that, and use the compiler's error list for that
-crate meanwhile. A change that moves a type, path, API or idiom across the code and must keep
-holding afterward is a ban with a `replacement` in `.clippy.toml` (mirrored in the hot crates'
-`clippy.toml`), enforced by name resolution (imports, renames, globs, re-exports), never by text, so
-the rule keeps holding after the port; blaze's own lints, with fixes, are rebuilt on the new item
-layer (docs/v2/plan/design/bottom.md).
+Retired on 2026-12-25 by the repository owner; nothing replaces it.
 
 ## type-then-lint-then-rule (rule 73)
 
@@ -228,13 +206,13 @@ bool)` or `Option<(A, B, C)>` (`blaze::anon_tuple_return`), and capabilities nar
 (`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`). Where the language cannot state the type, extend the
 language (`own-the-language`). (2) Where no type can hold it, make it loud: the wrong thing fails at
 once, naming itself. (3) A lint with a MachineApplicable fix, or a `.clippy.toml` ban with a
-`replacement` (`edit-rust-by-syntax`), deny by default and run over the whole tree in the same
-change; or a gate check or a simulation invariant where a lint cannot see the mistake. (4) Only
-last, a line in scripts/src/bin/rules.rs, a skill or a how-to: a rule relies on its reader, so it is
-the weakest guard. Design every API so the obvious call is the correct one: the safe form is the
-short one, and the risky form is longer and named for its risk. Before adding a lint, list the lints
-that already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one
-that covers it, or say in the change why none does.
+`replacement`, deny by default and run over the whole tree in the same change; or a gate check or a
+simulation invariant where a lint cannot see the mistake. (4) Only last, a line in
+scripts/src/bin/rules.rs, a skill or a how-to: a rule relies on its reader, so it is the weakest
+guard. Design every API so the obvious call is the correct one: the safe form is the short one, and
+the risky form is longer and named for its risk. Before adding a lint, list the lints that already
+cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that covers
+it, or say in the change why none does.
 
 ## correct-by-construction (rule 76)
 

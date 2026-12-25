@@ -361,8 +361,7 @@ main with all the others, so:
   stall line (`--status-every`, SIGINFO or SIGUSR1) is taken and quoted; a hang is a bug to
   report, never waited out (rule `every-command-has-a-timeout`).
 - **Lanes write; the main agent compiles.** A lane writes in the one integration directory, in
-  new files or one area's files no other lane touches, with the edit tools or `ast-grep` and
-  never a heredoc, `sed` or a script (rule `edit-rust-by-syntax`), and commits its own piece;
+  new files or one area's files no other lane touches, and commits its own piece;
   it builds nothing. A rewrite gets a fresh core in new crates beside the old code. The main
   agent builds once and admits each piece alone onto the last green head; no new wave of lanes starts while the tree does not compile (rules
   `fan-out-write-only`, `one-directory-for-lanes`). There is no worktree

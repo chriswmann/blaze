@@ -1,4 +1,4 @@
-//! ast-grep, the one way toshow changes a file (AGENTS.md rule 72): each planned edit is a
+//! ast-grep, the one way toshow changes a file: each planned edit is a
 //! rule for the node of one kind at one range, whose `fix` is the new text. The file's rules
 //! are first queried, so an edit whose node ast-grep does not see is a wall (`unmatched`) and
 //! is not sent; the rest are applied in one run.

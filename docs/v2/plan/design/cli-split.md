@@ -109,7 +109,7 @@ A lane edits only its listed files plus its new crate's directory. A lane never 
 Each lane reports three lists: modules removed, dependency lines, and `old path -> new path` per public item. Between waves, with no lane in flight, the coordinator makes one commit:
 - the `mod` lines out of `main.rs`;
 - the dependency lines into both manifests;
-- one astlog rule per moved module rewriting `crate::m::` to `blaze_x::m::` across the tree (rule 72), with no alias left behind (rule 24);
+- one astlog rule per moved module rewriting `crate::m::` to `blaze_x::m::` across the tree, with no alias left behind (rule 24);
 - the ratchet rows, the `reached.txt` row, and the 42 `scripts/layouts.txt` rows keyed by crates/blaze-cli/src/<file> [V];
 - then one build and admission.
 

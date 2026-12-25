@@ -157,7 +157,7 @@ converted constructor or Frame-typed parameter declared and on converted structs
 methods that gained the arena and their callers, to a fixpoint; call sites from
 `signatures.tsv` reordered (a test heap becomes `testing::arena()`); constructors that no longer
 need the arena; imports; the downgrade. ast-grep makes every edit; the driver writes only rule
-files and the `fix` strings of parameter and argument lists (rule 72). Re-running it changes
+files and the `fix` strings of parameter and argument lists. Re-running it changes
 nothing more.
 
 Dry-run hit counts over the tree (each rule's matches inside converting functions):

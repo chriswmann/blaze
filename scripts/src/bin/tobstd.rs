@@ -1,6 +1,6 @@
 //! tobstd: moves one crate from Rust's `std` onto bstd and blaze-own by the rows of
-//! tools/std-map.json, editing Rust only through ast-grep with rules it writes from the table
-//! (AGENTS.md rule 72, edit-rust-by-syntax). It is dumb on purpose: it resolves no names and
+//! tools/std-map.json, editing Rust only through ast-grep with rules it writes from the table.
+//! It is dumb on purpose: it resolves no names and
 //! checks no types; where a step needs either it stops and names the place (a wall). `DOC`
 //! below is what its usage error prints.
 //!
@@ -19,7 +19,7 @@
 //! input names it in place of `alloc`.
 
 /// What the usage error prints.
-const DOC: &str = r#"tobstd: moves one crate from `std` onto bstd and blaze-own by tools/std-map.json, editing only through ast-grep (AGENTS.md rule 72).
+const DOC: &str = r#"tobstd: moves one crate from `std` onto bstd and blaze-own by tools/std-map.json, editing only through ast-grep.
 
     blaze run -q -p scripts --bin tobstd -- '{"crate": "<dir>", "mode": "rename"|"add-arg"|"settle"|"share-clone", ...}'
     blaze run -q -p scripts --bin tobstd -- selftest

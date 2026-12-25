@@ -57,42 +57,42 @@ See [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wor
 ## fan-out-write-only (rule 35)
 
 A lane is a writer. It edits only the paths its brief gives it, in the one directory
-(`one-directory-for-lanes`), with the edit tools or `ast-grep` only (`edit-rust-by-syntax`), commits
-its own piece, and does nothing else: it runs no build, check or test, no cargo, rustc, miri, blaze
-or built binary, starts no helper process, and does not poll or wait on anything. It says plainly
-that its code has not been compiled, lists the tests it wrote and what each should show, and stops
-or goes on writing the next piece. A shared signature changes with all its callers in one pass
-(`whole-ports`), and a base crate is never left half-edited between commits. The coordinator owns
-the build: it builds, checks and tests once, with blaze, owns the green head and every measurement,
-and sends each error to the lane whose file it names; the lane fixes by writing. Bias: writing does
-not wait for compiling. When pieces are independent, start them all now; a lane writes its next
-piece without waiting for the last to compile. A tree that does not compile for a while is normal
-while lanes are mid-piece and stops no one. Do not ask whether to start work that follows from what
-was decided: start it and say so. The head is always green: one head has been built, checked and
-tested whole by blaze, and a lane's piece joins it alone. To admit a piece without stopping the
-other lanes, the coordinator reads the green head's tree into a scratch index, adds only the
-reporting lane's paths as they are on disk, and builds that one commit (`git read-tree <green>`,
-`git add -A -- <the lane's paths>`, `git write-tree`, `git commit-tree`); it becomes the head only
-if it passes, and otherwise its errors are that lane's and go back to it. A cut never takes several
-lanes' uncompiled files at once, and no lane is told to build on another lane's piece until that
-piece is in the green head. The day's measurement table (the test table against main and the
-edit-loop table) is taken on the green head on a quiet machine BEFORE the first piece of the day is
-admitted, so every later number has a baseline. Code a redesign supersedes is reverted from the
-head, not left for nobody to build on. An uncompiled tree stops new work: while the head does not
-compile, or a reported piece has neither joined it nor gone back to its lane, no new lane starts and
-no lane is told to write on top; the coordinator builds, sends the errors back or reverts, and only
-then starts the next wave. Waiting is the waste this rule removes: thirty-eight lanes each waiting
-on its own build is thirty-eight agents not writing, and their separate results had to be redone on
-the combined tree anyway. On the green head the coordinator runs rounds: it builds the whole tree
-once and runs everything at once (the edit-loop table beside the reference, the stale-answer run,
-new project, restart, memory, disk, the revision tests, the unit tests of the crates touched, each
-test a lane named), and every failure goes to the lane whose file it names, with the tree's commit,
-the command and the output. A lane writes so that its piece can join alone: new code beside the old
-until it is switched over, nothing half-applied across files it does not own, each piece with its
-test. What a lane needs to see at run time (a profile's rows, what a command prints, whether a guess
-is right) it asks for as a line in its report: the coordinator runs it in the next round and sends
-the answer. A green head is not yet main: main takes it, or a part of it, when a round is clean on
-that exact commit and the smoke run has passed on it (`proof-before-merge`).
+(`one-directory-for-lanes`), commits its own piece, and does nothing else: it runs no build, check
+or test, no cargo, rustc, miri, blaze or built binary, starts no helper process, and does not poll
+or wait on anything. It says plainly that its code has not been compiled, lists the tests it wrote
+and what each should show, and stops or goes on writing the next piece. A shared signature changes
+with all its callers in one pass (`whole-ports`), and a base crate is never left half-edited between
+commits. The coordinator owns the build: it builds, checks and tests once, with blaze, owns the
+green head and every measurement, and sends each error to the lane whose file it names; the lane
+fixes by writing. Bias: writing does not wait for compiling. When pieces are independent, start them
+all now; a lane writes its next piece without waiting for the last to compile. A tree that does not
+compile for a while is normal while lanes are mid-piece and stops no one. Do not ask whether to
+start work that follows from what was decided: start it and say so. The head is always green: one
+head has been built, checked and tested whole by blaze, and a lane's piece joins it alone. To admit
+a piece without stopping the other lanes, the coordinator reads the green head's tree into a scratch
+index, adds only the reporting lane's paths as they are on disk, and builds that one commit (`git
+read-tree <green>`, `git add -A -- <the lane's paths>`, `git write-tree`, `git commit-tree`); it
+becomes the head only if it passes, and otherwise its errors are that lane's and go back to it. A
+cut never takes several lanes' uncompiled files at once, and no lane is told to build on another
+lane's piece until that piece is in the green head. The day's measurement table (the test table
+against main and the edit-loop table) is taken on the green head on a quiet machine BEFORE the first
+piece of the day is admitted, so every later number has a baseline. Code a redesign supersedes is
+reverted from the head, not left for nobody to build on. An uncompiled tree stops new work: while
+the head does not compile, or a reported piece has neither joined it nor gone back to its lane, no
+new lane starts and no lane is told to write on top; the coordinator builds, sends the errors back
+or reverts, and only then starts the next wave. Waiting is the waste this rule removes: thirty-eight
+lanes each waiting on its own build is thirty-eight agents not writing, and their separate results
+had to be redone on the combined tree anyway. On the green head the coordinator runs rounds: it
+builds the whole tree once and runs everything at once (the edit-loop table beside the reference,
+the stale-answer run, new project, restart, memory, disk, the revision tests, the unit tests of the
+crates touched, each test a lane named), and every failure goes to the lane whose file it names,
+with the tree's commit, the command and the output. A lane writes so that its piece can join alone:
+new code beside the old until it is switched over, nothing half-applied across files it does not
+own, each piece with its test. What a lane needs to see at run time (a profile's rows, what a
+command prints, whether a guess is right) it asks for as a line in its report: the coordinator runs
+it in the next round and sends the answer. A green head is not yet main: main takes it, or a part of
+it, when a round is clean on that exact commit and the smoke run has passed on it
+(`proof-before-merge`).
 
 ## one-directory-for-lanes (rule 36)
 
@@ -205,7 +205,7 @@ itself on iteration two and compounds across every agent that touches the tree.
 From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel):
 
 - All lanes write in one directory (how-to `agents/howto/H12.json`), with no worktree per lane, in
-  new files or one area's files, with the edit tools or `ast-grep` only; a lane writes and commits
+  new files or one area's files; a lane writes and commits
   and runs nothing else, and the main agent builds once and admits; never `git stash`.
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).

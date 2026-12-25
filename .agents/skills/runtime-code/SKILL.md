@@ -211,13 +211,13 @@ bool)` or `Option<(A, B, C)>` (`blaze::anon_tuple_return`), and capabilities nar
 (`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`). Where the language cannot state the type, extend the
 language (`own-the-language`). (2) Where no type can hold it, make it loud: the wrong thing fails at
 once, naming itself. (3) A lint with a MachineApplicable fix, or a `.clippy.toml` ban with a
-`replacement` (`edit-rust-by-syntax`), deny by default and run over the whole tree in the same
-change; or a gate check or a simulation invariant where a lint cannot see the mistake. (4) Only
-last, a line in scripts/src/bin/rules.rs, a skill or a how-to: a rule relies on its reader, so it is
-the weakest guard. Design every API so the obvious call is the correct one: the safe form is the
-short one, and the risky form is longer and named for its risk. Before adding a lint, list the lints
-that already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one
-that covers it, or say in the change why none does.
+`replacement`, deny by default and run over the whole tree in the same change; or a gate check or a
+simulation invariant where a lint cannot see the mistake. (4) Only last, a line in
+scripts/src/bin/rules.rs, a skill or a how-to: a rule relies on its reader, so it is the weakest
+guard. Design every API so the obvious call is the correct one: the safe form is the short one, and
+the risky form is longer and named for its risk. Before adding a lint, list the lints that already
+cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that covers
+it, or say in the change why none does.
 
 ## nothing-ambient (rule 75)
 
@@ -231,8 +231,8 @@ named where they are used. A default that hides the choice (`Vec::new`, `Instant
 `env::var`, `thread_rng`, `HashMap::new`) is the bug even when it is right today: the reader cannot
 see it, the simulation cannot replace it, and a key cannot cover it (`keys-cover-every-input`). How:
 take the thing as a parameter or a type parameter; read each ambient source in exactly one driver
-and pass the value on; ban the ambient form in `.clippy.toml` with the explicit replacement
-(`edit-rust-by-syntax`); an item that must keep one says why with `#[expect(.., reason = "..")]`.
+and pass the value on; ban the ambient form in `.clippy.toml` with the explicit replacement; an item
+that must keep one says why with `#[expect(.., reason = "..")]`.
 
 ## options-struct (rule 83)
 

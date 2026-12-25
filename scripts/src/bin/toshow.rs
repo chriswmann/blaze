@@ -1,11 +1,11 @@
 //! toshow: moves blaze's own code from `core::fmt` onto blaze-text by tool, editing only
-//! through ast-grep (AGENTS.md rule 72). See [`DOC`].
+//! through ast-grep. See [`DOC`].
 
 #![allow(clippy::too_many_arguments)]
 
 const DOC: &str = r#"toshow: moves one crate from `core::fmt` (`Display`, `Debug`, `format!`, `write!`,
 `format_args!`) onto blaze-text (`Show`, `Writes`, `text_in`, `show_with`, `DebugForm`), editing
-only through generated ast-grep rules (AGENTS.md rule 72). Every site is rewritten to an exact
+only through generated ast-grep rules. Every site is rewritten to an exact
 equivalent or left as it is with a wall naming why; nothing is approximated.
 
 Input (one JSON value; unknown fields are refused):

@@ -47,9 +47,9 @@ execution at the hardware's floor.
 
 ## Core Rules
 
-The 34 rules below apply to every task. All 74 rules, in full, are in the skill each heading names
-(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 92, each of the 13
-merged numbers points at the rule that absorbed it, and 5 numbers are retired. To change a rule,
+The 33 rules below apply to every task. All 73 rules, in full, are in the skill each heading names
+(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 92, each of the 12
+merged numbers points at the rule that absorbed it, and 7 numbers are retired. To change a rule,
 edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
@@ -90,7 +90,6 @@ edit `scripts/src/bin/rules.rs` and run `write`.
 - **30. one-concept-one-home**: One home per concept (`tools/homes.txt`); extract duplicates; gate: homes, switches, orphans, dups.
 - **54. guard-the-cause**: For each problem find >=3 like cases, name the class, fix the class at its cause, sweep the tree.
 - **62. sota-first**: Build the end design first, within 10% of the oracle floor; stop at a 2nd fix to one mechanism.
-- **72. edit-rust-by-syntax**: Only the edit tools, astlog rules or `ast-grep`; never a heredoc, `sed` or a script.
 - **73. type-then-lint-then-rule**: Prevent mistakes by newtype/proof types first, then lints with fixes; a prompt rule comes last.
 - **91. narrow-collection-views**: Wrap `&mut Vec<T>` in narrow drain-only/push-only views at API boundaries; never leak raw storage.
 - **92. rename-surprising-methods**: If a method's name led you to mispredict its behavior, rename it at once to say what it does.
