@@ -23,7 +23,7 @@ use core::alloc::Allocator;
 use blaze_lir::Op;
 use blaze_own::Vec;
 
-use super::enc_x64::{self as x64, Cc, R10, R11, XReg};
+use super::enc_x64::{self as x64, Cc, R10, R11, RAX, RDX, XReg};
 use super::x86_64::patch_rel32;
 
 const XMM14: XReg = 14;
@@ -234,4 +234,34 @@ pub(super) fn to_int<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, signed: b
         x64::ucomis(buf, double, vs, vs);
         x64::cmovcc(buf, true, Cc::P, R10, R11);
     }
+}
+
+/// The part of a conversion to 128 bits decided without the routine: 0 for a NaN, the type's ends
+/// for what is past them, in `rax:rdx`. It writes `xmm15` and `r11` too. The jumps returned are
+/// taken when it is decided; the caller calls the routine where this ends, and lands them past it.
+///
+/// The routine is `libgcc_s`'s, not compiler_builtins': its answer for a value outside the type
+/// is whatever its shifts leave (`__fixunsdfti(f64::MAX)` is 0).
+pub(super) fn to_wide_ends<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, signed: bool, vs: XReg) -> [usize; 3] {
+    let float = Bits::of(double);
+    let words = |buf: &mut Vec<u8, A>, low: u64, high: u64| {
+        x64::mov_imm64(buf, RAX, low);
+        x64::mov_imm64(buf, RDX, high);
+    };
+    words(buf, 0, 0);
+    x64::ucomis(buf, double, vs, vs);
+    let nan = x64::jcc_rel32(buf, Cc::P);
+    // Ordered from here on.
+    let (most, past) = if signed { (u64::MAX >> 1, 127) } else { (u64::MAX, 128) };
+    words(buf, u64::MAX, most);
+    // `2^128` as an `f32` is its infinity, the one value that is not below it.
+    constant(buf, double, XMM15, float.power(past));
+    x64::ucomis(buf, double, vs, XMM15);
+    let above = x64::jcc_rel32(buf, Cc::Ae);
+    let (least, floor) = if signed { (1 << 63, float.power(127) | float.sign) } else { (0, 0) };
+    words(buf, 0, least);
+    constant(buf, double, XMM15, floor);
+    x64::ucomis(buf, double, vs, XMM15);
+    let below = x64::jcc_rel32(buf, Cc::Be);
+    [nan, above, below]
 }

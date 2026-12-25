@@ -4382,8 +4382,8 @@ pub(crate) fn emit_sota_x64<'a>(
                         x64::store_disp(&mut code, 8, R11, RSP, home + 8);
                     }
                     Op::FptoUi | Op::FptoSi => {
-                        // compiler_builtins' routine, saturating, 0 for a NaN (its `float_to_int`):
-                        // the float in xmm0, the answer in rax:rdx.
+                        // libgcc_s's routine, for a value inside the type only (it does not
+                        // saturate): the float in xmm0, the answer in rax:rdx.
                         let src = at_u32(view.data, inst);
                         let home = wide_home(u32_of(inst))?;
                         let double = is_fp_ty(ty_at(view.tys, to_idx(src))).ok_or(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 float-to-int conversion not of f32 or f64" })?;
@@ -4397,7 +4397,12 @@ pub(crate) fn emit_sota_x64<'a>(
                             (_, true) => "__fixunsdfti",
                             (_, false) => "__fixunssfti",
                         };
+                        let decided = x64_float::to_wide_ends(&mut code, double, op == Op::FptoSi, 0);
                         call_routine(&mut code, &mut out, name);
+                        let here = code.len();
+                        for jump in decided {
+                            patch_rel32(&mut code, jump, here);
+                        }
                         x64::store_disp(&mut code, 8, RAX, RSP, home);
                         x64::store_disp(&mut code, 8, RDX, RSP, home + 8);
                     }

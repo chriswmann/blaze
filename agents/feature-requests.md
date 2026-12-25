@@ -1419,3 +1419,9 @@ crate that showed it.
   counted as needing no drop**, so `Box<S<dyn Tr>>` leaked its tail where a prefix field needed none.
 - **Built: `harness/programs`**, run by `scripts/src/bin/programs.rs` and CI: small programs of the shapes
   above, each compared with its expected output, for the drop log noted as missing earlier.
+- **Fixed: `f64::MAX as u128` was 0 on x86-64.** Float-to-128-bit casts called `libgcc_s`'s
+  `__fixunsdfti` and kin with every value, on a comment saying they saturate; compiler_builtins' do, libgcc's
+  do not. `pass/runtime.rs` (arm64) says so in its header and decides the ends itself; the x86-64 selector was
+  written without that. Found by a GUI program's panic in `core/src/convert/num.rs:242`; no test of blaze
+  covered it on x86-64 (`harness/programs/casts-of-128-bits` now). Wanted: a routine's contract held as data
+  beside its name, so that a selector cannot call it outside that contract.
