@@ -2,7 +2,9 @@
 //! INTRINSICS.md 3.3, P7b): a declaration of an `extern "llvm-intrinsic"` block that front2
 //! tabled as `Intrinsic::Target`, its arguments on top of the value stack.
 //!
-//! Four kinds, by [`Target`]:
+//! Five kinds, by [`Target`]:
+//! - an x86 function (`llvm.x86.sse2.pavg.b` and kin, intrinsics/target/x86.rs): its vectors by
+//!   their places, by the function's recipe;
 //! - a NEON integer function (`llvm.aarch64.neon.tbl1.v16i8`, `llvm.aarch64.neon.ushl.v2i64`
 //!   and kin, intrinsics/target/neon.rs): each operand loaded whole as its shape's LIR vector
 //!   from its place, the result stored whole into a temporary; an operand or result whose size
@@ -26,7 +28,7 @@ use blaze_lir::builder::MemAttrs;
 use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_typeck::ExprId;
 
-use super::{Repr, V, Walk, malformed};
+use super::{Repr, Shape, V, Walk, malformed};
 use crate::BuildError;
 use crate::intrinsics;
 use crate::intrinsics::target::Target;
@@ -34,6 +36,7 @@ use crate::intrinsics::target::float::FloatCall;
 use crate::intrinsics::target::neon::{IntShape, NeonCall};
 use crate::intrinsics::target::sha2::Sha2Fn;
 use crate::intrinsics::target::sha3::Sha3Call;
+use crate::intrinsics::target::x86::{self, Arg, Memory, Out as X86Out, X86Fn};
 
 /// The most operands a generic float function takes (`llvm.fma`).
 const MOST_OPERANDS: usize = 3;
@@ -65,6 +68,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             Target::Sha2(f) => self.sha2_intrinsic(e, list, t, f),
             Target::Crc32(f) => self.crc32_intrinsic(e, list, t, f),
             Target::Pmull(f) => self.pmull_intrinsic(e, list, t, f),
+            Target::X86(f) => self.x86_intrinsic(e, list, t, f),
             // The spin-wait hint: `fn()`, no operand, no result.
             Target::X86Pause => {
                 if !list.is_empty() {
@@ -177,6 +181,62 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 Ok(())
             }
         }
+    }
+
+    /// x86 call `e` (`t` is `Target::X86(f)`): each vector operand by its place, each other one its
+    /// scalar, and the result written to a temporary or a scalar, by the function's recipe
+    /// ([`intrinsics::target::x86::build`]).
+    fn x86_intrinsic(&mut self, e: ExprId, list: &[ExprId], t: Target, f: X86Fn) -> Result<(), BuildError> {
+        let refuse = move |why: &'static str| BuildError::Target { target: t, expr: Some(e), why };
+        let base =
+            self.vals.len().checked_sub(list.len()).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        // After a diverging argument the call is unreachable: nothing to build.
+        if !self.live {
+            self.truncate_vals(base);
+            self.push_val(V::None, None);
+            return Ok(());
+        }
+        let mut args = [Arg::Scalar(Value(0)); x86::MOST_ARGS];
+        for (i, &a) in list.iter().enumerate() {
+            let v = self.vals[base + i];
+            let at = self.adjusted_ty(a)?;
+            let repr = self.repr_at(a, at)?;
+            *args.get_mut(i).ok_or(refuse("a call of more operands than any x86 function takes"))? = match repr {
+                Repr::Agg(_) => {
+                    let (ptr, offset) = self.place(v, repr)?;
+                    Arg::Memory(Memory { ptr, offset, bytes: self.size_align(repr).0 })
+                }
+                _ => Arg::Scalar(self.scalar(v, repr.scalar().ok_or(refuse("an operand of no value"))?)?),
+            };
+        }
+        self.truncate_vals(base);
+        let rt = self.expr_ty(e)?;
+        let rrepr = self.repr_at(e, rt)?;
+        let (out, to) = match rrepr {
+            Repr::None => (X86Out::None, V::None),
+            Repr::Agg(l) => {
+                let (ptr, offset) = self.temp(rrepr);
+                let whole = Memory { ptr, offset, bytes: self.size_align(rrepr).0 };
+                // `(carry, word)`, `(clock, processor)`, `(random, whether)`: a vector is no tuple
+                // of two scalars, for it is one array or two or more lanes of its own.
+                let out = match self.layouts[l as usize].shape {
+                    Shape::Fields { first, len: 2 } if x86::gives_pair(f) => {
+                        let mut parts = [(ptr, offset, Ty::NONE); 2];
+                        for (i, part) in parts.iter_mut().enumerate() {
+                            let (_, off, repr) = self.layout_fields[first as usize + i];
+                            *part = (ptr, offset + off as i32, repr.scalar().ok_or(refuse("a tuple of other than two scalars"))?);
+                        }
+                        X86Out::Pair(parts)
+                    }
+                    _ => X86Out::Memory(whole),
+                };
+                (out, V::Place(ptr, offset))
+            }
+            _ => (X86Out::Scalar(rrepr.scalar().ok_or(refuse("a result of no value"))?), V::None),
+        };
+        let made = x86::build(&mut self.b, f, &args[..list.len()], out).map_err(refuse)?;
+        self.push_val(made.map_or(to, V::Scalar), None);
+        Ok(())
     }
 
     /// Generic float call `e` (`t` is `Target::Float(call)`).

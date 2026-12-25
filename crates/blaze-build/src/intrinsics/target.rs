@@ -43,6 +43,7 @@ pub mod sha2;
 #[cfg(test)]
 mod sha2_tests;
 pub mod sha3;
+pub mod x86;
 #[cfg(test)]
 mod sha3_tests;
 #[cfg(test)]
@@ -92,6 +93,8 @@ pub enum Target {
     /// `fn(u32 xcr) -> i64`, the result `edx:eax`; no immediate (the register number is a
     /// value).
     X86Xgetbv,
+    /// `llvm.x86.*` of target/x86.rs: instructions of LIR's x86-64 table, or LIR operations.
+    X86(x86::X86Fn),
     /// `llvm.wasm.memory.grow.i64`: WebAssembly `memory64` `memory.grow` `(mem: u32, pages: usize) -> usize`.
     Wasm64MemoryGrow,
     /// `llvm.wasm.memory.size.i64`: WebAssembly `memory64` `memory.size` `(mem: u32) -> usize`.
@@ -172,6 +175,9 @@ pub fn named(link_name: &str) -> Result<Target, UnknownTarget> {
     if link_name == "llvm.x86.xgetbv" {
         return Ok(Target::X86Xgetbv);
     }
+    if let Some(f) = x86::named(link_name) {
+        return Ok(Target::X86(f));
+    }
     if link_name == "llvm.wasm.memory.size.i64" {
         return Ok(Target::Wasm64MemorySize);
     }
@@ -196,6 +202,7 @@ impl Target {
             Target::Sha2(f) => f.link_name(),
             Target::Crc32(f) => f.link_name(),
             Target::Pmull(f) => f.link_name(),
+            Target::X86(f) => f.link_name(),
         }
     }
 }
@@ -223,6 +230,9 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         }
         Target::Wasm64MemoryGrow | Target::Wasm64MemorySize => {
             return Err(BuildError::Target { target: t, expr: None, why: "a wasm64 memory intrinsic built as a barrier (a build bug)" });
+        }
+        Target::X86(_) => {
+            return Err(BuildError::Target { target: t, expr: None, why: "an x86 function built as a barrier (a build bug)" });
         }
         Target::X86Pause => {
             return Err(BuildError::Target { target: t, expr: None, why: "`pause` takes no immediate: built by build_pause (a build bug)" });

@@ -70,7 +70,8 @@ Built 2026-12-08: a Linux `-l<name>` outside glibc's table (`Source::Host`) link
 Built 2026-12-08: the fact shim answers `rustc --print cfg` (with `--target`, `--color`,
 `--error-format`, `--diagnostic-width`) from `pins/answers/rustc.json`, which the answers key
 holds (`probe::print_cfg`); the child's `RUSTC_BOOTSTRAP=-1` prints a stable release's cfgs. Its
-output matches the pinned rustc's on five targets. Any other `--print`, or a flag that moves the
+output matches the pinned rustc's on five targets. `--print target-features` is answered the same
+way (2026-12-25). Any other `--print`, or a flag that moves the
 cfgs, is refused and fails the run.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its

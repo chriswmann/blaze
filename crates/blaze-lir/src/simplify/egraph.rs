@@ -2090,7 +2090,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                                     continue;
                                 }
                             }
-                            if a == b {
+                            // One bit: a vector's compare with itself (`pcmpeqd x, x`, all ones) is
+                            // a mask, which no `iconst` holds.
+                            if a == b && ty.is_scalar() {
                                 let truth = match cond {
                                     IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge => 1u128,
                                     IntCond::Ne | IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt => 0u128,
@@ -6039,6 +6041,28 @@ mod tests {
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv, RefKind},
     };
+
+    /// `pcmpeqd x, x`, the usual way to make all ones: a mask, so no `iconst` stands for it.
+    #[test]
+    fn a_vectors_compare_with_itself_is_no_integer_constant() {
+        let alloc = TestHeap;
+        let v4 = Ty::vector(crate::Scalar::I32, 4).expect("<4 x i32>");
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let p = b.param(Ty::PTR);
+        let x = b.load(v4, Flags::NONE, p, 0, crate::builder::MemAttrs::default());
+        let on = b.icmp(IntCond::Eq, x, x);
+        let ones = b.convert(Op::Sext, Flags::NONE, v4, on);
+        b.store(Flags::NONE, ones, p, 0, crate::builder::MemAttrs::default());
+        b.ret(&[]);
+        let func = b.finish_checked().expect("builds");
+        let opt = aegraph_optimize(func.view(), alloc).expect("still LIR");
+        let view = opt.func.view();
+        assert!((0..view.len()).any(|i| view.op(i) == Op::Icmp), "the mask is still a compare:\n{}", crate::print(view));
+    }
 
     #[test]
     fn aegraph_gvn_commutativity_identities_and_eval_equivalence() {

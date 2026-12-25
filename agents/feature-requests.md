@@ -1252,3 +1252,45 @@ crate that showed it.
 - **Mistake: installing a system package during a survey** changed a pinned host input under a
   running check, which stopped by name ("live C-probe answerer or derived-fact pin identity
   changed"). The refusal was right; do not change the machine while a check runs.
+- **Fixed: a build script's machine tools.** `pins/clang.json` `host_tools` now has make, perl and
+  python3 beside pkg-config, each run for real over traced reads, and a script reaches one through
+  any crate that uses it (`used_through`). The grant had been a list of package names, which
+  refused every new user of pkg-config. A tool row's folder that this machine lacks is skipped; it
+  had failed the whole run. **Missing**: `python` is looked for first by pyo3 and is answered NotFound.
+- **Fixed: `rustc --print target-features`** is answered from `pins/answers/rustc.json`.
+- **Fixed: an enum whose discriminants read its own variants** (atspi-common's
+  `B = 1 << (A as u32)`). **Missing**: a constant outside the enum, or a `const fn` over it, that does the
+  same, and variants named through `use E::*`.
+- **Fixed: executables carried no symbol versions**, so ld.so bound an unversioned name to its oldest
+  definition: glibc's `realpath` of 2.2.5, which refuses a null buffer, for `std::fs::canonicalize`
+  (`blaze-native` `versions.rs`, `blaze-export` `elf_versions.rs`).
+- **Fixed: a native script's module was not keyed by what its dependencies' scripts saw**, and those
+  scripts were told `TARGET` was wasm64.
+- **Fixed, wrong code on x86_64 (2026-12-25):** LIR's `smin`/`smax` of `i8` and `i16` compared the
+  registers, which hold a narrow value zero-extended (`smin` of -90 and 115 gave 115; not checked: how
+  often Rust's own `min` reaches it); the sign
+  extension of an `i1` gave 1, not -1, to a register, an `i128` and a float; an unsigned vector compare
+  whose result or right operand was spilled lost an operand. All three were found by running each
+  operation against Rust's own with every register taken
+  (`crates/blaze-emit/src/x64_vector_run_tests.rs`). **Missing**: the same test of every scalar operation
+  at every width and with every operand spilled: the selector's other tests read its bytes.
+- **Mistake: the first of those tests took too few registers.** A planted fault that did not restore
+  `xmm0` passed, because the allocator hands `xmm0` out seventh. A register test must take them all.
+- **Fixed: a vector operation the x86-64 selector had no form for refused the function**; its vectors
+  are now made scalar lanes first (`blaze_lir::legalize`). It is right and slow: a function mixing one
+  such operation with many held ones loses them all.
+- **Fixed: most `llvm.x86.*` functions up to AVX2** (`crates/blaze-build/src/intrinsics/target/x86.rs`).
+  A 256-bit one is built as its 128-bit instruction twice. **Missing**, refused by name: AVX-512 but VAES
+  and VPCLMULQDQ, GFNI, SSE4.2's `pcmp?str?`, and `asm!` with vector or memory operands
+  (`_mm_stream_*`).
+- **Mistake: two blazes run at once over one home** failed one of them. Not traced.
+- **Red, not touched by this work and not checked on an older tree:** blaze-build's
+  `become_refusals::a_become_takes_each_targets_own_register_limit`: its fixture gives a `BecomeSignature`
+  diagnostic, so it stops before what it tests.
+- **Fixed: `_mm_cmpeq_epi32(x, x)` stopped a release build.** The e-graph folded a compare of a value with
+  itself to a constant without asking whether it was a vector's, so an `iconst` had a mask's type.
+  The verifier refused it. **Missing**: the verifier's error names the outer pass
+  (`sota_optimize_fixpoint`), not the inner one that made the function; finding it took a debugger.
+- **Measured (2026-12-25): stdarch's own x86 tests through `blaze run`:** 852 of 904 pass, 486 before this
+  work. None of the 52 others gives a wrong answer: each is refused by name (`pcmp?str?`, SHA-512, SM3,
+  SM4, `_mm*_stream_*`, `_mm*_maskload/maskstore`, F16C's `cvtph`).
