@@ -1150,6 +1150,64 @@ impl<'n> Locals<'n> {
         self.heads.get(&key).map(|h| (h.enclosing, h.scope)).or_else(|| self.anons.get(&key).copied())
     }
 
+    /// The `macro_rules!` of the blocks around `key` (a local item, or an anonymous constant of a
+    /// body) in textual scope there, in the order written, outermost block first
+    /// (`blaze_lower::ByName::within`). The Reference, "Macros By Example", "Textual scope": from
+    /// the definition on, "even into child scopes".
+    ///
+    /// Where in its block an anonymous constant is written is not kept, so a name its blocks
+    /// define twice is left out: its call is refused as naming no macro, never read as the other
+    /// definition.
+    pub(super) fn macros_around<'a>(&self, key: ItemKey, alloc: Alloc<'a>) -> blaze_own::AVec<'a, blaze_lower::LocalMacro<'n>> {
+        // Innermost first while walked, each block's last first.
+        let mut found: blaze_own::AVec<'a, blaze_lower::LocalMacro<'n>> = blaze_own::AVec::new_in(alloc);
+        let mut item = key;
+        let mut placed = true;
+        for _ in 0..super::body::MOST_LOCAL_LEVELS {
+            let Some((body, at)) = self.outside(item) else { break };
+            let head = self.heads.get(&item);
+            placed &= head.is_some();
+            let Some(kept) = self.bodies.get(&body) else { break };
+            let mut scope = Some(at);
+            // A chain is at most as long as the body's scopes.
+            for _ in 0..=kept.parents.len() {
+                let Some(here) = scope else { break };
+                for row in kept.rows.iter().rev().filter(|r| r.scope == here && r.kind == LocalKind::MacroRules) {
+                    // One call may write both, at one range: the rows of a block are in text
+                    // order, and an outer block's is taken as written before.
+                    if head.is_some_and(|h| match (row.range == h.range, here == at) {
+                        (true, true) => kept.rows.iter().position(|r| r.key == row.key) > kept.rows.iter().position(|r| r.key == h.lib),
+                        (true, false) => false,
+                        (false, _) => row.range.start > h.range.start,
+                    }) {
+                        continue;
+                    }
+                    let Some(def) = self.heads.get(&checker_of(row.key)) else { continue };
+                    let Some((name, body)) = blaze_file_items::body_paths::macro_rules_parts(def.text, alloc) else { continue };
+                    let Some(text) = body.len().checked_sub(1).and_then(|end| body.get(1..end)) else { continue };
+                    let marks = def.marks.and_then(|m| blaze_lower::mark_site::ItemMarks::of(text, m).ok());
+                    found.push(blaze_lower::LocalMacro { name, form: blaze_lower::LocalForm::Around { text, marks } });
+                }
+                scope = kept.parents.get(here as usize).copied().flatten();
+            }
+            item = body;
+        }
+        if !placed {
+            let twice: blaze_own::AVec<'_, bool> = {
+                let mut twice = blaze_own::AVec::with_capacity_in(found.len(), alloc);
+                twice.extend(found.iter().map(|m| found.iter().filter(|o| o.name == m.name).count() > 1));
+                twice
+            };
+            let mut i = 0;
+            found.retain(|_| {
+                i += 1;
+                !twice[i - 1]
+            });
+        }
+        found.reverse();
+        found
+    }
+
     /// The local item `name` names in `ns`, written in block `scope` of the body `owner`: the
     /// block's items, then each enclosing block's (innermost first); where the body is itself
     /// a local item's, then the blocks around its declaration. `None`: the module's names.

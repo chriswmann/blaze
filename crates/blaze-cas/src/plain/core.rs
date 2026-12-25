@@ -1259,6 +1259,12 @@ pub(crate) enum Plant {
     /// A commit whose roots name a record a slice swept since flips anyway without carrying
     /// it forward: the generation's root names a record no live segment holds (cleanup_tests).
     CarrySkipped,
+    /// A commit's carried segment is named after every other, so that a pointer in it reads as
+    /// its name's newest value over one committed since (cleanup_tests).
+    CarriedNewest,
+    /// A commit's carried segment holds only what it carries, so its file may be one another
+    /// process is unlinking (cleanup_tests).
+    CarriedUnmarked,
     /// Reach takes an indexed root's record as a plain root's: the indexes it names are live,
     /// the keys they hold are not (index_tests).
     IndexNotFollowed,
@@ -2464,6 +2470,8 @@ pub struct Plain<A: Allocator + Clone> {
     carried_in_commit: Option<blaze_own::Vec<ContentId, A>>,
     /// The rounds the commit in flight carried records forward: at most [`CARRY_ROUNDS`].
     carry_rounds: u32,
+    /// Where the segments [`Plain::carry`] wrote begin among the commit's: they and those after.
+    carried_from: Option<usize>,
     /// Records carried forward by this process's commits, ever ([`Plain::carried`]).
     carried: u64,
     /// Parked commit change waiting for [`Then::RetryCommit`] after concurrent eviction.
@@ -2873,6 +2881,7 @@ impl<A: Allocator + Clone> Plain<A> {
             carrying: Vec::new_in(a()),
             carried_in_commit: None,
             carry_rounds: 0,
+            carried_from: None,
             carried: 0,
             retry_commit: None,
             written_here: 0,
@@ -4889,6 +4898,7 @@ impl<A: Allocator + Clone> Plain<A> {
             carried.clear();
         }
         self.carry_rounds = 0;
+        self.carried_from = None;
         // The roots this commit's records were put with: one set after it started is the next's.
         let empty_roots = self.alloc_vec();
         let mut roots = core::mem::replace(&mut self.roots_pending, empty_roots);
@@ -7863,8 +7873,25 @@ impl<A: Allocator + Clone> Plain<A> {
                             it.touched = generation;
                         }
                     }
-                    for (seg, _) in segs.iter_mut() {
+                    let carried_from = self.carried_from.unwrap_or(segs.len());
+                    for (i, (seg, _)) in segs.iter_mut().enumerate() {
                         m.retired.retain(|it| !(it.id == seg.id && !it.log));
+                        if i >= carried_from && self.plant() != Plant::CarriedNewest {
+                            // Carried forward: values read before the slice, so OLDER than any a
+                            // commit wrote since. Its row goes first: a pointer in it answers
+                            // when no other row holds its name (the slice let it go, and nothing
+                            // pointed it since), and never over a row that does. One named
+                            // already stays where it is.
+                            if let Some(named) = m.segments.iter_mut().find(|it| it.id == seg.id) {
+                                named.touched = generation;
+                                named.sealed &= named.local;
+                                named.local = true;
+                            } else {
+                                seg.generation = m.segments.iter().map(|it| it.generation).min().unwrap_or(generation);
+                                m.segments.insert(0, *seg);
+                            }
+                            continue;
+                        }
                         seg.generation = generation;
                         match m.segments.iter().position(|it| it.id == seg.id) {
                             // The same bytes, named already: here again if they were not. A
@@ -8351,10 +8378,12 @@ impl<A: Allocator + Clone> Plain<A> {
     /// that opened before its retirement lives, and a mapping outlives an unlink) with its CRC
     /// as recorded, into one segment of [`Namespace::LOCAL`] written with no lock; the flip is
     /// then asked again, naming the commit's segments and it. The records are the commit's
-    /// own from then on: no longer reused, so nothing more is checked of them. Counted in
-    /// [`Plain::carried`].
+    /// own from then on: no longer reused, so nothing more is checked of them. The flip names
+    /// their segment before every other, so a pointer carried is never read over a value
+    /// committed since (`carried_from`). Counted in [`Plain::carried`].
     fn carry(&mut self, segs: Vec<(Segment, FileName), A>, started_ns: u64, roots: Vec<RootEdit, A>, effects: &mut Vec<Effect>) {
         self.carry_rounds += 1;
+        self.carried_from.get_or_insert(segs.len());
         let carrying = core::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
         let mut out = Batch::new(Namespace::LOCAL);
         for &(segment, key) in carrying.iter() {
@@ -8363,12 +8392,22 @@ impl<A: Allocator + Clone> Plain<A> {
                 // Not mapped here any more: nothing to carry from. The typed stop.
                 return self.commit_refused(StoreError::SweptUnder { key, segment, why: Swept::Unmapped.what() }, roots);
             };
-            if ReservedTag::Pointer.is(entry.tag) {
-                // A pointer's carried value would read as its newest: not carried.
-                return self.commit_refused(StoreError::SweptUnder { key, segment, why: Swept::Pointer.what() }, roots);
-            }
             if let Err(error) = out.put_known(&entry, self.maps[at].payload(&entry)) {
                 return self.commit_refused(error.into_store(entry.tag), roots);
+            }
+        }
+        // A segment's file is named by its bytes. Without this record a carried one could be the
+        // very segment the slice replaced (a pointer alone in one), which another process's flip
+        // may be unlinking now, past its grace: the unlink, asked once its lock is let go of,
+        // would take this commit's file.
+        if self.plant() != Plant::CarriedUnmarked {
+            let mut mark = [0u8; 24];
+            mark[..8].copy_from_slice(&self.cfg.nonce.to_le_bytes());
+            mark[8..16].copy_from_slice(&self.manifest.generation.to_le_bytes());
+            mark[16..].copy_from_slice(&u64::from(self.carry_rounds).to_le_bytes());
+            let key = Key(ContentId::of("blaze-cas carried segment", &mark));
+            if let Err(error) = out.put(key, ReservedTag::CarryMark.tag(), &[]) {
+                return self.commit_refused(error.into_store(ReservedTag::CarryMark.tag()), roots);
             }
         }
         self.touches.retain(|it| carrying.binary_search(it).is_err());
@@ -8382,7 +8421,7 @@ impl<A: Allocator + Clone> Plain<A> {
             done.sort_unstable();
             done.dedup();
         }
-        self.carried += out.entries.len() as u64;
+        self.carried += carrying.len() as u64;
         match laid_of(out, self.alloc.clone()) {
             Ok(laid) => {
                 let rest = self.alloc_vec();

@@ -56,7 +56,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_cas::Key as CasKey;
-use blaze_cas::plain::{Lent, LentError, ROOT_LIFE_NS, Sliced};
+use blaze_cas::plain::{INDEX_KEYS_MOST, Lent, LentError, ROOT_LIFE_NS, Sliced};
 use blaze_keyed::kind::{TagReach, reach_of};
 use blaze_core::Driver;
 use blaze_toolchain::ToolchainId;
@@ -306,15 +306,15 @@ pub(crate) fn keep_test_suite<D: Driver>(lent: &Lent<D, StoreAlloc>, suite: &bla
 /// record of its class (decided 2026-11-17).
 pub(crate) const TOOLCHAIN_LIFE_NS: u64 = 2 * ROOT_LIFE_NS;
 
-/// The most index records a toolchain root names before they are folded into one: each command
-/// that makes toolchain code adds one, so the root stays one record of at most this many keys.
+/// The most index records a toolchain root names before they are folded ([`fold_indexes`]): each
+/// command that makes toolchain code adds one.
 pub(crate) const TOOLCHAIN_INDEXES_FOLD: usize = 64;
 
 /// The toolchain's code kept for every later command on `toolchain`, whichever program or
 /// project: the root `tool.<id>` ([`RootName::toolchain`]) names the index records it named
 /// before (an expired root names nothing: its records are gone or going) and, when this
 /// command made toolchain code (`made`, the code store's toolchain-class writes), one more
-/// index of those keys; past [`TOOLCHAIN_INDEXES_FOLD`] indexes they are folded into one.
+/// index of those keys; past [`TOOLCHAIN_INDEXES_FOLD`] indexes they are folded.
 /// Set again for [`TOOLCHAIN_LIFE_NS`] by every command that calls it (every `blaze run`: a run
 /// reaches the toolchain's getter and ender at the least): equal bytes within a day of
 /// the last renewal write nothing (blaze-cas `set_root`). Answers `None` when there is nothing
@@ -353,20 +353,45 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
         return Ok(None);
     }
     if indexes.len() > TOOLCHAIN_INDEXES_FOLD {
-        // One index of every key the indexes hold: its cap is the store's refusal.
-        let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
-        for index in &indexes {
-            let Some(held) = lent.get(index).map_err(store)? else { return Err(not_indexed(*index)) };
-            if reach_of(held.tag) != TagReach::IndexKeys {
-                return Err(not_indexed(*index));
-            }
-            keys.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
-        }
-        indexes.clear();
-        indexes.push(lent.index(&keys).map_err(store)?);
+        indexes = fold_indexes(lent, &indexes, INDEX_KEYS_MOST, store, not_indexed)?;
     }
     let at = lent.root_through(root.as_str(), &indexes, TOOLCHAIN_LIFE_NS).map_err(store)?;
     Ok(Some(Rooted::new(at)))
+}
+
+/// `indexes` folded: every key of those less than half full, in as few indexes of at most `most`
+/// keys as hold them, beside the others as they are. A home that builds many projects reaches
+/// more toolchain records than one index holds (4.2 million after some 60 programs, 2026-12-25);
+/// folded into one, every later command of the home was refused. One left at half full or more is
+/// never copied again, so a fold copies at most what came since.
+pub(super) fn fold_indexes<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    indexes: &[CasKey],
+    most: usize,
+    store: impl Fn(LentError) -> RootError,
+    not_indexed: impl Fn(CasKey) -> RootError,
+) -> Result<std::vec::Vec<CasKey, StoreAlloc>, RootError> {
+    let mut folded: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
+    let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
+    for index in indexes {
+        let Some(held) = lent.get(index).map_err(&store)? else { return Err(not_indexed(*index)) };
+        if reach_of(held.tag) != TagReach::IndexKeys {
+            return Err(not_indexed(*index));
+        }
+        if held.bytes.len() / 32 >= most / 2 {
+            folded.push(*index);
+        } else {
+            keys.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    for part in keys.chunks(most) {
+        folded.push(lent.index(part).map_err(&store)?);
+    }
+    folded.sort_unstable();
+    folded.dedup();
+    Ok(folded)
 }
 
 /// The command's cleanup line (the closing profile's, phases.rs, and `--stats`): the roots the

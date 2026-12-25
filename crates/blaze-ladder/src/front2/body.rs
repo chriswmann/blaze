@@ -1895,7 +1895,7 @@ fn defaults_gate<'n, S: NamesSource<'n>>(names: S, krate: usize, typeck: &Typeck
 /// How many bodies a local item can be declared inside, one in another, for [`body_at`]: a
 /// chain longer than this is no program's (each level is a body's block in its enclosing
 /// body's text); one longer is not placed (`line!()` refused by name), never cut short.
-const MOST_LOCAL_LEVELS: usize = 64;
+pub(super) const MOST_LOCAL_LEVELS: usize = 64;
 
 impl Store<'_> {
     /// The library item `owner` is written in: `item`, its own, for a library body; for a local
@@ -2025,7 +2025,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let at = body_at(names, keys, store, item, owner, text);
     let host = super::body_host::BodyHost::of_body(names, store.sources, krate, item, at, module, alloc);
     let body_sources = store.sources;
-    let mut expand = ByName::with_names(&scoped, host, alloc);
+    let around = store.locals.macros_around(owner, alloc);
+    let mut expand = ByName::with_names(&scoped, host, alloc).within(&around);
     let mut values = ModuleValues { names, module, store: &mut *store, keys: &mut *keys, failed: None, krate, item, owner, text, blocks: None };
     let extensions = names.blaze_extensions(krate).with(extra_extensions);
     let context = if matches!(self_, SelfTy::Trait(_)) {

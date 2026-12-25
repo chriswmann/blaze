@@ -525,8 +525,6 @@ pub enum Swept {
     NotWritten,
     /// No longer mapped by this process: nothing to copy it from.
     Unmapped,
-    /// A pointer record, whose carried copy would read as its newest value.
-    Pointer,
 }
 
 impl Swept {
@@ -536,7 +534,6 @@ impl Swept {
             Swept::Rounds => "it was carried forward as many times as a commit may (blaze-cas `CARRY_ROUNDS`) and swept again",
             Swept::NotWritten => "this process writes no namespace to carry it into",
             Swept::Unmapped => "this process no longer maps it, so it cannot be carried",
-            Swept::Pointer => "it is a pointer record, whose carried copy would read as its newest value",
         }
     }
 }

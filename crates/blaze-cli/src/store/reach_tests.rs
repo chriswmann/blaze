@@ -409,6 +409,47 @@ fn keep_toolchain_with_empty_puts_renews_in_o1_and_keeps_std_alive() {
     assert_eq!(std_made, 0, "renewed toolchain root must keep all 8 std records alive");
 }
 
+/// A fold (store/roots.rs `fold_indexes`) loses no key, fills no index past the most one holds
+/// and leaves an index at half of it or more as it is. One index of every key, as the fold made
+/// before, is past the most here: a home of some 60 projects stopped building for it.
+#[test]
+fn a_fold_of_toolchain_indexes_keeps_every_key_in_indexes_that_hold_them() {
+    use super::roots::fold_indexes;
+    const MOST: usize = 8;
+    let lent = process(Sim::new(59, Faults::default()), 1);
+    let record = |n: u32| {
+        let key = CasKey(ContentId::of("reach test folded record", &n.to_le_bytes()));
+        lent.put(&key, blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), &n.to_le_bytes()).expect("a record put");
+        key
+    };
+    let keys_of = |index: &CasKey| -> std::vec::Vec<CasKey> {
+        let held = lent.get(index).expect("a read").expect("an index");
+        held.bytes.chunks_exact(32).map(|it| CasKey(ContentId(it.try_into().expect("32 bytes")))).collect()
+    };
+    let refused = |why| panic!("the store refused: {why:?}");
+    // Indexes of 1, 2 and 3 keys, each sharing one with the next; one of 4 (half full), one of 8.
+    let mut indexes = std::vec::Vec::new();
+    let mut all = std::vec::Vec::new();
+    let mut n = 0;
+    for len in [1u32, 2, 3, 3, 2, 3, 3, 3, 4, 8] {
+        let keys: std::vec::Vec<CasKey> = (n..n + len).map(&record).collect();
+        n += len - 1;
+        all.extend_from_slice(&keys);
+        indexes.push(lent.index(&keys).expect("an index"));
+    }
+    all.sort_unstable();
+    all.dedup();
+    assert!(all.len() > MOST, "one index cannot hold them");
+    let folded = fold_indexes(&lent, &indexes, MOST, refused, |key| panic!("{key:?} is no index")).expect("a fold");
+    let mut held: std::vec::Vec<CasKey> = folded.iter().flat_map(keys_of).collect();
+    held.sort_unstable();
+    held.dedup();
+    assert!(held == all, "the fold holds {} keys of {}", held.len(), all.len());
+    assert!(folded.iter().all(|index| keys_of(index).len() <= MOST), "an index past the most one holds");
+    assert!(indexes[8..].iter().all(|index| folded.contains(index)), "a half full index was copied");
+    assert!(folded.len() < indexes.len(), "{} indexes folded into {}", indexes.len(), folded.len());
+}
+
 /// A self-compile's sysroot set (store/roots.rs `keep_sysroot`, sysroot_records.rs): a set a
 /// command renews keeps every record it was ever named with past a sweep beyond the toolchain
 /// root's life, the records an earlier command named included (a keep unions, never replaces);

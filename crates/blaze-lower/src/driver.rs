@@ -321,18 +321,22 @@ impl<'s> Expansions<'s> {
 }
 
 /// A `macro_rules!` or `macro` written in a body: its name and its definition's text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct LocalMacro<'s> {
     pub name: &'s str,
     pub form: LocalForm<'s>,
 }
 
 /// The body of a macro a body defines, by its kind and where its tokens live.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum LocalForm<'s> {
     /// `macro_rules! m { rules }` in the item's own text: the rules, inside the delimiters,
     /// with any item-level marks on their words.
     Rules { text: &'s str, marks: InputMarks<'s> },
+    /// `macro_rules! m { rules }` in a block around the item, in the enclosing body's text: the
+    /// rules, inside the delimiters, with the marks of their words when a macro wrote them
+    /// ([`crate::ByName::within`]).
+    Around { text: &'s str, marks: Option<crate::mark_site::ItemMarks<'s>> },
     /// `macro_rules! m { rules }` in an earlier body expansion: tokens `start..end`
     /// (delimiters included) in that expansion's stream, keeping every token's hygiene context.
     RulesExpanded { expansion: u32, start: u32, end: u32 },

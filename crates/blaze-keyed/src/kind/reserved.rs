@@ -106,6 +106,9 @@ reserved! {
     /// A macro expansion's record: a call's text and origin column, keyed by its bytes
     /// (blaze-scope expansion_records.rs), put beside its crate's `CrateScope` record.
     Expansion = u16::MAX - 9, reach: Opaque;
+    /// What makes the segment of a commit's carried records unlike any other (blaze-cas
+    /// `Plain::carry`): an empty record no root names, let go of by the next merge.
+    CarryMark = u16::MAX - 10, reach: Opaque;
 }
 
 impl ReservedTag {

@@ -14,15 +14,19 @@
 //!   [`LEASE_NS`] passed, and its records are swept;
 //! - a root past its life is gone;
 //! - no commit is refused: one whose roots name a record a slice swept under it carries the
-//!   record forward (the reach point: records carried > 0);
+//!   record forward (the reach point: records carried > 0), a pointer among them;
+//! - a pointer a command of a wave pointed reads as one of them pointed it, and any other a root
+//!   kept through the wave reads as it did: a value carried forward never hides a newer one;
 //! - after 1,000 commands, the store's segment bytes are at most twice the live bytes, plus each
 //!   segment's header and footer and the last command's own segment.
 //!
 //! The controls plant one bug each and show the oracle fails: a reach that skips a root
 //! (`Plant::ReachSkipsRoot`), a slice's segments unlinked while the generation on disk names
 //! them (`Plant::UnlinkEarly`), a lease that never expires (`Plant::LeaseNeverExpires`),
-//! cleanup flipping under the lock on its own (`Plant::SliceFlipsAlone`), and a commit that
-//! flips without carrying what was swept under it (`Plant::CarrySkipped`).
+//! cleanup flipping under the lock on its own (`Plant::SliceFlipsAlone`), a commit that
+//! flips without carrying what was swept under it (`Plant::CarrySkipped`), and a pointer
+//! carried forward as the newest value of its name (`Plant::CarriedNewest`), and a carried
+//! segment whose file is one another process is unlinking (`Plant::CarriedUnmarked`).
 
 use std::{
     alloc::Global,
@@ -37,13 +41,13 @@ use blaze_core::{
 };
 use blaze_ids::ContentId;
 use blaze_keyed::{
-    kind::{Namespace, Tag},
+    kind::{Namespace, ReservedTag, Tag},
     store::{ENTRY, FOOTER, HEADER, StoreError},
 };
 use blaze_mem::Frame;
 
 use super::{
-    core::{GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS},
+    core::{Batch, GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, Probe, ROOT_LIFE_NS, TAGS},
     format::aligned,
     test_root,
 };
@@ -55,6 +59,8 @@ const TAG: Tag = Tag(1);
 /// Records a checkout's answer names.
 const SLOTS: u32 = 20;
 const CHECKOUTS: u64 = 4;
+/// Pointers every checkout shares, as programs share a code key's.
+const POINTERS: u32 = 12;
 const MINUTE: Duration = Duration::from_secs(60);
 
 fn dir() -> FileName {
@@ -109,11 +115,27 @@ impl Rng {
     }
 }
 
+fn pointer(n: u32) -> Key {
+    Key(ContentId::of("plain cleanup test pointer", &n.to_le_bytes()))
+}
+
+/// What the store `p` reads pointer `n` as: the target in the newest row holding it.
+fn pointed(p: &mut Store<'_>, n: u32, now: u64) -> Option<Key> {
+    let mut effects = Vec::new_in(Global);
+    match p.find_newest(Namespace::LOCAL, &pointer(n), now, &mut effects).expect("a pointer's probe") {
+        Probe::Hit(found) => Some(Key(ContentId(p.got(found).bytes.try_into().expect("a pointer's 32 bytes")))),
+        Probe::Absent => None,
+        Probe::Map => panic!("a store opened whole had a row to map"),
+    }
+}
+
 /// One command.
 enum Job {
     /// A checkout's: names `records` under `root` for `life_ns`, putting what its view lacks;
-    /// with `fold`, one slice before its commit.
-    Answer { root: String, records: Vec<u32>, life_ns: u64, fold: bool },
+    /// with `fold`, one slice before its commit. And `points`, pointers it names with their
+    /// targets: `true`, pointed at its first record; `false`, read as they are, or pointed so
+    /// when they name nothing the store holds.
+    Answer { root: String, records: Vec<u32>, points: Vec<(u32, bool)>, life_ns: u64, fold: bool },
     /// Commits `records` (taking a lease) and dies before any answer.
     Dies { records: Vec<u32> },
 }
@@ -133,6 +155,9 @@ struct Proc<'f> {
     effects: Vec<Effect>,
     job: Job,
     step: Step,
+    /// The pointers its commit writes, and their targets.
+    points: Batch,
+    pointed: Vec<(u32, Key)>,
 }
 
 struct World<'f> {
@@ -160,6 +185,10 @@ struct World<'f> {
     seen: u64,
     /// The nonce of the command that died holding its lease.
     dead: Option<u64>,
+    /// What each pointer an unexpired root names read as after the last wave.
+    pointers: BTreeMap<u32, Key>,
+    /// The targets this wave's commits pointed each pointer at.
+    repointed: Vec<(u32, Key)>,
 }
 
 impl<'f> World<'f> {
@@ -178,6 +207,8 @@ impl<'f> World<'f> {
             errors: Vec::new_in(Global),
             seen: 0,
             dead: None,
+            pointers: BTreeMap::new(),
+            repointed: Vec::new_in(Global),
         }
     }
 
@@ -193,7 +224,7 @@ impl<'f> World<'f> {
 
 fn commit(w: &mut World<'_>, p: &mut Proc<'_>) {
     let now = w.sim.wall_ns();
-    match p.store.commit(&[], now, &mut p.effects) {
+    match p.store.commit(&[&p.points], now, &mut p.effects) {
         Ok(()) => p.step = Step::Committing,
         Err(why) => {
             w.errors.push(format!("a commit was refused at once: {why}"));
@@ -212,10 +243,11 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
     match p.step {
         Step::Opening => {
             p.store.handed();
-            let (records, root) = match &p.job {
-                Job::Answer { root, records, life_ns, fold } => (records.clone(), Some((root.clone(), *life_ns, *fold))),
-                Job::Dies { records } => (records.clone(), None),
+            let (records, points, root) = match &p.job {
+                Job::Answer { root, records, points, life_ns, fold } => (records.clone(), points.clone(), Some((root.clone(), *life_ns, *fold))),
+                Job::Dies { records } => (records.clone(), Vec::new_in(Global), None),
             };
+            let first = records.first().map(|n| key(*n));
             let mut named = Vec::new_in(w.root);
             for n in records {
                 let k = key(n);
@@ -224,6 +256,16 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
                     p.store.put(k, Namespace::LOCAL, TAG, &value(n)).expect("a put");
                 }
                 named.push(k);
+            }
+            let now = w.sim.wall_ns();
+            for (n, anew) in points {
+                let held = if anew { None } else { pointed(&mut p.store, n, now).filter(|target| p.store.get(target).is_some()) };
+                let target = held.unwrap_or_else(|| first.expect("a command that points names a record"));
+                if held.is_none() {
+                    p.points.put(pointer(n), ReservedTag::Pointer.tag(), &target.0.0).expect("a pointer put");
+                    p.pointed.push((n, target));
+                }
+                named.extend([pointer(n), target]);
             }
             let Some((root, life_ns, fold)) = root else {
                 // Dies: its records committed under its lease, never rooted.
@@ -253,7 +295,7 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
         }
         Step::Committing => {
             match p.store.take_committed() {
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => w.repointed.append(&mut p.pointed),
                 Some(Err(StoreError::SweptUnder { .. })) => w.swept_under += 1,
                 Some(Err(why)) => w.errors.push(format!("a commit failed: {why}")),
                 None => w.errors.push("a commit ended with no outcome".to_owned()),
@@ -281,7 +323,7 @@ fn wave(w: &mut World<'_>, jobs: Vec<Job>, cut: Option<u64>) -> bool {
         if matches!(job, Job::Dies { .. }) {
             w.dead = Some(nonce);
         }
-        procs.push(Proc { store, effects, job, step: Step::Opening });
+        procs.push(Proc { store, effects, job, step: Step::Opening, points: Batch::new(Namespace::LOCAL), pointed: Vec::new_in(Global) });
     }
     let mut done: Vec<Completion> = Vec::new_in(Global);
     for _ in 0..10_000_000u32 {
@@ -400,6 +442,40 @@ fn unreadable(w: &mut World<'_>) -> Vec<String> {
     out
 }
 
+/// The oracle's claim on pointers, after a wave: each an unexpired root names reads as a target
+/// a commit wrote; one a command of the wave pointed reads as one of them pointed it, and any
+/// other that a root named before the wave reads as it did.
+fn mispointed(w: &mut World<'_>) -> Vec<String> {
+    let mut r = match reader(w) {
+        Ok(r) => r,
+        Err(why) => return vec![why],
+    };
+    let keys = match rooted(w, &r) {
+        Ok(keys) => keys,
+        Err(why) => return vec![why],
+    };
+    let mut out = Vec::new_in(Global);
+    let mut now = BTreeMap::new();
+    for n in (0..POINTERS).filter(|n| keys.contains(&pointer(*n))) {
+        let Some(target) = pointed(&mut r, n, w.sim.wall_ns()) else {
+            out.push(format!("pointer {n}, named by an unexpired root, is gone"));
+            continue;
+        };
+        let mut anew = w.repointed.iter().filter(|it| it.0 == n).peekable();
+        let fits = match anew.peek() {
+            Some(_) => anew.any(|it| it.1 == target),
+            None => w.pointers.get(&n).is_none_or(|was| *was == target),
+        };
+        if !fits {
+            out.push(format!("pointer {n} reads neither as it did nor as it was pointed"));
+        }
+        now.insert(n, target);
+    }
+    w.pointers = now;
+    w.repointed.clear();
+    out
+}
+
 /// The live bytes (each rooted record's aligned payload and index entry) and the segments'
 /// bytes on disk, with their count. A root whose record, or a record it names, does not read
 /// is the oracle's finding (a planted run's), returned, not a panic.
@@ -457,7 +533,7 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
     let mut versions = [[0u32; SLOTS as usize]; CHECKOUTS as usize];
     let mut problems = Vec::new_in(Global);
     let short = (8_000_000..8_000_010).collect();
-    wave(&mut w, vec![Job::Answer { root: "short".to_owned(), records: short, life_ns: 30 * 60 * 1_000_000_000, fold: false }], None);
+    wave(&mut w, vec![Job::Answer { root: "short".to_owned(), records: short, points: Vec::new_in(Global), life_ns: 30 * 60 * 1_000_000_000, fold: false }], None);
     let mut dead_kept = (0, 0);
     let (mut ran, mut waves) = (0u32, 0u32);
     while ran < commands {
@@ -471,13 +547,17 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
                 if *v > 0 && rng.below(4) == 0 { *v -= 1 } else { *v += 1 }
             }
             let records = (0..SLOTS).map(|slot| record(c, slot, versions[c as usize][slot as usize])).collect();
-            jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold: true });
+            // A command names a third of the pointers, so now and then no root names one.
+            let points = (0..POINTERS).filter(|_| rng.below(3) == 0).collect::<Vec<u32>>();
+            let points = points.into_iter().map(|n| (n, rng.below(4) == 0)).collect();
+            jobs.push(Job::Answer { root: format!("checkout-{c}"), records, points, life_ns: ROOT_LIFE_NS, fold: true });
             ran += 1;
         }
         if waves == 5 {
             jobs.push(Job::Dies { records: dead_records() });
         }
         wave(&mut w, jobs, None);
+        problems.extend(mispointed(&mut w));
         waves += 1;
         w.sim.advance(MINUTE);
         if waves % 20 == 0 {
@@ -494,18 +574,23 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
     // whose flip unlinks what they retired.
     w.sim.advance(Duration::from_nanos(LEASE_NS));
     for i in 0..6 {
-        wave(&mut w, vec![Job::Answer { root: format!("final-{i}"), records: Vec::new_in(Global), life_ns: ROOT_LIFE_NS, fold: true }], None);
+        wave(&mut w, vec![Job::Answer { root: format!("final-{i}"), records: Vec::new_in(Global), points: Vec::new_in(Global), life_ns: ROOT_LIFE_NS, fold: true }], None);
         w.sim.advance(Duration::from_secs(1));
     }
     w.sim.advance(Duration::from_nanos(GRACE_NS) + Duration::from_secs(1));
-    wave(&mut w, vec![Job::Answer { root: "unlink".to_owned(), records: Vec::new_in(Global), life_ns: ROOT_LIFE_NS, fold: false }], None);
+    wave(&mut w, vec![Job::Answer { root: "unlink".to_owned(), records: Vec::new_in(Global), points: Vec::new_in(Global), life_ns: ROOT_LIFE_NS, fold: false }], None);
     problems.extend(unreadable(&mut w));
-    let r = reader(&mut w).expect("the reader opens");
     let dead = w.dead.expect("a command died holding its lease");
-    let dead_lease_left = r.leases().iter().any(|(holder, _)| *holder == dead);
-    dead_kept.1 = dead_records().into_iter().filter(|n| r.get(&key(*n)).is_some()).count();
-    let short_root_left = r.roots_expiring().iter().any(|(name, _, _)| name == "short");
-    drop(r);
+    let (dead_lease_left, short_root_left) = match reader(&mut w) {
+        Ok(r) => {
+            dead_kept.1 = dead_records().into_iter().filter(|n| r.get(&key(*n)).is_some()).count();
+            (r.leases().iter().any(|(holder, _)| *holder == dead), r.roots_expiring().iter().any(|(name, _, _)| name == "short"))
+        }
+        Err(why) => {
+            problems.push(why);
+            (false, false)
+        }
+    };
     let disk = match bytes(&mut w) {
         Ok(disk) => disk,
         Err(why) => {
@@ -579,6 +664,25 @@ fn a_commit_a_slice_lands_under_carries_its_records_forward_and_a_skipped_carry_
     let out = history(5, Plant::CarrySkipped, 600, 4, &root);
     assert!(out.caught(), "the planted commit that skips its carry went unseen");
     println!("cleanup, planted CarrySkipped: caught ({} unreadable, {} errors)", out.problems.len(), out.errors.len());
+    let out = history(5, Plant::CarriedNewest, 600, 4, &root);
+    assert!(out.caught(), "the planted carry that hides a newer pointer went unseen");
+    println!("cleanup, planted CarriedNewest: caught ({} unreadable, {} errors)", out.problems.len(), out.errors.len());
+}
+
+/// Forty histories of two to six commands at a time: every rooted record and pointer reads, and
+/// no commit is refused. A carried segment that holds only what it carries is caught in one of
+/// them: its bytes were a retired segment's, so its file was the one another process's flip had
+/// just let go of, and that process unlinked it after this one named it.
+#[test]
+fn forty_histories_refuse_no_commit_and_a_carried_segment_named_as_a_retired_one_is_caught() {
+    let root = test_root();
+    for seed in 100..140u64 {
+        let out = history(seed, Plant::None, 200, 2 + (seed % 5) as u32, &root);
+        assert!(!out.caught() && out.swept_under == 0, "seed {seed}: {:?} {:?}, {} refused", out.problems, out.errors, out.swept_under);
+    }
+    let caught = (100..140u64).filter(|seed| history(*seed, Plant::CarriedUnmarked, 200, 2 + (seed % 5) as u32, &root).caught()).count();
+    assert!(caught > 0, "the planted segment named as a retired one went unseen");
+    println!("cleanup, planted CarriedUnmarked: caught in {caught} of 40 histories");
 }
 
 /// Twelve commands of two checkouts that each change half their records, then a wave of two
@@ -596,7 +700,7 @@ fn cut_history(plant: Plant, at: Option<u64>, power: bool, root: &Frame) -> (Vec
                 }
             }
             let records = (0..SLOTS).map(|slot| record(c, slot, versions[c as usize][slot as usize])).collect();
-            jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold });
+            jobs.push(Job::Answer { root: format!("checkout-{c}"), records, points: Vec::new_in(Global), life_ns: ROOT_LIFE_NS, fold });
         }
         jobs
     };

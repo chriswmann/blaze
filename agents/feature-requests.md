@@ -1168,7 +1168,8 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
   `SweptUnder` (why: a pointer record) for a record "another process's cleanup slice replaced";
   the next run passed. The only other process is the previous command's helper (serve), so the
   helper's cleanup slice and a command's commit race. A DST of the slice against a commit is
-  the proof wanted (rule 43).
+  the proof wanted (rule 43). Built 2026-12-25: `cleanup_tests.rs` moves pointers under slices, and the
+  refusal is gone (`Swept::Pointer` deleted).
 
 ## 2026-12-16 — x86-64 scalar bit operations below 32 bits done at the register's width
 - **Bug (found by blaze-hex's `digits_bytes_and_integers`, built once vector shifts were)**:
@@ -1375,8 +1376,9 @@ crate that showed it.
 - **Fixed: `if c { acc &= x }` on a narrow integer stopped a release build** ("a constant with bits past its
   width"): `if_convert` wrote `and`'s identity as 64 ones. Five passes had their own copy of the function;
   the width rule is now `arith::iconst_word`.
-- **Missing: a build started just after another fails when the first's background gc replaces a segment it
-  read** ("another process's cleanup slice replaced since"). Running it again works.
+- **Fixed: a build started just after another failed when the first's background gc replaced a segment it
+  read** ("another process's cleanup slice replaced since"). The commit now carries a pointer forward as it
+  carries records, in a segment placed below every other, so it never hides a newer value.
 - **Seen once, not traced: with the disk full (0 bytes free), a build of giverny was still running at
   1400 s, where 954 s is its whole time otherwise. A failed write should stop it by name.
 - **Fixed: `extern "system"` was refused as a fn pointer's convention**; it is C's outside 32-bit Windows.
@@ -1441,3 +1443,21 @@ crate that showed it.
 - **Test red, not caused by the above:** ladder `front2_glob_uses` expects `ambiguous_used` to lower and stop
   at the check's gap; `alias_args` refuses it while lowering, for the same reason (E0659). Two of
   `front2_const_open`'s tests at once need 4 GB, so three threads were killed for memory; alone, all pass.
+- **Fixed: a home that had built enough projects refused every later build** ("an index of N keys is past
+  the most one holds, 4194304"): the toolchain's root folded all its indexes into one. It folds into as many
+  as they need. Still wanted: that root's keys never expire one by one, so it only grows with each blaze.
+- **Fixed, a hole in the store found by the simulation (300 histories; one hit it):** a segment's file is
+  named by its bytes. A flip drops a retired segment from the manifest and unlinks the file after letting go
+  of its lock; a commit that wrote the same bytes meanwhile had its new file unlinked ("segment N is 0
+  bytes: changed outside blaze"). Only a commit that carries a lone pointer repeated bytes in 300 histories;
+  its segment now holds a record of its own. Wanted: file names that no two writes share, so that no writer
+  has to know this (an ordinary commit still relies on the grace period).
+- **Fixed: `const MASK: i32 = mask!(1, 0);` in a block, `mask!` a `macro_rules!` of the same body**, named no
+  macro (matrixmultiply's kernels, so every ndarray product under AVX). An item of a block is lowered as a
+  body of its own, which knew the module's macros only (`Locals::macros_around` now). Still open: a macro in
+  such an item's TYPE (`const C: ty!() = ..`), a block's `macro` 2.0 from an item of the block, and a name
+  defined twice around an anonymous constant, whose place in its block is not kept.
+- **Fixed: `match self { Wrapper(x) => .. }` over `&Wrapper<str>`** was refused ("another arity than its
+  type"; `bimap`'s derived `Hash`): a question asked of owned values only (`arm_empties`) read a wide
+  reference's two words as the struct's fields. Wanted: the layout of a wide pointer not answering as a
+  struct's (`Shape::Wide`), which makes the mistake impossible.

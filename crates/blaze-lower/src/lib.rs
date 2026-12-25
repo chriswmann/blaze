@@ -121,7 +121,7 @@ use blaze_own::{AVec, Alloc};
 pub use blaze_surface::{Edition, Range};
 
 pub use crate::columns::{BodyRange, Columns, Head, LoweredRoot, Open, TextAt, View, head, open};
-pub use crate::driver::{
+pub use crate::driver::{LocalForm, LocalMacro, 
     BodyCall, BodyOut, Bound, CallInput, CfgNotKnown, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, Expansions, FileStats, InputMarks, ItemRef,
     Outcome, Refusal, Refused, Sink, Source, Unresolved, What, lower_file,
 };

@@ -3023,7 +3023,7 @@ mod shared_command_probes_dst {
         let hex_a = pinned([0xa5; 32]);
         assert_eq!(
             crate::wasm64_compile::Hex64::from_bytes(hex_a.to_content_id().0),
-            hex_a,
+            hex_a.hex,
             "Hex64 <-> ContentId round-trip must be exact"
         );
 

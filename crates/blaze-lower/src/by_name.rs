@@ -427,6 +427,8 @@ enum Names<'d> {
 /// The expander: see the module's doc.
 pub struct ByName<'d, 'a, C> {
     names: Names<'d>,
+    /// The macros of the blocks around the body's item ([`ByName::within`]).
+    around: &'d [LocalMacro<'d>],
     cx: C,
     /// This body's expansions, by [`CallInput::Expanded`]'s `expansion`: each one's key and
     /// tokens, while the body is lowered.
@@ -471,6 +473,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     fn over(names: Names<'d>, cx: C, alloc: Alloc<'a>) -> Self {
         ByName {
             names,
+            around: &[],
             cx,
             expansions: Vec::new_in(alloc),
             findings: Vec::new_in(alloc),
@@ -479,6 +482,17 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             read_cap: BODY_READ_CAP,
             alloc,
         }
+    }
+
+    /// The same expander for the body of an item written in a block of another body: `around`
+    /// is the `macro_rules!` in textual scope at the item, in the order written, outermost block
+    /// first. The Reference, "Macros By Example", "Textual scope": it goes on "even into child
+    /// scopes", so `const MASK: i32 = mask!(1, 0);` in a block reads the `mask!` written above
+    /// it (matrixmultiply's `kernel_x86_avx`). The body's own, written later, win.
+    #[must_use]
+    pub fn within(mut self, around: &'d [LocalMacro<'d>]) -> Self {
+        self.around = around;
+        self
     }
 
     /// The same expander with a body's read list bounded at `cap` reads: a call whose reads
@@ -575,6 +589,14 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         Some(match written.form {
             LocalForm::Rules { text, marks } => {
                 lex_text(text, marks).map(|body| MacroDefinition::rules(body, at)).map_err(|e| Refused::Failed(Failure::Lex(e)))
+            }
+            LocalForm::Around { text, marks } => {
+                let (mut starts, mut bytes) = (Vec::new_in(self.alloc), Vec::new_in(self.alloc));
+                for (start, mark) in marks.iter().flat_map(|m| m.marked()) {
+                    starts.push(start);
+                    bytes.extend_from_slice(&mark.to_bytes());
+                }
+                lex_text(text, InputMarks::new(0, &starts, &bytes)).map(|body| MacroDefinition::rules(body, at)).map_err(|e| Refused::Failed(Failure::Lex(e)))
             }
             LocalForm::RulesExpanded { expansion, start, end } => {
                 self.expanded_slice(expansion, start, end, true).map(|body| MacroDefinition::rules(body, at))
@@ -1195,12 +1217,16 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
 
     fn expand_body(&mut self, call: BodyCall<'_>, cfg: &mut dyn crate::Cfg, out: &mut BodyOut<'_>) -> Expansion {
         let mut at = self.path_at(&call);
+        // In textual order: the blocks around the item, then the body's own.
+        let mut in_scope: AVec<'_, LocalMacro<'_>> = Vec::with_capacity_in(self.around.len() + call.locals.len(), self.alloc);
+        in_scope.extend_from_slice(self.around);
+        in_scope.extend_from_slice(call.locals);
         // A call an expansion wrote, with a path read at the call site: read in the innermost
         // block around it, which may be a block that expansion wrote (`PathAt::block`).
         // A body's own `macro_rules!` of a one-word path is in textual scope first (`call`'s
         // `local`), and no block is read for it.
         let local = !at.mark.is_some_and(|m| m.local_inner || m.transparency == blaze_expand::Transparency::Opaque)
-            && call.locals.iter().any(|l| l.name == call.path.trim());
+            && in_scope.iter().any(|l| l.name == call.path.trim());
         if !local && call.range.start >= call.expansions.item_len && call_site_path(call.path, at.mark) {
             let block = match &self.names {
                 Names::Lists(_) => Ok(None),
@@ -1219,7 +1245,7 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         let before = self.reads.list().len();
         let result = self
             .input_and_site(call.input, call.input_marks, at, call.edition)
-            .and_then(|(input, site)| self.call(call.path, at, input, site, call.edition, Inside::Plain, 0, call.locals, Some(cfg), None));
+            .and_then(|(input, site)| self.call(call.path, at, input, site, call.edition, Inside::Plain, 0, &in_scope, Some(cfg), None));
         // Its reads (an eager input's nested calls' included) joined on success and on the
         // call's error alike (`call`): placed at this call.
         self.note_reads(Some(call.range), call.path, blaze_surface::CallShape::FnLike, before);

@@ -673,6 +673,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if !matches!(pat, Pat::Tuple { .. } | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Record { .. }) {
             return Ok(false);
         }
+        // A struct pattern over a reference follows it ("Binding modes") and moves nothing. Asked
+        // first: a wide reference is itself an aggregate of two words, which are not `p`'s fields.
+        if let PNode::Ref(..) = self.ground_node(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
+            return Ok(false);
+        }
         if !matches!(self.repr(at.g).map_err(|error| Self::pat_ty_err(p, error))?, Repr::Agg(_)) {
             return Ok(false);
         }
