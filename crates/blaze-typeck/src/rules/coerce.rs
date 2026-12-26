@@ -730,6 +730,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
         }
         let Some(i) = found else { return Ok(None) };
+        self.owe_autoderef(&steps, i)?;
         for s in steps.iter().take(i + 1).skip(1) {
             let kind = AdjustKind::Deref { overloaded: if s.overloaded { Some(Mutbl::Not) } else { None } };
             self.adj_scratch.push((kind, s.ty));

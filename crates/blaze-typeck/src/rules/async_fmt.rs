@@ -126,7 +126,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         m.adjust.push((arg, AdjustKind::Borrow { mutbl: Mutbl::Not, two_phase: false, raw: false }, borrowed));
                         m.adjust.push((arg, AdjustKind::Deref { overloaded: None }, steps[0].ty));
                     }
-                    m.adjust_autoderef(arg, &steps, idx);
+                    m.take_autoderef(arg, &steps, idx)?;
                     m.adjust.push((arg, AdjustKind::Borrow { mutbl: Mutbl::Not, two_phase: false, raw: false }, ref_usize));
                     return Ok(Some(()));
                 }

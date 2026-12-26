@@ -1,0 +1,5 @@
+[package]
+name = "type-macros-in-block-items"
+version = "0.1.0"
+edition = "2021"
+[workspace]

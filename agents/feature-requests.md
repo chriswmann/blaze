@@ -1704,3 +1704,27 @@ crate that showed it.
   is written with no error.
 - **Open, `blaze run`:** a function first called in a forked child stops it with exit 127 (the
   launcher says so by name); the release build runs it.
+
+### Two more shapes of pyo3 and bitvec (fixed, 2026-12-26)
+
+- **A deref only looked past was owed.** `&Bound<_>` coerced to `&Bound<T>` made
+  `T: DerefToPyAny` an obligation, because every autoderef step was computed first and an undecided
+  `Deref` impl registered its projection there (`E0277` in pyo3's `downcast`; also a field read, a
+  method and a call at an earlier step). A step now carries what it owes and only a step taken
+  registers it (`blaze-typeck` `Step::owed`, `take_autoderef`). Program: `derefs-not-taken`.
+- **`$crate::m!(..)` as the type of an item a macro wrote in a body** was a syntax error at `$`:
+  `lower_type_text` did not read a copy's `$crate` as one word, as every other entry does
+  (`spelled_words`). bitvec's `bits!` writes `static DATA: $crate::BitArr!(..)`. Program:
+  `type-macros-in-block-items`.
+- **A stricter check that would have caught it:** one entry that turns a text into the parser's
+  words, taken by every `lower_*`, instead of a lexer call in each.
+- **A `$crate::m!(..)` that writes items, in the body of an item a macro wrote** (bitvec's
+  `static DATA: .. = $crate::bitarr!(const ..);`): "a type alias in a block that a macro call wrote
+  or that is in a local item's body". The names library writes an expansion's `$crate` as `crate`
+  with a mark and the body lowering as `$crate`; front2 locals.rs `library_twin` compared the two
+  as bytes, so the item had no twin and its blocks no modules. They are compared as one text now
+  (`same_item_text`). Program: `crate-path-macros-in-local-items`.
+- **Open:** a fn head's anonymous constants under such an item are still refused where the two
+  texts differ: their offsets do not map (`local_head_owner`).
+- **A stricter check that would have caught it:** one text of an expansion for both layers, or a
+  type for each spelling with no `==` between them.

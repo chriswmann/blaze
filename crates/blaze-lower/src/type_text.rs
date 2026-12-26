@@ -109,6 +109,24 @@ fn lower_type<'a, 't>(
     alloc: Alloc<'a>,
 ) -> Result<Lowered<'a, 't>, TypeTextRefused<'a, 't>> {
     assert!(u32::try_from(text.len()).is_ok(), "a type text of over 4 GiB: ranges are u32 pairs");
+    // A copy of a body expansion's item spells `$crate` (`spelled_words`): its words, `$crate`
+    // one of them. bitvec's `bits!` writes `static DATA: $crate::BitArr!(for BITS, ..) = ..;`.
+    if let Some(w) = crate::spelled_words(text, edition, alloc) {
+        let output = parser::TopEntryPoint::Type.parse(parser::Tokens::new(&w.words, false));
+        whole_type(&output, |n| match w.ranges.get(n) {
+            Some(r) => (r.start, &text[r.start as usize..r.end as usize]),
+            None => (offset(text.len()), ""),
+        })?;
+        let mut m = Machine::new(text, Mode::Type, edition, cfg, None, alloc);
+        if let Some(marks) = marks {
+            m.mark_item(marks);
+        }
+        match expand {
+            Some(expand) => feed::feed_words(&mut m, &output, &w.ranges, Some(expand)),
+            None => feed::feed_words(&mut m, &output, &w.ranges, None),
+        }
+        return m.finish().map_err(TypeTextRefused::Need);
+    }
     let pe = parser_edition(edition);
     let lexed = LexedStr::new(pe, text);
     if let Some((i, _)) = lexed.errors().next() {
@@ -119,6 +137,21 @@ fn lower_type<'a, 't>(
     }
     let input = lexed.to_input(pe);
     let output = parser::TopEntryPoint::Type.parse(input.tokens());
+    whole_type(&output, |n| input_token_at(text, &lexed, n))?;
+    let mut m = Machine::new(text, Mode::Type, edition, cfg, None, alloc);
+    if let Some(marks) = marks {
+        m.mark_item(marks);
+    }
+    match expand {
+        Some(expand) => feed::feed_expanding(&mut m, &lexed, &output, 0, expand),
+        None => feed::feed(&mut m, &lexed, &output, 0),
+    }
+    m.finish().map_err(TypeTextRefused::Need)
+}
+
+/// Whether `output`, a parse from the type entry, is one type and nothing after it; `token` is
+/// the offset and text of the text's `n`th token (the text's end past the last).
+fn whole_type<'a, 't>(output: &parser::Output, token: impl Fn(usize) -> (u32, &'t str)) -> Result<(), TypeTextRefused<'a, 't>> {
     // The entry wraps a type with tokens after it in one `ERROR` node; a token directly in
     // that node is the first after the type. An error step names the token it stands before.
     let mut depth = 0usize;
@@ -135,27 +168,19 @@ fn lower_type<'a, 't>(
             Step::Exit => depth -= 1,
             Step::Token { n_input_tokens, .. } => {
                 if wrapped && depth == 1 {
-                    let (offset, token) = input_token_at(text, &lexed, consumed);
+                    let (offset, token) = token(consumed);
                     return Err(TypeTextRefused::Trailing { offset, token });
                 }
                 consumed += usize::from(n_input_tokens);
             }
             Step::FloatSplit { .. } => {}
             Step::Error { .. } => {
-                let (offset, token) = input_token_at(text, &lexed, consumed);
+                let (offset, token) = token(consumed);
                 return Err(TypeTextRefused::Syntax { offset, token });
             }
         }
     }
-    let mut m = Machine::new(text, Mode::Type, edition, cfg, None, alloc);
-    if let Some(marks) = marks {
-        m.mark_item(marks);
-    }
-    match expand {
-        Some(expand) => feed::feed_expanding(&mut m, &lexed, &output, 0, expand),
-        None => feed::feed(&mut m, &lexed, &output, 0),
-    }
-    m.finish().map_err(TypeTextRefused::Need)
+    Ok(())
 }
 
 /// The offset and text of the `n`th input token (the `n`th token that is not trivia), or the

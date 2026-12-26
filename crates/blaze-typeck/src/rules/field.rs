@@ -120,7 +120,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 _ => None,
             };
             if let Some((ty, variant, at, union_)) = found {
-                self.adjust_autoderef(base, &steps, i);
+                self.take_autoderef(base, &steps, i)?;
                 self.fields.push((e, variant, at));
                 if union_ {
                     // Read by the unsafety pass (rules/unsafety.rs): a union's field read is
@@ -147,7 +147,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 }
                 other => other,
             })?;
-            self.adjust_autoderef(base, &steps, i);
+            self.take_autoderef(base, &steps, i)?;
             self.fields.push((e, 0, at as u32));
             if adt.kind == AdtKind::Union {
                 self.union_fields.push(e);
@@ -273,7 +273,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 if let Some(last) = steps.last().copied() {
                     if let TyView::Array(elem, _) = self.view(last.ty) {
                         let slice = self.mk(TyView::Slice(elem))?;
-                        steps.push(crate::machine::Step { ty: slice, overloaded: false });
+                        steps.push(crate::machine::Step { ty: slice, overloaded: false, owed: None });
                     }
                 }
                 let index_trait = self.lang(LangItem::Index)?;
@@ -282,7 +282,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     if let Some(elem) = self.builtin_index(step.ty, idx)? {
                         // An array is indexed at its own step, so the slice step is never
                         // reached by the builtin case.
-                        self.adjust_autoderef(base, &steps, i);
+                        self.take_autoderef(base, &steps, i)?;
                         return Ok(Flow::Done(elem));
                     }
                     if let Some(tr) = index_trait {
@@ -316,7 +316,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         tr: ItemKey,
         args: crate::ty::TyList,
     ) -> Result<Ty, Stop> {
-        self.adjust_autoderef(base, steps, i);
+        self.take_autoderef(base, steps, i)?;
         let out_name = Name::of("Output");
         let out = self.project(tr, args, out_name, Cause::Expr(e))?;
         self.projected.push((e, tr, Some(out_name), args));

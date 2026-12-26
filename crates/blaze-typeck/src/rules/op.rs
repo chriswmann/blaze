@@ -457,7 +457,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     TyView::Error => return Ok(Flow::Done(t)),
                     _ => {}
                 }
-                if let Some(target) = self.overloaded_deref_at(t, crate::machine::DerefAt::Operator)? {
+                if let Some((target, owed)) = self.overloaded_deref_at(t, crate::machine::DerefAt::Operator)? {
+                    if let Some(owed) = owed {
+                        self.ty.register(owed)?;
+                    }
                     let kind = crate::columns::AdjustKind::Deref { overloaded: Some(Mutbl::Not) };
                     self.adjust.push((operand, kind, target));
                     return Ok(Flow::Done(target));

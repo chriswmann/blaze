@@ -239,7 +239,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // `Fn::call(&f, (args..))`, its arguments one `Args` tuple), so a
                                 // wrong count is the Fn-trait call's E0057, not a fn item's E0061.
                                 if self.ty.list_len(inputs) as usize != arg_ids.len() {
-                                    self.adjust_autoderef(callee, &steps, i);
+                                    self.take_autoderef(callee, &steps, i)?;
                                     let count = About::Count { expected: self.ty.list_len(inputs), got: arg_ids.len() as u32, found: Some(callee_ty) };
                                     self.diag(DiagCode::FnTraitArgCount, At::Expr(e), count);
                                     return self.start_args(f, e, arg_ids, inputs, output, 2, false);
@@ -258,6 +258,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             self.adjust_autoderef(callee, &steps, i);
                             match self.overloaded_call(e, callee, step.ty, arg_ids.len())? {
                                 Some((inputs, output)) => {
+                                    self.owe_autoderef(&steps, i)?;
                                     return self.start_args(f, e, arg_ids, inputs, output, 2, false);
                                 }
                                 None => {
@@ -268,7 +269,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     };
                     if let Some((inputs, output)) = sig {
-                        self.adjust_autoderef(callee, &steps, i);
+                        self.take_autoderef(callee, &steps, i)?;
                         // The call's expected type decides what it can of the formal inputs
                         // before an argument is typed (rules/expect_inputs.rs).
                         self.expected_inputs(f.expect, inputs, output, arg_ids)?;

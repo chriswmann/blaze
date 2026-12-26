@@ -280,7 +280,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let TyView::Array(elem, _) = self.view(last.ty) {
                 let slice = self.mk(TyView::Slice(elem))?;
                 unsize_at = Some(steps.len());
-                steps.push(Step { ty: slice, overloaded: false });
+                steps.push(Step { ty: slice, overloaded: false, owed: None });
             }
         }
         // The extension candidates: one per trait in scope with an item of this name.
@@ -604,7 +604,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // The receiver's adjustments: derefs to the step (to the array before an unsize), the
         // autoref, the unsize.
         let last_deref = if pick.unsize { pick.step - 1 } else { pick.step };
-        self.adjust_autoderef(receiver, &pick.steps, last_deref);
+        self.take_autoderef(receiver, &pick.steps, last_deref)?;
         // A by-value pick at a `&T` or `&mut T` step reborrows: one more deref and the borrow
         // again (probe.rs `pick_by_value_method`; Relax's `pick_all_method`, adjustment 0).
         if pick.autoref == Autoref::ByValue && !pick.unsize {

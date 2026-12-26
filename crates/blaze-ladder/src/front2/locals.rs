@@ -1098,6 +1098,11 @@ impl<'n> Locals<'n> {
         let h = self.heads.get(&key)?;
         let twin = self.library_twin(names, h, text)?;
         let stripped = strip_leading_trivia(text);
+        // An offset of the one text is the same place in the other only when they are one text: a
+        // `$crate` before it (`same_item_text`) moves it. None is given then, as for no twin.
+        if names.text_of(twin).is_none_or(|it| strip_leading_trivia(it.text) != stripped) {
+            return None;
+        }
         let aligned = if let Some(it) = names.seeded_text_of(twin) {
             let it_lead = it.text.len().saturating_sub(strip_leading_trivia(it.text).len());
             let text_lead = text.len().saturating_sub(stripped.len());
@@ -1129,7 +1134,7 @@ impl<'n> Locals<'n> {
         // `blaze-file-items::nested::scan` skips leading comments (`///`, `/**`, `//`, `/*`) when
         // slicing `NestedItem::range`, whereas `blaze-lower`'s parser `FN`/`CONST`/`STATIC` node
         // includes leading doc comments (e.g. `std::sys::process::unix::<impl Command>::posix_spawn::get_posix_spawn_addchdir`).
-        (it.module == h.names_at && strip_leading_trivia(it.text) == strip_leading_trivia(text)).then_some(found.key)
+        (it.module == h.names_at && same_item_text(strip_leading_trivia(it.text), strip_leading_trivia(text))).then_some(found.key)
     }
 
     /// The `(body, scope)` at which an AST node of `owner` with lowered block scope `scope` stands:
@@ -1306,6 +1311,38 @@ fn strip_leading_trivia(mut s: &str) -> &str {
         } else {
             return s;
         }
+    }
+}
+
+/// Whether the names library's text of an item and the body lowering's are of one item. In an
+/// expansion's text the lowering keeps `$crate` as written (blaze-expand body.rs `body_words`)
+/// and the library writes `crate` with a mark (blaze-scope resolve.rs `render_with`); every other
+/// word is the same. bitvec's `bits!`: `static DATA: .. = $crate::bitarr!(const ..);`.
+fn same_item_text(library: &str, lowered: &str) -> bool {
+    let (mut library, mut lowered) = (library.as_bytes(), lowered.as_bytes());
+    loop {
+        let same = library.iter().zip(lowered).take_while(|(a, b)| a == b).count();
+        library = &library[same..];
+        lowered = &lowered[same..];
+        match lowered.strip_prefix(b"$") {
+            Some(rest) if rest.starts_with(b"crate") && library.starts_with(b"crate") => lowered = rest,
+            _ => return library.is_empty() && lowered.is_empty(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_item_is_its_twin_when_only_its_dollar_crates_differ() {
+    assert!(same_item_text("static D: crate :: A = crate :: m ! (1);", "static D: $crate :: A = $crate :: m ! (1);"));
+    assert!(same_item_text("static D: &str = \"$crate\";", "static D: &str = \"$crate\";"));
+    for (library, lowered) in [
+        ("static D: A = 1;", "static D: A = 2;"),
+        ("static D: A = crate :: m;", "static D: A = $crate :: n;"),
+        ("static D: $crate :: A;", "static D: crate :: A;"),
+        ("static D: crate :: A", "static D: $crate :: A;"),
+    ] {
+        assert!(!same_item_text(library, lowered), "{library} / {lowered}");
     }
 }
 

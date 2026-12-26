@@ -479,6 +479,9 @@ pub(crate) enum DerefAt {
 pub(crate) struct Step {
     pub ty: Ty,
     pub overloaded: bool,
+    /// What is owed for this step alone, if it is taken ([`Machine::owe_autoderef`]): the
+    /// `Deref` impl's undecided where-clauses.
+    pub owed: Option<Obligation>,
 }
 
 /// The steps [`Machine::lower_holes`] takes over one written type that holds a hole (rule 18):
@@ -3215,31 +3218,32 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn autoderef_all(&mut self, base: Ty, raw_ptrs: bool) -> Result<(Vec<Step, Alloc<'a>>, bool), Stop> {
         let mut steps: Vec<Step, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut cur = self.try_structurally_resolve(base)?;
-        steps.push(Step { ty: cur, overloaded: false });
+        steps.push(Step { ty: cur, overloaded: false, owed: None });
         for _ in 0..RECURSION_LIMIT {
-            let (next, overloaded) = match self.view(cur) {
-                TyView::Ref(_, t) => (t, false),
-                TyView::Ptr(_, t) if raw_ptrs => (t, false),
+            let (next, overloaded, owed) = match self.view(cur) {
+                TyView::Ref(_, t) => (t, false, None),
+                TyView::Ptr(_, t) if raw_ptrs => (t, false, None),
                 // An object or rigid associated type projection can itself implement Deref, e.g.
                 // `impl Deref for dyn Inspector` or `type Guard<'a, T>: DerefMut<Target = T>`.
                 // Its Target is another receiver step with its own inherent methods and fields.
                 TyView::Adt(..) | TyView::Param(_) | TyView::Opaque(..) | TyView::Alias { .. } | TyView::Dynamic(_) => {
                     match self.overloaded_deref_at(cur, DerefAt::Autoderef)? {
-                        Some(t) => (t, true),
+                        Some((t, owed)) => (t, true, owed),
                         None => return Ok((steps, false)),
                     }
                 }
                 _ => return Ok((steps, false)),
             };
             cur = self.try_structurally_resolve(next)?;
-            steps.push(Step { ty: cur, overloaded });
+            steps.push(Step { ty: cur, overloaded, owed });
         }
         Ok((steps, true))
     }
 
     /// `<t as Deref>::Target`, if `t: Deref` may hold. Whether the target must also select
-    /// now is `at`'s ([`DerefAt`]).
-    pub(crate) fn overloaded_deref_at(&mut self, t: Ty, at: DerefAt) -> Result<Option<Ty>, Stop> {
+    /// now is `at`'s ([`DerefAt`]). With it, what is owed once the deref is made: a caller that
+    /// only looks past `t` must not register it.
+    pub(crate) fn overloaded_deref_at(&mut self, t: Ty, at: DerefAt) -> Result<Option<(Ty, Option<Obligation>)>, Stop> {
         let Some(deref) = self.lang(LangItem::Deref)? else {
             return Ok(None);
         };
@@ -3249,16 +3253,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         let target = Name::of("Target");
         match self.ty.normalize(deref, args, target, &mut self.reads)? {
-            Some(crate::ty::Normalized::Certain(t)) => Ok(Some(t)),
+            Some(crate::ty::Normalized::Certain(t)) => Ok(Some((t, None))),
             // The impl is selected and gives the target; a where-clause of it is undecided now
             // (a closure's kind settles at the end of the body): the target is the step, and
-            // the projection stays an obligation at the node being checked, proved or refused
-            // with the rest (the Reference, "Type coercions", "Coercion types": `&T` to `&U`
+            // the projection is an obligation at the node being checked, proved or refused
+            // with the rest once the step is taken (the Reference, "Type coercions", "Coercion types": `&T` to `&U`
             // when `T: Deref<Target = U>`; the bound must hold).
             Some(crate::ty::Normalized::Ambiguous(t)) => {
                 let cause = self.place;
-                self.ty.register(Obligation { goal: Goal::Projection { trait_: deref, args, name: target, term: t }, cause })?;
-                Ok(Some(t))
+                Ok(Some((t, Some(Obligation { goal: Goal::Projection { trait_: deref, args, name: target, term: t }, cause }))))
             }
             // The operator `*`: `t: Deref` may hold, and the target is not decided yet. One
             // case is turso's `s.iter().map(|e| *e)` on a `SkipSet<?T>`: the impl's implied
@@ -3270,14 +3273,31 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             None if at == DerefAt::Operator => {
                 let u = self.fresh()?;
                 let cause = self.place;
-                self.ty.register(Obligation { goal: Goal::Projection { trait_: deref, args, name: target, term: u }, cause })?;
-                Ok(Some(u))
+                Ok(Some((u, Some(Obligation { goal: Goal::Projection { trait_: deref, args, name: target, term: u }, cause }))))
             }
             None => Ok(None),
         }
     }
 
-    /// Records the adjustments of an autoderef to step `n` of `steps` on `e`.
+    /// Takes an autoderef to step `n` of `steps` on `e`: its adjustments, and what its steps owe.
+    pub(crate) fn take_autoderef(&mut self, e: ExprId, steps: &[Step], n: usize) -> Result<(), Stop> {
+        self.adjust_autoderef(e, steps, n);
+        self.owe_autoderef(steps, n)
+    }
+
+    /// Registers what the steps up to `n` owe. The steps past it are derefs nothing makes, and
+    /// owe nothing (rustc's `Autoderef` walks no further than its caller asks): with
+    /// `impl<T: DerefToPyAny> Deref for Bound<T>` (pyo3), a `&Bound<?0>` coerced to `&Bound<T>`
+    /// at its first step does not make `T: DerefToPyAny` hold.
+    pub(crate) fn owe_autoderef(&mut self, steps: &[Step], n: usize) -> Result<(), Stop> {
+        for owed in steps.iter().take(n + 1).filter_map(|s| s.owed) {
+            self.ty.register(owed)?;
+        }
+        Ok(())
+    }
+
+    /// Records the adjustments of an autoderef to step `n` of `steps` on `e`: of one only tried,
+    /// whose caller owes its steps ([`Machine::owe_autoderef`]) once it is taken.
     pub(crate) fn adjust_autoderef(&mut self, e: ExprId, steps: &[Step], n: usize) {
         for s in steps.iter().take(n + 1).skip(1) {
             let kind = AdjustKind::Deref { overloaded: if s.overloaded { Some(Mutbl::Not) } else { None } };
