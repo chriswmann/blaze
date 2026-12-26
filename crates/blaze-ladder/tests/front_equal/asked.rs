@@ -303,6 +303,10 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        self.inner.c_abi()
+    }
+
     fn nounwind(&self, key: ItemKey) -> Option<bool> {
         let r = self.inner.nounwind(key);
         self.note(format_args!("nounwind {key:?}"), |o| write!(o, "{r:?}"));

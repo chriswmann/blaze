@@ -10,6 +10,8 @@ use blaze_lir::Ty;
 use blaze_lir::builder::{Facts, Param};
 use blaze_lir::func::{Ext, ParamKind};
 
+use crate::cabi::{CAbi, Class};
+
 /// How one value crosses a call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pass {
@@ -26,9 +28,78 @@ pub enum Pass {
     /// C: a composite past 16 bytes by the address of a copy (`byval`), a result through
     /// `sret`.
     Memory { size: u32, align: u8 },
-    /// C: a composite of `size` (1 to 16) bytes in `size.div_ceil(8)` `i64` registers, the
-    /// last read at a width inside the size.
-    Words { size: u32 },
+    /// C: a composite of `size` (1 to 16) bytes in `size.div_ceil(8)` registers, the last read
+    /// at a width inside the size.
+    Words { size: u32, regs: WordRegs },
+}
+
+/// The registers of a [`Pass::Words`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WordRegs {
+    /// AAPCS64: `i64`s.
+    Gprs,
+    /// System V: an `f64` where `sse` says so and an `i64` otherwise; two of them are both in
+    /// registers or both on the stack ([`ParamKind::Lead`]), aligned to `1 << align` there.
+    SysV { sse: [bool; 2], align: u8 },
+}
+
+impl WordRegs {
+    /// The type of word `k`.
+    pub fn ty(self, k: u32) -> Ty {
+        match self {
+            WordRegs::SysV { sse, .. } if sse.get(k as usize) == Some(&true) => Ty::F64,
+            WordRegs::Gprs | WordRegs::SysV { .. } => Ty::I64,
+        }
+    }
+
+    /// Word `k` of `n` as a parameter.
+    fn param(self, k: u32, n: u32) -> Param {
+        let plain = Param::of(self.ty(k));
+        match self {
+            WordRegs::SysV { align, .. } if k == 0 && n == 2 => {
+                let align = if align > 3 { align } else { 0 };
+                Param { kind: ParamKind::Lead, facts: Facts { align, ..plain.facts }, ..plain }
+            }
+            _ => plain,
+        }
+    }
+}
+
+/// How a C value of `class` crosses a call: the one mapping both builders use. `scalar` is the
+/// LIR type of its scalar layout (`None`: it has none), `agg` as [`Pass::Scalar`]'s, `wide` its
+/// [`Pass::Wide`] when it is a wide pointer. An `Err` is what blaze does not pass, by name.
+pub fn c_pass(abi: CAbi, class: Class, scalar: Option<Ty>, agg: bool, wide: Option<Pass>) -> Result<Pass, &'static str> {
+    let memory = |size: u64, align| match u32::try_from(size) {
+        Ok(size) => Ok(Pass::Memory { size, align }),
+        Err(_) => Err("a composite past 4 GiB"),
+    };
+    let scalar = scalar.ok_or("a C scalar class of a type with no scalar (a build bug)");
+    Ok(match class {
+        Class::Ignore => Pass::Ignore,
+        // System V: two general registers, or the stack whole, 16-aligned (the emitter's
+        // `sysv_places`), and back in rax:rdx.
+        Class::Int { size: 16, .. } if abi == CAbi::SysV64 => Pass::Scalar { ty: scalar?, ext: Ext::None, agg },
+        Class::Int { size: 16, .. } => return Err("a 128-bit integer (a register pair)"),
+        // Apple widens an integer under 32 bits (`cabi::Ext`), and so does clang on x86-64,
+        // whose callees read the 32-bit register.
+        Class::Int { size, signed } => {
+            let ext = match (size < 4, signed) {
+                (true, true) => Ext::Sext,
+                (true, false) => Ext::Zext,
+                (false, _) => Ext::None,
+            };
+            Pass::Scalar { ty: scalar?, ext, agg }
+        }
+        // AAPCS64 6.8 C.1 and 6.9: a float takes one SIMD register, which the LIR float scalar
+        // of its type stands for at the call. System V: one SSE register.
+        Class::Float { .. } => Pass::Scalar { ty: scalar?, ext: Ext::None, agg },
+        Class::Hfa { .. } => return Err("a homogeneous float aggregate (the SIMD registers are not built)"),
+        Class::Composite { size, align } if size > 16 || abi == CAbi::SysV64 => memory(size, align)?,
+        // AAPCS64 C.8 starts it at an even register, which a run of `i64`s cannot say.
+        Class::Composite { align: 4.., .. } => return Err("a 16-byte-aligned composite (an even register pair)"),
+        Class::Composite { size, .. } => wide.unwrap_or(Pass::Words { size: size as u32, regs: WordRegs::Gprs }),
+        Class::Eightbytes { size, align, sse } => wide.unwrap_or(Pass::Words { size: u32::from(size), regs: WordRegs::SysV { sse, align } }),
+    })
 }
 
 /// Pushes the lowered signature of passes `inputs` (with optional [`blaze_lir::func::ParamFactsRec`]
@@ -52,9 +123,9 @@ fn fill_sig(
             push_ret(Param::of(Ty::PTR));
             push_ret(Param::of(metadata));
         }
-        Pass::Words { size } => {
-            for _ in 0..size.div_ceil(8) {
-                push_ret(Param::of(Ty::I64));
+        Pass::Words { size, regs } => {
+            for k in 0..size.div_ceil(8) {
+                push_ret(Param::of(regs.ty(k)));
             }
         }
     }
@@ -85,9 +156,10 @@ fn fill_sig(
                 }
                 push_param(Param::of(metadata));
             }
-            Pass::Words { size } => {
-                for _ in 0..size.div_ceil(8) {
-                    push_param(Param::of(Ty::I64));
+            Pass::Words { size, regs } => {
+                let n = size.div_ceil(8);
+                for k in 0..n {
+                    push_param(regs.param(k, n));
                 }
             }
         }

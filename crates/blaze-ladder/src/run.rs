@@ -1145,6 +1145,10 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         self.0.nounwind(owner)
     }
 
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        self.0.c_abi()
+    }
+
     fn fn_attrs(&self, owner: ItemKey) -> blaze_lir::func::FnAttrs {
         self.0.fn_attrs(owner)
     }
@@ -4245,6 +4249,7 @@ mod missing_record_retry_tests {
         fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> { FrontEnd::type_names(&self.inner) }
         fn left_out(&self, _key: ItemKey) -> Option<&str> { self.left_out_why }
         fn nounwind(&self, key: ItemKey) -> Option<bool> { FrontEnd::nounwind(&self.inner, key) }
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> { FrontEnd::c_abi(&self.inner) }
         fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs { FrontEnd::fn_attrs(&self.inner, key) }
         fn track_caller(&self, key: ItemKey) -> Option<bool> { FrontEnd::track_caller(&self.inner, key) }
         fn rust_start(&self) -> Option<&crate::front2::start::RustStart> { FrontEnd::rust_start(&self.inner) }

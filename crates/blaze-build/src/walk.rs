@@ -4156,11 +4156,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         let refuse = |why| BuildError::CAbi { item, why };
         let adts = self.adts;
+        let abi = adts.c_abi().ok_or(refuse("anything for a target whose C convention the front end does not say"))?;
         let class = {
             let mut cx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
             self.ls.of(g, &mut cx).map_err(CAbiError::Layout).and_then(|id| {
                 let base = self.ls.get(id).call_ty;
-                cabi::class_of(&mut self.ls, base, &mut cx, self.alloc)
+                cabi::class_of(abi, &mut self.ls, base, &mut cx, self.alloc)
             })
         };
         let class = class.map_err(|error| match error {
@@ -4170,62 +4171,28 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             },
             CAbiError::Refused { why, .. } => refuse(why),
             CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
+            CAbiError::NotAapcs => malformed("a System V class where an AAPCS64 one is assigned"),
         })?;
-        Ok(match class {
-            Class::Ignore => Pass::Ignore,
-            Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
-            // A scalar, or a one-scalar aggregate (a newtype) read and written at offset 0;
-            // Apple widens an integer under 32 bits (`cabi::Ext`).
-            Class::Int { size, signed } => {
-                let ext = match (size < 4, signed) {
-                    (true, true) => Ext::Sext,
-                    (true, false) => Ext::Zext,
-                    (false, _) => Ext::None,
-                };
-                match repr {
-                    Repr::Agg(_) => {
-                        let id = self.ls_of(g).map_err(|error| match error {
-                            TyErr::Unsupported(why) | TyErr::Malformed(why) => refuse(why),
-                            TyErr::Other(error) => error,
-                        })?;
-                        let s = self.ls.get(id).scalar.ok_or(malformed("a C integer class of a type with no scalar"))?;
-                        Pass::Scalar { ty: prim_ty(s.prim), ext, agg: true }
-                    }
-                    _ => {
-                        let ty = repr.scalar().ok_or(malformed("a scalar of no type"))?;
-                        Pass::Scalar { ty, ext, agg: false }
-                    }
-                }
+        // A scalar, or a one-scalar aggregate (a newtype) read and written at offset 0.
+        let agg = matches!(repr, Repr::Agg(_));
+        let scalar = match agg {
+            true => {
+                let id = self.ls_of(g).map_err(|error| match error {
+                    TyErr::Unsupported(why) | TyErr::Malformed(why) => refuse(why),
+                    TyErr::Other(error) => error,
+                })?;
+                self.ls.get(id).scalar.map(|s| prim_ty(s.prim))
             }
-            // AAPCS64 6.8 C.1 and 6.9: a float (half, single, double or quad precision) takes
-            // one SIMD register, `v[NSRN]`, which the LIR float scalar of its type stands for
-            // at the call; a one-float newtype is its float, read and written at offset 0.
-            Class::Float { .. } => match repr {
-                Repr::Agg(_) => {
-                    let id = self.ls_of(g).map_err(|error| match error {
-                        TyErr::Unsupported(why) | TyErr::Malformed(why) => refuse(why),
-                        TyErr::Other(error) => error,
-                    })?;
-                    let s = self.ls.get(id).scalar.ok_or(malformed("a C float class of a type with no scalar"))?;
-                    Pass::Scalar { ty: prim_ty(s.prim), ext: Ext::None, agg: true }
-                }
-                _ => {
-                    let ty = repr.scalar().ok_or(malformed("a scalar of no type"))?;
-                    Pass::Scalar { ty, ext: Ext::None, agg: false }
-                }
+            false => repr.scalar(),
+        };
+        let wide = match class {
+            Class::Composite { .. } | Class::Eightbytes { .. } => match self.rust_pass(repr)? {
+                wide @ Pass::Wide { .. } => Some(wide),
+                _ => None,
             },
-            Class::Hfa { .. } => return Err(refuse("a homogeneous float aggregate (the SIMD registers are not built)")),
-            Class::Composite { size, align } if size > 16 => {
-                let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                Pass::Memory { size, align }
-            }
-            // AAPCS64 C.8 starts it at an even register, which a run of `i64`s cannot say.
-            Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
-            Class::Composite { size, .. } => match self.rust_pass(repr)? {
-                wide @ Pass::Wide { .. } => wide,
-                _ => Pass::Words { size: size as u32 },
-            },
-        })
+            _ => None,
+        };
+        crate::abi::c_pass(abi, class, scalar, agg, wide).map_err(refuse)
     }
 
     /// The lowered signature of passes `inputs` and `ret`: a result pointer first (Rust's plain
@@ -4248,8 +4215,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// The `size` (1 to 8) bytes at `at`, `start` bytes into a value aligned to `align`, as a
     /// zero-extended `i64`: loads of falling powers of two inside the size, so no byte past
-    /// the value is read (12 bytes are an `i64`, then an `i32`).
-    fn read_word(&mut self, at: (Value, i32), start: u32, size: u32, align: u8) -> Result<Value, BuildError> {
+    /// the value is read (12 bytes are an `i64`, then an `i32`); its bits as `reg` (an `i64` or
+    /// an `f64`).
+    fn read_word(&mut self, reg: Ty, at: (Value, i32), start: u32, size: u32, align: u8) -> Result<Value, BuildError> {
         let mut word = None;
         let mut off = 0u32;
         while off < size {
@@ -4268,12 +4236,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             });
             off += 1 << log;
         }
-        word.ok_or(malformed("a C register of no bytes"))
+        let word = word.ok_or(malformed("a C register of no bytes"))?;
+        Ok(if reg == Ty::I64 { word } else { self.b.convert(Op::Bitcast, Flags::NONE, reg, word) })
     }
 
-    /// Writes the low `size` (1 to 8) bytes of `i64` `word` at `at`, `start` bytes into a value
+    /// Writes the low `size` (1 to 8) bytes of `word` (an `i64`, or an `f64`'s bits) at `at`, `start` bytes into a value
     /// aligned to `align`, in stores of falling powers of two inside the size.
     fn write_word(&mut self, word: Value, at: (Value, i32), start: u32, size: u32, align: u8) {
+        let word = if self.b.ty(word) == Ty::I64 { word } else { self.b.convert(Op::Bitcast, Flags::NONE, Ty::I64, word) };
         let mut off = 0u32;
         while off < size {
             let log = (31 - (size - off).leading_zeros()).min(3);
@@ -4329,14 +4299,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 push(self.b.load(Ty::PTR, Flags::NONE, ptr, off, attrs));
                 push(self.b.load(metadata, Flags::NONE, ptr, off + 8, attrs));
             }
-            Pass::Words { size } => {
+            Pass::Words { size, regs } => {
                 let at = self.place(v, repr)?;
                 if fresh(v) {
                     made = self.whole_slot(at);
                 }
                 let align = self.size_align(repr).1;
                 for k in 0..size.div_ceil(8) {
-                    push(self.read_word(at, k * 8, (size - k * 8).min(8), align)?);
+                    push(self.read_word(regs.ty(k), at, k * 8, (size - k * 8).min(8), align)?);
                 }
             }
         }
@@ -4370,7 +4340,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.b.store(Flags::NONE, one()?, ptr, off + 8, attrs);
                 V::Place(ptr, off)
             }
-            Pass::Words { size } => {
+            Pass::Words { size, .. } => {
                 let at = self.temp(repr);
                 let align = self.size_align(repr).1;
                 for k in 0..size.div_ceil(8) {

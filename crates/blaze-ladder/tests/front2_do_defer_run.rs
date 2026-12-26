@@ -272,6 +272,10 @@ impl LayoutFacts for ProgramAdts<'_, '_> {
 }
 
 impl Adts for ProgramAdts<'_, '_> {
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        Some(blaze_build::cabi::CAbi::Aapcs64)
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         self.0.adt(key)
     }

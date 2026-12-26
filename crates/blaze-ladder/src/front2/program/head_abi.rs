@@ -82,6 +82,15 @@ pub(super) enum SysV64 {
     Refused,
 }
 
+/// The C calling convention of the target of the program whose own crate is crate 0 of `names`:
+/// System V where [`SysV64::of_atoms`] says so, and AAPCS64's rules on every other target.
+pub(super) fn c_abi<'n, S: crate::front2::source::NamesSource<'n>>(names: S) -> Option<blaze_build::cabi::CAbi> {
+    names.cfg_atoms(0).map(|atoms| match SysV64::of_atoms(atoms) {
+        SysV64::IsC => blaze_build::cabi::CAbi::SysV64,
+        SysV64::Refused => blaze_build::cabi::CAbi::Aapcs64,
+    })
+}
+
 impl SysV64 {
     /// Read from crate `lib`'s cfg atoms (`target_arch`, `target_os`), the facts the crate's
     /// key already holds.

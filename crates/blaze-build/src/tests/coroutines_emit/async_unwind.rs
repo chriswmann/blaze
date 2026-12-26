@@ -60,6 +60,10 @@ struct UnwindAdts<'r, 'a> {
 }
 
 impl Adts for UnwindAdts<'_, '_> {
+    fn c_abi(&self) -> Option<crate::cabi::CAbi> {
+        Some(crate::cabi::CAbi::Aapcs64)
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         Adts::adt(self.inner, key)
     }

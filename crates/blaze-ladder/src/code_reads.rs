@@ -1173,6 +1173,11 @@ impl Adts for Recorded<'_, '_> {
         self.world.panic()
     }
 
+    /// The target's, which every code record's key holds: no read of its own.
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        self.world.c_abi()
+    }
+
     fn nounwind(&self, owner: ItemKey) -> Option<bool> {
         let answer = self.world.nounwind(owner);
         self.log.ask(ReadKind::Nounwind, owner, 0, &[], Ok(self::answer(ReadKind::Nounwind, &answer)));

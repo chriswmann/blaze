@@ -2107,6 +2107,7 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
     fn overflow_checks(&self) -> OverflowChecks { self.front.overflow_checks() }
     fn ub_checks(&self) -> blaze_build::UbChecks { self.front.ub_checks() }
     fn panic(&self) -> blaze_build::Panic { self.front.panic() }
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> { self.front.c_abi() }
     fn facts(&self) -> &dyn blaze_build::layout::LayoutFacts { self }
     fn int_lit(&self, owner: ItemKey, expr: blaze_typeck::ExprId) -> Option<u128> { self.front.int_lit(owner, expr) }
     fn int_pat(&self, owner: ItemKey, pat: blaze_typeck::PatId) -> Option<u128> { self.front.int_pat(owner, pat) }

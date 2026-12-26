@@ -1536,3 +1536,20 @@ crate that showed it.
   pointers are one run at the end of `Data` (`Image::terms`), named by `DT_FINI_ARRAY` in a
   release executable and in the dev path's shared object. Mach-O's `__mod_term_func` is still
   refused. Open: a priority (`.init_array.101`, `.fini_array.101`) is laid in link order, not sorted.
+- **Fixed: a native build refused every `#[linkage = "weak"]` fn** (compiler_builtins'
+  `__umodti3`, called by aws-lc's C). It stands where the program has no strong Rust definition
+  of its symbol; where it has one, the weak fn is refused by name. Open: sending its calls to the
+  strong one; a strong definition in a linked C library beside a weak Rust fn that Rust calls
+  directly (the direct call keeps the weak one); a Rust `extern` declaration of a symbol only a
+  weak fn defines (`export_shim` skips weak definitions); weak statics.
+- **Fixed: `extern "C"` signatures on x86-64 followed AArch64's rules.** A C aggregate of up to 16
+  bytes went in general registers whatever its fields, so a struct holding a float and C disagreed
+  silently; larger ones and 128-bit integers were refused. `cabi.rs` `sysv_class` now classifies by
+  eightbyte, `ParamKind::Lead` keeps a pair whole (registers or stack), `byval` and the `sret`
+  pointer in `rax` are built, and a signed 8- or 16-bit argument is widened to 32 bits for clang's
+  callees. Checked with a project of 68 signatures, C to Rust and Rust to C, each side comparing
+  what it received (release and dev, 0 wrong). It needs the pinned clang, so it is not in
+  `harness/programs/`. Refused by name: `repr(simd)` vectors, an `f128` in an aggregate, enums with
+  fields, an eightbyte of padding alone. A wide pointer (`&str`, not FFI-safe) may still straddle.
+- **Fixed: a narrow x86-64 parameter kept in the frame held its caller's upper bits.** Only one kept
+  in a register was cut to its width, so a C caller's sign-extended `i8` compared unequal.

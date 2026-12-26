@@ -271,6 +271,9 @@ pub trait FrontEnd {
     /// call of it never unwinds. `None`: not tabled; the builder then refuses an `extern` body
     /// under `panic = unwind` by name.
     fn nounwind(&self, key: ItemKey) -> Option<bool>;
+    /// The C calling convention of the program's target, from its own crate's cfg. `None`: the
+    /// names do not say, and every `extern "C"` signature is refused by name.
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi>;
     /// Function code-generation attributes (`#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]`).
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs;
     /// Whether fn `key` is `#[track_caller]`: its own signature says so, or it is a trait

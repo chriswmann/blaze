@@ -44,6 +44,10 @@ impl LayoutFacts for World {
 }
 
 impl Adts for World {
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        Some(blaze_build::cabi::CAbi::Aapcs64)
+    }
+
     fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
         None
     }
@@ -432,6 +436,10 @@ impl LayoutFacts for RichWorld<'_> {
 }
 
 impl Adts for RichWorld<'_> {
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        Some(blaze_build::cabi::CAbi::Aapcs64)
+    }
+
     fn adt(&self, k: ItemKey) -> Option<Adt<'_>> {
         LayoutFacts::adt(self, k)
     }
@@ -841,6 +849,10 @@ fn promoted_const_loads_data_row_and_executes() {
         fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
     }
     impl Adts for PromotedWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
@@ -916,6 +928,10 @@ fn closure_fn_pointer_cast_emits_call_once_ref_and_executes() {
         }
     }
     impl Adts for ClosureWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
@@ -1017,6 +1033,10 @@ fn track_caller_receives_forwards_and_materializes_location() {
         fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
     }
     impl Adts for TrackWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, k: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, k) }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
@@ -1195,6 +1215,10 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
     }
 
     impl Adts for ShimWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> blaze_build::OverflowChecks { blaze_build::OverflowChecks::Off }
@@ -1448,6 +1472,10 @@ fn builtin_clone_from_and_test_report_shims_build_and_verify() {
     }
 
     impl Adts for W {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
@@ -1621,6 +1649,10 @@ fn custom_dst_struct_unsized_tail_drop_glue_builds_and_verifies() {
     }
 
     impl Adts for DstWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
@@ -1737,6 +1769,10 @@ fn c_variadic_def_call_and_va_arg_build_and_verify() {
     }
 
     impl Adts for VaWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
@@ -1861,6 +1897,10 @@ fn become_explicit_tail_call_emits_tail_call_and_reuses_ref_params() {
     }
 
     impl Adts for TailWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
@@ -2170,6 +2210,10 @@ fn coroutine_state_machine_executes_poll_resume_cancel_and_panics() {
     }
 
     impl Adts for CoroWorld<'_> {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, k: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, k) }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn panic(&self) -> Panic { Panic::Abort }

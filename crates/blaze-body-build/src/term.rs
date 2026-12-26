@@ -150,15 +150,15 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 let values = self.wide_values(x)?;
                 self.b.ret(&values);
             }
-            Pass::Words { size } => {
+            Pass::Words { size, regs } => {
                 let place = self.v.local_place(blaze_body::Local(0));
                 let (x, _) = self.operand(Operand::Move(place))?;
                 let lay = *self.lays.first().ok_or(self.malformed("a body without its return local"))?;
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(ptr, off, 0, size.min(8), align)?;
+                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
                 if size > 8 {
-                    let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
+                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
                     self.b.ret(&[w0, w1]);
                 } else {
                     self.b.ret(&[w0]);
@@ -293,13 +293,13 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 };
                 out.push(self.addr(ptr, off));
             }
-            Pass::Words { size } => {
+            Pass::Words { size, regs } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(ptr, off, 0, size.min(8), align)?;
+                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
                 out.push(w0);
                 if size > 8 {
-                    let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
+                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
                     out.push(w1);
                 }
             }
@@ -692,7 +692,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         values.push(ptr);
                         ResultTo::Memory { dest, lay, temp }
                     }
-                    Pass::Words { size } => ResultTo::Words { dest, lay, size },
+                    Pass::Words { size, .. } => ResultTo::Words { dest, lay, size },
                 };
                 (rpass, result)
             }

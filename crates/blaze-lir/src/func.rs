@@ -316,10 +316,14 @@ pub enum ParamKind {
     Sret,
     /// A C aggregate copied onto the stack (`PassMode::OnStack`): `byval(size, align)`.
     Byval,
+    /// The first eightbyte of a System V C aggregate of two: this parameter and the next are
+    /// both in registers or, where either finds none left, both on the stack (AMD64 psABI
+    /// 3.2.3), 16-aligned there when `align` says so. A plain value otherwise.
+    Lead,
 }
 
 impl ParamKind {
-    pub const ALL: [ParamKind; 3] = [ParamKind::Value, ParamKind::Sret, ParamKind::Byval];
+    pub const ALL: [ParamKind; 4] = [ParamKind::Value, ParamKind::Sret, ParamKind::Byval, ParamKind::Lead];
 
     pub const fn from_byte(byte: u8) -> Option<ParamKind> {
         match (byte as usize) < ParamKind::ALL.len() {
@@ -333,6 +337,7 @@ impl ParamKind {
             ParamKind::Value => "",
             ParamKind::Sret => "sret",
             ParamKind::Byval => "byval",
+            ParamKind::Lead => "lead",
         }
     }
 }

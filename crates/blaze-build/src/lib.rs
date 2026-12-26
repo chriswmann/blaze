@@ -344,6 +344,12 @@ pub trait Adts {
         Panic::Abort
     }
 
+    /// The C calling convention of the program's target. `None`, the default: not said, and an
+    /// `extern "C"` signature is refused by name.
+    fn c_abi(&self) -> Option<cabi::CAbi> {
+        None
+    }
+
     /// Whether the body of fn item `owner` may not unwind (walk/nounwind.rs): its own ABI is of
     /// the Reference's "non-unwinding" category ("C", "system", ...: not "Rust", not one ending
     /// in "-unwind"), or it is `#[rustc_nounwind]`. `None`: not said; then a Rust body unwinds

@@ -77,7 +77,7 @@ impl<'n> ExportBindings<'n> {
         self.resolved.clear();
     }
 
-    fn read<S: NamesSource<'n>>(&mut self, owner: Option<ItemKey>, names: S) -> Result<(), Front2Refusal> {
+    pub(super) fn read<S: NamesSource<'n>>(&mut self, owner: Option<ItemKey>, names: S) -> Result<(), Front2Refusal> {
         if self.reads.is_empty() {
             for krate in 0..names.crate_count() {
                 let Some(key) = names.crate_key(krate) else {
@@ -423,6 +423,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// `BuildAbi`: "C"/"system" nounwind, "Rust"/"rust-call"/"-unwind" not) or
     /// `#[rustc_nounwind]`, as `Front2Program`'s, falling back to the signature when no row is
     /// made yet.
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        crate::front2::program::head_abi::c_abi(self.front.names)
+    }
+
     fn nounwind(&self, key: ItemKey) -> Option<bool> {
         let tabled = self.rows.by_key.get(&key).and_then(|&i| self.rows.nounwind.get(i as usize).copied());
         super::seam_rules::nounwind_from(tabled, self.front.names, &self.front.keys, &self.store, key)

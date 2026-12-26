@@ -18,7 +18,7 @@ const F64: PNode = PNode::Float(FloatTy::F64);
 fn class(w: &World, g: &mut G, ty: PTy) -> Result<Class, CAbiError> {
     let mut ls = Layouts::new_in(Global);
     let mut cx = LayoutCx { ground: &mut g.t, facts: w, scratch: Alloc::global() };
-    class_of(&mut ls, ty, &mut cx, Global)
+    class_of(crate::cabi::CAbi::Aapcs64, &mut ls, ty, &mut cx, Global)
 }
 
 fn locs(args: &[Class], variadic_from: Option<usize>, platform: Platform) -> Vec<ArgLoc> {
@@ -168,4 +168,46 @@ fn apple_extends_small_integers_and_stacks_variadic_arguments() {
     ]);
     // AAPCS64 passes variadic arguments as any other.
     assert_eq!(locs(&args, Some(1), Platform::Aapcs), [gpr(0, 1), gpr(1, 1), gpr(2, 1), fpr(0, 1)]);
+}
+
+/// The class of `ty` under System V.
+fn sysv(w: &World, g: &mut G, ty: PTy) -> Result<Class, CAbiError> {
+    let mut ls = Layouts::new_in(Global);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: w, scratch: Alloc::global() };
+    class_of(crate::cabi::CAbi::SysV64, &mut ls, ty, &mut cx, Global)
+}
+
+/// AMD64 psABI 3.2.3, "Classification": an eightbyte is INTEGER if any scalar in it is, else
+/// SSE; more than two eightbytes, or an unaligned field, is memory.
+#[test]
+fn system_v_classes_each_eightbyte() {
+    let c = ReprAttrs { c: true, ..ReprAttrs::RUST };
+    let mut w = World::default();
+    let two = |size, sse| Class::Eightbytes { size, align: if size == 16 { 3 } else { 2 }, sse };
+    let cases = [
+        (w.strukt(0, &[F::Leaf(F32), F::Leaf(F32)], c), two(8, [true, false])),
+        (w.strukt(0, &[F::Leaf(F32), F::Leaf(F32), F::Leaf(F32)], c), two(12, [true, true])),
+        // An `f32` beside a `u32` shares its eightbyte: INTEGER.
+        (w.strukt(0, &[F::Leaf(F32), F::Leaf(U32)], c), two(8, [false, false])),
+        (w.strukt(0, &[F::Leaf(F64), F::Leaf(U32)], c), two(16, [true, false])),
+        (w.strukt(0, &[F::Leaf(U32), F::Leaf(F64)], c), two(16, [false, true])),
+        (w.strukt(0, &[F::Leaf(U64), F::Leaf(U64)], c), two(16, [false, false])),
+        (w.strukt(0, &[F::Leaf(F64), F::Leaf(F64), F::Leaf(F64)], c), Class::Composite { size: 24, align: 3 }),
+        // A union's fields share its eightbyte.
+        (w.def(AdtKind::Union, 0, &[&[F::Leaf(U64), F::Leaf(F64)]], c), Class::Eightbytes { size: 8, align: 3, sse: [false, false] }),
+        (w.def(AdtKind::Union, 0, &[&[F::Leaf(F32), F::Leaf(F64)]], c), Class::Eightbytes { size: 8, align: 3, sse: [true, false] }),
+    ];
+    let mut g = G::new();
+    for (key, want) in cases {
+        let t = g.adt(key, &[]);
+        assert_eq!(sysv(&w, &mut g, t).unwrap(), want, "{key:?}");
+    }
+    let f32_ = g.n(F32);
+    let arr3 = g.array(f32_, 3);
+    assert_eq!(sysv(&w, &mut g, arr3).unwrap(), two(12, [true, true]), "an array's elements at their strides");
+    let u128_ = g.n(PNode::Uint(UintTy::U128));
+    assert_eq!(sysv(&w, &mut g, u128_).unwrap(), Class::Int { size: 16, signed: false });
+    let data = w.def(AdtKind::Enum, 0, &[&[F::Leaf(U32)], &[]], c);
+    let t = g.adt(data, &[]);
+    assert!(matches!(sysv(&w, &mut g, t), Err(CAbiError::Refused { why: "an enum with fields", .. })));
 }

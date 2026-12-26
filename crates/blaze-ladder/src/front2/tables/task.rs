@@ -3873,6 +3873,10 @@ mod kept_body_tests {
     }
 
     impl<P: crate::seam::FrontEnd> blaze_build::Adts for OracleAdts<'_, P> {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            self.0.c_abi()
+        }
+
         fn adt(&self, key: ItemKey) -> Option<blaze_typeck::Adt<'_>> {
             self.program.adt(key)
         }

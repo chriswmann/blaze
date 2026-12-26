@@ -644,6 +644,10 @@ mod d119_oracle_parity {
     }
 
     impl Adts for OracleWorld<'_> {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, k: ItemKey) -> Option<Adt<'_>> {
             LayoutFacts::adt(self, k)
         }

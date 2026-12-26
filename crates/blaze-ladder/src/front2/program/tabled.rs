@@ -96,6 +96,7 @@ fn row<'n>(
             why: "`#[linkage = \"extern_weak\"]` is only supported on foreign statics".into(),
         });
     }
+    symbols.weak_stands(names, roots, path, store.work_alloc())?;
     let (at, foreign) = super::head_abi::placed_fn(names, store, key, head.lib).map_err(|_| Front2Refusal::Unplaced { function: function() })?;
     // A fn an `extern` block in a BODY declares is foreign as a module-level one is: the
     // names library places no local item, so its block's ABI and its declared name are the

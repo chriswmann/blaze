@@ -547,6 +547,11 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 why: "`#[linkage = \"extern_weak\"]` is only supported on foreign statics".into(),
             }));
         }
+        if symbols.weak {
+            // Its own record reads every crate's exports: a strong one written later refuses it.
+            self.export_bindings.get_mut().read(Some(key), self.front.names).map_err(&refuse)?;
+            symbols.weak_stands(self.front.names, self.export_roots.as_slice(), &path, self.alloc).map_err(&refuse)?;
+        }
         let (at, foreign) = self.placed_of(key, lib, &path)?;
         let local = |why: crate::front2::panic_entry::Refused| Front2Refusal::Attrs { function: Box::from(path.as_str()), why: why.form().into() };
         let foreign = foreign.or_else(|| crate::front2::panic_entry::local_abi(&self.store, key));

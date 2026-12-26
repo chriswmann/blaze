@@ -21,7 +21,7 @@ use blaze_code::record::{OWN_RELRO, Space};
 use blaze_int::Int;
 use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View, x86_target,
-    func::{AsmOperandKind, AsmPieceRec, AsmRec, BlockKind, Conv, IntrinsicId, ParamKind, RefId, RefKind, SigId},
+    func::{AsmOperandKind, AsmPieceRec, AsmRec, BlockKind, Conv, IntrinsicId, Ext, ParamKind, RefId, RefKind, SigId},
 };
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError, TierName};
@@ -403,21 +403,87 @@ struct Rel32Patch {
 /// order, a word each, a 128-bit integer whole and 16-aligned (and the register it did not take
 /// still free for a later argument). `Stack` offsets count from the first stacked byte: the
 /// caller's `[rsp]` at the call, the callee's `[rbp + 16]`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ArgAt {
     Gpr(XReg),
     Pair(XReg, XReg),
     Xmm(XReg),
     Stack(i32),
     StackPair(i32),
+    /// A `byval` aggregate of `size` bytes, in memory at the offset (AMD64 psABI 3.2.3).
+    Memory(i32, u32),
 }
 
-/// The places of arguments of types `tys` in order, and the stack bytes they take (a multiple
-/// of 16, the outgoing area's room).
-fn sysv_places<'a>(tys: impl Iterator<Item = Ty>, alloc: Alloc<'a>) -> (Vec<ArgAt, Alloc<'a>>, i32) {
+/// An argument as the convention places it: its type, and what its signature says of it.
+#[derive(Clone, Copy)]
+struct SysvArg {
+    ty: Ty,
+    kind: ParamKind,
+    size: u32,
+    align: u8,
+}
+
+/// Argument `k`, of type `ty`, of signature `sig` (past its parameters: a variadic value).
+fn sysv_arg(view: &View<'_>, sig: SigId, k: usize, ty: Ty) -> SysvArg {
+    let rec = view.sigs.get(sig.index()).and_then(|_| view.sig(sig).params.get(k));
+    let facts = rec.and_then(|p| view.facts(p));
+    SysvArg {
+        ty,
+        kind: rec.and_then(|p| ParamKind::from_byte(p.kind)).unwrap_or(ParamKind::Value),
+        size: facts.map_or(0, |f| f.size),
+        align: facts.map_or(0, |f| f.align),
+    }
+}
+
+/// The places of a call's arguments: `argc` of them from `args_at` of `extra`.
+fn sysv_call_places<'a>(view: &View<'_>, sig: SigId, args_at: usize, argc: usize, alloc: Alloc<'a>) -> (Vec<ArgAt, Alloc<'a>>, i32) {
+    sysv_places((0..argc).map(|k| sysv_arg(view, sig, k, ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k))))), alloc)
+}
+
+/// The places of the definition's own parameters.
+fn sysv_entry_places<'a>(view: &View<'_>, alloc: Alloc<'a>) -> (Vec<ArgAt, Alloc<'a>>, i32) {
+    let params = view.params(Block(0));
+    let sig = SigId(view.head.sig);
+    sysv_places(params.enumerate().map(|(k, p)| sysv_arg(view, sig, k, ty_at(view.tys, p))), alloc)
+}
+
+/// The places of `args` in order, and the stack bytes they take (a multiple of 16, the
+/// outgoing area's room).
+fn sysv_places<'a>(args: impl Iterator<Item = SysvArg>, alloc: Alloc<'a>) -> (Vec<ArgAt, Alloc<'a>>, i32) {
     let mut places: Vec<ArgAt, Alloc<'a>> = Vec::new_in(alloc);
     let (mut g, mut f, mut off) = (0usize, 0usize, 0i32);
-    for ty in tys {
+    let align_to = |off: i32, align: u8| {
+        let a = 1i32 << align.clamp(3, 12);
+        (off + a - 1) & !(a - 1)
+    };
+    let mut args = args.peekable();
+    // The second eightbyte of a `Lead` whose first found no room: on the stack beside it.
+    let mut stacked = false;
+    while let Some(SysvArg { ty, kind, size, align }) = args.next() {
+        if core::mem::take(&mut stacked) {
+            off += 8;
+            places.push(ArgAt::Stack(off - 8));
+            continue;
+        }
+        match kind {
+            ParamKind::Byval => {
+                off = align_to(off, align);
+                places.push(ArgAt::Memory(off, size));
+                off += i32::try_from(size.next_multiple_of(8)).unwrap_or(i32::MAX - off);
+                continue;
+            }
+            ParamKind::Lead => {
+                let sse = |ty: Ty| usize::from(is_fp_ty(ty).is_some());
+                let fps = sse(ty) + args.peek().map_or(0, |next| sse(next.ty));
+                if g + (2 - fps) > SYSV_ARG_GPR.len() || f + fps > SYSV_ARG_FP.len() {
+                    off = align_to(off, align) + 8;
+                    places.push(ArgAt::Stack(off - 8));
+                    stacked = true;
+                    continue;
+                }
+            }
+            ParamKind::Value | ParamKind::Sret => {}
+        }
         let at = if is_wide(ty) {
             if let Some(&[lo, hi]) = SYSV_ARG_GPR.get(g..g + 2) {
                 g += 2;
@@ -453,6 +519,15 @@ fn sysv_places<'a>(tys: impl Iterator<Item = Ty>, alloc: Alloc<'a>) -> (Vec<ArgA
         places.push(at);
     }
     (places, (off + 15) & !15)
+}
+
+/// Sign-extends the low `bits` of `r` to 32 when they are 8 or 16.
+fn sext_x64<A: Allocator>(buf: &mut Vec<u8, A>, r: XReg, bits: u32) {
+    match bits {
+        8 => x64::movsx_b(buf, r, r),
+        16 => x64::movsx_w(buf, r, r),
+        _ => {}
+    }
 }
 
 /// System V's return registers, taken in order by class: `rax` then `rdx` for an integer or
@@ -578,8 +653,15 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, site: X64Sig
     let sig = view.sig(sig_id);
     let (mut gpr_n, mut fp_n) = (0usize, 0usize);
     for p in sig.params {
-        if !matches!(ParamKind::from_byte(p.kind), Some(ParamKind::Value | ParamKind::Sret)) {
-            return Err(TierError::Refused { tier: TIER, inst, what: "byval parameter on x86-64" });
+        if ParamKind::from_byte(p.kind) == Some(ParamKind::Byval) {
+            // A copy on the stack, which a tail call has nowhere to make.
+            if site == X64SigSite::TailCall {
+                return Err(TierError::Refused { tier: TIER, inst, what: "a `byval` x86-64 tail-call argument" });
+            }
+            if Ty(p.ty) != Ty::PTR || view.facts(p).is_none_or(|f| f.size == 0 || f.size > 1 << 30) {
+                return Err(TierError::Refused { tier: TIER, inst, what: "a `byval` x86-64 parameter of no pointer or size" });
+            }
+            continue;
         }
         let ty = Ty(p.ty);
         if is_wide(ty) {
@@ -1566,7 +1648,8 @@ pub(crate) fn emit_sota_x64<'a>(
         };
         if let Some(args_at) = args_at {
             let argc = to_idx(at_u32(view.extra, args_at - 1));
-            let (_, stack) = sysv_places((0..argc).map(|k| ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)))), alloc);
+            let sig = SigId(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1));
+            let (_, stack) = sysv_call_places(&view, sig, args_at, argc, alloc);
             out_bytes = out_bytes.max(stack);
         }
     }
@@ -1582,6 +1665,20 @@ pub(crate) fn emit_sota_x64<'a>(
         slot_at.push(off);
         slot_cursor += u64::from(slot.size);
     }
+    // The result pointer of a C function that returns in memory, kept for its return, which
+    // gives it back in rax (AMD64 psABI 3.2.3, "Returning of Values").
+    let own_sig = view.sig(SigId(view.head.sig));
+    let sret_home = match own_sig.params.first().map(|p| ParamKind::from_byte(p.kind)) {
+        Some(Some(ParamKind::Sret)) => {
+            slot_cursor = slot_cursor.next_multiple_of(8);
+            let Ok(at) = i32::try_from(slot_cursor) else {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            };
+            slot_cursor += 8;
+            Some(at)
+        }
+        _ => None,
+    };
     let Ok(spill_base) = i32::try_from(slot_cursor.next_multiple_of(8)) else {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
     };
@@ -2059,7 +2156,7 @@ pub(crate) fn emit_sota_x64<'a>(
     }
 
     let entry_params = view.params(Block(0));
-    let (entry_places, entry_stack) = sysv_places((entry_params.start..entry_params.end).map(|p| ty_at(view.tys, p)), alloc);
+    let (entry_places, entry_stack) = sysv_entry_places(&view, alloc);
     for (k, &place) in entry_places.iter().enumerate() {
         if let ArgAt::Gpr(reg) | ArgAt::Xmm(reg) = place {
             set_at(&mut hint, entry_params.start + k, reg);
@@ -2519,18 +2616,28 @@ pub(crate) fn emit_sota_x64<'a>(
         }
     };
 
+    if let Some(at) = sret_home {
+        x64::store_disp(&mut code, 8, RDI, RSP, at);
+    }
+
     // Marshal SysV entry arguments into allocated regs/spills.
     let mut gpr_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     let mut xmm_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     let mut const_writes: Vec<(X64Loc, u64), Alloc<'a>> = Vec::with_capacity_in(8, alloc);
     {
-        let (places, _) = sysv_places((entry_params.start..entry_params.end).map(|p| ty_at(view.tys, p)), alloc);
+        let (places, _) = sysv_entry_places(&view, alloc);
         // Registers first, as one parallel move each class.
         for (k, &place) in places.iter().enumerate() {
             let p = entry_params.start + k;
             let dst = at_loc(&loc_of, p);
+            // A narrow parameter's upper bits are the caller's (AMD64 psABI 3.2.3 leaves them
+            // unsaid): cut in its argument register where it is kept in the frame, and below
+            // where it is kept in a register.
+            if let (ArgAt::Gpr(r), X64Loc::GprSpill(_)) = (place, dst) {
+                narrow_x64(&mut code, r, ty_at(view.tys, p).bits(64));
+            }
             match (place, dst) {
-                (_, X64Loc::None) | (ArgAt::Stack(_) | ArgAt::StackPair(_), _) => {}
+                (_, X64Loc::None) | (ArgAt::Stack(_) | ArgAt::StackPair(_) | ArgAt::Memory(..), _) => {}
                 (ArgAt::Pair(lo, hi), X64Loc::WideSpill(s)) => {
                     gpr_moves.push((X64Loc::GprSpill(s), X64Loc::Gpr(lo)));
                     gpr_moves.push((X64Loc::GprSpill(s + 1), X64Loc::Gpr(hi)));
@@ -2548,12 +2655,18 @@ pub(crate) fn emit_sota_x64<'a>(
         for (k, &place) in places.iter().enumerate() {
             let p = entry_params.start + k;
             let ty = ty_at(view.tys, p);
-            let (ArgAt::Stack(off) | ArgAt::StackPair(off)) = place else {
+            let (ArgAt::Stack(off) | ArgAt::StackPair(off) | ArgAt::Memory(off, _)) = place else {
                 continue;
             };
             let off = 16 + off;
             match (place, is_fp_ty(ty), at_loc(&loc_of, p)) {
                 (_, _, X64Loc::None) => {}
+                // The parameter is the address of the caller's copy.
+                (ArgAt::Memory(..), _, X64Loc::Gpr(r)) => x64::lea_base_disp(&mut code, true, r, RBP, off),
+                (ArgAt::Memory(..), _, X64Loc::GprSpill(s)) => {
+                    x64::lea_base_disp(&mut code, true, R10, RBP, off);
+                    x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s));
+                }
                 (ArgAt::StackPair(_), _, X64Loc::WideSpill(s)) => {
                     for w in [0, 8] {
                         x64::load_disp(&mut code, 8, R10, RBP, off + w);
@@ -6564,14 +6677,14 @@ pub(crate) fn emit_sota_x64<'a>(
                         let cv = at_u32(view.extra, at);
                         gpr_moves.push((X64Loc::Gpr(R11), at_loc(&loc_of, to_idx(cv))));
                     }
-                    let (places, _) = sysv_places((0..argc).map(|k| ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)))), alloc);
+                    let (places, _) = sysv_call_places(&view, sig_id, args_at, argc, alloc);
                     let fk = places.iter().filter(|p| matches!(p, ArgAt::Xmm(_))).count();
                     // Stacked arguments are written first, through r10 / xmm14, into the
                     // outgoing area (0.): the register moves after them may use either.
                     for (k, &place) in places.iter().enumerate() {
                         let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
-                        let (ArgAt::Stack(off) | ArgAt::StackPair(off)) = place else {
+                        let (ArgAt::Stack(off) | ArgAt::StackPair(off) | ArgAt::Memory(off, _)) = place else {
                             continue;
                         };
                         if is_tail {
@@ -6586,6 +6699,25 @@ pub(crate) fn emit_sota_x64<'a>(
                             }
                             (ArgAt::StackPair(_), _, _) => {
                                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 i128 argument without its home" });
+                            }
+                            // A `byval` aggregate: its bytes, by falling powers of two, through
+                            // xmm14 and r11 (an indirect callee is moved there after).
+                            (ArgAt::Memory(_, size), _, _) => {
+                                let from = load_gpr(&mut code, av, R10)?;
+                                let size = size.cast_signed();
+                                let mut at = 0i32;
+                                while size - at >= 16 {
+                                    x64::movdqu_load(&mut code, XMM14, from, at);
+                                    x64::movdqu_store(&mut code, XMM14, RSP, off + at);
+                                    at += 16;
+                                }
+                                for bytes in [8u8, 4, 2, 1] {
+                                    if (size - at) & i32::from(bytes) != 0 {
+                                        x64::load_disp(&mut code, bytes, R11, from, at);
+                                        x64::store_disp(&mut code, bytes, R11, RSP, off + at);
+                                        at += i32::from(bytes);
+                                    }
+                                }
                             }
                             (_, Some(double), _) => {
                                 let r = load_xmm(&mut code, av, double, XMM14)?;
@@ -6602,7 +6734,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         let avi = to_idx(av);
                         let src = at_loc(&loc_of, avi);
                         match place {
-                            ArgAt::Stack(_) | ArgAt::StackPair(_) => {}
+                            ArgAt::Stack(_) | ArgAt::StackPair(_) | ArgAt::Memory(..) => {}
                             // A 128-bit argument: its home's two words, in the one parallel move.
                             ArgAt::Pair(lo, hi) => {
                                 let X64Loc::WideSpill(s) = src else {
@@ -6627,6 +6759,14 @@ pub(crate) fn emit_sota_x64<'a>(
                     for &(dst, val) in const_writes.iter() {
                         if let X64Loc::Gpr(r) = dst {
                             x64::mov_imm64(&mut code, r, val);
+                        }
+                    }
+                    // A signed integer under 32 bits is widened to 32: clang's callees read `edi`
+                    // (blaze's own narrow every parameter as they read it).
+                    let params = view.sig(sig_id).params;
+                    for (p, &place) in params.iter().zip(places.iter()) {
+                        if let (ArgAt::Gpr(r), Some(Ext::Sext)) = (place, Ext::from_byte(p.ext)) {
+                            sext_x64(&mut code, r, Ty(p.ty).bits(64));
                         }
                     }
                     // A C-variadic callee reads in `al` how many vector registers hold
@@ -6977,6 +7117,15 @@ pub(crate) fn emit_sota_x64<'a>(
                                 _ => {}
                             }
                         }
+                    }
+                    if retc == 1
+                        && let Some(r) = own_sig.rets.first()
+                        && Ext::from_byte(r.ext) == Some(Ext::Sext)
+                    {
+                        sext_x64(&mut code, RAX, Ty(r.ty).bits(64));
+                    }
+                    if let Some(at) = sret_home {
+                        x64::load_disp(&mut code, 8, RAX, RSP, at);
                     }
                     emit_epilogue(&mut code);
                     x64::ret(&mut code);
@@ -7554,5 +7703,40 @@ mod tests {
             assert_eq!(emitted.code.last().copied(), Some(0xc3), "n={n}: inline x64 memmove must end in ret");
         }
 
+    }
+
+    /// AMD64 psABI 3.2.3, "Passing": the eightbytes of one aggregate are all in registers or all
+    /// on the stack, and an argument after a stacked one still takes the registers left.
+    #[test]
+    fn an_aggregate_of_two_eightbytes_never_straddles_registers_and_stack() {
+        use super::{ArgAt, R9, SysvArg, sysv_places};
+        use blaze_lir::func::ParamKind;
+        let of = |ty, kind| SysvArg { ty, kind, size: 0, align: 0 };
+        let int = of(Ty::I64, ParamKind::Value);
+        let sse = of(Ty::F64, ParamKind::Value);
+        let lead = of(Ty::I64, ParamKind::Lead);
+        let alloc = test_alloc();
+        // Five integers, then two integer eightbytes: one register is not enough, and the
+        // integer after them takes it.
+        let (at, bytes) = sysv_places([int, int, int, int, int, lead, int, int].into_iter(), alloc);
+        assert_eq!(&at[5..], &[ArgAt::Stack(0), ArgAt::Stack(8), ArgAt::Gpr(R9)]);
+        assert_eq!(bytes, 16);
+        // An integer and an SSE eightbyte with no integer register left: the SSE one is stacked
+        // too, and the double after it is still in xmm0.
+        let (at, _) = sysv_places([int, int, int, int, int, int, lead, sse, sse].into_iter(), alloc);
+        assert_eq!(&at[6..], &[ArgAt::Stack(0), ArgAt::Stack(8), ArgAt::Xmm(0)]);
+        // With room for both, each is in its own class's next register.
+        let (at, bytes) = sysv_places([lead, sse].into_iter(), alloc);
+        assert_eq!(at.as_slice(), &[ArgAt::Gpr(super::RDI), ArgAt::Xmm(0)]);
+        assert_eq!(bytes, 0);
+        // A 20-byte aggregate in memory takes 24 bytes and no register; a 16-aligned pair starts
+        // at a multiple of 16.
+        let byval = SysvArg { ty: Ty::PTR, kind: ParamKind::Byval, size: 20, align: 2 };
+        let aligned = SysvArg { align: 4, ..lead };
+        let (at, bytes) = sysv_places([byval, int, int, int, int, int, aligned, int].into_iter(), alloc);
+        assert_eq!(at[0], ArgAt::Memory(0, 20));
+        assert_eq!(at[1], ArgAt::Gpr(super::RDI));
+        assert_eq!(&at[6..], &[ArgAt::Stack(32), ArgAt::Stack(40)]);
+        assert_eq!(bytes, 48);
     }
 }

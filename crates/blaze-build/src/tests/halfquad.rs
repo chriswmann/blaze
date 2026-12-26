@@ -85,7 +85,7 @@ fn f16_f128_lits_and_abi() {
     let mut class = |t: PTy| {
         let mut ls = Layouts::new_in(Global);
         let mut cx = LayoutCx { ground: &mut g.t, facts: &lw, scratch: Alloc::global() };
-        class_of(&mut ls, t, &mut cx, Global).unwrap_or_else(|e| panic!("{t:?}: {e}"))
+        class_of(crate::cabi::CAbi::Aapcs64, &mut ls, t, &mut cx, Global).unwrap_or_else(|e| panic!("{t:?}: {e}"))
     };
     let (ch, cq, cq4) = (class(h), class(q), class(q4));
     assert_eq!((ch, cq, cq4), (Class::Float { size: 2 }, Class::Float { size: 16 }, Class::Hfa { count: 4, size: 16 }));

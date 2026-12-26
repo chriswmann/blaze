@@ -157,6 +157,10 @@ struct FmtAdts<'a> {
 }
 
 impl Adts for FmtAdts<'_> {
+    fn c_abi(&self) -> Option<crate::cabi::CAbi> {
+        Some(crate::cabi::CAbi::Aapcs64)
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         self.inner.adt(key)
     }

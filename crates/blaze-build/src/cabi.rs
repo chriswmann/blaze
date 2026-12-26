@@ -1,4 +1,8 @@
-//! The C calling convention on AArch64: where each argument and the result of an `extern "C"`
+//! The C calling conventions: AArch64's, below, and System V's on x86-64 ([`CAbi`]), whose
+//! classes are at [`sysv_class`] and whose registers the x86-64 emitter assigns (blaze-emit
+//! sota/x86_64.rs `sysv_places`).
+//!
+//! AArch64: where each argument and the result of an `extern "C"`
 //! call go, by the Procedure Call Standard for the Arm 64-bit Architecture (AAPCS64, release
 //! 2024Q3), sections 6.8 (parameter passing, stages A to C) and 6.9 (results), and Apple's
 //! arm64 variant ("Writing ARM64 code for Apple platforms"). The target is a value passed in
@@ -42,6 +46,15 @@ use blaze_typeck::{AdtKind, PNode, PTy};
 
 use crate::layout::{LayoutCx, LayoutError, Layouts, Prim, Tail};
 
+/// The C calling convention of a program's target.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CAbi {
+    /// AAPCS64 ([`class_of`]'s own rules).
+    Aapcs64,
+    /// System V on x86-64 (the AMD64 psABI, 3.2.3).
+    SysV64,
+}
+
 /// The target's variant of AAPCS64.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
@@ -61,8 +74,11 @@ pub enum Class {
     Float { size: u8 },
     /// `count` (1 to 4) floats of `size` bytes each.
     Hfa { count: u8, size: u8 },
-    /// Any other aggregate.
+    /// Any other aggregate; under System V one that goes in memory whatever its size.
     Composite { size: u64, align: u8 },
+    /// System V: an aggregate of 1 to 16 bytes in one register an eightbyte, an SSE one where
+    /// `sse` says so and a general one otherwise.
+    Eightbytes { size: u8, align: u8, sse: [bool; 2] },
 }
 
 /// Why a value has no place in a C call.
@@ -73,6 +89,8 @@ pub enum CAbiError {
     Refused { ty: PTy, why: &'static str },
     /// More than 2^31 bytes of stacked arguments.
     TooLarge,
+    /// [`assign`] was given a System V class.
+    NotAapcs,
 }
 
 impl fmt::Display for CAbiError {
@@ -80,6 +98,7 @@ impl fmt::Display for CAbiError {
         match self {
             CAbiError::Layout(e) => write!(f, "a C argument's type: {e}"),
             CAbiError::Refused { ty, why } => write!(f, "type {} in an `extern \"C\"` signature: blaze does not pass {why}", ty.0),
+            CAbiError::NotAapcs => f.write_str("a System V class was given to the AAPCS64 assignment (a build bug)"),
             CAbiError::TooLarge => f.write_str("a C call's stacked arguments pass 2 GiB"),
         }
     }
@@ -104,8 +123,95 @@ fn float_size(p: Prim) -> Option<u8> {
     }
 }
 
-/// The class of ground type `ty`.
-pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut LayoutCx<'_, '_>, scratch: A) -> Result<Class, CAbiError> {
+/// The class of aggregate `ty` of more than no bytes under System V (AMD64 psABI 3.2.3,
+/// "Classification"; rustc_target callconv/x86_64.rs `classify_arg`):
+/// - more than two eightbytes goes in memory (a vector, the one exception, is refused);
+/// - an unaligned field (a packed struct's) sends the whole in memory;
+/// - each eightbyte is INTEGER if any scalar in it is an integer or a pointer, else SSE. A
+///   union's fields share their eightbytes, so one integer field makes it INTEGER.
+///
+/// Refused by name: an enum with fields, a `repr(simd)` vector or an `f128` inside, and an
+/// eightbyte that is only padding (it takes no register, which a run of words cannot say).
+fn sysv_class<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut LayoutCx<'_, '_>, scratch: A) -> Result<Class, CAbiError> {
+    let refused = |why| CAbiError::Refused { ty, why };
+    let id = ls.of(ty, cx)?;
+    let whole = *ls.get(id);
+    let small = whole.size <= 16;
+    // Per eightbyte: `None` for padding, else whether it is SSE.
+    let mut words: [Option<bool>; 2] = [None; 2];
+    let mut memory = !small;
+    let mut stack: Vec<(PTy, u64), A> = Vec::new_in(scratch);
+    let mut parts: Vec<PTy, A> = Vec::new_in(scratch);
+    stack.push((ty, 0));
+    while let Some((t, off)) = stack.pop() {
+        let outer = ls.of(t, cx)?;
+        let t = ls.get(outer).call_ty;
+        let tid = ls.of(t, cx)?;
+        let l = *ls.get(tid);
+        if l.is_zst() {
+            continue;
+        }
+        let node = cx.ground.view().get(t).copied();
+        if let Some(PNode::Adt(key, _)) = node {
+            if cx.facts.repr(key).map_err(|m| LayoutError { ty: t, why: m.head() })?.simd {
+                return Err(refused("a `repr(simd)` vector (System V passes it in one SSE register, which blaze's C calls do not build yet)"));
+            }
+            if l.scalar.is_none() && matches!(cx.facts.adt(key).map(|a| a.kind), Some(AdtKind::Enum)) {
+                return Err(refused("an enum with fields"));
+            }
+        }
+        if !off.is_multiple_of(1u64 << l.align) {
+            memory = true;
+        }
+        let mut mark = |at: u64, size: u64, sse: bool| {
+            for k in at / 8..(at + size).div_ceil(8) {
+                if let Some(w) = usize::try_from(k).ok().and_then(|k| words.get_mut(k)) {
+                    *w = Some(w.unwrap_or(true) && sse);
+                }
+            }
+        };
+        if let Some(s) = l.scalar {
+            if small && s.prim == Prim::F128 {
+                return Err(refused("an `f128` inside an aggregate (one SSE register of two eightbytes)"));
+            }
+            mark(off, l.size, float_size(s.prim).is_some());
+            continue;
+        }
+        parts.clear();
+        ls.field_types(t, cx, &mut parts)?;
+        match (node, parts.first().copied()) {
+            (Some(PNode::Array(_, n)), Some(e)) => {
+                let n = cx.ground.view().value_u64(n).ok_or(refused("an array whose length is not a value"))?;
+                let eid = ls.of(e, cx)?;
+                let stride = ls.get(eid).size;
+                // At most 16 elements that hold a byte fit; a larger aggregate is walked only
+                // for a type refused by name, which its first element shows.
+                for i in 0..if small && stride > 0 { n.min(16) } else { n.min(1) } {
+                    stack.push((e, off + i * stride));
+                }
+            }
+            // A wide pointer: two words.
+            (_, None) => mark(off, 16, false),
+            _ => {
+                for (i, &p) in parts.iter().enumerate() {
+                    let at = u32::try_from(i).ok().and_then(|i| ls.field_offset(tid, i)).ok_or(refused("an aggregate whose field has no offset"))?;
+                    stack.push((p, off + at));
+                }
+            }
+        }
+    }
+    if memory {
+        return Ok(Class::Composite { size: whole.size, align: whole.align });
+    }
+    match (whole.size > 8, words) {
+        (false, [Some(a), _]) => Ok(Class::Eightbytes { size: whole.size as u8, align: whole.align, sse: [a, false] }),
+        (true, [Some(a), Some(b)]) => Ok(Class::Eightbytes { size: whole.size as u8, align: whole.align, sse: [a, b] }),
+        _ => Err(refused("an aggregate with an eightbyte of padding alone")),
+    }
+}
+
+/// The class of ground type `ty` under `abi`.
+pub fn class_of<A: Allocator + Copy>(abi: CAbi, ls: &mut Layouts<A>, ty: PTy, cx: &mut LayoutCx<'_, '_>, scratch: A) -> Result<Class, CAbiError> {
     let id = ls.of(ty, cx)?;
     let l = *ls.get(id);
     let refused = |why| CAbiError::Refused { ty, why };
@@ -114,6 +220,11 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
     }
     if l.is_zst() {
         return Ok(Class::Ignore);
+    }
+    // A scalar layout is the scalar's class under either convention (a one-member struct's
+    // eightbyte is its member's), after the walk below refused what it refuses.
+    if abi == CAbi::SysV64 && l.scalar.is_none() {
+        return sysv_class(ls, ty, cx, scratch);
     }
     // Every type met by value, by an explicit stack: unions and enums of fields refused; the
     // fundamental members counted, each a scalar layout (a newtype of one included).
@@ -314,6 +425,8 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                 };
                 ArgLoc::Indirect { at }
             }
+            // No AAPCS64 class.
+            Class::Eightbytes { .. } => return Err(CAbiError::NotAapcs),
             Class::Composite { size, align } => {
                 let words = size.div_ceil(8) as u8;
                 let at = match (on_stack, s.gprs(words, align == 4)) {
@@ -336,6 +449,8 @@ pub fn ret(c: Class) -> RetLoc {
         Class::Float { .. } => RetLoc::Direct(Place::Fpr { first: 0, count: 1 }),
         Class::Hfa { count, .. } => RetLoc::Direct(Place::Fpr { first: 0, count }),
         Class::Composite { size, .. } if size > 16 => RetLoc::Indirect,
+        // System V takes the result registers in the emitter; no AAPCS64 place.
+        Class::Eightbytes { .. } => RetLoc::Indirect,
         Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) as u8 }),
     }
 }

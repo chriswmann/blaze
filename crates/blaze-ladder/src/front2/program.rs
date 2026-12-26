@@ -1789,6 +1789,26 @@ struct Symbols {
     fn_attrs: blaze_lir::func::FnAttrs,
     /// `#[linkage = "extern_weak"]`: only supported on foreign statics (refused on functions).
     extern_weak: bool,
+    /// `#[linkage = "weak"]` in a native program: the definition stands where the program has no
+    /// strong one of its symbol, which its callers ask ([`Symbols::weak_stands`]).
+    weak: bool,
+}
+
+impl Symbols {
+    /// Refuses a native weak fn whose symbol a strong Rust definition in the link closure of
+    /// `roots` exports: a call of it must run that one, and blaze's direct calls name the item.
+    fn weak_stands<'n, S: super::source::NamesSource<'n>>(&self, names: S, roots: &[usize], path: &str, alloc: Alloc<'_>) -> Result<(), Front2Refusal> {
+        let (true, Some(symbol)) = (self.weak, self.export.as_deref()) else { return Ok(()) };
+        let refuse = |why: String| Front2Refusal::Attrs { function: path.into(), why: why.into_boxed_str() };
+        match super::export_shim::definition(names, roots, symbol, None, alloc) {
+            Ok(None) => Ok(()),
+            Ok(Some(strong)) => Err(refuse(format!(
+                "`#[linkage = \"weak\"]`: the program's `{}` defines `{symbol}` strongly, and calls of the weak definition are not sent to it yet (program.rs `weak_stands`)",
+                super::item_shown::ItemShown::of_lib(names, strong)
+            ))),
+            Err(why) => Err(refuse(format!("`#[linkage = \"weak\"]`: {why}"))),
+        }
+    }
 }
 
 /// A `#[linkage = ".."]` value: the nine LLVM linkages the pinned nightly reads
@@ -1966,7 +1986,7 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
     // `sig::HAS_BODY`), as the frozen fn head's qualifiers read by const_fn_fact.rs.
     let has_body = v.head[head::FLAGS] & blaze_lower::machine::sig::HAS_BODY != 0;
     let intrinsic_declared = super::intrinsic_rule::Declared { has_body, must_be_overridden: false };
-    let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), extern_weak: false };
+    let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), extern_weak: false, weak: false };
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
         let a = v.attr(n).map_err(|e| refuse(format!("{e:?}")))?;
         // The cooked string, as the native image reads it (links.rs `symbol_of`): escapes
@@ -1997,11 +2017,17 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,
             // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), `weak`
-            // is carried only on `target_arch = "wasm64"` (closed-world wasm64 linker resolves
-            // strong over weak), and the rest are refused here ([`Linkage::carried_for`]).
+            // is carried on `target_arch = "wasm64"` (closed-world wasm64 linker resolves strong
+            // over weak) and in a native program where no strong definition is
+            // ([`Symbols::weak_stands`]), and the rest are refused here ([`Linkage::carried_for`]).
             "linkage" => {
                 let is_wasm64 = is_wasm64_target(atoms);
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
+                let native = !atoms.iter().any(|&(name, value)| name == "target_arch" && value.is_some_and(|v| v.starts_with("wasm")));
+                if native && parse_linkage(a.meta, t) == Ok(Linkage::Weak) {
+                    out.weak = true;
+                    continue;
+                }
                 match linkage_of_for(a.meta, t, is_wasm64).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
                     Linkage::ExternWeak => out.extern_weak = true,
                     Linkage::External | Linkage::Weak => {}
@@ -2678,6 +2704,10 @@ impl FrontEnd for Front2Program<'_> {
     /// From the fn's row: its written ABI's unwind category or `#[rustc_nounwind]`
     /// (program/head_abi.rs); `None` for a fn not tabled (its attributes are not read, so no
     /// answer is guessed from its ABI alone).
+    fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+        head_abi::c_abi(self.front.names)
+    }
+
     fn nounwind(&self, key: ItemKey) -> Option<bool> {
         Some(self.fns.get(*self.by_key.get(&key)?)?.nounwind)
     }

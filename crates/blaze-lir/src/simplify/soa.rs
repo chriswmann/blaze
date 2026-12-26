@@ -148,6 +148,7 @@ const fn param_kind_byte(k: ParamKind) -> u8 {
         ParamKind::Value => 0,
         ParamKind::Sret => 1,
         ParamKind::Byval => 2,
+        ParamKind::Lead => 3,
     }
 }
 

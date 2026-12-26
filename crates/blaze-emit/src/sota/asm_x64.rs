@@ -15,7 +15,7 @@
 //! `cpuid`, `nop`, `pause`, `ud2`, `int3`, `rdtsc`, `rdtscp`, `lfence`, `mfence`, `sfence`,
 //! `xgetbv`), and over 32- or 64-bit general registers `mov`, `xchg`, `add`, `or`, `adc`,
 //! `sbb`, `and`, `sub`, `xor`, `cmp`, `test`, `shl`, `shr`, `sar`, `not`, `neg`, `bswap`,
-//! `push`, `pop` (64-bit), with a register or an immediate where the instruction has one.
+//! one-operand `mul`, `imul`, `div`, `idiv`, `push`, `pop` (64-bit), with a register or an immediate where the instruction has one.
 //! `mov`, the `add` family, `not` and `neg` take a memory operand too, `[reg]` of a 64-bit
 //! register, sized by `dword ptr`/`qword ptr` or by the other operand, and all of them but
 //! `mov` and `cmp` a `lock` prefix when it is the destination. Over `xmm` registers: the scalar
@@ -323,6 +323,13 @@ fn statement<A: Allocator>(stmt: &[u8], code: &mut Vec<u8, A>) -> Result<(), &'s
         x64::neg_r(code, word(r)?, r.num);
         return Ok(());
     }
+    // Over `rdx:rax` (`edx:eax`), which the block names as its own operands.
+    const ACC: [(&str, u8); 4] = [("mul", 4), ("imul", 5), ("div", 6), ("idiv", 7)];
+    if let Some(&(_, ext)) = ACC.iter().find(|(m, _)| is(m)) {
+        let r = one(args)?;
+        x64::acc_r(code, word(r)?, ext, r.num);
+        return Ok(());
+    }
     if is("bswap") {
         let r = one(args)?;
         x64::bswap(code, word(r)?, r.num);
@@ -492,6 +499,12 @@ mod tests {
         assert_eq!(bytes("mov rax, 0"), Ok(vec![0x48, 0xc7, 0xc0, 0, 0, 0, 0]));
         assert_eq!(bytes("XOR EBP, EBP"), Ok(vec![0x31, 0xed]));
         assert_eq!(bytes("mov r10, rcx"), Ok(vec![0x49, 0x89, 0xca]));
+        // compiler-builtins' 128-by-64 division, and its siblings.
+        assert_eq!(bytes("div rcx"), Ok(vec![0x48, 0xf7, 0xf1]));
+        assert_eq!(bytes("div r9d"), Ok(vec![0x41, 0xf7, 0xf1]));
+        assert_eq!(bytes("mul r8"), Ok(vec![0x49, 0xf7, 0xe0]));
+        assert_eq!(bytes("imul ebx"), Ok(vec![0xf7, 0xeb]));
+        assert_eq!(bytes("idiv rsi"), Ok(vec![0x48, 0xf7, 0xfe]));
     }
 
     /// Memory operands, `lock` and `xmm` registers, each row's bytes GNU as's: event-listener's

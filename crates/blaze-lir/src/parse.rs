@@ -432,6 +432,7 @@ fn param(line: &mut Line<'_, '_>) -> Result<ParamRec> {
             Some(Tok::Word("sext")) => rec.ext = Ext::Sext as u8,
             Some(Tok::Word("sret")) => rec.kind = ParamKind::Sret as u8,
             Some(Tok::Word("byval")) => rec.kind = ParamKind::Byval as u8,
+            Some(Tok::Word("lead")) => rec.kind = ParamKind::Lead as u8,
             Some(Tok::Word(word)) if word.starts_with('f') => {
                 rec.facts = line.id("f", "a parameter's facts")? + 1;
                 continue;

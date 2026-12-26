@@ -282,6 +282,14 @@ pub(crate) fn not_r<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg) {
     buf.push(modrm(3, 2, dst));
 }
 
+/// The one-operand multiplies and divides over `rdx:rax` (`edx:eax`): `ext` 4 `mul`, 5 `imul`,
+/// 6 `div`, 7 `idiv`.
+pub(crate) fn acc_r<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, src: XReg) {
+    emit_rex(buf, w64, 0, 0, src);
+    buf.push(0xf7);
+    buf.push(modrm(3, ext, src));
+}
+
 /// `imul dst, src` (2-operand signed/unsigned low-bits multiply).
 pub(crate) fn imul_rr<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, src: XReg) {
     emit_rex(buf, w64, dst, 0, src);

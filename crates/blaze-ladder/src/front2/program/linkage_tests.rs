@@ -13,11 +13,11 @@
 //! - `values_blaze_does_not_carry_are_refused_by_name`: the seven definition linkages.
 //! - `unknown_and_malformed_values_are_refused`: a string none of the nine (`private`, removed
 //!   from Rust; a typo), and a form that is no `= "<string>"`.
-//! - `a_fn_s_linkage_is_read_by_symbols_of`: over solved names, `#[linkage = "weak"]` on a fn is
-//!   `Front2Refusal::Linkage` naming the fn and `weak`; `extern_weak` is reported (the fn forms
+//! - `a_fn_s_linkage_is_read_by_symbols_of`: over solved names, `#[linkage = "linkonce_odr"]` on
+//!   a fn is `Front2Refusal::Linkage` naming both; `weak` is reported; `extern_weak` is reported (the fn forms
 //!   refuse it: tabled.rs `row`, lazy/fill.rs), CONTROL: `#[link_name]` and `external` read.
 //!
-//! Removing the `"linkage"` arm of `symbols_of` fails the fourth (the `weak` fn reads clean);
+//! Removing the `"linkage"` arm of `symbols_of` fails the fourth (the `linkonce_odr` fn reads clean);
 //! making `Linkage::carried` true for every value fails the second.
 
 use blaze_expand::seen::SeenRoot;
@@ -165,7 +165,9 @@ fn a_fn_s_linkage_is_read_by_symbols_of() {
          #[linkage = \"private\"] pub fn bad_unknown() {}\n\
          extern \"C\" { #[link_name = \"c_opt_fn\"] fn opt_fn(); }\n",
     );
-    for (name, value) in [("weak_def", Linkage::Weak), ("once_def", Linkage::LinkOnceOdr)] {
+    let weak = symbols(names, "weak_def").unwrap_or_else(|e| panic!("weak_def: {e:?}"));
+    assert!(weak.weak && !weak.extern_weak, "`weak` is reported, for the fn forms to ask whether it stands");
+    for (name, value) in [("once_def", Linkage::LinkOnceOdr)] {
         match symbols(names, name) {
             Err(Front2Refusal::Linkage { item, refused: LinkageRefused::Unsupported { value: v } }) => {
                 assert_eq!((&*item, v), (name, value));
@@ -195,7 +197,7 @@ fn a_fn_s_linkage_is_read_by_symbols_of() {
     // CONTROL: `#[link_name = ".."]` stays read on a foreign fn.
     let opt = symbols(names, "opt_fn").unwrap_or_else(|e| panic!("opt_fn: {e:?}"));
     assert_eq!(opt.link_name.as_deref(), Some("c_opt_fn"));
-    std::println!("linkage: symbols_of refuses weak/linkonce_odr/malformed/unknown by name, reports extern_weak, reads external and link_name");
+    std::println!("linkage: symbols_of refuses linkonce_odr/malformed/unknown by name, reports weak and extern_weak, reads external and link_name");
 }
 
 #[test]
@@ -238,4 +240,20 @@ fn wasm64_honours_compiler_builtins_weak_linkage_while_wasm32_and_other_linkages
         Ok(_) => panic!("wasm32 `round` must refuse #[linkage = \"weak\"]"),
     }
     std::println!("linkage: wasm64 honours #[linkage = \"weak\"] on compiler_builtins::round; wasm32 and linkonce_odr are refused");
+}
+
+/// A native weak definition stands alone, and is refused, naming the strong one, where the
+/// program exports its symbol strongly.
+#[test]
+fn a_weak_fn_stands_where_no_strong_one_is() {
+    let ask = |text| {
+        let names = solved(text);
+        let weak = symbols(names, "w").unwrap_or_else(|e| panic!("w: {e:?}"));
+        weak.weak_stands(names, &[0], "w", a())
+    };
+    ask("#[linkage = \"weak\"] #[no_mangle] pub extern \"C\" fn w() {}").unwrap_or_else(|e| panic!("alone: {e:?}"));
+    match ask("#[linkage = \"weak\"] #[no_mangle] pub extern \"C\" fn w() {}\n#[export_name = \"w\"] pub extern \"C\" fn strong() {}") {
+        Err(Front2Refusal::Attrs { why, .. }) => assert!(why.contains("strong") && why.contains("defines `w` strongly"), "{why}"),
+        other => panic!("{other:?}"),
+    }
 }

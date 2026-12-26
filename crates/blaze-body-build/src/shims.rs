@@ -137,47 +137,27 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             return self.pass_of(g);
         }
         let refuse = |why| BuildError::CAbi { stmt: None, why };
+        let target = self.adts.c_abi().ok_or(refuse("anything for a target whose C convention the front end does not say"))?;
         let id = self.layout(g)?;
         let class = {
             let mut cx = LayoutCx { ground: &mut *self.subst.ground, facts: self.adts.facts(), scratch: self.subst.scratch };
-            cabi::class_of(&mut self.layouts, g, &mut cx, self.alloc)
+            cabi::class_of(target, &mut self.layouts, g, &mut cx, self.alloc)
         };
         let class = class.map_err(|error| match error {
             CAbiError::Layout(error) => BuildError::Layout { stmt: None, error },
             CAbiError::Refused { why, .. } => refuse(why),
             CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
+            CAbiError::NotAapcs => refuse("a System V class where an AAPCS64 one is assigned (a build bug)"),
         })?;
-        let l = *self.layouts.get(id);
-        Ok(match class {
-            Class::Ignore => Pass::Ignore,
-            Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
-            Class::Int { size, signed } => {
-                let ext = match (size < 4, signed) {
-                    (true, true) => Ext::Sext,
-                    (true, false) => Ext::Zext,
-                    (false, _) => Ext::None,
-                };
-                let s = l.scalar.ok_or(self.malformed("a C integer class of a type with no scalar"))?;
-                Pass::Scalar { ty: lir(s.prim).0, ext, agg: false }
-            }
-            Class::Float { .. } => {
-                let s = l.scalar.ok_or(self.malformed("a C float class of a type with no scalar"))?;
-                Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false }
-            }
-            Class::Hfa { .. } => return Err(refuse("a homogeneous float aggregate (the SIMD registers are not built)")),
-            Class::Composite { size, align } if size > 16 => {
-                let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                Pass::Memory { size, align }
-            }
-            Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
-            Class::Composite { size, .. } => match self.pass_of(g)? {
-                wide @ Pass::Wide { .. } => wide,
-                _ => {
-                    let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                    Pass::Words { size }
-                }
+        let scalar = self.layouts.get(id).scalar.map(|s| lir(s.prim).0);
+        let wide = match class {
+            Class::Composite { .. } | Class::Eightbytes { .. } => match self.pass_of(g)? {
+                wide @ Pass::Wide { .. } => Some(wide),
+                _ => None,
             },
-        })
+            _ => None,
+        };
+        abi::c_pass(target, class, scalar, false, wide).map_err(refuse)
     }
 
     fn func_ref(&mut self, instance: Instance) -> RefId {
@@ -275,7 +255,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         Ok([a, b])
     }
 
-    fn read_word(&mut self, ptr: Value, off: i32, start: u32, size: u32, align: u8) -> Result<Value, BuildError> {
+    fn read_word(&mut self, reg: Ty, ptr: Value, off: i32, start: u32, size: u32, align: u8) -> Result<Value, BuildError> {
         let mut word = None;
         let mut pos = 0u32;
         while pos < size {
@@ -302,10 +282,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             });
             pos += 1 << log;
         }
-        word.ok_or(self.malformed("a C register of no bytes"))
+        let word = word.ok_or(self.malformed("a C register of no bytes"))?;
+        Ok(if reg == Ty::I64 { word } else { self.b.convert(Op::Bitcast, Flags::NONE, reg, word) })
     }
 
     fn write_word(&mut self, word: Value, ptr: Value, off: i32, start: u32, size: u32, align: u8) {
+        let word = if self.b.ty(word) == Ty::I64 { word } else { self.b.convert(Op::Bitcast, Flags::NONE, Ty::I64, word) };
         let mut pos = 0u32;
         while pos < size {
             let log = (31 - (size - pos).leading_zeros()).min(3);
@@ -344,7 +326,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let ptr = next.next().ok_or(self.malformed("an indirect shim parameter missing its pointer"))?;
                 Ok(V::Mem { ptr, off: 0, lay })
             }
-            Pass::Words { size } => {
+            Pass::Words { size, .. } => {
                 let w0 = next.next().ok_or(self.malformed("a C composite shim parameter missing its first word"))?;
                 let w1 = if size > 8 {
                     Some(next.next().ok_or(self.malformed("a C composite shim parameter missing its second word"))?)
@@ -379,13 +361,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let (ptr, off) = self.in_memory(x, lay)?;
                 out.push(self.addr(ptr, off));
             }
-            Pass::Words { size } => {
+            Pass::Words { size, regs } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(ptr, off, 0, size.min(8), align)?;
+                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
                 out.push(w0);
                 if size > 8 {
-                    let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
+                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
                     out.push(w1);
                 }
             }
@@ -414,12 +396,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 self.store_v(dst, 0, lay, x)?;
                 self.b.ret(&[]);
             }
-            Pass::Words { size } => {
+            Pass::Words { size, regs } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(ptr, off, 0, size.min(8), align)?;
+                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
                 if size > 8 {
-                    let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
+                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
                     self.b.ret(&[w0, w1]);
                 } else {
                     self.b.ret(&[w0]);
@@ -489,7 +471,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let ptr = sret_slot.ok_or(self.malformed("an indirect call without its sret pointer"))?;
                 Ok(V::Mem { ptr, off: 0, lay: ret_lay })
             }
-            Pass::Words { size } => {
+            Pass::Words { size, .. } => {
                 let slot = self.new_slot(ret_lay, SlotKind::Temp)?;
                 let ptr = self.b.slot_addr(slot);
                 let align = self.layouts.get(ret_lay).align;

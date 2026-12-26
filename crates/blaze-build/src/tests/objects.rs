@@ -369,6 +369,10 @@ impl LayoutFacts for FxAdts<'_> {
 }
 
 impl Adts for FxAdts<'_> {
+    fn c_abi(&self) -> Option<crate::cabi::CAbi> {
+        Some(crate::cabi::CAbi::Aapcs64)
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         self.w.fx.adt_of(key)
     }

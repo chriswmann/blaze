@@ -845,6 +845,10 @@ fn end_to_end_mir_diff_compiles_through_blaze_body_build_to_verified_lir_and_exe
         fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
     }
     impl Adts for PipelineWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn panic(&self) -> Panic { Panic::Abort }
@@ -1285,6 +1289,10 @@ fn real_typeck_body_lower_algebra_fma_body_build_native_lir_pipeline() {
         fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
     }
     impl Adts for NativeMathWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn panic(&self) -> Panic { Panic::Abort }
@@ -1487,6 +1495,10 @@ fn struct_vec3_ad_aegraph_and_native_aarch64_x86_64_machine_code_emission() {
         fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
     }
     impl Adts for EmitWorld {
+        fn c_abi(&self) -> Option<blaze_build::cabi::CAbi> {
+            Some(blaze_build::cabi::CAbi::Aapcs64)
+        }
+
         fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
         fn facts(&self) -> &dyn LayoutFacts { self }
         fn panic(&self) -> Panic { Panic::Abort }

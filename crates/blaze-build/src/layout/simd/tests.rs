@@ -92,7 +92,7 @@ fn other_vectors_and_c_calls_of_vectors_are_refused_by_name() {
         let t = g.adt(vector, &[arr]);
         let mut cls = Layouts::new_in(Global);
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
-        let class = class_of(&mut cls, t, &mut cx, Global);
+        let class = class_of(crate::cabi::CAbi::Aapcs64, &mut cls, t, &mut cx, Global);
         assert!(matches!(class, Err(CAbiError::Refused { why, .. }) if why.contains("repr(simd)")), "{class:?}");
     }
 }
