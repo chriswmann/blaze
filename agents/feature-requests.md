@@ -1590,3 +1590,31 @@ crate that showed it.
   borrows are refused as `Unselected … GenericSelf(Alias)`, and `GetClient` as `NoBody`.
 - **A mistake a stricter check would have caught:** `Checked::plain_value` read `false` after a decode, as if
   answered. It is an `Option` now. Wanted: a lint on a field a record's decoder fills with a constant.
+
+### Two blazes at once lost a record a live root names (fixed, 2026-12-26)
+
+- **Found.** Eight `blaze check`s run beside a long `blaze build` over one store. From one commit on,
+  every command whose commit met one root was refused: "the indexed root … names the index …, which
+  no segment holds".
+- **Cause.** A commit marks the segments of the records its new roots reuse, so a sweep planned
+  before cannot drop them. It marks nothing for a record its view holds live by another root. When
+  that other root is set to another record, or dropped, before the commit's flip, a sweep may take the
+  record. The flip looked only for a root whose *name* had gone, and only for a segment already gone.
+- **Fix.** The flip compares each root's name and record, and `Plain::kept_by_gone` lists what gone
+  roots kept and this commit names: those records are carried forward if swept, and their segments
+  marked if not. `a_reused_record_outlives_the_root_that_kept_it` (budget_tests) runs the four
+  interleavings; three lost the record before.
+- **Lesson.** The DST's processes never set a root another holds in its view while reusing its
+  records, so forty histories passed. Missing: `cleanup_tests`' generator should take shared root
+  names and indexed roots.
+- **Not built.** Nothing repairs a store damaged before the fix: the error now names
+  `blaze clean --store`. A gc that drops a damaged root and reports it would lose less.
+- The control for `Plant::CarriedUnmarked` had been one lucky history of forty, which the fix moved.
+  It is a direct schedule now (`a_carried_segment_outlives_the_unlink_of_the_one_it_was_read_from`).
+
+### A second blaze read a sysroot set another was still writing as damage (fixed, 2026-12-26)
+
+- One crate's seven records may span two commits (the 32 MiB auto-commit), and any crate with some
+  but not all was refused as damage; a run killed between the two would have left that error for good.
+- The last record put is now the crate's completion mark: without it the crate is a miss; with it and
+  without another it is damage (`Wasm64SysrootKept::open_entry`).

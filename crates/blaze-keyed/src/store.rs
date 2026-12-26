@@ -719,7 +719,7 @@ impl fmt::Display for StoreError {
                 why
             ),
             StoreError::IndexGone { generation, root, index } => {
-                write!(f, "the indexed root {root:?} of generation {generation} names the index {index:?}, which no segment holds")
+                write!(f, "the indexed root {root:?} of generation {generation} names the index {index:?}, which no segment holds: the store is damaged, and every command that meets the root is refused (`blaze clean --store` removes the store, and the next build makes its records again)")
             }
             StoreError::NotAnIndex { root, key, tag } => {
                 write!(f, "the indexed root {root:?} names {key:?}, a record of kind {}, not an index", tag.0)

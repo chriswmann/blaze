@@ -24,7 +24,7 @@
 use core::time::Duration;
 
 use blaze_core::{
-    Driver, FileName,
+    Driver, Effect, FileName,
     sim::{Faults, Sim},
     wait::Deadline,
 };
@@ -694,6 +694,147 @@ fn carry_skipped_control_catches_concurrent_eviction_hole() {
     let check = open_whole(&mut sim, 32, 1, CAP, false, Plant::None, &root);
     assert!(check.root_named("d_reuser").is_some(), "d_reuser committed without carry");
     assert!(check.get(&key(0)).is_none(), "CarrySkipped control must leave a hole at record 0");
+}
+
+/// How a root that kept a record another process is about to root goes away meanwhile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gone {
+    /// Set again, to another record (another run of its checkout).
+    Replaced,
+    /// Dropped.
+    Unset,
+}
+
+/// A writer opens and roots record 0, which its view holds live by the root `shared` alone, so
+/// nothing marks it reused. Before the writer's flip, `shared` goes away and a gc judges record 0
+/// dead: `swept` before the flip, else the slice is made and lands after it. The record's
+/// readability from the writer's root, and how many records the writer carried.
+fn reuse_beside(gone: Gone, swept: bool, plant: Plant) -> (bool, u64) {
+    let root = test_root();
+    let mut sim = Sim::new(606, Faults::default());
+    const CAP: u64 = 1 << 30;
+    let put = |sim: &mut Sim, n: u64, name: &str, id: u32| {
+        let mut s = open_whole(sim, n, 1, CAP, false, Plant::None, &root);
+        s.put(key(id), Namespace::LOCAL, TAG, &value(id, 4000, &root)).expect("put");
+        s.root_for(name, &[key(id)], ROOT_LIFE_NS).expect("root");
+        s.release_lease();
+        commit_ok(sim, &mut s);
+    };
+    put(&mut sim, 1, "shared", 0);
+    put(&mut sim, 2, "other", 1);
+    sim.advance(HOUR);
+
+    let mut writer = open_whole(&mut sim, 10, 1, CAP, false, plant, &root);
+    writer.root_for("reuser", &[key(0)], ROOT_LIFE_NS).expect("the writer roots record 0");
+    match gone {
+        Gone::Replaced => put(&mut sim, 11, "shared", 2),
+        Gone::Unset => {
+            let mut s = open_whole(&mut sim, 11, 1, CAP, false, Plant::None, &root);
+            s.unroot("shared");
+            s.release_lease();
+            commit_ok(&mut sim, &mut s);
+        }
+    }
+    let mut gc = open_whole(&mut sim, 12, 1, CAP, false, Plant::None, &root);
+    if swept {
+        compact_until_clean(&mut sim, &mut gc, 16);
+        assert!(!gc.stands_at(&key(0)), "record 0 swept before the writer's flip");
+    } else {
+        let mut effects = core::default::Default::default();
+        assert!(gc.fold_slice(&mut effects).expect("a slice starts"));
+        settle!(&mut sim, &mut gc, &mut effects);
+        assert!(gc.slice_parked(), "the slice waits for its process's commit");
+    }
+    writer.release_lease();
+    commit_ok(&mut sim, &mut writer);
+    if !swept {
+        // The parked slice rides this commit.
+        gc.release_lease();
+        commit_ok(&mut sim, &mut gc);
+    }
+    let check = open_whole(&mut sim, 13, 1, CAP, false, Plant::None, &root);
+    assert!(check.root_named("reuser").is_some(), "the writer's root stands");
+    let held = check.get(&key(0)).is_some_and(|got| got.bytes == value(0, 4000, &root).as_slice());
+    (held, writer.carried())
+}
+
+/// A record a commit reuses is kept though the root that kept it in the commit's view was
+/// replaced or dropped since, whether a sweep took the record first or lands after. Before, only
+/// a dropped root whose sweep had landed was seen: a replaced root's name still stood, and a sweep
+/// under way was not told. A root then named an index no segment held, and every later commit of
+/// any checkout that met the root was refused (`StoreError::IndexGone`).
+#[test]
+fn a_reused_record_outlives_the_root_that_kept_it() {
+    for gone in [Gone::Replaced, Gone::Unset] {
+        let (held, carried) = reuse_beside(gone, true, Plant::None);
+        assert!(held && carried >= 1, "{gone:?}, swept first: held {held}, carried {carried}");
+        let (held, _) = reuse_beside(gone, false, Plant::None);
+        assert!(held, "{gone:?}, the sweep lands after: the record is lost");
+    }
+    // The control: a commit that carries nothing leaves the hole.
+    assert!(!reuse_beside(Gone::Replaced, true, Plant::CarrySkipped).0, "the planted hole was not seen");
+}
+
+/// A commit carries forward one record that lay alone in a segment, while another process,
+/// its flip done, is about to unlink that retired segment's file. A segment's file is named by its
+/// bytes, so the carried one must not be of the same bytes. Whether the record reads after.
+fn carry_beside_an_unlink(plant: Plant) -> bool {
+    let root = test_root();
+    let mut sim = Sim::new(607, Faults::default());
+    const CAP: u64 = 1 << 30;
+    let mut first = open_whole(&mut sim, 1, 1, CAP, false, Plant::None, &root);
+    first.put(key(0), Namespace::LOCAL, TAG, &value(0, 4000, &root)).expect("put");
+    first.release_lease();
+    commit_ok(&mut sim, &mut first);
+    sim.advance(HOUR);
+
+    let mut writer = open_whole(&mut sim, 2, 1, CAP, false, plant, &root);
+    writer.root_for("reuser", &[key(0)], ROOT_LIFE_NS).expect("the writer roots record 0");
+    let mut gc = open_whole(&mut sim, 3, 1, CAP, false, Plant::None, &root);
+    compact_until_clean(&mut sim, &mut gc, 16);
+    assert!(!gc.stands_at(&key(0)), "record 0 swept, its segment retired");
+    sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
+
+    // The unlinker's flip, up to its unlinks, which are kept back.
+    let mut unlinker = open_whole(&mut sim, 4, 1, CAP, false, Plant::None, &root);
+    let mut effects: Vec<Effect> = core::default::Default::default();
+    assert!(unlinker.compact(&mut effects), "a slice starts");
+    let mut unlinks: Vec<Effect> = core::default::Default::default();
+    let mut done = core::default::Default::default();
+    while !unlinker.ready() {
+        let (kept, now): (Vec<Effect>, Vec<Effect>) = effects.drain(..).partition(|it| matches!(it, Effect::Remove { file, .. } if file.as_str().contains("seg-")));
+        unlinks.extend(kept);
+        effects = now;
+        sim.submit(&mut effects);
+        if sim.in_flight() == 0 {
+            break;
+        }
+        let until = Deadline::after(sim.now(), Duration::from_secs(3600));
+        sim.poll(&mut done, until);
+        for it in done.drain(..) {
+            unlinker.complete(it, sim.wall_ns(), &mut effects);
+        }
+    }
+    assert_eq!(unlinks.len(), 1, "the retired segment's unlink is what is left");
+    writer.release_lease();
+    commit_ok(&mut sim, &mut writer);
+    assert_eq!(writer.carried(), 1, "record 0 alone is carried");
+    settle!(&mut sim, &mut unlinker, &mut unlinks);
+
+    // An open refuses a store whose named segment has no file.
+    let mut check = Plain::planted(cfg(5, 1, CAP, false, &root), &root, Plant::None);
+    let mut effects = core::default::Default::default();
+    check.open_whole(&mut effects);
+    settle!(&mut sim, &mut check, &mut effects);
+    check.broken().is_none() && check.get(&key(0)).is_some_and(|got| got.bytes == value(0, 4000, &root).as_slice())
+}
+
+/// The control plants a carried segment without its mark (`Plant::CarriedUnmarked`): the unlink
+/// takes its file.
+#[test]
+fn a_carried_segment_outlives_the_unlink_of_the_one_it_was_read_from() {
+    assert!(carry_beside_an_unlink(Plant::None), "the carried record was unlinked");
+    assert!(!carry_beside_an_unlink(Plant::CarriedUnmarked), "the planted segment of the retired one's bytes was not seen");
 }
 
 /// Regression test for `Driven::run` stall clock:

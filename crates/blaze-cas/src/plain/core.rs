@@ -1261,7 +1261,7 @@ pub(crate) enum Plant {
     /// its name's newest value over one committed since (cleanup_tests).
     CarriedNewest,
     /// A commit's carried segment holds only what it carries, so its file may be one another
-    /// process is unlinking (cleanup_tests).
+    /// process is unlinking (budget_tests).
     CarriedUnmarked,
     /// Every round of a commit's carry takes only what slices swept since the last, so a gc
     /// that sweeps another of its segments each round outlasts it (cleanup_tests).
@@ -1633,6 +1633,11 @@ pub const COMMIT_PIECES_IN_FLIGHT: u32 = 4;
 /// into a single contiguous `[HEADER | Payloads | Index | FOOTER]` buffer and written via one
 /// [`Effect::WriteUnsynced`] instead of `Truncate` + 4 separate `WriteAt` round-trips.
 pub const SMALL_SEGMENT_COALESCE_BYTES: u64 = 2 << 20;
+
+/// The keys a root record or an index lists.
+fn keys_of(listed: &[u8]) -> impl Iterator<Item = [u8; 32]> + '_ {
+    listed.chunks_exact(32).filter_map(|chunk| chunk.first_chunk::<32>().copied())
+}
 
 /// Outcome of one targeted root-commit mapping step ([`Plain::map_for_commit_roots`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -7331,52 +7336,62 @@ impl<A: Allocator + Clone> Plain<A> {
         (live, all)
     }
 
-    /// Keys named by `edits` (new/updated roots) whose committed segment in `self.maps` is no
-    /// longer in `m.segments`, used when a concurrent command LRU-evicted a root and swept its
-    /// segment between this process's open and its commit flip.
-    fn missing_from_eviction(&self, edits: &[RootEdit], m: &Manifest) -> Result<Vec<(u64, ContentId), A>, StoreError> {
-        let mut present: Vec<u64, &A> = Vec::with_capacity_in(m.segments.len(), &self.alloc);
-        present.extend(m.segments.iter().map(|it| it.id));
-        present.sort_unstable();
-        let mut seen_indexes: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
+    /// The committed records `edits`' new roots name that a root which is `gone` from the
+    /// manifest on disk kept, each with the segment it lies in, sorted. [`Plain::reused`] marked
+    /// none of them, as this process's view held them live; a slice since may have judged them
+    /// dead. A record another root of the view keeps too may be listed: carrying or marking it
+    /// is more than is needed and never wrong. `Err`: a record or an index to read lies in a
+    /// segment not mapped here.
+    ///
+    /// A gone root not mapped here is skipped, as is an index of it: `reused` read a root's list
+    /// before it held anything live by it, so an unread one excused nothing.
+    fn kept_by_gone(&self, edits: &[RootEdit], gone: impl Fn(&Root) -> bool) -> Result<Vec<(u64, ContentId), A>, ContentId> {
+        let follow = self.plant() != Plant::IndexNotFollowed;
+        let mut kept: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
+        for root in self.manifest.roots.iter().filter(|r| gone(r)) {
+            kept.insert(root.key.0, ());
+            let Some((at, entry)) = self.find_ever(&[Namespace::LOCAL], &Key(root.key)) else { continue };
+            for raw in keys_of(self.maps[at].payload(&entry)) {
+                kept.insert(raw, ());
+                if reach_of(entry.tag) == TagReach::Indexes
+                    && follow
+                    && let Some((at, entry)) = self.find_ever(&[Namespace::LOCAL], &Key(ContentId(raw)))
+                {
+                    kept.extend(keys_of(self.maps[at].payload(&entry)).map(|raw| (raw, ())));
+                }
+            }
+        }
         let mut out = self.alloc_vec();
+        // Each key with whether the index that lists it was the gone root's own.
+        let mut lies = |raw: [u8; 32], whole: bool| -> Result<bool, ContentId> {
+            let key = ContentId(raw);
+            if !(whole || kept.contains_key(&raw)) {
+                return Ok(false);
+            }
+            if self.held_in(Namespace::LOCAL, &Key(key)).is_none() && !self.carried_in_commit.as_ref().is_some_and(|done| done.binary_search(&key).is_ok()) {
+                let (at, _) = self.find_ever(&[Namespace::LOCAL], &Key(key)).ok_or(key)?;
+                out.push((self.maps[at].seg().id, key));
+            }
+            Ok(true)
+        };
         for edit in edits {
             let RootEdit::Set { key: root, renew_only: false, .. } = edit else { continue };
-            let mut check = |k: ContentId| {
-                if self.carried_in_commit.as_ref().is_some_and(|done| done.binary_search(&k).is_ok()) {
-                    return;
+            lies(root.0.0, false)?;
+            let got = self.get_mapped_in(&[Namespace::LOCAL], root).ok_or(root.0)?;
+            for raw in keys_of(got.bytes) {
+                let whole = lies(raw, false)?;
+                if reach_of(got.tag) != TagReach::Indexes || !follow {
+                    continue;
                 }
-                if let Some((at, _)) = self.find_ever(&[Namespace::LOCAL], &Key(k))
-                    && let Some(map) = self.maps.get(at)
-                {
-                    let seg_id = map.seg().id;
-                    if present.binary_search(&seg_id).is_err() {
-                        out.push((seg_id, k));
+                match self.get_mapped_in(&[Namespace::LOCAL], &Key(ContentId(raw))) {
+                    Some(index) => {
+                        for raw in keys_of(index.bytes) {
+                            lies(raw, whole)?;
+                        }
                     }
-                }
-            };
-            check(root.0);
-            let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
-            for chunk in got.bytes.chunks_exact(32) {
-                let Ok(bytes) = <[u8; 32]>::try_from(chunk) else { continue };
-                check(ContentId(bytes));
-            }
-            if reach_of(got.tag) != TagReach::Indexes || self.plant() == Plant::IndexNotFollowed {
-                continue;
-            }
-            for chunk in got.bytes.chunks_exact(32) {
-                let Ok(bytes) = <[u8; 32]>::try_from(chunk) else { continue };
-                if seen_indexes.insert(bytes, ()).is_some() {
-                    continue;
-                }
-                let index = ContentId(bytes);
-                let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else { continue };
-                if reach_of(held.tag) != TagReach::IndexKeys {
-                    continue;
-                }
-                for key_chunk in held.bytes.chunks_exact(32) {
-                    let Ok(key_bytes) = <[u8; 32]>::try_from(key_chunk) else { continue };
-                    check(ContentId(key_bytes));
+                    None if whole => return Err(ContentId(raw)),
+                    // Skipped by `reused` too: a root that still stands lists it.
+                    None => {}
                 }
             }
         }
@@ -7776,32 +7791,23 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut early = self.alloc_vec();
         match &mut flip.change {
             Change::Commit { segs, started_ns, roots } => {
-                let evicted_under = self.cfg.liveness == Liveness::Reached
+                // A root of this process's view that is dropped since, or set to another record.
+                let gone = |r: &Root| r.expires_ns > now_ns && !m.roots.iter().any(|cur| cur.name == r.name && cur.key == r.key);
+                let root_gone = self.cfg.liveness == Liveness::Reached
                     && self.plant() != Plant::CarrySkipped
                     && !roots.is_empty()
-                    && self.manifest.roots.iter().any(|r| r.expires_ns > now_ns && !m.roots.iter().any(|cur| cur.name == r.name))
-                    && self.manifest.segments.iter().any(|s| s.local && !m.segments.iter().any(|cur| cur.id == s.id));
-                let unmapped_evicted = evicted_under
-                    && !self.eager
-                    && self.manifest.segments.iter().any(|s| {
-                        s.local
-                            && !self.by_id.contains_key(&s.id)
-                            && !self.dropped.contains(&s.id)
-                            && !m.segments.iter().any(|cur| cur.id == s.id)
-                    });
-                let extra_carry = if unmapped_evicted {
-                    map_all_retry = true;
-                    self.alloc_vec()
-                } else if evicted_under {
-                    match self.missing_from_eviction(roots, &m) {
-                        Ok(list) => list,
-                        Err(why) => {
-                            refused = Some(why);
-                            self.alloc_vec()
-                        }
+                    && self.manifest.roots.iter().any(gone);
+                let kept_by_gone = match if root_gone { self.kept_by_gone(roots, gone) } else { Ok(self.alloc_vec()) } {
+                    Ok(list) => list,
+                    // Read once every segment of the view is mapped, and the flip asked again.
+                    Err(_) if self.manifest.segments.iter().any(|s| s.local && !self.by_id.contains_key(&s.id) && !self.dropped.contains(&s.id)) => {
+                        map_all_retry = true;
+                        self.alloc_vec()
                     }
-                } else {
-                    self.alloc_vec()
+                    Err(key) => {
+                        refused = Some(StoreError::SweptUnder { key, segment: 0, why: Swept::Unmapped.what() });
+                        self.alloc_vec()
+                    }
                 };
                 let mut present_segs: Vec<u64, &A> = Vec::with_capacity_in(m.segments.len(), &self.alloc);
                 present_segs.extend(m.segments.iter().map(|it| it.id));
@@ -7888,7 +7894,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     // A concurrent compaction may have retired and unlinked one of this commit's
                     // segments as an orphan while we held no lease protecting it: do not flip.
                     refused = Some(StoreError::CommitTooSlow { took_s: now_ns.saturating_sub(*started_ns) / 1_000_000_000, grace_s: GRACE_NS / 1_000_000_000 });
-                } else if let Some(&(segment, key)) = self.touches.iter().find(|(id, _)| touch_missing(id)).or_else(|| extra_carry.first())
+                } else if let Some(&(segment, key)) = self.touches.iter().chain(kept_by_gone.iter()).find(|(id, _)| touch_missing(id))
                     && self.plant() != Plant::CarrySkipped
                 {
                     // A record this commit's roots name, dead in its view (or whose protecting
@@ -7910,8 +7916,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         // on its way through the store): it carries all it reuses, so a third
                         // finds nothing a slice could take.
                         let all = self.carry_rounds > 0 && self.plant() != Plant::CarriesOnlySwept;
-                        self.carrying.extend(self.touches.iter().filter(|(id, _)| all || touch_missing(id)).copied());
-                        self.carrying.extend(extra_carry);
+                        self.carrying.extend(self.touches.iter().chain(kept_by_gone.iter()).filter(|(id, _)| all || touch_missing(id)).copied());
                         self.carrying.sort_unstable();
                         self.carrying.dedup();
                         carry = true;
@@ -7919,9 +7924,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 } else {
                     // Marked before the slice below: a slice of this process that would drop
                     // a record this commit's roots reuse aborts as another's would. `self.touches`
-                    // is sorted by `(seg_id, key)`, so each distinct `seg_id` is marked once.
+                    // and `kept_by_gone` are sorted by `(seg_id, key)`, so each marks a segment once.
                     let mut prev_id = None;
-                    for &(id, _) in self.touches.iter() {
+                    for &(id, _) in self.touches.iter().chain(kept_by_gone.iter()) {
                         if prev_id == Some(id) {
                             continue;
                         }

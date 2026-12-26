@@ -4570,8 +4570,8 @@ struct Wasm64SysrootKept<'a> {
 
 impl<'a> Wasm64SysrootKept<'a> {
     /// The set's records of each sysroot crate (`krate >= tc_base`): `None` (a miss) when none
-    /// is found; an error naming the set and crate when some but not all are (a crate's records
-    /// are made together, so that is damage, never a miss), or a read is refused. The records'
+    /// is kept whole ([`Self::open_entry`]); an error naming the set and crate when its last
+    /// record is found and another is not (damage, never a miss), or a read is refused. The records'
     /// own bytes are checked where they are read (`resolve_kept`'s read-list check,
     /// `decode_expansions_table`). `links`: whether each crate has its link table (a host
     /// target's set: [`SelfTarget::keeps_links`]).
@@ -4587,8 +4587,14 @@ impl<'a> Wasm64SysrootKept<'a> {
         Ok(Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) })
     }
 
-    /// One crate's records: `Ok(None)` (a miss) when none is found, its six (seven with `links`)
-    /// when all are, an error naming the first missing one otherwise.
+    /// One crate's records: `Ok(None)` (a miss) when its last is not found, its six (seven with
+    /// `links`) when all are, an error naming the first missing one otherwise.
+    ///
+    /// The last of [`Record::of_crate`] marks the crate whole: the records are put in that order
+    /// (`keep_sysroot_crate`, `SysrootRecords::take_owed`) and commits land in the order of their
+    /// puts, but one crate's records may span two commits. So another blaze, or a run killed
+    /// between the two, leaves earlier records alone, which is a crate not yet kept; a last
+    /// record without an earlier one is damage.
     fn open_entry(records: &crate::sysroot_records::SysrootRecords, set: crate::sysroot_records::SysrootSet, krate: ContentId, links: bool, bump: Bump<'a>) -> Result<Option<CachedSysrootCrate<'a>>, SysrootCacheError> {
         use crate::sysroot_records::{Record, record_key};
         let error = |why| SysrootCacheError { set, krate, why };
@@ -4596,12 +4602,11 @@ impl<'a> Wasm64SysrootKept<'a> {
         // expansions table is decoded by bytes and needs no alignment, but is copied the same.
         let mut found: [Option<&'a [u8]>; 7] = [None; 7];
         let wanted = Record::of_crate(links);
-        for (at, &record) in wanted.iter().enumerate() {
+        for (at, &record) in wanted.iter().enumerate().rev() {
             found[at] = records.get(record_key(set, &krate, record), |bytes| aligned(bytes, bump)).map_err(|why| error(SysrootCacheWhy::Read(why)))?;
-        }
-        let present = found[..wanted.len()].iter().filter(|f| f.is_some()).count();
-        if present == 0 {
-            return Ok(None);
+            if at + 1 == wanted.len() && found[at].is_none() {
+                return Ok(None);
+            }
         }
         if let Some(at) = found[..wanted.len()].iter().position(Option::is_none) {
             return Err(error(SysrootCacheWhy::Partial { missing: wanted[at] }));
@@ -5886,8 +5891,8 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         );
     }
 
-    /// A set's sysroot records (rule 3): a crate none of whose records is found is a miss; one
-    /// with some records but not all, or whose expansions table is damaged, is the typed error
+    /// A set's sysroot records (rule 3): a crate whose last record is not found is a miss (never
+    /// kept, or another blaze is still keeping it); one with its last record but not all, or whose expansions table is damaged, is the typed error
     /// naming the set, the crate and the record, never a miss that compiles the crate again in
     /// its place. CONTROL: a whole crate, as `keep_sysroot_crate` hands it over, opens and its
     /// table decodes; the driver's take holds each made record once, and names the set.
@@ -5936,16 +5941,22 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let renewed = records.take_owed();
         bstd::test::assert_eq!((renewed.made.len(), renewed.sets.len(), renewed.sets[0].1.len()), (0, 1, 0), "a read renews the set alone");
 
-        // A host crate keeps its link table; a host read of a crate without one is damage,
-        // named by the record, never an empty table.
+        // A host crate keeps its link table, its last record: a host read of a crate without one
+        // is a miss, never an empty table.
         keep_sysroot_crate(&records, set, krate(3), &fresh, &table, Some(b"BZLK")).expect("keep");
         let linked = Wasm64SysrootKept::open_entry(&records, set, krate(3), true, bump).expect("a host crate opens").expect("present");
         bstd::test::assert_eq!(linked.links, Some(&b"BZLK"[..]), "a host crate keeps its link table");
-        match Wasm64SysrootKept::open_entry(&records, set, krate(2), true, bump) {
-            Err(SysrootCacheError { why: SysrootCacheWhy::Partial { missing: Record::Links }, krate: k, .. }) => bstd::test::assert_eq!(k, krate(2), "the error names the crate"),
-            Err(other) => panic!("a crate without links read for the host: expected Partial links, got {other}"),
-            Ok(_) => panic!("a crate without links was read for the host"),
+        assert!(Wasm64SysrootKept::open_entry(&records, set, krate(2), true, bump).expect("no error").is_none(), "a crate without its link table is not kept for the host");
+
+        // A crate being kept: every prefix of its records, in the order they are put, is a miss.
+        for &record in &Record::of_crate(true)[..6] {
+            records.made(set, record_key(set, &krate(6), record), &[1]);
+            assert!(Wasm64SysrootKept::open_entry(&records, set, krate(6), true, bump).expect("a crate being kept is no error").is_none(), "kept up to {}: a miss", record.name());
         }
+        records.made(set, record_key(set, &krate(6), Record::Links), &[1]);
+        assert!(Wasm64SysrootKept::open_entry(&records, set, krate(6), true, bump).expect("no error").is_some(), "its last record makes it whole");
+        let order: std::vec::Vec<_> = records.take_owed().made.into_iter().map(|(key, _)| key).filter(|key| Record::of_crate(true).iter().any(|r| record_key(set, &krate(6), *r) == *key)).collect();
+        assert!(order.iter().copied().eq(Record::of_crate(true).iter().map(|r| record_key(set, &krate(6), *r))), "the driver puts them in that order");
 
         // A crate with some records but not `read`: the typed error naming that record.
         for record in [Record::Exports, Record::Inner, Record::Names, Record::Items, Record::Expansions] {

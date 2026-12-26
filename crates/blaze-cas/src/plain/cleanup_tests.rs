@@ -25,8 +25,9 @@
 //! them (`Plant::UnlinkEarly`), a lease that never expires (`Plant::LeaseNeverExpires`),
 //! cleanup flipping under the lock on its own (`Plant::SliceFlipsAlone`), a commit that
 //! flips without carrying what was swept under it (`Plant::CarrySkipped`), and a pointer
-//! carried forward as the newest value of its name (`Plant::CarriedNewest`), and a carried
-//! segment whose file is one another process is unlinking (`Plant::CarriedUnmarked`).
+//! carried forward as the newest value of its name (`Plant::CarriedNewest`). The control of a
+//! carried segment whose file another process is unlinking (`Plant::CarriedUnmarked`) is
+//! budget_tests.rs's.
 
 use std::{
     alloc::Global,
@@ -752,19 +753,14 @@ fn a_commit_a_slice_lands_under_carries_its_records_forward_and_a_skipped_carry_
 }
 
 /// Forty histories of two to six commands at a time: every rooted record and pointer reads, and
-/// no commit is refused. A carried segment that holds only what it carries is caught in one of
-/// them: its bytes were a retired segment's, so its file was the one another process's flip had
-/// just let go of, and that process unlinked it after this one named it.
+/// no commit is refused.
 #[test]
-fn forty_histories_refuse_no_commit_and_a_carried_segment_named_as_a_retired_one_is_caught() {
+fn forty_histories_refuse_no_commit() {
     let root = test_root();
     for seed in 100..140u64 {
         let out = history(seed, Plant::None, 200, 2 + (seed % 5) as u32, &root);
         assert!(!out.caught() && out.swept_under == 0, "seed {seed}: {:?} {:?}, {} refused", out.problems, out.errors, out.swept_under);
     }
-    let caught = (100..140u64).filter(|seed| history(*seed, Plant::CarriedUnmarked, 200, 2 + (seed % 5) as u32, &root).caught()).count();
-    assert!(caught > 0, "the planted segment named as a retired one went unseen");
-    println!("cleanup, planted CarriedUnmarked: caught in {caught} of 40 histories");
 }
 
 /// One answer whose every record lies dead in one of many segments, committed while the gc the
