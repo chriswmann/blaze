@@ -1469,5 +1469,5 @@ crate that showed it.
 - **Fixed: an async fn whose loop reassigns a reference after an `.await` and borrows that reference in the
   arm that breaks** became a stub ("a slot this expression made is read after a suspension, and the flow
   saves no local it names"). blaze-lir's split took a slot whose address escapes ANYWHERE as read after a
-  suspension; the flow layer, which owns the question, follows paths. The split does too now
-  (`suspends_after`). Program: `harness/programs/locals-borrowed-beside-an-await`.
+  suspension; the flow layer, which owns the question, follows paths and scopes. The split does too now,
+  while the slot's storage lasts (`escaped_into_a_suspend`). Program: `harness/programs/locals-borrowed-beside-an-await`.

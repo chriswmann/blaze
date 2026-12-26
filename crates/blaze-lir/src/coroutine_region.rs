@@ -23,7 +23,8 @@
 //!
 //! Sound because a slot's bytes are reached only through an address its `slot_addr` made
 //! (coroutine_overlap.rs's module doc): a slot no block after any suspension addresses, and
-//! whose address never leaves its own loads and stores where a suspension may follow (such an
+//! whose address never leaves its own loads and stores where a suspension may follow while its
+//! storage lasts (such an
 //! escaped address counts as reached: it may be read back from memory or a callee after the
 //! resume), is never read after a
 //! suspension, so its bytes need not outlive the poll that wrote them.
@@ -71,7 +72,7 @@ pub fn split_in<A: Allocator + Clone>(
 
 /// Per slot, whether bytes written before some suspension may be read after a suspension (on a
 /// resume or cancel path, or past an unwind edge from one), or whose address escapes where a
-/// suspension may follow.
+/// suspension may follow before its storage ends.
 ///
 /// Any other slot is reached after a suspension only if a path from some suspend's resume or
 /// cancel target reaches a read of the slot, or an escape of its address, before any full-slot
@@ -90,15 +91,10 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
     // An address that leaves its slot's own loads and stores (stored to memory, passed to a
     // call, made into a derived pointer) may be read after a LATER suspension through another
     // place, which no `slot_addr` after it shows: such a slot counts as reached. Where no
-    // suspension can follow the escape (a loop's `break` arm that borrows a local), nothing
-    // reads through it after one but bytes the escape itself already found: it is a read there,
-    // in the walk below.
-    let suspends_after = suspends_after(body, alloc);
-    for b in (0..blocks).filter(|&b| held(b) && suspends_after[b]) {
-        for at in view.block(Block(b as u32)) {
-            each_escape(view, at, |s| out[s] = true);
-        }
-    }
+    // suspension can follow the escape while the slot's storage lasts (a loop's `break` arm that
+    // borrows a local of the loop), nothing reads through it after one but bytes the escape
+    // itself already found: it is a read there, in the walk below.
+    escaped_into_a_suspend(body, &mut out, alloc);
     // Forward may-reach over unescaped slots from every suspend's resume and cancel block:
     // bit `s` in `live_in[b]` means pre-suspend bytes of unescaped slot `s` may still be
     // unoverwritten at entry to block `b`.
@@ -291,32 +287,69 @@ fn each_escape(view: &View<'_>, at: usize, mut f: impl FnMut(usize)) {
     });
 }
 
-/// Per block, whether some path from it (the block itself included) suspends.
-fn suspends_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bool, A> {
+/// Marks each slot whose address escapes at a point some path leads from to a suspension with
+/// the slot's storage not ended on the way (`slot_dead`, or `slot_live`: storage begun again).
+/// Backward may-reach: bit `s` in `live_in[b]`, such a path starts where block `b` does.
+fn escaped_into_a_suspend<A: Allocator + Copy>(body: &Body<'_, A>, out: &mut [bool], alloc: &A) {
     let view = &body.view;
     let blocks = view.blocks();
-    // Every edge, by the block it enters: walked backwards from the suspends.
+    let words = view.slots.len().div_ceil(64);
+    // Every edge, by the block it enters.
     let mut edges: blaze_own::Vec<(u32, u32), A> = blaze_own::Vec::new_in(*alloc);
     for b in 0..blocks as u32 {
         successors(view, view.terminator(Block(b)), |to, _| edges.push((to.0, b)));
     }
     edges.sort_unstable();
-    let mut out = filled(blocks, false, alloc);
+    let mut live_in = filled(blocks * words, 0u64, alloc);
+    let mut queued = filled(blocks, false, alloc);
     let mut work: blaze_own::Vec<u32, A> = blaze_own::Vec::new_in(*alloc);
+    let mut cur = filled(words, 0u64, alloc);
+    // The bits at a block's end: a suspend's are every slot's.
+    let at_end = |cur: &mut [u64], live_in: &[u64], b: u32| {
+        let end = view.terminator(Block(b));
+        cur.fill(if view.op(end) == Op::Suspend { u64::MAX } else { 0 });
+        successors(view, end, |to, _| {
+            for (d, &s) in cur.iter_mut().zip(&live_in[to.index() * words..]) {
+                *d |= s;
+            }
+        });
+    };
+    let ends = |at: usize| matches!(view.op(at), Op::SlotDead | Op::SlotLive).then(|| view.data[at] as usize);
     for s in body.suspends.iter() {
-        out[s.block as usize] = true;
+        queued[s.block as usize] = true;
         work.push(s.block);
     }
     while let Some(b) = work.pop() {
+        queued[b as usize] = false;
+        at_end(&mut cur, &live_in, b);
+        for s in view.block(Block(b)).filter_map(ends) {
+            cur[s / 64] &= !(1u64 << (s % 64));
+        }
+        let row = &mut live_in[b as usize * words..][..words];
+        let mut grew = false;
+        for (d, &s) in row.iter_mut().zip(cur.iter()) {
+            grew |= s & !*d != 0;
+            *d |= s;
+        }
+        if !grew {
+            continue;
+        }
         let first = edges.partition_point(|e| e.0 < b);
         for &(_, from) in edges[first..].iter().take_while(|e| e.0 == b) {
-            if !out[from as usize] {
-                out[from as usize] = true;
+            if !core::mem::replace(&mut queued[from as usize], true) {
                 work.push(from);
             }
         }
     }
-    out
+    for b in (0..blocks).filter(|&b| body.in_poll[b] || body.in_drop[b]) {
+        at_end(&mut cur, &live_in, b as u32);
+        for at in view.block(Block(b as u32)).rev() {
+            if let Some(s) = ends(at) {
+                cur[s / 64] &= !(1u64 << (s % 64));
+            }
+            each_escape(view, at, |s| out[s] |= cur[s / 64] & (1u64 << (s % 64)) != 0);
+        }
+    }
 }
 
 /// The kept slots in a laid state, per slot its offset (`NONE`: not kept), and the LIR conflict

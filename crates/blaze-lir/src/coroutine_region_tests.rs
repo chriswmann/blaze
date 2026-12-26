@@ -494,6 +494,98 @@ fn a_slot_borrowed_where_nothing_suspends_after_is_not_reached() {
     }
 }
 
+/// The same inside an outer loop that suspends: a suspension follows the borrow, but the turn that
+/// made the slot has ended its storage by then. With its end left out, it is refused.
+#[test]
+fn a_slot_borrowed_and_ended_before_the_next_suspension_is_not_reached() {
+    let heap = blaze_own::testing::heap();
+    let a = heap.alloc();
+    let build = |ended: bool| {
+        let mut b = Builder::<_, Full>::new_in(64, a);
+        own_sig(&mut b);
+        let [entry, outer, wait, turn, inner, body_blk, resume, out, done, cancel, unresumed] =
+            [(); 11].map(|_| b.create_block(BlockKind::Normal));
+        let kept = b.slot(8, 3, SlotKind::Named);
+        let scratch = b.slot(8, 3, SlotKind::Temp);
+        b.begin(entry);
+        let (state, _cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+        let ka = b.slot_addr(kept);
+        let upvar = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+        b.store(Flags::NONE, upvar, ka, 0, MemAttrs::default());
+        let (zero, one) = (b.iconst(Ty::I64, 0), b.iconst(Ty::I64, 1));
+        b.jump((outer, &[]));
+
+        b.begin(outer);
+        let rem = b.load(Ty::I64, Flags::NONE, ka, 0, MemAttrs::default());
+        let more = b.icmp(IntCond::Ne, rem, zero);
+        b.br(Flags::NONE, more, (wait, &[]), (done, &[]));
+
+        b.begin(wait);
+        let pending = b.iconst(Ty::I64, u128::from(PENDING));
+        b.suspend(0, turn, cancel, &[pending, pending]);
+
+        b.begin(turn);
+        b.slot_live(scratch);
+        let sa = b.slot_addr(scratch);
+        let seven = b.iconst(Ty::I64, 7);
+        b.store(Flags::NONE, seven, sa, 0, MemAttrs::default());
+        b.jump((inner, &[]));
+
+        // Even: down by one, over a suspension that writes the slot again. Odd: out.
+        b.begin(inner);
+        let rem = b.load(Ty::I64, Flags::NONE, ka, 0, MemAttrs::default());
+        let next = b.binary(Op::Sub, Flags::NONE, rem, one);
+        b.store(Flags::NONE, next, ka, 0, MemAttrs::default());
+        let low = b.binary(Op::And, Flags::NONE, rem, one);
+        let even = b.icmp(IntCond::Eq, low, zero);
+        b.br(Flags::NONE, even, (body_blk, &[]), (out, &[]));
+
+        b.begin(body_blk);
+        let pending = b.iconst(Ty::I64, u128::from(PENDING));
+        b.suspend(1, resume, cancel, &[pending, pending]);
+
+        b.begin(resume);
+        let sa = b.slot_addr(scratch);
+        let nine = b.iconst(Ty::I64, 9);
+        b.store(Flags::NONE, nine, sa, 0, MemAttrs::default());
+        b.jump((inner, &[]));
+
+        b.begin(out);
+        let sa = b.slot_addr(scratch);
+        let at = b.ptr_add(Flags::NONE, sa, zero);
+        let _ = b.load(Ty::I64, Flags::NONE, at, 0, MemAttrs::default());
+        if ended {
+            b.slot_dead(scratch);
+        }
+        b.jump((outer, &[]));
+
+        b.begin(done);
+        let ready = b.iconst(Ty::I64, u128::from(READY));
+        b.ret(&[ready, zero]);
+
+        b.begin(cancel);
+        b.cancelled();
+
+        b.begin(unresumed);
+        b.cancelled();
+
+        let func = b.finish_checked().expect("the body is LIR");
+        let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(10) };
+        (func, shape, kept, scratch)
+    };
+    let (func, shape, kept, _) = build(true);
+    let split = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a)
+        .expect("a slot borrowed and then ended before the next suspension stays on the stack");
+    for upvar in [3, 0] {
+        if let Err(broke) = agree(func.view(), shape, &split, [upvar, 0]) {
+            panic!("{broke}");
+        }
+    }
+    let (func, shape, kept, scratch) = build(false);
+    let err = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a).err();
+    assert_eq!(err, Some(CoroutineError::UnnamedAcrossSuspend { slot: scratch.0 }));
+}
+
 /// Pure, non-trapping SSA DAGs rooted at constants, `state_param`, and kept `slot_addr`s
 /// (`iconst_wide`, `ptr_add(state, off)`, `ptr_add(slot_addr(kept), off)`, arithmetic over
 /// constants) are rematerialized across a suspend in `split_in` with zero extra state bytes,

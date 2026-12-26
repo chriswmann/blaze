@@ -129,6 +129,28 @@ async fn converse(log: &RefCell<Vec<String>>, mut sent: usize) -> Result<String,
     }
 }
 
+/// The same round an outer loop that awaits again: the borrowed local is out of scope by then.
+async fn converse_in_turns(log: &RefCell<Vec<String>>, turns: Vec<usize>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for mut sent in turns {
+        step(log, "turn").await;
+        let mut replies = ask(log, sent).await?;
+        let mut reply = replies.first().ok_or("no reply")?;
+        loop {
+            if let Some(ref calls) = reply.calls {
+                sent += calls.len();
+                replies = ask(log, sent.min(3)).await?;
+                reply = replies.first().ok_or("no reply")?;
+            } else {
+                let shown = (&reply.text, &reply, sent);
+                out.push(format!("{:?} {}", shown.0, shown.2 + shown.1.calls.iter().len()));
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn main() {
     println!("{:?}", run(borrowed_on_the_way_out(vec![vec![1, 2, 3], vec![4, 5], vec![6]])));
     println!("{:?}", run(borrowed_across(vec![vec![1, 2, 3], vec![4, 5], vec![6]])));
@@ -138,4 +160,6 @@ fn main() {
         println!("{:?}", run(converse(&log, sent)));
         println!("{}", log.borrow().join(", "));
     }
+    let log = RefCell::new(Vec::new());
+    println!("{:?} {}", run(converse_in_turns(&log, vec![0, 3, 2])), log.borrow().len());
 }

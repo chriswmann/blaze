@@ -263,6 +263,7 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                     let (a, b) = (int(frame, o.value())?, int(frame, o.value())?);
                     Some(Val::Int(mask(if op == Op::Add { a.wrapping_add(b) } else { a.wrapping_sub(b) }, ty)))
                 }
+                Op::And => Some(Val::Int(int(frame, o.value())? & int(frame, o.value())?)),
                 Op::Icmp => {
                     let cond = o.int_cond();
                     let (a, b) = (int(frame, o.value())?, int(frame, o.value())?);

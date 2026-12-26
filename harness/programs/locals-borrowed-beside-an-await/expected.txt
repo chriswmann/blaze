@@ -5,3 +5,4 @@
 before ask, after ask, before call 1, after call 1, before call 40, after call 40, before ask, after ask, before call 2, after call 2, before call 40, after call 40, before ask, after ask
 (Err("no reply"), 1)
 before ask, after ask
+(Ok(["Some(\"done\") 4", "Some(\"done\") 3", "Some(\"done\") 4"]), 9) 18
