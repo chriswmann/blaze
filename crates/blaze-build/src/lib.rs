@@ -1084,6 +1084,10 @@ pub enum BuildError {
     /// the operation and its rule (unwinding in the body, a compound value live across a
     /// suspend, a cancel path that suspends...).
     Coroutine(blaze_lir::coroutine::CoroutineError),
+    /// The flow gave two saved locals the same bytes of an `async` block's state (their
+    /// storage is never live together there), and the walk's code holds both at once: each by
+    /// its identity and state byte.
+    StateShared { a: blaze_flow_lower::identity::Identity, a_at: u32, b: blaze_flow_lower::identity::Identity, b_at: u32 },
     /// The flow lowering refused an `async` block's body when building its state recipe
     /// (`blaze-flow-lower::lower_async_witness` / `state_recipe`), naming the exact `Refusal`
     /// form and item-relative byte range (rule 19).
@@ -1328,6 +1332,10 @@ impl fmt::Display for BuildError {
             BuildError::Lir(error) => write!(f, "blaze-lir's builder refused the function: {error}"),
             BuildError::Verify(error) => write!(f, "the LIR built does not verify: {error}"),
             BuildError::Coroutine(error) => write!(f, "an async block's body was not split: {error}"),
+            BuildError::StateShared { a, a_at, b, b_at } => write!(
+                f,
+                "an async block's body was not split: the flow gives {a:?} (state byte {a_at}) and {b:?} (state byte {b_at}) the same bytes of the state, and the code holds both at once"
+            ),
             BuildError::CoroutineRecipe { owner, ordinal, refusal } => write!(
                 f,
                 "async block {ordinal} of {:#x}: its state recipe was refused by flow lowering ({:?} at {}..{})",

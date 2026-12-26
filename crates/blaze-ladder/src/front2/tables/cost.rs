@@ -99,7 +99,7 @@ pub fn fact_of_kind(kind: usize) -> blaze_ask::Fact {
         Some("Inherent") => Fact::Inherent,
         Some("TraitsInScope") => Fact::Outline,
         Some("Lang" | "LangPath") => Fact::Lang,
-        Some("Const" | "ConstHolds") => Fact::ConstValue,
+        Some("Const" | "ConstHolds" | "ConstPlain") => Fact::ConstValue,
         Some("Opaque") => Fact::HiddenType,
         _ => Fact::Head,
     }

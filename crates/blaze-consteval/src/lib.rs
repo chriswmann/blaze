@@ -334,6 +334,8 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The defaults: 20 million steps (about a second), 64 MiB, 512 calls deep.
-    pub const DEFAULT: Limits = Limits { steps: 20_000_000, memory: 64 << 20, depth: 512 };
+    /// The defaults: 1 billion steps (about a minute), 64 MiB, 512 calls deep. rustc has no bound
+    /// in a dependency (its `long_running_const_eval` lint is capped there), so this one is far
+    /// past real tables: zlib-rs's `Crc32BraidTable::<5>::TABLE` takes about 25 million.
+    pub const DEFAULT: Limits = Limits { steps: 1_000_000_000, memory: 64 << 20, depth: 512 };
 }

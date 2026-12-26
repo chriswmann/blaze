@@ -3328,6 +3328,7 @@ fn build_refusal<P: FrontEnd>(program: &P, function: Named, body: Option<&blaze_
             body.and_then(|body| ranges(&body.expr_ranges, expr.0))
         }
         BuildError::UnsupportedPat { pat, .. } => body.and_then(|body| ranges(&body.pat_ranges, pat.0)),
+        BuildError::StateShared { a, b, .. } => a.expr().or(b.expr()).and_then(|e| body.and_then(|body| ranges(&body.expr_ranges, e.0))),
         BuildError::NoAdt { adt }
         | BuildError::NoAbi { item: adt }
         | BuildError::NoStatic { item: adt, .. }

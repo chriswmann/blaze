@@ -1205,7 +1205,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
             segs.push(s);
         }
-        if super::anon::mentions(text, env.params) {
+        let bound = |name: &str| [Ns::Type, Ns::Value].into_iter().any(|ns| self.resolver.path(env.module, false, &[name], ns).is_ok());
+        if super::anon::over_generic(text, env.params, bound) {
             return Err(Why::Unsupported("a constant expression over a generic parameter", r));
         }
         // Each qualified leaf `<T as Trait>::NAME` is answered by selection first

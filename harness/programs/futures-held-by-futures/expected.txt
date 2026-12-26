@@ -1,0 +1,8 @@
+Some("a/") Some("o") Some("/") None
+Ok(10)
+Some("a/") Some("o") Some("/") Some("x")
+Ok(11)
+Some("a/") Some("o") Some("/") Some("xx")
+Ok(12)
+Some("a/") Some("o") Some("/") Some("xxx")
+Err("end")

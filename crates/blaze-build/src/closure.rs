@@ -1250,6 +1250,7 @@ pub(crate) fn empty_record(a: Alloc<'_>) -> Checked<'_> {
         undecided: blaze_own::Vec::new_in(a),
         inferred_output: None,
         suspends: false,
+        plain_value: None,
     }
 }
 

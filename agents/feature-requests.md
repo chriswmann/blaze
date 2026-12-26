@@ -1553,3 +1553,40 @@ crate that showed it.
   fields, an eightbyte of padding alone. A wide pointer (`&str`, not FFI-safe) may still straddle.
 - **Fixed: a narrow x86-64 parameter kept in the frame held its caller's upper bits.** Only one kept
   in a register was cut to its width, so a C caller's sign-extended `i8` compared unequal.
+- **Fixed: a borrowed constant was given `'static` by the kind of its expression, not its value.**
+  rustc promotes by value (`Promoter`, `mir_const_qualif`): no interior mutability, no drop. blaze
+  refused `&(-1)`, `&(1 + 2)`, `&T.0`, `&ARR[1]`, `&None::<String>` held in a constant, and
+  (unsound) gave `&S` of a `String` constant `'static`. In an `async` body the wrong `'static` left the
+  temporary unnamed, so object_store's `put_opts` was not built. `World::const_plain` asks a constant's
+  own check. Open: `&(84 / 2)`, promoted by rustc as the divisor is a non-zero literal.
+  Program: `borrows-of-constants`.
+- **Fixed: `Arc::from(boxed)` where an `Arc<dyn Tr>` is expected was E0283.** A variable facing `dyn`
+  was always taken as a value to unsize; it is one only where a pending clause says it is `Sized`.
+  Program: `objects-made-by-from`.
+- **Fixed: a match's copied scrutinee outlived its arm where the guard was an or-pattern's or an
+  `if let`, or where the arm bound by `ref`**; in a loop of an `async` body it then shared state bytes with
+  another future and the function was refused. Every passed guard now ends it at `Task::ArmMoves`.
+  Program: `guarded-arms-beside-an-await`. Suspected, not reproduced: a failed `if let` guard does not end
+  the arm's own bindings (`end_pat_slots`), as a plain guard's failure does.
+- **Fixed: `{:.}`, and `{:.*}` after a named argument**, were refused or read the wrong argument.
+  Program: `format-specs`.
+- **Fixed: a constant in a type or a repeat length named a type parameter only inside a macro call**
+  (ppv-lite86) and was refused as generic. What the macro writes decides. Program:
+  `constants-written-by-macros-in-generics`.
+- **Fixed: the solver tried a batch's goals in another order than they were registered**, so `?` under
+  `X: From<Y>` met the ambiguous goal first (futures' `TryFlatten`). Program:
+  `question-marks-under-a-from-bound`.
+- **Fixed: an opaque type whose defining use holds the caller's own future was ambiguous** at the check
+  of its bounds (object_store's `list_paginated`); it is settled in the flow. Program:
+  `futures-held-by-futures`.
+- **Built: AVX-512 `pternlog`, `vpermd`, `vpermq` and `vpshufb`** on 512-bit vectors. Program:
+  `vector-permutes-and-ternary-logic`, against their definitions.
+- **Const evaluation's step limit is 1e9** (was lower than a build's own tables need).
+- **Fixed: `MADV_HUGEPAGE` on mapped inputs slowed a large link**: each fault read 3 MiB. Removed.
+  The heap is trimmed after the export's LTO (1.7 GB given back in a 586 MB executable's link).
+- **Open: a lock file's version outside its manifest's requirement is accepted** (`foo = "0.10.2"`
+  beside a locked 0.12.4). cargo refuses it with `--locked`.
+- **Open: object_store checked as a workspace member** (its own tests' shape): `ThrottledStore<T>`'s
+  borrows are refused as `Unselected … GenericSelf(Alias)`, and `GetClient` as `NoBody`.
+- **A mistake a stricter check would have caught:** `Checked::plain_value` read `false` after a decode, as if
+  answered. It is an `Option` now. Wanted: a lint on a field a record's decoder fills with a constant.

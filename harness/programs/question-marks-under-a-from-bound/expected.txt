@@ -1,0 +1,5 @@
+Ready(Some(Ok(1)))
+Ready(Some(Err(High(3))))
+Ready(Some(Err(High(104))))
+Pending
+Ok(3) Err(High(1)) Err(High(102))

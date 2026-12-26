@@ -24,18 +24,14 @@ const ADVICE: [Advice; 4] = [Advice::Normal, Advice::Sequential, Advice::Random,
 
 fn every_option() -> impl Iterator<Item = MapOptions> {
     [false, true].into_iter().flat_map(|populate| {
-        [false, true].into_iter().flat_map(move |huge| {
-            ADVICE.into_iter().map(move |advice| {
-                MapOptions::new().populate(populate).huge_pages(huge).advise(advice)
-            })
-        })
+        ADVICE.into_iter().map(move |advice| MapOptions::new().populate(populate).advise(advice))
     })
 }
 
 #[test]
 fn a_mapping_has_the_bytes_a_read_gives_with_every_option() {
     let dir = dir("sizes");
-    // Around a page, a 16 KiB page, and a 2 MiB huge page.
+    // Around a page, a 16 KiB page, and 2 MiB.
     for len in [1, 4095, 4096, 4097, 16 << 10, (16 << 10) + 1, 2 << 20, (2 << 20) + 3] {
         let path = dir.join(format!("{len}"));
         std::fs::write(&path, pattern(len, len as u64)).unwrap();
@@ -169,12 +165,11 @@ fn a_mapping_is_the_file_read() {
     blaze_sim::check(Config::cases(64), |tape| {
         let bytes: Vec<u8> = tape.bytes(0..=39_999, "bytes");
         let populate = tape.bool("populate");
-        let huge = tape.bool("huge");
         let advice: usize = tape.int_in(0..=3, "advice");
         let dir = dir("prop");
         let path = dir.join(format!("{:016x}", blaze_hash::fnv1a_64(&bytes)));
         std::fs::write(&path, &bytes).unwrap();
-        let options = MapOptions::new().populate(populate).huge_pages(huge).advise(ADVICE[advice]);
+        let options = MapOptions::new().populate(populate).advise(ADVICE[advice]);
         // SAFETY: the case's own file; cases run one at a time, and each drops its mapping
         // before the next writes a file.
         let mapped = unsafe { options.open(&path) }.unwrap();

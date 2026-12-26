@@ -685,6 +685,7 @@ fn build_laid<'a, P: FrontEnd>(
                 BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
                     body.expr_ranges.get(expr.0 as usize).copied()
                 }
+                BuildError::StateShared { a, b, .. } => a.expr().or(b.expr()).and_then(|e| body.expr_ranges.get(e.0 as usize).copied()),
                 BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
                 _ => None,
             };

@@ -250,7 +250,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // Asked only when the target's arguments reach a slice or `dyn`
             // (rules/coerce_nested.rs): `&S<?0>` to `&S<u8>` would register an ambiguous goal.
             (TyView::Adt(ka, _), TyView::Adt(kb, lb)) if ka == kb && self.target_reaches_unsized(lb) => {
-                let skip_eq_probe = self.has_unresolved_to_dyn(pointee_a, pointee_b);
+                let skip_eq_probe = self.has_unresolved_to_dyn(pointee_a, pointee_b)?;
                 self.unsize_pointee(pointee_a, pointee_b, !skip_eq_probe, cause)?
             }
             _ => return Ok(None),
@@ -333,7 +333,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if !self.ty.ty_flags(a).is_empty() {
             a = self.try_structurally_resolve(a)?;
         }
-        let unresolved_to_dyn = self.has_unresolved_to_dyn(a, b);
+        let unresolved_to_dyn = self.has_unresolved_to_dyn(a, b)?;
         if !unresolved_to_dyn && self.probe(|m| m.unify_some(a, b))?.is_some() {
             return Ok(None);
         }
@@ -524,11 +524,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// `dyn ..` (e.g. slice-only `Box<[u8]>`), returns `false`. Past the bound, returns `true`
     /// conservatively (as `target_reaches_unsized` does) so the site asks the solver rather than
     /// prematurely equating `?E = dyn Tr` via `probe(unify)`.
-    fn has_unresolved_to_dyn(&mut self, a: Ty, b: Ty) -> bool {
+    fn has_unresolved_to_dyn(&mut self, a: Ty, b: Ty) -> Result<bool, Stop> {
         const MAX_PAIRS: u32 = 256;
         let (a, b) = (self.ty.shallow_resolve(a), self.ty.shallow_resolve(b));
         if a == b || !self.ty_reaches_dyn(b) {
-            return false;
+            return Ok(false);
         }
         let mut work = blaze_own::Vec::new_in(self.alloc);
         let mut visited = blaze_hash::HashSet::new_in(self.alloc);
@@ -543,9 +543,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
             seen += 1;
             if seen > MAX_PAIRS {
-                return true;
+                return Ok(true);
             }
             match (self.view(x), self.view(y)) {
+                // `Arc::from(boxed)` where an `Arc<dyn Tr>` is expected: `Arc`'s parameter is
+                // `?Sized`, so the variable is the object itself.
+                (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), TyView::Dynamic(_)) if !self.may_unsize(x)? => {}
                 (
                     TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })
                     | TyView::Opaque(..)
@@ -553,7 +556,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     _,
                 ) => {
                     if self.faces_dyn(y) {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) if kx == ky => {
@@ -568,7 +571,35 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 _ => {}
             }
         }
-        false
+        Ok(false)
+    }
+
+    /// Whether the variable `v` facing a `dyn` is a type to unsize into it, by what is pending:
+    /// its `Sized` clause (rustc's `coerce_unsized` owes `$0: Unsize<dyn Tr>` only when
+    /// `type_var_is_sized($0)`, and otherwise unifies), a projection it stands for the value of,
+    /// or its pointee metadata, which decides it (`resolve_dyn_metadata_unsized`).
+    fn may_unsize(&mut self, v: Ty) -> Result<bool, Stop> {
+        let sized = self.lang(LangItem::Sized)?;
+        let pointee = self.lang(LangItem::Pointee)?;
+        let mut goals = blaze_own::Vec::new_in(self.alloc);
+        self.ty.pending_goals(&mut goals);
+        for &goal in goals.iter() {
+            let (trait_, args, term) = match goal {
+                Goal::Trait { trait_, args } => (trait_, args, None),
+                Goal::Projection { trait_, args, term, .. } => (trait_, args, Some(term)),
+                _ => continue,
+            };
+            if term.is_some_and(|t| self.ty.shallow_resolve(t) == v) {
+                return Ok(true);
+            }
+            if (Some(trait_) == sized || Some(trait_) == pointee)
+                && self.ty.list_len(args) > 0
+                && self.ty.shallow_resolve(self.ty.list_get(args, 0)) == v
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A failed object equality diagnoses the coercion at its source without installing an

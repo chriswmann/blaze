@@ -1,0 +1,12 @@
+after
+7
+after
+arm
+drop B 9
+109
+after
+drop B 9
+let done
+1
+[7, 7, 11, 3]
+(-41, 41, 300, true, 7, 77, 20, true, 42.0, [-1, 2, 3], Some(-9)) (11, Iter([2, -2]))

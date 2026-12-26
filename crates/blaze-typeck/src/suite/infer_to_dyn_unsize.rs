@@ -434,8 +434,8 @@ fn reflexive_infer_resolving_to_dyn_itself_checks_clean() {
     }
 
     // `let f = make_box_fn(|bx| takes_box_dyn_display(bx)); f(bd)` where `bd: Box<dyn Display>`:
-    // Closure parameter `bx` is deduced as `Box<?E>`, deferring `Box<?E>: CoerceUnsized<Box<dyn Display>>`,
-    // and calling `f(bd)` then resolves `?E = dyn Display`.
+    // Closure parameter `bx` is deduced as `Box<?E>`, and `?E: ?Sized`
+    // is the `dyn Display` expected.
     {
         let mut b = Bb::new();
         let bd = b.param("bd");
@@ -454,8 +454,9 @@ fn reflexive_infer_resolving_to_dyn_itself_checks_clean() {
         let root = b.block(&[s1], Some(call));
         let c = check_body(&fx, &b, fx.key_of("reflexive_box_dyn"), root, Plant::None, InferPlant::None);
         assert!(c.diags.is_empty(), "reflexive Box<?E> -> Box<dyn Display>: {:?}", c.diags);
-        let got = adjusts(&fx, &c, bx_use);
-        assert_eq!(got, "unsize -> Box<dyn Display>");
+        // The helper's parameter is `?Sized`, so `?E` is the object itself, as in rustc, whose
+        // `coerce_unsized` owes `$0: Unsize<dyn Tr>` only of a `Sized` variable.
+        assert_eq!(adjusts(&fx, &c, bx_use), "");
     }
 }
 

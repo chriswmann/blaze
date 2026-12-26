@@ -121,6 +121,9 @@ pub enum Question {
     /// ([`World::member_unstable`]): what method and path lookup read before they take an
     /// inherent candidate.
     MemberUnstable(ItemKey, Name),
+    /// Whether a constant's value holds no interior mutability and needs no drop, whatever its
+    /// type says ([`World::const_plain`]): what promoting `&CONST` reads.
+    ConstPlain(ItemKey),
 }
 
 /// Whether a question's record is made from items alone or from another body's check.
@@ -140,6 +143,7 @@ impl Question {
         match self {
             Question::Opaque(_)
             | Question::Const(_)
+            | Question::ConstPlain(_)
             | Question::ConstHolds(..)
             | Question::Closure(..)
             | Question::Coroutine(..) => RecordKind::Body,
@@ -1032,6 +1036,18 @@ pub trait World {
     /// answers it).
     fn member_unstable(&self, seal: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
         let (_, _, _) = (seal, container, name);
+        Ok(false)
+    }
+    /// Whether the value of constant `item` (a free one, or an inherent impl's) holds no
+    /// interior mutability and needs no drop, as its own check judged its initializer
+    /// (`Checked::plain_value`): rustc's `mir_const_qualif` of the item (rustc_const_eval
+    /// check_consts/qualifs.rs `in_operand`: "Check the qualifs of the value of `const`
+    /// items"). So `&http::header::ACCEPT`, a `HeaderName` of its variant without a destructor,
+    /// is `'static`, and `&String::new()` behind a constant is not. Asked only when the type
+    /// alone does not settle it. DEFAULTED to `false` (not promoted): right for a world that
+    /// holds no constant's body; the one over real crates answers it (blaze-ladder front2).
+    fn const_plain(&self, seal: Seal, item: ItemKey) -> Fetch<bool> {
+        let (_, _) = (seal, item);
         Ok(false)
     }
     /// The questions the last check of this body asked, before the walk starts: fetch them in
@@ -2290,6 +2306,14 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         let asked_at = self.ask(Question::MemberUnstable(container, name));
         let got = self.world.member_unstable(Self::seal(), container, name);
         self.record(Question::MemberUnstable(container, name), got, asked_at)
+    }
+
+    /// Whether constant `item`'s value needs no drop and has no interior mutability
+    /// ([`World::const_plain`]).
+    pub fn const_plain(&mut self, item: ItemKey) -> Result<bool, Stop> {
+        let asked_at = self.ask(Question::ConstPlain(item));
+        let got = self.world.const_plain(Self::seal(), item);
+        self.record(Question::ConstPlain(item), got, asked_at)
     }
 
     /// The test build's one backdoor: an ADT read that is not recorded. Only the planted bug

@@ -974,8 +974,9 @@ enum RowOutcome<'a> {
     UnbuiltStub(AVec<'a, u8>),
 }
 
-/// Maximum message length embedded in an unbuilt-function trap stub (fits in AArch64 `movz w2`).
-const MAX_STUB_MSG: usize = 512;
+/// Maximum message length embedded in an unbuilt-function trap stub (fits in AArch64 `movz w2`): room
+/// for a refusal that names its items and their why.
+const MAX_STUB_MSG: usize = 4096;
 
 /// Builds a canonical position-free `CodeRecord` for an unbuilt cold callee that writes `message`
 /// to stderr (fd 2) and terminates with exit status 125 (`program::NOT_RUN`).
@@ -4228,6 +4229,9 @@ fn export_program<'f>(
         }
     };
     drop(row_code_records);
+    // The optimiser's workers have ended: their churn's free pages go back before the link reads
+    // the store's records, which need them as page cache (1.6 GB of 11.9, measured 2026-12-26).
+    blaze_mem::counted::give_back_free_heap();
     if let Some(cache_err) = lto_cache.take_error() {
         return Err(box_err(ExportCliError::LtoCache(cache_err), heap));
     }

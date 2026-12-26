@@ -237,7 +237,8 @@ impl core::fmt::Display for RunError {
             RunError::Types { function, first, count } => {
                 write!(f, "`{function}`: {count} type errors, the first {first:?}")
             }
-            RunError::Build { function, error, .. } => write!(f, "`{function}`: {error}"),
+            RunError::Build { function, error, range: Some(r) } => write!(f, "`{function}`: {error}, at bytes {}..{} of its item", r.start, r.end),
+            RunError::Build { function, error, range: None } => write!(f, "`{function}`: {error}"),
             RunError::ItemRefused { function, error, path, .. } => match path {
                 Some(path) => write!(f, "`{function}`: `{path}`: {error}"),
                 None => write!(f, "`{function}`: {error}"),
@@ -3008,6 +3009,7 @@ fn map_step_build_error<P: FrontEnd>(program: &P, i: usize, error: BuildError) -
             body.and_then(|body| ranges(&body.expr_ranges, expr.0))
         }
         BuildError::UnsupportedPat { pat, .. } => body.and_then(|body| ranges(&body.pat_ranges, pat.0)),
+        BuildError::StateShared { a, b, .. } => a.expr().or(b.expr()).and_then(|e| body.and_then(|body| ranges(&body.expr_ranges, e.0))),
         // A static the statics pass refused (front2 program.rs `made_statics` files it in
         // `left_out` with the evaluator's words) is that cause, not "no static".
         BuildError::NoAdt { adt }

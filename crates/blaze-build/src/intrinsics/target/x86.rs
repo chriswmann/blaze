@@ -9,7 +9,7 @@
 //! four times) the instructions.
 //!
 //! A function of stdarch not listed is refused by its name (`super::UnknownTarget`): the
-//! AVX-512 ones but VAES and VPCLMULQDQ, GFNI, the string compares of SSE4.2, and the
+//! AVX-512 ones but VAES, VPCLMULQDQ, `pshufb`, `pternlog` and the 32- and 64-bit permutes, GFNI, the string compares of SSE4.2, and the
 //! transactional, state-saving and tile ones.
 
 use core::alloc::Allocator;
@@ -43,9 +43,12 @@ enum Recipe {
     Carry { subtract: bool },
     /// An unaligned load.
     Load,
-    /// `permd`, `permps`: each 32-bit lane is the one of the first operand the second's low three
-    /// bits index.
-    Permute,
+    /// `permd`, `permps` and the AVX-512 permutes: each lane of `lane` bytes is the one of the
+    /// first operand the second's lane there indexes, by its low bits alone.
+    Permute { lane: u32 },
+    /// `pternlog`: bit by bit, the immediate's bit numbered by the three operands' bits, the first
+    /// operand's the highest.
+    Ternary,
     /// `gather.<index>.<lane>`: the bytes of an index and of a lane.
     Gather { index: u32, lane: u32 },
     /// `maskmovdqu`: each byte stored where its mask byte's top bit is set.
@@ -67,7 +70,7 @@ enum Which {
     Neither,
 }
 
-use Recipe::{Carry, Compare, Gather, Halves, Nothing, Order, Parts, PartsImmApart, Permute, Plain, Prefetch, Random, Test, Twice};
+use Recipe::{Carry, Compare, Gather, Halves, Nothing, Order, Parts, PartsImmApart, Permute, Plain, Prefetch, Random, Ternary, Test, Twice};
 use Which::{Neither, Zero};
 
 const PTEST: (&str, &str) = ("blaze.x86.ptestz", "blaze.x86.ptestc");
@@ -279,8 +282,8 @@ const FNS: &[(&str, Recipe)] = &[
     ("llvm.x86.avx2.psrav.d", Parts("blaze.x86.vpsravd")),
     ("llvm.x86.avx2.psrav.d.256", Parts("blaze.x86.vpsravd")),
     ("llvm.x86.avx2.pshuf.b", Parts("blaze.x86.pshufb")),
-    ("llvm.x86.avx2.permd", Permute),
-    ("llvm.x86.avx2.permps", Permute),
+    ("llvm.x86.avx2.permd", Permute { lane: 4 }),
+    ("llvm.x86.avx2.permps", Permute { lane: 4 }),
     ("llvm.x86.avx2.gather.d.d", Gather { index: 4, lane: 4 }),
     ("llvm.x86.avx2.gather.d.d.256", Gather { index: 4, lane: 4 }),
     ("llvm.x86.avx2.gather.d.q", Gather { index: 4, lane: 8 }),
@@ -297,6 +300,20 @@ const FNS: &[(&str, Recipe)] = &[
     ("llvm.x86.avx2.gather.d.ps.256", Gather { index: 4, lane: 4 }),
     ("llvm.x86.avx2.gather.q.ps", Gather { index: 8, lane: 4 }),
     ("llvm.x86.avx2.gather.q.ps.256", Gather { index: 8, lane: 4 }),
+    // AVX-512.
+    ("llvm.x86.avx512.pshuf.b.512", Parts("blaze.x86.pshufb")),
+    ("llvm.x86.avx512.pternlog.d.128", Ternary),
+    ("llvm.x86.avx512.pternlog.d.256", Ternary),
+    ("llvm.x86.avx512.pternlog.d.512", Ternary),
+    ("llvm.x86.avx512.pternlog.q.128", Ternary),
+    ("llvm.x86.avx512.pternlog.q.256", Ternary),
+    ("llvm.x86.avx512.pternlog.q.512", Ternary),
+    ("llvm.x86.avx512.permvar.si.512", Permute { lane: 4 }),
+    ("llvm.x86.avx512.permvar.sf.512", Permute { lane: 4 }),
+    ("llvm.x86.avx512.permvar.di.256", Permute { lane: 8 }),
+    ("llvm.x86.avx512.permvar.di.512", Permute { lane: 8 }),
+    ("llvm.x86.avx512.permvar.df.256", Permute { lane: 8 }),
+    ("llvm.x86.avx512.permvar.df.512", Permute { lane: 8 }),
     // ADX, BMI1, BMI2, the clock and the random numbers.
     ("llvm.x86.addcarry.32", Carry { subtract: false }),
     ("llvm.x86.addcarry.64", Carry { subtract: false }),
@@ -398,6 +415,15 @@ fn constant<A: Allocator + Clone>(b: &Builder<A, Full>, value: Value) -> Option<
         }
     }
     None
+}
+
+/// The truth table `table` of three bits (bit `n` the answer where the operands' bits spell `n`) as
+/// the products whose exclusive-or it is: bit `n` set where the product of the operands `n` names is
+/// one, and bit 0 the product of none, all ones (the Moebius transform over the operands' subsets).
+const fn exclusive_terms(table: u8) -> u8 {
+    let table = table ^ (table << 1 & 0b1010_1010);
+    let table = table ^ (table << 2 & 0b1100_1100);
+    table ^ (table << 4)
 }
 
 /// The builder with what every recipe reads.
@@ -662,23 +688,56 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: X86Fn, args: &[A
             }
             None
         }
-        Recipe::Permute => {
+        Recipe::Permute { lane } => {
             let (to, from, index) = (to_memory(out)?, it.memory(0)?, it.memory(1)?);
-            if [to.bytes, from.bytes, index.bytes] != [32; 3] {
+            if !matches!(to.bytes, 32 | 64) || [from.bytes, index.bytes] != [to.bytes; 2] {
                 return Err(OPERANDS);
             }
+            let ty = if lane == 8 { Ty::I64 } else { Ty::I32 };
+            let lanes = to.bytes / lane;
             let base = it.address(from, 0);
-            let mut made = [Value(0); 8];
-            for (k, slot) in made.iter_mut().enumerate() {
-                let which = it.index(index, k as u32, 4);
-                let (low, size) = (it.b.iconst(Ty::I64, 7), it.b.iconst(Ty::I64, 4));
+            let mut made = [Value(0); 16];
+            for (k, slot) in made.iter_mut().enumerate().take(lanes as usize) {
+                let which = it.index(index, k as u32, lane);
+                let (low, size) = (it.b.iconst(Ty::I64, u128::from(lanes - 1)), it.b.iconst(Ty::I64, u128::from(lane)));
                 let which = it.b.binary(Op::And, Flags::NONE, which, low);
                 let by = it.b.binary(Op::Mul, Flags::NONE, which, size);
                 let at = it.b.ptr_add(Flags::NONE, base, by);
-                *slot = it.b.load(Ty::I32, Flags::NONE, at, 0, MemAttrs::aligned(0));
+                *slot = it.b.load(ty, Flags::NONE, at, 0, MemAttrs::aligned(0));
             }
-            for (k, value) in made.into_iter().enumerate() {
-                it.store(value, to, 4 * k as u32);
+            for (k, value) in made.into_iter().enumerate().take(lanes as usize) {
+                it.store(value, to, lane * k as u32);
+            }
+            None
+        }
+        Recipe::Ternary => {
+            let to = to_memory(out)?;
+            let given = [it.memory(0)?, it.memory(1)?, it.memory(2)?];
+            if !matches!(to.bytes, 16 | 32 | 64) || given.iter().any(|m| m.bytes != to.bytes) {
+                return Err(OPERANDS);
+            }
+            let terms = exclusive_terms(constant(it.b, it.scalar(3)?).ok_or(IMMEDIATE)?);
+            let mut made = [Value(0); 8];
+            let words = to.bytes / 8;
+            for (k, slot) in made.iter_mut().enumerate().take(words as usize) {
+                let bits = given.map(|m| it.load(Ty::I64, m, 8 * k as u32));
+                let mut sum = it.b.iconst(Ty::I64, if terms & 1 != 0 { u128::from(u64::MAX) } else { 0 });
+                for term in (1u32..8).filter(|term| terms >> term & 1 != 0) {
+                    let mut product = None;
+                    // The first operand is bit 2 of a term's number.
+                    for (_, &operand) in bits.iter().enumerate().filter(|(at, _)| term >> (2 - at) & 1 != 0) {
+                        product = Some(match product {
+                            None => operand,
+                            Some(before) => it.b.binary(Op::And, Flags::NONE, before, operand),
+                        });
+                    }
+                    let product = product.ok_or(IMMEDIATE)?;
+                    sum = it.b.binary(Op::Xor, Flags::NONE, sum, product);
+                }
+                *slot = sum;
+            }
+            for (k, value) in made.into_iter().enumerate().take(words as usize) {
+                it.store(value, to, 8 * k as u32);
             }
             None
         }
@@ -771,6 +830,18 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: X86Fn, args: &[A
 mod tests {
     use super::{FNS, Recipe, named};
     use blaze_lir::x86_target;
+
+    /// The exclusive-or of the products is the truth table, for all 256 tables.
+    #[test]
+    fn a_truth_table_is_the_sum_of_its_products() {
+        for table in 0..=255u8 {
+            let terms = super::exclusive_terms(table);
+            for n in 0..8u8 {
+                let sum = (0..8u8).filter(|term| terms >> term & 1 != 0 && n & term == *term).count() & 1;
+                assert_eq!(sum as u8, table >> n & 1, "table {table:#x} at {n}");
+            }
+        }
+    }
 
     /// Every function is listed once, found by its name, and every instruction it is built of is in
     /// LIR's table.

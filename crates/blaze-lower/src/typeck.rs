@@ -682,10 +682,9 @@ pub(crate) fn fmt_spec(spec: &str) -> Option<Spec<'_>> {
             precision = Some(Count::Star);
             s = rest;
         } else {
+            // A `.` with no count after it is no precision (rustc_parse_format: `CountImplied`):
+            // polars-io's `{item:.e}`.
             let (p, rest) = count_at(rest);
-            if rest.len() == s.len() - 1 && p.is_none() {
-                return None;
-            }
             precision = p;
             s = rest;
         }
@@ -1727,9 +1726,16 @@ impl Conv<'_, '_, '_, '_, '_> {
         }
         let args = List { start, len: f.args.len };
         let uses_start = len(self.out.fmt_uses.len());
+        let template = self.v.text_at(f.template)?;
+        // The next argument a placeholder with no name or number takes, or a `.*` (std::fmt,
+        // "Positional parameters", "Precision"), as fmt.rs counts them.
+        let mut next = 0u32;
         for &n in self.v.rows(f.pieces)? {
             let FmtPiece::Arg { arg, spec: spec_r } = self.v.fmt_piece(n)? else { continue };
             let spec = self.v.text_at(spec_r)?;
+            let before = template.get(..spec_r.raw().start.saturating_sub(f.template.raw().start) as usize);
+            let named = before.and_then(|t| Some(t.get(t.rfind('{')? + 1..)?.trim_end_matches(':').trim()));
+            let Some(named) = named else { return self.refuse("a format placeholder outside its template", r) };
             let Some(parsed) = fmt_spec(spec) else { return self.refuse("this format spec", r) };
             if arg >= f.args.len {
                 return self.refuse("a format placeholder past its arguments", r);
@@ -1738,18 +1744,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                 let index = match count {
                     Count::Index(i) => Some(i),
                     Count::Name(name) => self.fmt_arg_named(arg_rows, name)?,
-                    // `{:.*}`: the implicit positional before the value's. After a named or
-                    // numbered value (`{x:.*}`) it is the next implicit one, which the record
-                    // does not keep: refused by name, never guessed.
+                    // The next implicit argument, whether the value is implicit too (`{:.*}`,
+                    // which then takes the one after) or named (`{x:.*}`).
                     Count::Star => {
-                        let template = self.v.text_at(f.template)?;
-                        let colon = spec_r.raw().start.saturating_sub(f.template.raw().start + 1) as usize;
-                        let open = template.get(..colon).and_then(|t| t.rfind('{'));
-                        let implicit = open.and_then(|o| template.get(o + 1..colon)).is_some_and(|a| a.trim().is_empty());
-                        if !implicit {
-                            return self.refuse("`.*` after a named or numbered argument", r);
-                        }
-                        arg.checked_sub(1)
+                        next += 1;
+                        Some(next - 1)
                     }
                 };
                 let Some(index) = index else { return self.refuse("a format count naming no argument", r) };
@@ -1757,6 +1756,9 @@ impl Conv<'_, '_, '_, '_, '_> {
                     return self.refuse("a format count past its arguments", r);
                 }
                 self.out.fmt_uses.push(tc::FmtUse { arg: index, trait_: tc::FmtTrait::Count });
+            }
+            if named.is_empty() {
+                next += 1;
             }
             self.out.fmt_uses.push(tc::FmtUse { arg, trait_: parsed.trait_ });
         }

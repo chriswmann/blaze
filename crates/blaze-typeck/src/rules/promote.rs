@@ -23,8 +23,11 @@
 //!   fn item whose attributes carry `#[rustc_promotable]` ([`TypeAttrs::PROMOTABLE`]), or of a
 //!   tuple ctor, with promotable arguments; a direct field or tuple-field projection of a
 //!   promotable non-union `Freeze`-and-no-drop base (no `Deref` adjustment, e.g. hashbrown's
-//!   `&ALIGNED_BYTES.bytes`); parentheses around one of these;
-//! - and the operand's type is `Freeze` with no drop glue, decided structurally where the type
+//!   `&ALIGNED_BYTES.bytes`); a builtin operator or cast on promotable scalars (`&-1`,
+//!   `&!false`), but no integer division, whose divisor this record does not say; an inline
+//!   constant; parentheses around one of these;
+//! - and the operand's value holds nothing disallowed: a constant's by its own initializer
+//!   ([`crate::World::const_plain`]: `&http::header::ACCEPT`), else the operand's type is `Freeze` with no drop glue, decided structurally where the type
 //!   says so (scalars, `&T`, raw and fn pointers, fn items, tuples and arrays of such) and by
 //!   the lang `freeze` trait (`may_hold`, an auto trait: core/src/marker.rs `pub unsafe auto
 //!   trait Freeze {}`, `impl<T: PointeeSized> !Freeze for UnsafeCell<T> {}`) and the ADT's
@@ -37,12 +40,12 @@
 //! "Where possible" is narrowed, never widened: a type this rule cannot decide (a parameter, a
 //! projection, an opaque, a closure, a future, a trait object, a variable) is not listed, and
 //! nor is an ADT when the world has no `freeze` lang item. A borrow not listed is a frame
-//! temporary, as before this rule. A borrow inside an inline `const { .. }` is never listed:
+//! temporary, in the borrow check too. A borrow inside an inline `const { .. }` is never listed:
 //! the block is consteval's and its borrows are part of its value.
 
 use blaze_own::{Alloc, Vec};
 
-use crate::body::Expr;
+use crate::body::{BinOp, Expr, UnOp};
 use crate::columns::AdjustKind;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId};
@@ -172,7 +175,94 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         found.sort_unstable_by_key(|e| e.0);
         found.dedup();
         self.promoted.extend_from_slice(&found);
+        self.plain_value = self.body.params.is_empty() && self.is_plain(self.body.root)?;
         Ok(())
+    }
+
+    /// Whether the value of `root`, a constant's initializer, holds no interior mutability and
+    /// needs no drop (rustc_const_eval check_consts/qualifs.rs `in_rvalue`, over the
+    /// expression): a struct, tuple, array or variant written out is as its operands, unless
+    /// its own type has a `Drop` impl or refuses `Freeze`; another constant as its value; any
+    /// other expression (a call, a block) as its type.
+    fn is_plain(&mut self, root: ExprId) -> Result<bool, Stop> {
+        let freeze = self.lang(LangItem::Freeze)?;
+        let manually_drop = self.lang(LangItem::ManuallyDrop)?;
+        let drop_trait = self.lang(LangItem::Drop)?;
+        let bound = self.body.exprs.len() + 1;
+        let mut work: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+        work.push(root);
+        let mut steps = 0usize;
+        while let Some(x) = work.pop() {
+            steps += 1;
+            if steps > bound {
+                return Err(CheckError::Limit(Limit::Steps).into());
+            }
+            let Some(&ty) = self.expr_ty.get(x.ix()) else { return Ok(false) };
+            // The ADT a constructor makes, and the operands it makes it of.
+            let made = match self.body.expr(x)? {
+                Expr::Paren(i) => {
+                    work.push(i);
+                    continue;
+                }
+                Expr::Tuple { elems } | Expr::Array { elems } => {
+                    work.extend_from_slice(self.body.expr_list(elems)?);
+                    continue;
+                }
+                Expr::Repeat { elem, .. } => {
+                    work.push(elem);
+                    continue;
+                }
+                Expr::Path(_) => match self.expr_def(x) {
+                    Some(Def::Const(item)) if self.const_is_plain(item, ty)? => continue,
+                    Some(Def::Ctor { adt, kind: CtorKind::Unit, .. }) => Some(adt),
+                    _ => None,
+                },
+                Expr::Struct { fields, base: crate::body::StructBase::None, .. } => {
+                    let t = self.ty.resolve(ty)?;
+                    match self.view(t) {
+                        TyView::Adt(k, _) if self.reads.adt(k)?.is_some_and(|a| a.kind != AdtKind::Union) => {
+                            for f in self.body.field_init_list(fields)? {
+                                work.push(f.expr);
+                            }
+                            Some(k)
+                        }
+                        _ => None,
+                    }
+                }
+                Expr::Call { callee, args } => match self.promotable_callee(callee)? {
+                    PromotableCallee::TupleCtor(k) => {
+                        work.extend_from_slice(self.body.expr_list(args)?);
+                        Some(k)
+                    }
+                    PromotableCallee::PromotableFn | PromotableCallee::No => None,
+                },
+                _ => None,
+            };
+            let plain = match (made, freeze) {
+                (Some(k), Some(f)) => !self.adt_has_explicit_drop(drop_trait, manually_drop, k)? && !self.adt_has_negative_freeze(f, k)?,
+                _ => self.freeze_without_drop(ty)?,
+            };
+            if !plain {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether constant `item`, of type `ty` here, has a value of no interior mutability that
+    /// needs no drop: by its type, else by its initializer. A trait's constant is judged by its
+    /// type alone, since the impl that gives its value may not be known (qualifs.rs
+    /// `in_operand`: "Don't peek inside trait associated constants").
+    fn const_is_plain(&mut self, item: ItemKey, ty: Ty) -> Result<bool, Stop> {
+        if self.freeze_without_drop(ty)? {
+            return Ok(true);
+        }
+        if let Some(parent) = self.reads.assoc_parent(item)?
+            && self.reads.trait_def(parent.container)?.is_some()
+        {
+            return Ok(false);
+        }
+        self.reads.const_plain(item)
     }
 
     /// Whether shared index `idx_expr` (`&base[idx]` or shared autoref `base[idx].m()`) has a
@@ -261,11 +351,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Expr::Paren(i) | Expr::Ref { mutbl: Mutbl::Not, operand: i } => work.push(i),
                 Expr::Path(_) => match self.expr_def(x) {
                     Some(Def::Fn(_)) | Some(Def::Ctor { kind: CtorKind::Tuple, .. }) => {}
-                    Some(Def::Const(_)) => {
+                    Some(Def::Const(item)) => {
                         let Some(&ty) = self.expr_ty.get(x.ix()) else {
                             return Ok(false);
                         };
-                        if !self.freeze_without_drop(ty)? {
+                        if !self.const_is_plain(item, ty)? {
                             return Ok(false);
                         }
                     }
@@ -308,6 +398,46 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Expr::Tuple { elems } | Expr::Array { elems } => work.extend_from_slice(self.body.expr_list(elems)?),
                 Expr::Repeat { elem, .. } => work.push(elem),
+                // A builtin operator on promotable operands (rustc_mir_transform
+                // promote_consts.rs `validate_rvalue`). An integer division or remainder is
+                // promoted there only by a divisor known not to be zero (nor -1); a literal's
+                // value is not in this record, so none is here.
+                Expr::Unary { op: UnOp::Neg | UnOp::Not, operand } => {
+                    if !self.is_primitive(operand)? {
+                        return Ok(false);
+                    }
+                    work.push(operand);
+                }
+                Expr::Binary { op, lhs, rhs } => {
+                    if !self.is_primitive(lhs)? || !self.is_primitive(rhs)? {
+                        return Ok(false);
+                    }
+                    if matches!(op, BinOp::Div | BinOp::Rem) {
+                        let Some(&ty) = self.expr_ty.get(rhs.ix()) else { return Ok(false) };
+                        let t = self.ty.resolve(ty)?;
+                        if !self.is_float(t) {
+                            return Ok(false);
+                        }
+                    }
+                    // `&&` and `||` are branches, and a promoted value is one of no branch.
+                    if matches!(op, BinOp::And | BinOp::Or) {
+                        return Ok(false);
+                    }
+                    work.extend([lhs, rhs]);
+                }
+                Expr::Cast { operand, .. } => {
+                    if !self.is_primitive(operand)? || !self.is_primitive(x)? {
+                        return Ok(false);
+                    }
+                    work.push(operand);
+                }
+                // An inline constant is one constant, judged by its type.
+                Expr::ConstBlock { .. } => {
+                    let Some(&ty) = self.expr_ty.get(x.ix()) else { return Ok(false) };
+                    if !self.freeze_without_drop(ty)? {
+                        return Ok(false);
+                    }
+                }
                 Expr::Closure { is_async: false, .. } => {
                     // A non-capturing closure is a zero-sized `Copy + Freeze + !Drop` value:
                     // `&|x| ...` (including unsizing to `&'static dyn Fn(...)`) promotes to `'static`.
@@ -394,6 +524,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether `e` is of a primitive scalar type, so an operator on it is the builtin one.
+    fn is_primitive(&mut self, e: ExprId) -> Result<bool, Stop> {
+        let Some(&ty) = self.expr_ty.get(e.ix()) else { return Ok(false) };
+        let t = self.ty.resolve(ty)?;
+        Ok(matches!(self.view(t), TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)))
     }
 
     /// Whether `callee` is a path to a tuple ctor or to a fn item carrying

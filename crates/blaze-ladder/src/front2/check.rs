@@ -2550,6 +2550,8 @@ pub(super) enum MakeFail {
     Question(ImplQuestionError),
     Const(LibKey, ConstFail),
     Hidden(super::opaque_auto::HiddenFail),
+    /// Another body the fact is read off could not be checked: its own failure.
+    Body(Box<CheckFail, Global>),
 }
 
 impl From<AdmitError> for MakeFail {
@@ -2570,6 +2572,7 @@ impl MakeFail {
             MakeFail::Question(error) => CheckFail::ImplQuestion { owner, error },
             MakeFail::Const(key, error) => CheckFail::Const { owner, key, shown: lib_shown(r, key), error: Box::new_in(error, Global) },
             MakeFail::Hidden(error) => super::opaque_auto::into_check_fail(r, owner, error),
+            MakeFail::Body(fail) => *fail,
         }
     }
 }
@@ -2814,6 +2817,7 @@ fn make_once<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> R
         }
         Fill::InferredOutput(_) => Ok(()),
         Fill::ConstHolds(cond, digest) => eval_where_const(r, cond, digest),
+        Fill::ConstPlain(item) => make_const_plain(r, item),
         Fill::DefineOpaque(opaque) => super::opaque_auto::define_for_reveal(r, opaque).map_err(MakeFail::Hidden),
     }
 }
@@ -2853,6 +2857,42 @@ fn eval_where_const<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, cond: It
     r.consts = Some((consts, prepared));
     r.store.where_const_answers.insert((cond, digest), answer);
     Ok(())
+}
+
+/// Files whether constant `item`'s value needs no drop, by checking its body
+/// (`Checked::plain_value`). A constant with an error of its own is filed as not plain: its
+/// error is its own body's finding, and it has no value to put in a `'static` slot.
+fn make_const_plain<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, item: ItemKey) -> Result<(), MakeFail> {
+    if r.store.const_plain.contains_key(&item) {
+        return Ok(());
+    }
+    let refused = |why: &'static str| {
+        let mut gaps = Vec::new_in(Global);
+        gaps.push(Gap::ConstPlainFailed { item, why });
+        MakeFail::Body(Box::new_in(CheckFail::Gap { owner: item, gaps }, Global))
+    };
+    let Some(prepared) = r.prepared() else { return Err(refused("no macros are prepared to lower its body with")) };
+    super::const_open::local_head(r, item).map_err(|_| refused("its head could not be made"))?;
+    let target = match r.keys.library_in(r.names, item) {
+        Some(lib) => super::lower_made::LowerTarget::Free(lib),
+        None => super::lower_made::LowerTarget::Member(item),
+    };
+    let lowered = super::lower_made::lower_made(r, prepared, target).map_err(|_| refused("its body could not be lowered"))?;
+    let view = lowered.lowered.view();
+    let spell = Spelling::of_in(&view, r.store.work_alloc()).map_err(|_| refused("its body's names could not be spelled"))?;
+    let scope = lowered.scope(&spell);
+    // A constant defined by itself asks this of itself again: not plain, as its cycle is an
+    // error of its own.
+    r.store.const_plain.insert(item, false);
+    match check_rounds_as(r, &lowered, &scope, None, None, super::stalled_goals::Stalls::Gap, None) {
+        Ok(done) => {
+            let plain = done.plain_value.ok_or_else(|| refused("its check was read from a record, which holds no answer"))?;
+            r.store.const_plain.insert(item, done.diags.is_empty() && plain);
+            Ok(())
+        }
+        Err(CheckFail::Diags { .. }) => Ok(()),
+        Err(fail) => Err(MakeFail::Body(Box::new_in(fail, Global))),
+    }
 }
 
 enum InferredErr {

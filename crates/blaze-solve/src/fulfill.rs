@@ -279,6 +279,11 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             let before = tys.bindings_len();
             self.batch.clear();
             core::mem::swap(&mut self.batch, &mut self.ready);
+            // In registration order, as rustc's fulfilment is: `ready` holds a new obligation
+            // before the older ones a binding woke. `p?` of a `Poll<Result<T, F>>` under `F: From<G>`
+            // was the bound `Poll<..>: FromResidual<?R>` before `<Poll<..> as Try>::Residual == ?R`,
+            // and the where-clause then made the residual's error `G`.
+            self.batch.sort_unstable();
             for i in 0..self.batch.len() {
                 let ob = self.batch[i];
                 self.queued[ob as usize] = false;

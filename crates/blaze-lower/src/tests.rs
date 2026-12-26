@@ -895,7 +895,7 @@ fn a_where_for_fields_predicate_lowers_with_container_subject_and_bounds() {
 fn format_specs_name_their_trait_and_counts() {
     use crate::typeck::{Count, fmt_spec};
     use blaze_typeck::FmtTrait as T;
-    let cases: [(&str, T, Option<Count<'_>>, Option<Count<'_>>); 17] = [
+    let cases: [(&str, T, Option<Count<'_>>, Option<Count<'_>>); 19] = [
         ("", T::Display, None, None),
         ("?", T::Debug, None, None),
         ("#x?", T::Debug, None, None),
@@ -908,6 +908,8 @@ fn format_specs_name_their_trait_and_counts() {
         ("0$", T::Display, Some(Count::Index(0)), None),
         (".*", T::Display, None, Some(Count::Star)),
         ("-^#010.2p", T::Pointer, None, None),
+        (".e", T::LowerExp, None, None),
+        (".x", T::LowerHex, None, None),
         (r"\0<pad$", T::Display, Some(Count::Name("pad")), None),
         (r"\t>8", T::Display, None, None),
         (r"\x20^4", T::Display, None, None),
@@ -918,7 +920,7 @@ fn format_specs_name_their_trait_and_counts() {
         let s = fmt_spec(spec).unwrap_or_else(|| panic!("{spec:?} is a spec"));
         assert_eq!((s.trait_, s.width, s.precision), (t, width, precision), "{spec:?}");
     }
-    for bad in ["y", ".x", "?x"] {
+    for bad in ["y", ".y", "?x"] {
         assert!(fmt_spec(bad).is_none(), "{bad:?}");
     }
 }
@@ -956,10 +958,12 @@ fn format_args_converts_with_its_uses() {
         FmtUse { arg: 0, trait_: T::LowerHex },
     ];
     assert_eq!(uses, want);
-    let l = body("fn f(x: u8) { format_args!(\"{x:.*}\", 1, 2); }");
+    // `.*` after a named or numbered value takes the next implicit argument.
+    let l = body("fn f(x: u8) { format_args!(\"{x:.*} {} {2:.*} {{{ }}}\", 1, 2, 3, 4); }");
     let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
-    let refused = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc()).map(|_| ());
-    assert!(matches!(refused, Err(Refused::Form { what: "`.*` after a named or numbered argument", .. })), "{refused:?}");
+    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc()).expect("it converts");
+    let uses: StdVec<(u32, T)> = b.fmt_uses.iter().map(|u| (u.arg, u.trait_)).collect();
+    assert_eq!(uses, [(0, T::Count), (4, T::Display), (1, T::Display), (2, T::Count), (2, T::Display), (3, T::Display)]);
 }
 
 /// A doc comment on a field or variant is an attribute, never an anonymous constant (the

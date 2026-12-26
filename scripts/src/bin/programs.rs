@@ -18,7 +18,8 @@ const DOC: &str = r#"programs: builds and runs each program of harness/programs,
     work      a directory the run may fill: absent or empty, required
 
 Prints one line per program and exits 0 only when each builds with no unbuilt function, exits 0 and
-prints its expected.txt. The home is <work>/home, with the machine's toolchain shelf linked in.
+prints its expected.txt; one with a refused.txt instead is checked, and must be refused with exactly
+the errors that file lists (`<code> <file>:<line>`, in order of line). The home is <work>/home, with the machine's toolchain shelf linked in.
 "#;
 
 use std::{
@@ -63,30 +64,72 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `argv` in `dir`; its standard output, or how it failed with the tail of its errors.
-fn step(argv: &[&Path], dir: &Path, home: &Path, log: &Path, limit: Duration) -> Result<String, String> {
+/// One end (`out` or `err`) of what a command logged at `log`.
+fn logged(log: &Path, end: &str) -> Result<String, String> {
+    let file = PathBuf::from(format!("{}.{end}", log.display()));
+    std::fs::read(&file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).map_err(at(&file))
+}
+
+/// Runs `argv` in `dir`, its output logged at `log`.
+fn launch(argv: &[&Path], dir: &Path, home: &Path, log: &Path, limit: Duration) -> Result<Ended, String> {
     let mut words = Vec::new_in(Global);
     words.extend(argv.iter().map(|word| word.display().to_string()));
     let path = std::env::var_os("PATH").unwrap_or_default();
     let env = [("HOME", home.as_os_str()), ("PATH", path.as_os_str()), ("LANG", "C.UTF-8".as_ref())];
-    let read = |end: &str| {
-        let file = PathBuf::from(format!("{}.{end}", log.display()));
-        std::fs::read(&file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).map_err(at(&file))
-    };
-    let why = match child::run_logged(&words, dir, &env, log, limit)? {
-        Ended::Exited(run) if run.status == 0 => return read("out"),
+    child::run_logged(&words, dir, &env, log, limit)
+}
+
+/// Runs `argv` in `dir`; its standard output, or how it failed with the tail of its errors.
+fn step(argv: &[&Path], dir: &Path, home: &Path, log: &Path, limit: Duration) -> Result<String, String> {
+    let why = match launch(argv, dir, home, log, limit)? {
+        Ended::Exited(run) if run.status == 0 => return logged(log, "out"),
         Ended::Exited(run) => format!("exited {}", run.status),
         Ended::TimedOut { after } => format!("timed out after {after:?}"),
     };
-    let errors = read("err")?;
+    let errors = logged(log, "err")?;
     let tail: Vec<&str> = errors.lines().rev().take(8).collect();
     Err(format!("{why}\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")))
+}
+
+/// The errors `blaze check` printed, as `refused.txt` writes them: `<id>  error[<code>]
+/// <file>:<line>:<column>  <message>` gives `<code> <file>:<line>`.
+fn errors_of(printed: &str) -> Vec<(u32, String)> {
+    let mut found: Vec<(u32, String)> = printed
+        .lines()
+        .filter_map(|text| {
+            let (code, rest) = text.split_once(" error[")?.1.split_once(']')?;
+            let mut place = rest.split_whitespace().next()?.split(':');
+            let (file, line) = (place.next()?, place.next()?.parse().ok()?);
+            Some((line, format!("{code} {file}:{line}")))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A program that must be refused: checked, its errors compared with `wanted`.
+fn refused(blaze: &Path, dir: &Path, home: &Path, log: &Path, wanted: &str) -> Result<(), String> {
+    match launch(&[blaze, "check".as_ref(), ".".as_ref()], dir, home, log, BUILD_LIMIT)? {
+        Ended::Exited(run) if run.status == 1 => {}
+        Ended::Exited(run) => return Err(format!("the check exited {}, expected 1", run.status)),
+        Ended::TimedOut { after } => return Err(format!("the check timed out after {after:?}")),
+    }
+    let found = errors_of(&logged(log, "out")?);
+    if found.iter().map(|(_, error)| error.as_str()).eq(wanted.lines()) {
+        return Ok(());
+    }
+    Err(format!("errors {:?}, expected {:?}", found.iter().map(|(_, error)| error).collect::<Vec<_>>(), wanted.lines().collect::<Vec<_>>()))
 }
 
 /// One program: built, held free of unbuilt functions, run and compared.
 fn program(blaze: &Path, work: &Path, home: &Path, source: &Path, name: &str) -> Result<(), String> {
     let dir = work.join(name);
     copy_tree(source, &dir)?;
+    let refusal = source.join("refused.txt");
+    if refusal.exists() {
+        let wanted = std::fs::read_to_string(&refusal).map_err(at(&refusal))?;
+        return refused(blaze, &dir, home, &work.join(format!("{name}-check")), &wanted);
+    }
     let exe = work.join(format!("{name}.exe"));
     let argv = [blaze, "build".as_ref(), "--release".as_ref(), "-o".as_ref(), &exe, ".".as_ref()];
     step(&argv, &dir, home, &work.join(format!("{name}-build")), BUILD_LIMIT).map_err(|why| format!("the build {why}"))?;

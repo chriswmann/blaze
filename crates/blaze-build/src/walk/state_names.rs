@@ -97,6 +97,13 @@ impl<'n, A: Allocator + Copy> Names<'n, A> {
                     None => malformed("a slot read after a suspension made before any task of the body"),
                 }
             }
+            CoroutineError::NamesOverlap { a, b } => {
+                let of = |slot: u32| self.named.iter().find(|n| n.0.0 == slot).map(|n| (n.1, n.3));
+                match (of(a), of(b)) {
+                    (Some((a, at)), Some((b, bt))) => BuildError::StateShared { a, a_at: at, b, b_at: bt },
+                    _ => BuildError::Coroutine(error),
+                }
+            }
             other => BuildError::Coroutine(other),
         }
     }

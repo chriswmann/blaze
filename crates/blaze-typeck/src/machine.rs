@@ -548,6 +548,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub diverges: bool,
     /// Whether this body contains any `.do` suspension point (`expr_do`).
     pub suspends: bool,
+    /// `Checked::plain_value` (rules/promote.rs).
+    pub plain_value: bool,
     pub frames: Vec<Frame, Alloc<'a>>,
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
@@ -765,6 +767,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             ret: err,
             diverges: false,
             suspends: false,
+            plain_value: false,
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,

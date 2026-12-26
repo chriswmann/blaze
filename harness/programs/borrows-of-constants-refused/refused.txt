@@ -1,0 +1,6 @@
+borrows src/main.rs:10
+borrows src/main.rs:13
+borrows src/main.rs:16
+borrows src/main.rs:19
+borrows src/main.rs:22
+borrows src/main.rs:25

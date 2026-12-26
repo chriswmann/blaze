@@ -163,7 +163,7 @@ pub(crate) enum Count {
 pub(crate) enum SpecError {
     /// A width past `u16::MAX`.
     Width,
-    /// A `.` without digits after it, or a precision past `u16::MAX`.
+    /// A precision past `u16::MAX`.
     Precision,
     /// A type other than `?`, `x?`, `X?`, `x`, `X`, `o`, `b`, `e`, `E`, `p` or none.
     Type,
@@ -173,7 +173,7 @@ impl SpecError {
     pub(crate) const fn what(self) -> &'static str {
         match self {
             SpecError::Width => "a format width past `u16::MAX` (a spec rustc refuses)",
-            SpecError::Precision => "a format precision without digits or past `u16::MAX` (a spec rustc refuses)",
+            SpecError::Precision => "a format precision past `u16::MAX` (a spec rustc refuses)",
             SpecError::Type => "a format spec whose type is not `?`, `x?`, `X?`, `x`, `X`, `o`, `b`, `e`, `E`, `p` or none (a spec rustc refuses)",
         }
     }
@@ -231,10 +231,10 @@ pub(crate) fn parse_spec(spec: &str) -> Result<Options, SpecError> {
                 None => count(r, SpecError::Precision)?,
             };
             rest = r;
-            if precision.is_none() {
-                return Err(SpecError::Precision);
+            // A `.` with no count after it is no precision (rustc_parse_format's `CountImplied`).
+            if precision.is_some() {
+                flags |= PRECISION_SET;
             }
-            flags |= PRECISION_SET;
             precision
         }
         None => None,
@@ -631,7 +631,8 @@ mod tests {
         // An identifier without `$` is the type, not a count.
         assert_eq!(encoded("x").expect("encodes").as_slice(), &[0xC0]);
         assert_eq!(encoded("70000").err(), Some(SpecError::Width));
-        assert_eq!(encoded("5.").err(), Some(SpecError::Precision));
+        assert_eq!(encoded("5.").expect("encodes").as_slice(), encoded("5").expect("encodes").as_slice());
+        assert_eq!(encoded(".70000").err(), Some(SpecError::Precision));
         assert_eq!(encoded("5z").err(), Some(SpecError::Type));
     }
 }

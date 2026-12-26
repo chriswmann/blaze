@@ -1229,6 +1229,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             undecided: tail.undecided,
             inferred_output: tail.inferred_output,
             suspends: self.suspends,
+            plain_value: Some(self.plain_value),
             index_mut: tail.index_mut,
             suggests,
             hidden,

@@ -157,6 +157,9 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
         Question::MemberUnstable(container, name) => {
             reads.member_unstable(container, name)?;
         }
+        Question::ConstPlain(item) => {
+            reads.const_plain(item)?;
+        }
     }
     Ok(Asked::Answered)
 }

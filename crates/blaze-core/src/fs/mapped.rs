@@ -60,10 +60,6 @@ pub(crate) fn map_extent(path: &Path, extent: crate::Extent) -> io::Result<crate
     Ok(crate::Mapping::file(mapped))
 }
 
-/// From this length a mapping asks Linux for huge pages: one 2 MiB page each.
-#[cfg(target_os = "linux")]
-const HUGE: usize = 2 << 20;
-
 /// How the system is told the mapping will be read. Only advice: the bytes read are the same.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Advice {
@@ -82,15 +78,6 @@ pub enum Advice {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MapOptions {
     populate: bool,
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "huge pages of files are Linux's")
-    )]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(blaze::unwired, reason = "wired on Linux, the one kernel with huge pages of files")
-    )]
-    huge: bool,
     advice: Advice,
 }
 
@@ -101,10 +88,14 @@ impl Default for MapOptions {
 }
 
 impl MapOptions {
-    /// Huge pages where the system makes them for a file, nothing faulted in ahead, the
-    /// system's own read-ahead.
+    /// Nothing faulted in ahead, the system's own read-ahead.
+    ///
+    /// Never `MADV_HUGEPAGE`: on a file it also sets the read-ahead of each fault to a huge
+    /// page's worth. Measured 2026-12-26 on ext4 (15 GB machine, 27 GB store, 11.9 GB anonymous),
+    /// by changing the advice in a running export: with it each fault read 3 MiB, evicting pages
+    /// about to be read, at 776 major faults a second; without it, 95 KiB at 7,400 to 9,600.
     pub const fn new() -> MapOptions {
-        MapOptions { populate: false, huge: true, advice: Advice::Normal }
+        MapOptions { populate: false, advice: Advice::Normal }
     }
 
     /// Every page faulted in before the map returns (`MAP_POPULATE` on Linux; elsewhere the
@@ -112,13 +103,6 @@ impl MapOptions {
     /// no page fault per page.
     pub const fn populate(self, populate: bool) -> MapOptions {
         MapOptions { populate, ..self }
-    }
-
-    /// Page-cache huge pages (`MADV_HUGEPAGE`) for a file of 2 MiB or more, on Linux where the
-    /// file system makes them: the TLB then covers a pack in hundreds of entries rather than
-    /// hundreds of thousands. Nothing elsewhere. On by default.
-    pub const fn huge_pages(self, huge: bool) -> MapOptions {
-        MapOptions { huge, ..self }
     }
 
     /// How the mapping will be read (`madvise` on Linux and macOS; on Windows only
@@ -471,12 +455,6 @@ mod sys {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn advise(at: *mut blaze_sys::posix::types::c_void, len: usize, options: MapOptions) {
         let at = NonNull::new(at.cast()).expect("mmap mapped a file at address 0");
-        #[cfg(target_os = "linux")]
-        if options.huge && len >= super::HUGE {
-            // SAFETY: the whole mapping `map` just made; the advice changes how its pages are
-            // backed, never their bytes.
-            _ = unsafe { blaze_sys::linux::madvise(at, len, blaze_sys::linux::Advice::HugePage) };
-        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use super::Advice;

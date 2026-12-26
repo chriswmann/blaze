@@ -1428,7 +1428,12 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         // parameter: the constant is filed with it in scope. A generic parameter, or a `Self`
         // that is not ground, leaves the expression with no value here.
         let self_ = super::const_open::ground_self(tys.view(), &self.env, text);
-        if self_.is_none() && super::anon::mentions(text, self.env.params) {
+        // A parameter written only inside a macro call is judged by what the macro writes
+        // (`[T::default(); fixed!(T)]`), as in a head (`over_generic`).
+        let bound = |name: &str| {
+            [crate::resolve::Ns::Type, crate::resolve::Ns::Value].into_iter().any(|ns| self.builder.resolver.path(self.env.module, false, &[name], ns).is_ok())
+        };
+        if self_.is_none() && super::anon::over_generic(text, self.env.params, bound) {
             return Some(Err(Why::Unsupported("a constant expression over a generic parameter", range)));
         }
         let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, text, self.owner, scope.0, self_) else {

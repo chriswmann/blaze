@@ -366,6 +366,43 @@ pub fn mentions(text: &str, params: &[(Name, u32)]) -> bool {
     false
 }
 
+/// Whether `text`, written in a head, has no value there because it names `Self` or one of
+/// `params`: [`mentions`], but a name given to a macro is not yet a name of the expression. What the
+/// macro writes is: zerocopy's `cryptocorrosion_derive_traits!(@struct_padding_check
+/// #[repr(transparent)] ([W; 4]))` writes `0`, in an impl over `W`. Such a call is made, and an
+/// expansion that does name the parameter finds none in scope and is refused there. `bound` is
+/// whether the module has an item of the name, which the expansion would then read in the
+/// parameter's place: refused here.
+pub(super) fn over_generic(text: &str, params: &[(Name, u32)], bound: impl Fn(&str) -> bool) -> bool {
+    if !mentions(text, params) {
+        return false;
+    }
+    let lexed = parser::LexedStr::new(parser::Edition::CURRENT, text);
+    let mut depth = 0u32;
+    // The last two tokens that are not trivia.
+    let (mut before, mut last) = ("", "");
+    for i in 0..lexed.len() {
+        if lexed.kind(i).is_trivia() {
+            continue;
+        }
+        let token = lexed.text(i);
+        match token {
+            "(" | "[" | "{" if depth > 0 || (last == "!" && is_word(before)) => depth += 1,
+            ")" | "]" | "}" if depth > 0 => depth -= 1,
+            _ if lexed.kind(i).is_literal() => {}
+            _ if mentions(token, params) && (depth == 0 || bound(token)) => return true,
+            _ => {}
+        }
+        (before, last) = (last, token);
+    }
+    false
+}
+
+/// Whether `token` is a word: before a `!`, a macro's name.
+fn is_word(token: &str) -> bool {
+    token.chars().all(|c| c.is_alphanumeric() || c == '_') && token.chars().next().is_some_and(|c| !c.is_ascii_digit())
+}
+
 /// The need key of the anonymous constant whose checker key is `key`: its first 16 bytes are
 /// the checker key (so `checker_of` gives it back and the names library finds its crate by
 /// the prefix), the rest a hash under this module's own domain, so no library item has it.
@@ -893,6 +930,19 @@ mod tests {
     use blaze_expand::origin_column::TextMark;
     use blaze_expand::{DefSite, Edition, Transparency};
     use blaze_id::CrateItemKey;
+
+    /// A parameter given to a macro is refused only where the module has an item of its name.
+    #[test]
+    fn a_parameter_given_to_a_macro_is_not_yet_named() {
+        let params = [(super::Name::of("W"), 0)];
+        let over = |text, bound: bool| super::over_generic(text, &params, |_| bound);
+        assert!(!over("$crate::m!(@check ([W; 2], G<W>))", false));
+        assert!(over("$crate::m!(@check ([W; 2], G<W>))", true));
+        assert!(over("m!(W) + size_of::<W>()", false));
+        assert!(over("size_of::<W>() + m![0]", false));
+        assert!(over("!(W)", false) && over("{ W }", false) && over("size_of::<Self>()", false));
+        assert!(!over("m!{ Self }", false) && !over("1 + 2", true));
+    }
 
     #[test]
     fn anonymous_const_key_distinguishes_marked_roots_and_their_positions() {

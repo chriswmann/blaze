@@ -229,13 +229,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// The guard of an arm `test_alts` tested, its value on top: true goes on to the body;
     /// false to the chain after the expansion that matched (its number is in `word`), which
     /// for the last one is the next arm.
-    pub(in super::super) fn guard_alts(&mut self, word: SlotId, chains: u32, n: u32) -> Result<(), BuildError> {
+    pub(in super::super) fn guard_alts(&mut self, m: u32, i: u32, word: SlotId, chains: u32, n: u32) -> Result<(), BuildError> {
         let g = self.pop()?;
         let c = self.cond(g)?;
         let body = self.create();
         let failed = self.create();
         self.br(c, (body, &[]), (failed, &[]));
         self.begin(failed);
+        if self.co.is_some()
+            && let Some(arm) = self.match_arm(m, i)
+        {
+            self.end_pat_slots(arm.pat)?;
+        }
         self.emit_guard_alts_switch(word, chains, n)?;
         self.begin(body);
         Ok(())

@@ -450,10 +450,10 @@ enum Task {
     Guard { m: u32, i: u32 },
     /// The guard of an arm whose pattern holds or-patterns (walk/matches/alts.rs): a false
     /// guard goes on at the alternative after the one that matched, numbered in `word`.
-    GuardAlts { word: SlotId, chains: u32, n: u32 },
+    GuardAlts { m: u32, i: u32, word: SlotId, chains: u32, n: u32 },
     /// A guarded arm's guard passed: the moves its bindings held from `from` on are made
     /// (walk/moves.rs `Pending`); with `alts`, per-expansion moves are dispatched by `alts.word`.
-    ArmMoves { from: u32, alts: Option<moves::AltMoves> },
+    ArmMoves { m: u32, i: u32, from: u32, alts: Option<moves::AltMoves> },
     /// The arm's value on top goes to the join. `empties`: it moved out all of the scrutinee
     /// that needs drop (walk/matches.rs `arm_empties`).
     ArmEnd { m: u32, empties: bool },
@@ -3054,7 +3054,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Emits `slot_dead` on any binding slots allocated for `p` (e.g. on a match guard's
     /// false edge before jumping to the next arm, where `own_pat` never ran and `ScopeEnd`
     /// will not execute).
-    fn end_pat_slots(&mut self, p: PatId) -> Result<(), BuildError> {
+    pub(crate) fn end_pat_slots(&mut self, p: PatId) -> Result<(), BuildError> {
         let mut todo = Vec::new_in(self.alloc);
         todo.push(p);
         while let Some(p) = todo.pop() {
@@ -4812,15 +4812,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let st = self.matches[m as usize];
                 let next = self.arm_blocks[(st.first + i + 1) as usize];
                 let body = self.create();
-                let arm = match self.expr(st.expr) {
-                    Ok(Expr::Match { arms, .. }) => self
-                        .body
-                        .arms
-                        .get(arms.range())
-                        .and_then(|l| usize::try_from(i).ok().and_then(|ix| l.get(ix)))
-                        .copied(),
-                    _ => None,
-                };
+                let arm = self.match_arm(m, i);
                 if self.co.is_some() && let Some(arm) = arm {
                     let miss = self.create();
                     self.br(c, (body, &[]), (miss, &[]));
@@ -4831,26 +4823,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     self.br(c, (body, &[]), (next, &[]));
                 }
                 self.begin(body);
-                if let Some(arm) = arm
-                    && !self.pat_has_ref(arm.pat)?
-                {
-                    let scrut_slot = if let Some(at) = st.tested {
-                        (!at.by_ref).then(|| self.whole_slot(at.at)).flatten()
-                    } else if st.by_ref.is_none() && matches!(st.owner, Owner::None) {
-                        st.of_enum.and_then(|(at, ..)| self.whole_slot(at))
-                    } else {
-                        None
-                    };
-                    if let Some(slot) = scrut_slot {
-                        self.end_temp_slot(slot);
-                    }
-                }
             }
-            Task::GuardAlts { word, chains, n } => {
+            Task::GuardAlts { m, i, word, chains, n } => {
                 self.du_intersect_open_entries();
-                self.guard_alts(word, chains, n)?;
+                self.guard_alts(m, i, word, chains, n)?;
             }
-            Task::ArmMoves { from, alts } => self.arm_moves(from, alts)?,
+            Task::ArmMoves { m, i, from, alts } => {
+                self.arm_moves(from, alts)?;
+                // Every guard that passed comes here (a plain one, an or-pattern's, an `if let`
+                // one): the scrutinee's copy, which a false guard still needed, ends.
+                self.end_guarded_scrutinee(m, i)?;
+            }
             Task::ArmEnd { m, empties } => {
                 let v = self.pop()?;
                 if self.live && !empties {
@@ -8396,6 +8379,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             self.switch(x, default, &cases);
         }
+        if by_ref.is_none()
+            && matches!(owner, Owner::None)
+            && let Some((at, ..)) = of_enum
+        {
+            self.hold_ref_scrutinee(scrutinee, arms, at)?;
+        }
         let res = self.join_slot(repr);
         self.matches.push(MatchState { expr: e, scrutinee: x, width, of_enum, join, repr, res, first, arms: n, guarded, by_ref, owner, tested: None, owing: false });
         self.du_match_enter();
@@ -8526,11 +8515,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if let Some(g) = arm.guard
             && self.cond_has_let(g)?
         {
-            return self.let_guard(g, arm.body, next, from, None);
+            return self.let_guard((m, i), g, arm.body, next, from, None);
         }
         self.work.push(Task::Eval(arm.body));
         if let Some(g) = arm.guard {
-            self.work.push(Task::ArmMoves { from, alts: None });
+            self.work.push(Task::ArmMoves { m, i, from, alts: None });
             self.work.push(Task::Guard { m, i });
             self.work.push(Task::Eval(g));
         }

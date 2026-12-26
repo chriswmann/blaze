@@ -263,6 +263,12 @@ pub struct Checked<'a> {
     pub inferred_output: Option<PTy>,
     /// Whether this body contains any `.do` suspension point (`rules/do_expr.rs`).
     pub suspends: bool,
+    /// Whether the value of a body with no parameters (a constant's initializer) holds no
+    /// interior mutability and needs no drop (rules/promote.rs `plain_value`): what a borrow of
+    /// the constant elsewhere asks ([`crate::World::const_plain`]). Read off the check that
+    /// made it, as `inferred_output` is; a stored record does not hold it.
+    /// `None` in one read back from its record, which does not hold it.
+    pub plain_value: Option<bool>,
 }
 
 /// Two two-column tables are equal column by column.
@@ -476,6 +482,7 @@ impl<'a> core::fmt::Debug for Checked<'a> {
             .field("undecided", &self.undecided)
             .field("inferred_output", &self.inferred_output)
             .field("suspends", &self.suspends)
+            .field("plain_value", &self.plain_value)
             .field("reads", &self.reads)
             .field("needs", &self.needs)
             .finish()

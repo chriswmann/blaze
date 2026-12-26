@@ -2982,6 +2982,9 @@ pub struct Store<'n> {
     pub maps: Maps,
     /// Evaluated `where const { COND }` condition answers, keyed by `(cond_item, ground_args_digest)`.
     pub where_const_answers: Rows<(ItemKey, u64), tc::ConstHolds>,
+    /// Whether each constant asked about has a value that needs no drop (`Fill::ConstPlain`),
+    /// by its own body's check.
+    pub const_plain: Rows<ItemKey, bool>,
     /// Queued `where const { COND }` condition requests waiting to be evaluated between rounds.
     pub(super) where_const_pending: core::cell::RefCell<blaze_own::Vec<PendingConstHolds, Alloc<'static>>>,
     /// Maps a `PClause::Const` condition key loaded from a frozen `HeadRecord` back to its
@@ -3684,6 +3687,7 @@ impl<'n> Store<'n> {
             work: alloc,
             maps: Maps::new_in(alloc),
             where_const_answers: Rows::new_in(alloc),
+            const_plain: Rows::new_in(alloc),
             where_const_pending: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)),
             where_const_owners: Rows::new_in(alloc),
             adts: Rows::new_in(alloc),
@@ -3767,6 +3771,7 @@ impl<'n> Store<'n> {
             work,
             maps,
             where_const_answers,
+            const_plain,
             where_const_pending,
             where_const_owners,
             adts,
@@ -3846,6 +3851,7 @@ impl<'n> Store<'n> {
         tys.clear();
         maps.clear();
         where_const_answers.clear();
+        const_plain.clear();
         where_const_pending.get_mut().clear();
         where_const_owners.clear();
         adts.clear();
@@ -3925,6 +3931,7 @@ impl<'n> Store<'n> {
         self.maps.begin_body_reuse(work);
         keys.begin_body_reuse(work);
         self.where_const_answers = Rows::new_in(work);
+        self.const_plain = Rows::new_in(work);
         *self.where_const_pending.get_mut() = blaze_own::Vec::new_in(work);
         self.auto_copy_pub = Rows::new_in(work);
         self.provisional_impls = Rows::new_in(work);
@@ -3984,6 +3991,7 @@ impl<'n> Store<'n> {
             || self.seed_error.is_some()
             || !self.anon_marks.is_empty()
             || !self.where_const_answers.is_empty()
+            || !self.const_plain.is_empty()
             || !self.where_const_pending.get_mut().is_empty()
             || !self.provisional_impls.is_empty()
             || !self.const_waits.is_empty()
@@ -4002,6 +4010,7 @@ impl<'n> Store<'n> {
         }
         keys.end_body_reuse(heads_alloc);
         self.where_const_answers = Rows::new_in(heads_alloc);
+        self.const_plain = Rows::new_in(heads_alloc);
         *self.where_const_pending.get_mut() = blaze_own::Vec::new_in(heads_alloc);
         self.auto_copy_pub = Rows::new_in(heads_alloc);
         self.provisional_impls = Rows::new_in(heads_alloc);

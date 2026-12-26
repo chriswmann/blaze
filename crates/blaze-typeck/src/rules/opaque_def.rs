@@ -152,6 +152,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Some(def) => def.flags.0 & crate::world::TraitFlags::AUTO != 0,
                 None => false,
             };
+            // Its hidden type is known and holds an async block of this body whose flow decides the
+            // goal (`W(op(1))` returned as `impl Sized`, `op`'s future the caller's own block): the
+            // caller of this defers it (`coroutine_interior_gap`); no other body has more to say.
+            if auto && self.reads.opaque_hidden(opaque)?.is_some() && self.witness_source(this)? == super::async_fn::Witness::LocalFlow {
+                return Ok(None);
+            }
             return Ok(auto.then_some(crate::error::CheckError::OpaqueHiddenUnknown { opaque, trait_ }));
         }
         let mut work: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);

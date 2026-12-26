@@ -31,6 +31,7 @@
 //! scrutinee the match owns (a local, by its field flags; a temporary, held to its statement's
 //! end), which then drops minus what moved; anywhere else (`if let`, `let`-`else`) refused.
 
+use crate::Expr;
 use core::alloc::Allocator;
 
 use blaze_lir::builder::MemAttrs;
@@ -254,7 +255,48 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         // temporary held to its statement's end), so arms may move parts out of it.
         let m_next = self.matches.len() as u32;
         let at = self.owned_place(m_next, e, scrutinee, s, srepr)?;
+        self.hold_ref_scrutinee(scrutinee, arms, at.at)?;
         self.match_tested_at(e, arms, at)
+    }
+
+    /// Arm `i` of match `m`, where `m` is a `match` (not a `let`-`else`).
+    pub(super) fn match_arm(&self, m: u32, i: u32) -> Option<blaze_typeck::Arm> {
+        let Ok(Expr::Match { arms, .. }) = self.expr(self.matches.get(m as usize)?.expr) else { return None };
+        self.body.arms.get(arms.range())?.get(i as usize).copied()
+    }
+
+    /// Ends the slot of match `m`'s scrutinee, a temporary the match copied and nothing owns,
+    /// where the guard of arm `i` has passed: no later arm is tested. An arm that binds by
+    /// reference borrows it to its temporary scope's end (`hold_ref_scrutinee`).
+    pub(super) fn end_guarded_scrutinee(&mut self, m: u32, i: u32) -> Result<(), BuildError> {
+        let st = *self.matches.get(m as usize).ok_or(malformed("a guarded arm of no open match"))?;
+        let Some(arm) = self.match_arm(m, i) else { return Ok(()) };
+        if self.pat_has_ref(arm.pat)? {
+            return Ok(());
+        }
+        let slot = if let Some(at) = st.tested {
+            (!at.by_ref).then(|| self.whole_slot(at.at)).flatten()
+        } else if st.by_ref.is_none() && matches!(st.owner, Owner::None) {
+            st.of_enum.and_then(|(at, ..)| self.whole_slot(at))
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            self.end_temp_slot(slot);
+        }
+        Ok(())
+    }
+
+    /// Holds a copied scrutinee's slot to its temporary scope's end when an arm borrows it by
+    /// a `ref` binding: such an arm does not end it (`arm_tested`, `end_guarded_scrutinee`).
+    pub(super) fn hold_ref_scrutinee(&mut self, scrutinee: ExprId, arms: List, at: (Value, i32)) -> Result<(), BuildError> {
+        for k in arms.range() {
+            let arm = *self.body.arms.get(k).ok_or(malformed("a match's arms past `arms`"))?;
+            if self.pat_has_ref(arm.pat)? {
+                return self.hold_copy_temp(scrutinee, at);
+            }
+        }
+        Ok(())
     }
 
     /// Starts match `e` by tests over an RFC 2229 uncaptured outer scrutinee whose every arm
@@ -415,13 +457,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if let Some(g) = arm.guard
             && guard_has_let
         {
-            return self.let_guard(g, arm.body, let_guard_fail, from, alt_moves);
+            return self.let_guard((m, i), g, arm.body, let_guard_fail, from, alt_moves);
         }
         self.work.push(Task::Eval(arm.body));
         if let Some(g) = arm.guard {
-            self.work.push(Task::ArmMoves { from, alts: alt_moves });
+            self.work.push(Task::ArmMoves { m, i, from, alts: alt_moves });
             self.work.push(match expanded {
-                Some((word, chains, n, _)) => Task::GuardAlts { word, chains, n },
+                Some((word, chains, n, _)) => Task::GuardAlts { m, i, word, chains, n },
                 None => Task::Guard { m, i },
             });
             self.work.push(Task::Eval(g));

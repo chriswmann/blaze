@@ -53,6 +53,9 @@ pub enum Fill {
     /// A `where const { COND }` condition (`cond`, ground-args digest) whose truth value must
     /// be evaluated at the ground arguments queued in `Store::where_const_pending`.
     ConstHolds(ItemKey, u64),
+    /// A constant whose body must be checked first to say whether its value needs a drop
+    /// (`Checked::plain_value`), filed in `Store::const_plain`.
+    ConstPlain(ItemKey),
     /// An opaque type (including a TAIT alias's `#[define_opaque(..)]` opaque) whose defining
     /// body must be checked and filed into `Store::hidden` before a `Reveal::All` question can
     /// read its hidden type.
@@ -154,6 +157,9 @@ pub enum Gap {
     InferredOutputCycle { owner: ItemKey, callee: ItemKey },
     /// A callee's inferred return/error type `_` could not be resolved from its body.
     InferredOutputFailed { item: ItemKey, why: &'static str },
+    /// A constant whose body gave no answer to whether its value needs a drop, asked by a
+    /// borrow of it, and why.
+    ConstPlainFailed { item: ItemKey, why: &'static str },
 }
 
 impl core::fmt::Display for Gap {
@@ -223,6 +229,7 @@ impl core::fmt::Display for Gap {
                 f,
                 "cycle (E0391) inferring return/error type `_` between {owner:?} and {callee:?}; add an explicit return or error type to break the cycle"
             ),
+            Gap::ConstPlainFailed { item, why } => write!(f, "whether the value of constant {:#034x} needs a drop is not known: {why}", item.0),
             Gap::InferredOutputFailed { item, why } => write!(
                 f,
                 "could not infer return/error type `_` for {item:?}: {why}"
@@ -458,7 +465,7 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
         let made = match fill {
             Fill::Impls(trait_, shape, seen) => trait_question(self.names, &mut heads, b, trait_, shape, seen, BuildOrder::AsAsked),
             Fill::Inherent(shape, name) => inherent_question(self.names, &mut heads, b, shape, name, BuildOrder::AsAsked),
-            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstHolds(..) | Fill::DefineOpaque(_) => return self.fill(fill),
+            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstHolds(..) | Fill::ConstPlain(_) | Fill::DefineOpaque(_) => return self.fill(fill),
         };
         // Under the one ask, an import its question met refused is the question's gap.
         if let Some(refused) = self.store.asks.take_refused() {
@@ -657,6 +664,12 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     }
     fn const_holds(&self, _: Seal, cond: ItemKey, args: &[PTy], types: PTys<'_>) -> Fetch<tc::ConstHolds> {
         self.const_holds_once(cond, args, types)
+    }
+    fn const_plain(&self, _: Seal, item: ItemKey) -> Fetch<bool> {
+        match self.store.const_plain.get(&item) {
+            Some(&plain) => Ok(plain),
+            None => self.fill(Fill::ConstPlain(item)),
+        }
     }
     fn const_params(&self, _: Seal, item: ItemKey) -> Fetch<tc::ConstParams<'_>> {
         self.again(|| self.const_params_once(item))

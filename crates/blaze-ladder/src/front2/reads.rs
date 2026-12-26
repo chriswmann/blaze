@@ -128,6 +128,10 @@ pub enum FactKind {
     /// against the crate root's `#![feature]` list). `key`: the impl; `detail`: the member's
     /// name and the body's module.
     MemberUnstable = 28,
+    /// Whether a constant's value needs no drop and has no interior mutability
+    /// (`Question::ConstPlain`), read by a borrow of it. `key`: the constant. What its check
+    /// read is read by the asking body's task too.
+    ConstPlain = 29,
 }
 
 /// One fact a body's check asked for (module docs). Ordered as its bytes are
@@ -377,6 +381,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
         Question::MemberVisible(container, name) => about(FactKind::MemberVisible, container, part(&(name, module))),
         // The answer is of the body's crate (its `#![feature]` list); the module names it.
         Question::MemberUnstable(container, name) => about(FactKind::MemberUnstable, container, part(&(name, module))),
+        Question::ConstPlain(item) => about(FactKind::ConstPlain, item, 0),
     })
 }
 

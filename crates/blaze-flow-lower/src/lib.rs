@@ -6744,7 +6744,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // methods take `&'static self`) tied the temporary's loan to `'static` (tempo
                 // test_utils.rs:32, a false E0505 and E0597).
                 AdjustKind::Borrow { mutbl, raw: false, .. }
-                    if (mutbl == Mutbl::Not && matches!(v.at, At::Const))
+                    if (mutbl == Mutbl::Not && matches!(v.at, At::Const) && self.is_static_place(e)?)
                         || (i == lo
                             && !matches!(self.body.exprs.get(e.ix()), Some(Expr::Ref { .. } | Expr::Index { .. }))
                             && self.ck.promoted.binary_search_by_key(&e.0, |x| x.0).is_ok()) =>
@@ -7515,13 +7515,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn ref_done(&mut self, e: ExprId, m: Mutbl) -> Result<(), Refusal> {
-        let v = self.pop(e)?;
+        let mut v = self.pop(e)?;
+        // A constant the checker did not promote (`Checked::promoted`, whose borrows never come
+        // here) is a temporary of the body: `&OWNED` of a constant with a destructor or a
+        // `Cell`, `&mut 5`. It ends with its statement, and a coroutine's state holds it across
+        // an `.await`. Before, each was `'static`, so `fn f() -> &'static String { &S }` passed
+        // and returned a dangling borrow.
+        if matches!(v.at, At::Const)
+            && let Expr::Ref { operand, .. } = self.expr(e)?
+            && !self.is_static_place(operand)?
+        {
+            v.at = At::Place(self.as_place(v, operand)?);
+        }
         let ty = TyD::of(self.expr_ty(e)?);
         let t = self.temp(ty, e)?;
         let tp = self.place_of(t);
         match v.at {
-            // The Reference, "Constant promotion": a borrow of a constant expression is a
-            // borrow of a `'static` slot: no loan of the body's.
+            // A `static`'s place: no loan of the body's.
             At::Const => {
                 self.b.assign(tp, Operand::Const, self.span(e));
                 if m == Mutbl::Mut
@@ -7626,6 +7636,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// Whether `e` (unwrapping parens, fields, tuple fields, indexes, and explicit `*` derefs)
     /// names a `static` item (mutable or immutable).
     fn is_static(&self, e: ExprId) -> Result<bool, Refusal> {
+        self.static_root(e, false)
+    }
+
+    /// Whether `e`, whose value is [`At::Const`], is a place in `'static` storage rather than a
+    /// constant's value: a `static`'s, or one under an indexed base that is ([`Self::index_done`]
+    /// leaves an index [`At::Const`] only then: `&ARR[1]` of a promoted `ARR`).
+    fn is_static_place(&self, e: ExprId) -> Result<bool, Refusal> {
+        self.static_root(e, true)
+    }
+
+    fn static_root(&self, e: ExprId, indexed: bool) -> Result<bool, Refusal> {
         let mut cur = e;
         let mut steps = 0usize;
         loop {
@@ -7635,6 +7656,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             match self.expr(cur)? {
                 Expr::Paren(inner) => cur = inner,
+                Expr::Index { .. } if indexed => return Ok(true),
                 Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Index { base, .. } => cur = base,
                 Expr::Unary { op: UnOp::Deref, operand } => cur = operand,
                 Expr::Path(_) => return Ok(matches!(self.expr_def(cur), Some(Def::Static(_, _)))),
@@ -7928,7 +7950,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // stack temporary that would drop and invalidate `'static` borrows of the field.
         if matches!(v.at, At::Const)
             && let Expr::Field { base, .. } | Expr::TupleField { base, .. } = self.expr(e)?
-            && self.is_static(base)?
+            && self.is_static_place(base)?
         {
             if v.ty.wrap.is_some() {
                 return self.refuse(Form::Malformed, e);

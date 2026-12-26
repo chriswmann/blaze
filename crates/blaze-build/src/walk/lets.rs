@@ -125,7 +125,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(())
     }
 
-    /// Match arm guard `g` holding a `let` (an `if let` guard, core's `dec2flt`: `None if let
+    /// The guard `g` of match `m`'s arm `i`, holding a `let` (an `if let` guard, core's `dec2flt`: `None if let
     /// Some(value) = parse_inf_nan(s, negative) => return Ok(value),`; or a chain with `&&`),
     /// then the arm's `body`; every failed link to `fail` (the next arm's block, or an or-pattern
     /// arm's alternative dispatch block from `guard_alts_fail`). The Reference, "Match guards":
@@ -137,7 +137,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// the arm's deferred moves (`Task::ArmMoves { from }`), evaluates `body`, drops the guard's
     /// bindings and scrutinee temporaries (`Task::ScopeEnd(body)` + `Task::TempScopeEnd(g)`), and
     /// then drops the arm's own bindings.
-    pub(super) fn let_guard(&mut self, g: ExprId, body: ExprId, fail: Block, from: u32, alts: Option<super::moves::AltMoves>) -> Result<(), BuildError> {
+    pub(super) fn let_guard(&mut self, (m, i): (u32, u32), g: ExprId, body: ExprId, fail: Block, from: u32, alts: Option<super::moves::AltMoves>) -> Result<(), BuildError> {
         let links = self.links_of(g)?;
         let temps = self.if_let_open(g, g, links.len())?;
         if temps {
@@ -145,7 +145,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         self.work.push(Task::ScopeEnd { expr: body, adjusted: true });
         self.work.push(Task::Eval(body));
-        self.work.push(Task::ArmMoves { from, alts });
+        self.work.push(Task::ArmMoves { m, i, from, alts });
         self.push_links(&links, fail)
     }
 

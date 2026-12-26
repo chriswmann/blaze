@@ -175,7 +175,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         matches!(self.view(t), TyView::Int(_) | TyView::Infer(Var { kind: VarKind::Int, .. })) || self.is_float(t)
     }
 
-    fn is_float(&mut self, t: Ty) -> bool {
+    pub(super) fn is_float(&mut self, t: Ty) -> bool {
         matches!(self.view(t), TyView::Float(_) | TyView::Infer(Var { kind: VarKind::Float, .. }))
     }
 

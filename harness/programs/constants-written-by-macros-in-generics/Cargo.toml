@@ -1,0 +1,5 @@
+[package]
+name = "constants-written-by-macros-in-generics"
+version = "0.1.0"
+edition = "2021"
+[workspace]
