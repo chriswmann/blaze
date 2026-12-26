@@ -401,6 +401,99 @@ fn a_loop_slot_overwritten_after_resume_is_not_reached_unless_partial() {
     assert_eq!(err, Some(CoroutineError::UnnamedAcrossSuspend { slot: scratch_bad.0 }));
 }
 
+/// Where the loop below lets its scratch slot's address out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Borrowed {
+    /// On the way out, where nothing suspends; the resume wrote the slot whole.
+    OnTheWayOut,
+    /// There too, but the resume wrote nothing: it reads bytes written before the suspend.
+    OnTheWayOutStale,
+    /// In the arm that suspends, before it does.
+    BeforeTheSuspend,
+}
+
+/// `let mut m = &r; loop { if .. { poll().await; m = &r } else { let q = (&m,); break } }`: a
+/// local borrowed only on a path no suspension follows stays on the stack. A borrow a suspension
+/// may follow, and one that finds bytes written before the suspend, are refused still.
+#[test]
+fn a_slot_borrowed_where_nothing_suspends_after_is_not_reached() {
+    let heap = blaze_own::testing::heap();
+    let a = heap.alloc();
+    let build = |borrowed: Borrowed| {
+        let mut b = Builder::<_, Full>::new_in(64, a);
+        own_sig(&mut b);
+        let [entry, header, body_blk, resume, done, cancel, unresumed] =
+            [(); 7].map(|_| b.create_block(BlockKind::Normal));
+        let kept = b.slot(8, 3, SlotKind::Named);
+        let scratch = b.slot(8, 3, SlotKind::Temp);
+        b.begin(entry);
+        let (state, _cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+        let ka = b.slot_addr(kept);
+        let upvar = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+        b.store(Flags::NONE, upvar, ka, 0, MemAttrs::default());
+        let sa = b.slot_addr(scratch);
+        b.store(Flags::NONE, upvar, sa, 0, MemAttrs::default());
+        b.jump((header, &[]));
+
+        b.begin(header);
+        let rem = b.load(Ty::I64, Flags::NONE, ka, 0, MemAttrs::default());
+        let zero = b.iconst(Ty::I64, 0);
+        let more = b.icmp(IntCond::Ne, rem, zero);
+        b.br(Flags::NONE, more, (body_blk, &[]), (done, &[]));
+
+        b.begin(body_blk);
+        let one = b.iconst(Ty::I64, 1);
+        let next = b.binary(Op::Sub, Flags::NONE, rem, one);
+        b.store(Flags::NONE, next, ka, 0, MemAttrs::default());
+        if borrowed == Borrowed::BeforeTheSuspend {
+            let sa = b.slot_addr(scratch);
+            let out = b.ptr_add(Flags::NONE, sa, zero);
+            let _ = b.load(Ty::I64, Flags::NONE, out, 0, MemAttrs::default());
+        }
+        let pending = b.iconst(Ty::I64, u128::from(PENDING));
+        b.suspend(0, resume, cancel, &[pending, pending]);
+
+        b.begin(resume);
+        if borrowed != Borrowed::OnTheWayOutStale {
+            let sa = b.slot_addr(scratch);
+            let seven = b.iconst(Ty::I64, 7);
+            b.store(Flags::NONE, seven, sa, 0, MemAttrs::default());
+        }
+        b.jump((header, &[]));
+
+        b.begin(done);
+        let sa = b.slot_addr(scratch);
+        let at = if borrowed == Borrowed::BeforeTheSuspend { sa } else { b.ptr_add(Flags::NONE, sa, zero) };
+        let out = b.load(Ty::I64, Flags::NONE, at, 0, MemAttrs::default());
+        let ready = b.iconst(Ty::I64, u128::from(READY));
+        b.ret(&[ready, out]);
+
+        b.begin(cancel);
+        b.cancelled();
+
+        b.begin(unresumed);
+        b.cancelled();
+
+        let func = b.finish_checked().expect("the body is LIR");
+        let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(6) };
+        (func, shape, kept, scratch)
+    };
+    let (func, shape, kept, _) = build(Borrowed::OnTheWayOut);
+    let split = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a)
+        .expect("a slot borrowed only where nothing suspends after stays on the stack");
+    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 }]);
+    for upvar in [2, 0] {
+        if let Err(broke) = agree(func.view(), shape, &split, [upvar, 0]) {
+            panic!("{broke}");
+        }
+    }
+    for borrowed in [Borrowed::OnTheWayOutStale, Borrowed::BeforeTheSuspend] {
+        let (func, shape, kept, scratch) = build(borrowed);
+        let err = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a).err();
+        assert_eq!(err, Some(CoroutineError::UnnamedAcrossSuspend { slot: scratch.0 }));
+    }
+}
+
 /// Pure, non-trapping SSA DAGs rooted at constants, `state_param`, and kept `slot_addr`s
 /// (`iconst_wide`, `ptr_add(state, off)`, `ptr_add(slot_addr(kept), off)`, arithmetic over
 /// constants) are rematerialized across a suspend in `split_in` with zero extra state bytes,

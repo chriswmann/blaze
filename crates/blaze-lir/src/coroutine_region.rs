@@ -23,8 +23,9 @@
 //!
 //! Sound because a slot's bytes are reached only through an address its `slot_addr` made
 //! (coroutine_overlap.rs's module doc): a slot no block after any suspension addresses, and
-//! whose address never leaves its own loads and stores (an escaped address counts as reached:
-//! it may be read back from memory or a callee after the resume), is never read after a
+//! whose address never leaves its own loads and stores where a suspension may follow (such an
+//! escaped address counts as reached: it may be read back from memory or a callee after the
+//! resume), is never read after a
 //! suspension, so its bytes need not outlive the poll that wrote them.
 
 use alloc::vec::Vec;
@@ -69,12 +70,12 @@ pub fn split_in<A: Allocator + Clone>(
 }
 
 /// Per slot, whether bytes written before some suspension may be read after a suspension (on a
-/// resume or cancel path, or past an unwind edge from one), or whose address escapes anywhere.
+/// resume or cancel path, or past an unwind edge from one), or whose address escapes where a
+/// suspension may follow.
 ///
-/// An unescaped slot (one whose `slot_addr` never leaves its own loads, stores, and bulk
-/// memory ops) is reached after a suspension only if a path from some suspend's resume or
-/// cancel target reaches a read of the slot before any full-slot overwrite, `slot_dead`, or
-/// `slot_live` (storage that begins holds no earlier bytes).
+/// Any other slot is reached after a suspension only if a path from some suspend's resume or
+/// cancel target reaches a read of the slot, or an escape of its address, before any full-slot
+/// overwrite, `slot_dead`, or `slot_live` (storage that begins holds no earlier bytes).
 /// Thus a non-dropping loop local written and read only before `.await` — and overwritten on
 /// the next iteration after resume — is not falsely treated as live across the suspension.
 pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bool, A> {
@@ -86,27 +87,16 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
     if slots == 0 || body.suspends.is_empty() {
         return out;
     }
-    // An address that leaves its slot's own loads and stores anywhere in the body (stored to
-    // memory, passed to a call, made into a derived pointer) may be read after a suspension
-    // through another place, which no `slot_addr` after it shows: such a slot counts as
-    // reached. A `load` through it (operand 0), a `store` through it (operand 1; operand 0 is
-    // the value stored), `memcpy`/`memmove`/`memcmp` through it (operands 0 and 1), and
-    // `memset` through it (operand 0) only read or write the slot's bytes and keep it
-    // unescaped.
-    for b in (0..blocks).filter(|&b| held(b)) {
+    // An address that leaves its slot's own loads and stores (stored to memory, passed to a
+    // call, made into a derived pointer) may be read after a LATER suspension through another
+    // place, which no `slot_addr` after it shows: such a slot counts as reached. Where no
+    // suspension can follow the escape (a loop's `break` arm that borrows a local), nothing
+    // reads through it after one but bytes the escape itself already found: it is a read there,
+    // in the walk below.
+    let suspends_after = suspends_after(body, alloc);
+    for b in (0..blocks).filter(|&b| held(b) && suspends_after[b]) {
         for at in view.block(Block(b as u32)) {
-            let op = view.op(at);
-            let mut k = 0usize;
-            each_value(view, at, |v| {
-                let through = (op == Op::Load && k == 0)
-                    || (op == Op::Store && k == 1)
-                    || (matches!(op, Op::Memcpy | Op::Memmove | Op::Memcmp) && (k == 0 || k == 1))
-                    || (op == Op::Memset && k == 0);
-                if !through && view.op(v as usize) == Op::SlotAddr {
-                    out[view.data[v as usize] as usize] = true;
-                }
-                k += 1;
-            });
+            each_escape(view, at, |s| out[s] = true);
         }
     }
     // Forward may-reach over unescaped slots from every suspend's resume and cancel block:
@@ -190,6 +180,7 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
         };
         cur.copy_from_slice(row);
         for at in view.block(b) {
+            each_escape(view, at, |s| mark_read(&mut out, &cur, s));
             match view.op(at) {
                 Op::Load => {
                     let mut o = view.operands(at);
@@ -277,6 +268,53 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                 work.push(to);
             }
         });
+    }
+    out
+}
+
+/// Each slot whose address the instruction `at` lets out of the slot's own accesses. A `load`
+/// through it (operand 0), a `store` through it (operand 1; operand 0 is the value stored),
+/// `memcpy`/`memmove`/`memcmp` through it (operands 0 and 1), and `memset` through it (operand
+/// 0) only read or write the slot's bytes.
+fn each_escape(view: &View<'_>, at: usize, mut f: impl FnMut(usize)) {
+    let op = view.op(at);
+    let mut k = 0usize;
+    each_value(view, at, |v| {
+        let through = (op == Op::Load && k == 0)
+            || (op == Op::Store && k == 1)
+            || (matches!(op, Op::Memcpy | Op::Memmove | Op::Memcmp) && (k == 0 || k == 1))
+            || (op == Op::Memset && k == 0);
+        if !through && view.op(v as usize) == Op::SlotAddr {
+            f(view.data[v as usize] as usize);
+        }
+        k += 1;
+    });
+}
+
+/// Per block, whether some path from it (the block itself included) suspends.
+fn suspends_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bool, A> {
+    let view = &body.view;
+    let blocks = view.blocks();
+    // Every edge, by the block it enters: walked backwards from the suspends.
+    let mut edges: blaze_own::Vec<(u32, u32), A> = blaze_own::Vec::new_in(*alloc);
+    for b in 0..blocks as u32 {
+        successors(view, view.terminator(Block(b)), |to, _| edges.push((to.0, b)));
+    }
+    edges.sort_unstable();
+    let mut out = filled(blocks, false, alloc);
+    let mut work: blaze_own::Vec<u32, A> = blaze_own::Vec::new_in(*alloc);
+    for s in body.suspends.iter() {
+        out[s.block as usize] = true;
+        work.push(s.block);
+    }
+    while let Some(b) = work.pop() {
+        let first = edges.partition_point(|e| e.0 < b);
+        for &(_, from) in edges[first..].iter().take_while(|e| e.0 == b) {
+            if !out[from as usize] {
+                out[from as usize] = true;
+                work.push(from);
+            }
+        }
     }
     out
 }

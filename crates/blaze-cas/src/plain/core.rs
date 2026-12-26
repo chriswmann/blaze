@@ -312,13 +312,11 @@ pub const SWEEP_BYTES: u64 = 2 * SLICE_BYTES;
 /// replaced since the command read it ([`Plain::carried`]), before
 /// [`StoreError::SweptUnder`] stops it (rule 18: a retry has a count). Why 3: a round is owed
 /// only when another process's slice flipped between this commit's read and its flip, and a
-/// carried record lies in a segment of this commit's, which no slice can have planned on;
-/// what can still go is a record of ANOTHER segment this commit reuses, swept by a second
-/// slice landing in the next few milliseconds (each command folds at most one slice, after
-/// its answer, from a place that moves with the generation). One round is the expected case,
-/// two is two commands' slices meeting one commit, and a third means cleanup lands faster
-/// than one commit can flip: that is a store being swept by many processes at once, named
-/// by the refusal rather than chased. The rounds cost at most 3 x the carried bytes.
+/// carried record lies in a segment of this commit's, which no slice can have planned on. The
+/// first round carries what was swept, the expected case. The gc a command leaves behind takes
+/// slice after slice, and may sweep another segment this commit reuses while it writes: so the
+/// second carries everything the commit reuses, and the third is owed only to a root evicted
+/// meanwhile (`missing_from_eviction`). The rounds cost at most twice the reused bytes.
 pub const CARRY_ROUNDS: u32 = 3;
 
 /// The tiers' floor `B`: tier 0 holds segments under `B * G` (4 MiB), tier `t >= 1` those of
@@ -1265,6 +1263,9 @@ pub(crate) enum Plant {
     /// A commit's carried segment holds only what it carries, so its file may be one another
     /// process is unlinking (cleanup_tests).
     CarriedUnmarked,
+    /// Every round of a commit's carry takes only what slices swept since the last, so a gc
+    /// that sweeps another of its segments each round outlasts it (cleanup_tests).
+    CarriesOnlySwept,
     /// Reach takes an indexed root's record as a plain root's: the indexes it names are live,
     /// the keys they hold are not (index_tests).
     IndexNotFollowed,
@@ -2470,6 +2471,8 @@ pub struct Plain<A: Allocator + Clone> {
     carried_in_commit: Option<blaze_own::Vec<ContentId, A>>,
     /// The rounds the commit in flight carried records forward: at most [`CARRY_ROUNDS`].
     carry_rounds: u32,
+    /// [`SLICE_BYTES`], but in a test whose store is smaller than one slice.
+    slice_bytes: u64,
     /// Where the segments [`Plain::carry`] wrote begin among the commit's: they and those after.
     carried_from: Option<usize>,
     /// Records carried forward by this process's commits, ever ([`Plain::carried`]).
@@ -2881,6 +2884,7 @@ impl<A: Allocator + Clone> Plain<A> {
             carrying: Vec::new_in(a()),
             carried_in_commit: None,
             carry_rounds: 0,
+            slice_bytes: SLICE_BYTES,
             carried_from: None,
             carried: 0,
             retry_commit: None,
@@ -5928,6 +5932,13 @@ impl<A: Allocator + Clone> Plain<A> {
         Ok(true)
     }
 
+    /// Slices of `bytes` each over tiers from `floor` bytes, so a small store takes many.
+    #[cfg(test)]
+    pub(crate) fn slice_by(&mut self, bytes: u64, floor: u64) {
+        self.slice_bytes = bytes;
+        self.tiers = Tiers::planted(floor, TierPlant::None);
+    }
+
     /// A slice [`Plain::fold_slice`] wrote waits for the next commit's flip.
     pub fn slice_parked(&self) -> bool {
         self.folding.is_some()
@@ -5961,7 +5972,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 break;
             }
-            if !out.is_empty() && bytes + seg.file_len() > SLICE_BYTES {
+            if !out.is_empty() && bytes + seg.file_len() > self.slice_bytes {
                 break;
             }
             bytes += seg.file_len();
@@ -6609,7 +6620,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // segments so zero live bytes are rewritten.
         if let Some(tail) = segs.get(from..) {
             for seg in tail.iter().filter(|it| it.local && it.namespace == namespace) {
-                if !self.sweepable(seg, now_ns) || (!out.is_empty() && bytes.saturating_add(seg.file_len()) > SLICE_BYTES) {
+                if !self.sweepable(seg, now_ns) || (!out.is_empty() && bytes.saturating_add(seg.file_len()) > self.slice_bytes) {
                     break;
                 }
                 if all_dead && !out.is_empty() {
@@ -7853,7 +7864,11 @@ impl<A: Allocator + Clone> Plain<A> {
                         refused = Some(StoreError::SweptUnder { key, segment, why: Swept::NotWritten.what() });
                     } else {
                         self.carrying.clear();
-                        self.carrying.extend(self.touches.iter().filter(|(id, _)| touch_missing(id)).copied());
+                        // A second round means slices land as fast as this commit writes (a gc
+                        // on its way through the store): it carries all it reuses, so a third
+                        // finds nothing a slice could take.
+                        let all = self.carry_rounds > 0 && self.plant() != Plant::CarriesOnlySwept;
+                        self.carrying.extend(self.touches.iter().filter(|(id, _)| all || touch_missing(id)).copied());
                         self.carrying.extend(extra_carry);
                         self.carrying.sort_unstable();
                         self.carrying.dedup();

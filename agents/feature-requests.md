@@ -1461,3 +1461,13 @@ crate that showed it.
   type"; `bimap`'s derived `Hash`): a question asked of owned values only (`arm_empties`) read a wide
   reference's two words as the struct's fields. Wanted: the layout of a wide pointer not answering as a
   struct's (`Shape::Wide`), which makes the mistake impossible.
+- **Fixed: a short build started while the last command's background gc ran was refused** ("carried forward
+  as many times as a commit may"; a k-means example, twice). Each of the commit's rounds carried only what
+  slices had swept since the last, and the gc swept another of its segments each round. The simulation had
+  one slice a command and so never a gc of many; it has one now (`Job::Cleans`), which refused the old store
+  108 times of 120. Wanted: every process blaze starts by itself in the store's simulation.
+- **Fixed: an async fn whose loop reassigns a reference after an `.await` and borrows that reference in the
+  arm that breaks** became a stub ("a slot this expression made is read after a suspension, and the flow
+  saves no local it names"). blaze-lir's split took a slot whose address escapes ANYWHERE as read after a
+  suspension; the flow layer, which owns the question, follows paths. The split does too now
+  (`suspends_after`). Program: `harness/programs/locals-borrowed-beside-an-await`.

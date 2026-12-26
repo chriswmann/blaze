@@ -164,8 +164,9 @@
 //! the command makes anyway, so no command ever waits on cleanup. A retired file also waits
 //! for every live lease whose holder opened before it was retired. A commit whose roots name
 //! a record a slice swept since it was read carries the record forward from its own mapping
-//! into a segment of its own and flips again (at most [`CARRY_ROUNDS`]), so no command's
-//! work after its answer is refused or lost.
+//! into a segment of its own and flips again (at most [`CARRY_ROUNDS`]; from the second round
+//! it carries every record it reuses, so a gc on its way through the store takes no other
+//! under it), so no command's work after its answer is refused or lost.
 //!
 //! A root may name INDEXES instead of records ([`Plain::root_through`], its record filed under
 //! blaze-keyed's `ReservedTag::IndexedRoot`): an index ([`Plain::index`], `ReservedTag::Index`) is one record of sorted

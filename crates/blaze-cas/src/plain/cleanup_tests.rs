@@ -138,12 +138,16 @@ enum Job {
     Answer { root: String, records: Vec<u32>, points: Vec<(u32, bool)>, life_ns: u64, fold: bool },
     /// Commits `records` (taking a lease) and dies before any answer.
     Dies { records: Vec<u32> },
+    /// The background gc a command leaves behind: `slices` slices, one after the other, each of
+    /// one dead segment (the least a slice takes) or a tier's merge.
+    Cleans { slices: u32 },
 }
 
 enum Step {
     Opening,
     Folding,
     Committing,
+    Cleaning { left: u32 },
     Done,
 }
 
@@ -183,6 +187,9 @@ struct World<'f> {
     errors: Vec<String>,
     /// Completions seen: where a cut is.
     seen: u64,
+    /// The first process of a wave hears of each of its effects only after this many completions
+    /// of the others: a command that writes far more than the slices beside it.
+    lag: u32,
     /// The nonce of the command that died holding its lease.
     dead: Option<u64>,
     /// What each pointer an unexpired root names read as after the last wave.
@@ -206,6 +213,7 @@ impl<'f> World<'f> {
             carried: 0,
             errors: Vec::new_in(Global),
             seen: 0,
+            lag: 0,
             dead: None,
             pointers: BTreeMap::new(),
             repointed: Vec::new_in(Global),
@@ -244,6 +252,11 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
         Step::Opening => {
             p.store.handed();
             let (records, points, root) = match &p.job {
+                Job::Cleans { slices } => {
+                    p.store.slice_by(1, 1 << 10);
+                    p.step = Step::Cleaning { left: *slices };
+                    return;
+                }
                 Job::Answer { root, records, points, life_ns, fold } => (records.clone(), points.clone(), Some((root.clone(), *life_ns, *fold))),
                 Job::Dies { records } => (records.clone(), Vec::new_in(Global), None),
             };
@@ -310,6 +323,19 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
             }
             p.step = Step::Done;
         }
+        Step::Cleaning { left } => {
+            if let Some(slice) = p.store.take_sliced()
+                && slice.segments > 0
+                && !slice.aborted
+            {
+                w.slices += 1;
+            }
+            if left == 0 || !p.store.compact(&mut p.effects) {
+                p.step = Step::Done;
+            } else {
+                p.step = Step::Cleaning { left: left - 1 };
+            }
+        }
         Step::Done => {}
     }
 }
@@ -326,6 +352,8 @@ fn wave(w: &mut World<'_>, jobs: Vec<Job>, cut: Option<u64>) -> bool {
         procs.push(Proc { store, effects, job, step: Step::Opening, points: Batch::new(Namespace::LOCAL), pointed: Vec::new_in(Global) });
     }
     let mut done: Vec<Completion> = Vec::new_in(Global);
+    let mut late: Vec<Completion> = Vec::new_in(Global);
+    let mut others = 0;
     for _ in 0..10_000_000u32 {
         // A step may end with nothing asked (a commit with nothing left to write ends at once,
         // as one does after a `SliceFlipsAlone` slice flipped its root and lease): the process
@@ -347,7 +375,7 @@ fn wave(w: &mut World<'_>, jobs: Vec<Job>, cut: Option<u64>) -> bool {
             drain(&mut w.sim);
             return false;
         }
-        if w.sim.in_flight() == 0 {
+        if w.sim.in_flight() == 0 && late.is_empty() {
             if stepped {
                 continue;
             }
@@ -355,6 +383,14 @@ fn wave(w: &mut World<'_>, jobs: Vec<Job>, cut: Option<u64>) -> bool {
         }
         w.sim.poll(&mut done, Deadline::after(w.sim.now(), Duration::from_secs(1)));
         let wall = w.sim.wall_ns();
+        if w.lag > 0 {
+            others += done.iter().filter(|it| !procs[0].store.owns(it.tag)).count();
+            late.extend(done.extract_if(.., |it| procs[0].store.owns(it.tag)));
+            if others >= w.lag as usize || w.sim.in_flight() == 0 {
+                others = 0;
+                done.append(&mut late);
+            }
+        }
         for completion in done.drain(..) {
             if cut == Some(w.seen) {
                 return true;
@@ -683,6 +719,49 @@ fn forty_histories_refuse_no_commit_and_a_carried_segment_named_as_a_retired_one
     let caught = (100..140u64).filter(|seed| history(*seed, Plant::CarriedUnmarked, 200, 2 + (seed % 5) as u32, &root).caught()).count();
     assert!(caught > 0, "the planted segment named as a retired one went unseen");
     println!("cleanup, planted CarriedUnmarked: caught in {caught} of 40 histories");
+}
+
+/// One answer whose every record lies dead in one of many segments, committed while the gc the
+/// last command left behind takes those segments slice after slice: how many times it was
+/// refused, what does not read, and how many records it carried.
+fn answer_under_a_gc(seed: u64, lag: u32, plant: Plant, root: &Frame) -> (u32, Vec<String>, u64) {
+    let mut w = World::new(seed, Plant::None, root);
+    let mut rng = Rng(seed);
+    let mut every = Vec::new_in(Global);
+    let answer = |root: String, records: Vec<u32>, life_ns: u64| Job::Answer { root, records, points: Vec::new_in(Global), life_ns, fold: false };
+    for i in 0..9u32 {
+        // Doubling, so no tier is over its count and no merge takes two of them at once.
+        let count = (4 << i) + rng.below(4) as u32;
+        let records: Vec<u32> = (0..count).map(|n| i * 1_000 + n).collect();
+        every.extend_from_slice(&records);
+        wave(&mut w, vec![answer(format!("old-{i}"), records, 1_000_000_000)], None);
+        w.sim.advance(Duration::from_secs(2));
+    }
+    w.plant = plant;
+    w.lag = lag;
+    wave(&mut w, vec![answer("all".to_owned(), every, ROOT_LIFE_NS), Job::Cleans { slices: 40 }], None);
+    let mut wrong = unreadable(&mut w);
+    wrong.append(&mut w.errors);
+    (w.swept_under, wrong, w.carried)
+}
+
+/// A gc that takes another of the segments a commit reuses on each of its rounds refuses it no
+/// more: from the second round it carries all it reuses. Carrying only what was swept, it is.
+#[test]
+fn a_commit_outlasts_a_gc_that_sweeps_a_segment_of_its_a_round() {
+    let root = test_root();
+    let (mut carried, mut planted) = (0, 0);
+    for seed in 0..40 {
+        for lag in [1, 8, 32] {
+            let (refused, wrong, records) = answer_under_a_gc(seed, lag, Plant::None, &root);
+            assert!(refused == 0 && wrong.is_empty(), "seed {seed}, lag {lag}: {refused} refused, {wrong:?}");
+            carried += u32::from(records > 0);
+            planted += answer_under_a_gc(seed, lag, Plant::CarriesOnlySwept, &root).0;
+        }
+    }
+    assert!(carried > 60, "the gc swept under {carried} of 120 commits");
+    assert!(planted > 60, "carrying only what was swept was refused {planted} of 120 times");
+    println!("cleanup: 120 commits under a gc, {carried} carried records, none refused; planted CarriesOnlySwept: {planted} refused");
 }
 
 /// Twelve commands of two checkouts that each change half their records, then a wave of two
