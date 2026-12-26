@@ -457,7 +457,8 @@ enum Task {
     /// The arm's value on top goes to the join. `empties`: it moved out all of the scrutinee
     /// that needs drop (walk/matches.rs `arm_empties`).
     ArmEnd { m: u32, empties: bool },
-    MatchEnd,
+    /// Every arm of the match `ExprId` is built: the join's value is that expression's.
+    MatchEnd(ExprId),
     Call(ExprId),
     /// `become <call_expr>` (RFC 3407): emits `Op::TailCall` / `Op::TailCallIndirect` when
     /// eligible (after running all scope drops), or falls back to a normal call + return.
@@ -469,7 +470,9 @@ enum Task {
     Deref(ExprId),
     Binary(ExprId, BinOp),
     Short { expr: ExprId, op: BinOp, rhs: ExprId },
-    ShortEnd(Block),
+    /// The right operand of the `&&` or `||` `ExprId` is built: the join's value is that
+    /// expression's.
+    ShortEnd(Block, ExprId),
     Assign(ExprId),
     AssignOp(ExprId, BinOp),
     Cast(ExprId),
@@ -508,6 +511,9 @@ enum Task {
     FormatArgs(ExprId),
     /// Evaluates a dual-use `format_args!` argument through only its initial shared borrow `&T`.
     FmtBorrow(ExprId),
+    /// The branching expression `ExprId` is built, its value on top: the values waiting under it
+    /// are read back (walk/await_spill.rs `keep_waiting`).
+    WaitingKept(ExprId),
     /// The poll loop of `.await` `e`, its operand's value on top (coroutine.rs `await_poll`).
     Await(ExprId),
     /// One-shot `.do` suspension `e`, its request operand's value on top (coroutine.rs `do_suspend`).
@@ -628,6 +634,12 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// Per expression: its parent (`NO_EXPR` for none) and whether the edge to it is
     /// conditional, from `scan_flags` (walk/temps.rs finds a temporary's scope by it).
     expr_parent: Vec<(u32, bool), A>,
+    /// Per expression: it branches and an `.await` of this body is written inside it
+    /// (walk/await_spill.rs `mark_branching_awaits`).
+    branching_await: Vec<bool, A>,
+    /// The branching expressions with an `.await` being built, outermost first
+    /// (walk/await_spill.rs `keep_waiting`).
+    kept: Vec<await_spill::Kept<A>, A>,
     /// Per statement being built: where its temporaries start in `scope_pats`.
     temp_marks: Vec<u32, A>,
     /// A `let`-`else` statement's own entries of `scope_pats` (its temporaries, its bindings),
@@ -1015,6 +1027,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         partial,
         assigned,
         expr_parent: Vec::new_in(alloc),
+        branching_await: Vec::new_in(alloc),
+        kept: Vec::new_in(alloc),
         temp_marks: Vec::new_in(alloc),
         let_else_held: Vec::new_in(alloc),
         temp_here: {
@@ -3677,6 +3691,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // A field taken out of a struct update's base likewise (walk/moves/struct_update.rs).
         self.scan_update_moves()?;
         self.expr_parent = parent;
+        self.mark_branching_awaits()?;
         self.scan_temp_scopes()
     }
 
@@ -4849,7 +4864,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 self.join_jump(v, st.repr, st.res, st.join)?;
             }
-            Task::MatchEnd => {
+            Task::MatchEnd(_) => {
                 let st = self.matches.pop().ok_or(malformed("a match's state out of order"))?;
                 let none = self.arm_blocks[(st.first + st.arms) as usize];
                 self.begin(none);
@@ -4955,10 +4970,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     _ => return Err(unsupported(expr, "a short-circuit operator other than `&&` and `||`")),
                 }
                 self.begin(rhs_block);
-                self.work.push(Task::ShortEnd(join));
+                self.work.push(Task::ShortEnd(join, expr));
                 self.work.push(Task::Eval(rhs));
             }
-            Task::ShortEnd(join) => {
+            Task::ShortEnd(join, _) => {
                 let r = self.pop()?;
                 let r = self.scalar(r, Ty::I8)?;
                 let rhs_live = self.live;
@@ -5181,6 +5196,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::Repeat(e) => self.repeat(e)?,
             Task::FormatArgs(e) => self.format_args_done(e)?,
             Task::FmtBorrow(a) => self.format_args_borrow(a)?,
+            Task::WaitingKept(_) => self.waiting_kept()?,
             Task::Await(e) => self.await_poll(e)?,
             Task::DoSuspend(e) => self.do_suspend(e)?,
             Task::Asm(e) => self.asm_done(e)?,
@@ -6879,6 +6895,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if self.env_use(e, 0, true)? {
             return Ok(());
         }
+        self.keep_waiting(e)?;
         match self.expr(e)? {
             Expr::Missing => return Err(unsupported(e, "a missing expression")),
             Expr::Lit(lit) => self.lit(e, lit)?,
@@ -8389,7 +8406,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         self.matches.push(MatchState { expr: e, scrutinee: x, width, of_enum, join, repr, res, first, arms: n, guarded, by_ref, owner, tested: None, owing: false });
         self.du_match_enter();
         let m = (self.matches.len() - 1) as u32;
-        self.work.push(Task::MatchEnd);
+        self.work.push(Task::MatchEnd(e));
         for i in (0..n).rev() {
             self.work.push(Task::Arm { m, i });
         }

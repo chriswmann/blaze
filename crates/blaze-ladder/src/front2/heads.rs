@@ -8211,17 +8211,17 @@ impl<'n> Store<'n> {
             if let Some(name) = name {
                 // The value cooked as the native image reads it (links.rs `symbol_of`: a value
                 // written as a macro call is the names' row of the item, as the link table's).
-                let edition = names
+                let (atoms, edition) = names
                     .crate_of(lib)
-                    .and_then(|c| names.edition_of(c))
-                    .ok_or(Why::Unsupported("a std-internal declaration of a crate whose edition is not read", whole))?;
+                    .and_then(|c| names.cfg_atoms(c).zip(names.edition_of(c)))
+                    .ok_or(Why::Unsupported("a std-internal declaration of a crate whose cfg or edition is not read", whole))?;
                 for &n in v.rows(attrs)? {
                     let attr = v.attr(n)?;
                     if v.text_at(attr.path)?.trim() != "link_name" {
                         continue;
                     }
                     let values_at = super::links::values_key(names, self, lib);
-                    let renamed = super::links::with_symbol_of(v.text_at(attr.args)?, Some(values_at), |item| names.attr_value(item, "link_name"), edition, |res| res.map(|symbol| symbol != name).map_err(|_| ()))
+                    let renamed = super::links::with_symbol_of(v.text_at(attr.args)?, Some(values_at), |item| names.attr_value(item, "link_name"), atoms, edition, |res| res.map(|symbol| symbol != name).map_err(|_| ()))
                         .map_err(|_| Why::Unsupported("a `#[link_name]` whose value names no symbol (front2 links.rs `symbol_of`)", whole))?;
                     if renamed {
                         qualifiers.0 |= FnQualifiers::RENAMED_INTERNAL;

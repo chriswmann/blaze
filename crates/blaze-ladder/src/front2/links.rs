@@ -464,16 +464,19 @@ fn plain_str(text: &str) -> Option<&str> {
 /// `attr_literal` is the one reader of an attribute's value (rule 30); a plain literal is
 /// borrowed and never copied (rule 11).
 ///
-/// A leading `\u{1}` is KEPT: it is LLVM's mark, which rustc passes through and bindgen writes
-/// on every name it must not have mangled (`#[link_name = "\u{1}_proc_listpids"]`): the rest is
-/// the exact symbol, with no platform prefix ([`VERBATIM`], blaze-native `resolve::mangle`).
+/// A leading `\u{1}` is LLVM's mark, which rustc passes through and bindgen writes on every
+/// name it must not have mangled (`#[link_name = "\u{1}_proc_listpids"]`): the rest is the exact
+/// symbol, with no platform prefix. It is KEPT where the platform has a prefix (`atoms`, the
+/// crate's cfg, say Apple: [`VERBATIM`], blaze-native `resolve::mangle` takes it off) and dropped
+/// elsewhere, where `\u{1}f` and `f` are one symbol: the dynamic linker looks for the name as
+/// given (aws-lc-sys's 0.33 bindings mark every name).
 /// Refused: an empty name (or the mark alone) and a NUL byte.
-pub(crate) fn symbol_value<'a>(written: &'a str, edition: Edition, bump: Bump<'a>) -> Result<&'a str, SymbolWhy<'a>> {
+pub(crate) fn symbol_value<'a>(written: &'a str, atoms: Atoms<'_>, edition: Edition, bump: Bump<'a>) -> Result<&'a str, SymbolWhy<'a>> {
     let value = match plain_str(written) {
         Some(plain) => plain,
         None => blaze_expand::attr_literal(written, edition, bump).map_err(SymbolWhy::NotAString)?,
     };
-    checked(value)
+    checked(value, atoms)
 }
 
 /// The symbol of a `link_name` or `export_name` value `written` on the item keyed `key`: a
@@ -492,11 +495,12 @@ pub(crate) fn symbol_of<'a>(
     written: &'a str,
     key: Option<ItemKey>,
     row: impl FnOnce(ItemKey) -> Option<Option<RowValue<'a>>>,
+    atoms: Atoms<'_>,
     edition: Edition,
     bump: Bump<'a>,
 ) -> Result<&'a str, SymbolWhy<'a>> {
     if !is_call(written) {
-        return symbol_value(written, edition, bump);
+        return symbol_value(written, atoms, edition, bump);
     }
     let Some(key) = key else { return Err(SymbolWhy::NoValue) };
     if key.is_inner() {
@@ -505,7 +509,7 @@ pub(crate) fn symbol_of<'a>(
     match row(key) {
         None => Err(SymbolWhy::Unanswered),
         Some(None) => Err(SymbolWhy::NoValue),
-        Some(Some(Ok(value))) => checked(value),
+        Some(Some(Ok(value))) => checked(value, atoms),
         Some(Some(Err(refused))) => Err(SymbolWhy::Value(refused)),
     }
 }
@@ -517,6 +521,7 @@ pub(crate) fn with_symbol_of<'a, R>(
     written: &'a str,
     key: Option<ItemKey>,
     row: impl FnOnce(ItemKey) -> Option<Option<RowValue<'a>>>,
+    atoms: Atoms<'_>,
     edition: Edition,
     f: impl FnOnce(Result<&str, SymbolWhy<'_>>) -> R,
 ) -> R {
@@ -527,20 +532,20 @@ pub(crate) fn with_symbol_of<'a, R>(
             Some(key) => match row(key) {
                 None => Err(SymbolWhy::Unanswered),
                 Some(None) => Err(SymbolWhy::NoValue),
-                Some(Some(Ok(value))) => checked(value),
+                Some(Some(Ok(value))) => checked(value, atoms),
                 Some(Some(Err(refused))) => Err(SymbolWhy::Value(refused)),
             },
         };
         return f(res);
     }
     if let Some(plain) = plain_str(written) {
-        return f(checked(plain));
+        return f(checked(plain, atoms));
     }
     let Ok(frame) = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer) else {
         return f(Err(SymbolWhy::Unanswered));
     };
     let erased = Erased::new(&frame);
-    let res = symbol_value(written, edition, erased.bump());
+    let res = symbol_value(written, atoms, edition, erased.bump());
     f(res)
 }
 
@@ -604,8 +609,12 @@ fn body_twin<'n, S: super::source::NamesSource<'n>>(names: S, store: &super::hea
     (declared_here && matches!(names.extern_abi(found.key), Some(Some(_)))).then_some(found.key)
 }
 
-/// A value as a symbol: refused when empty (or the mark alone) or holding a NUL byte.
-fn checked(value: &str) -> Result<&str, SymbolWhy<'_>> {
+/// The `cfg` a crate is read under.
+type Atoms<'c> = &'c [(&'c str, Option<&'c str>)];
+
+/// A value as a symbol, [`symbol_value`]'s rule for the mark applied: refused when empty (or the
+/// mark alone) or holding a NUL byte.
+fn checked<'a>(value: &'a str, atoms: Atoms<'_>) -> Result<&'a str, SymbolWhy<'a>> {
     if let Some(at) = value.bytes().position(|b| b == 0) {
         return Err(SymbolWhy::Nul { at: u32::try_from(at).unwrap_or(u32::MAX) });
     }
@@ -613,7 +622,8 @@ fn checked(value: &str) -> Result<&str, SymbolWhy<'_>> {
     if value.len() == usize::from(exact) {
         return Err(SymbolWhy::Empty);
     }
-    Ok(value)
+    let prefixed = atoms.contains(&("target_vendor", Some("apple")));
+    Ok(if exact && !prefixed { value.strip_prefix(char::from(VERBATIM)).unwrap_or(value) } else { value })
 }
 
 /// The value of one `key = ".."` entry of a `#[link(..)]` list (Reference,
@@ -724,7 +734,7 @@ impl<'a, 'c> Gather<'a, 'c> {
     /// attribute: expanded once, at the item, where its macros are in scope (rule 77).
     fn symbol(&self, w: Written<'a>, attr: &'static str, text: &'a str, outline: &Outline<'_>, at: ItemIndex, key: Option<ItemKey>) -> Result<&'a str, LinksError<'a>> {
         let values = self.values;
-        match symbol_of(w.args, key, |key| Some(row(values, key, attr).map(|found| found.answer())), self.edition, self.bump) {
+        match symbol_of(w.args, key, |key| Some(row(values, key, attr).map(|found| found.answer())), self.atoms, self.edition, self.bump) {
             Ok(symbol) => Ok(symbol),
             Err(why) => {
                 let item = self.item_path(text, outline, at)?;
@@ -1384,7 +1394,7 @@ mod tests {
         gather.finish()
     }
 
-    const MAC: &[(&str, Option<&str>)] = &[("target_os", Some("macos")), ("unix", None)];
+    const MAC: &[(&str, Option<&str>)] = &[("target_os", Some("macos")), ("target_vendor", Some("apple")), ("unix", None)];
 
     /// Reference, items.extern.attributes.link: "The link attribute specifies the name of a
     /// native library ... The kind key is an optional value ... dylib ... This is the default
@@ -1517,6 +1527,11 @@ mod tests {
                     }\n";
         let links = links_of(text, MAC, bump).unwrap_or_else(|e| panic!("refused: {e:?}"));
         assert_eq!(links.foreign.as_slice(), ["\u{1}__ZL9UUID_NULL", "Ab", "plain", "q\"uote", "raw\\name"]);
+        // With no prefix on the platform's symbols, a marked name and a plain one are one symbol.
+        let twice = "extern \"C\" {\n#[link_name = \"\\u{1}marked\"] fn a();\n#[link_name = \"marked\"] fn b();\n}\n";
+        let on = |atoms| links_of(twice, atoms, bump).unwrap_or_else(|e| panic!("refused: {e:?}")).foreign.as_slice().to_vec();
+        assert_eq!(on(&[("target_os", Some("linux")), ("target_vendor", Some("unknown")), ("unix", None)]), ["marked"]);
+        assert_eq!(on(MAC), ["\u{1}marked", "marked"], "TWIN: Apple's symbols have one");
 
         // Each refusal names the crate, the file, the entry's path in it, the attribute and
         // the value as written.

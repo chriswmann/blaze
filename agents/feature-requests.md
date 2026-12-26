@@ -1618,3 +1618,53 @@ crate that showed it.
   but not all was refused as damage; a run killed between the two would have left that error for good.
 - The last record put is now the crate's completion mark: without it the crate is a miss; with it and
   without another it is damage (`Wasm64SysrootKept::open_entry`).
+
+### A C name marked exact was left undefined in the executable (fixed, 2026-12-26)
+
+- **Found.** An executable that links aws-lc-sys built with no error and stopped at its start:
+  `undefined symbol: aws_lc_0_33_0_AES_set_encrypt_key`. Its bindings write
+  `#[link_name = "\u{1}aws_lc_.."]`, LLVM's mark for a name to be emitted as given.
+- **Cause.** The mark stayed in the name. The archive's roots dropped it, the program's import did not,
+  so no import met its definition; `blaze run`'s `dlsym` failed the same way.
+- **Fix.** `front2/links.rs` `symbol_value`, the one reader of `link_name` and `export_name`, drops the
+  mark where the platform's symbols have no prefix (all but Apple's). Program: `exact-c-names`.
+- **Open: an executable whose import no library defines is written, with no error.** `ld` refuses it.
+  Wanted: the export reads the dynamic symbols of each library it names (each a keyed read) and
+  refuses a strong import none defines, naming the functions that use it. `ldd -r` over 40 built
+  executables found this fault in one.
+
+### Values joined from branches were lost across an `.await` (fixed, 2026-12-26)
+
+- **Found.** `(a.await?, b.await?)` whose first value is a scalar became an unbuilt stub, as did
+  `match`, `&&` and `||` in that place (polars-plan's `parquet_file_info`).
+- **Cause.** The walk filed a joined scalar under the expression that ran last, an arm's body, and
+  looked for the flow's saved local there; the flow files it under the `match`.
+- **Fix.** `Task::MatchEnd` and `Task::ShortEnd` carry their expression, and `task_expr` answers it.
+  Program: `joined-values-beside-an-await`.
+- **Also: a value waiting while a later operand awaits on some paths only**
+  (`(a.await?, if c { b.await? } else { 0 })`) was read back inside one branch and used after the join,
+  so the body was no LIR and became a stub. It is written once before the branching expression and
+  read back once at its end (`await_spill.rs` `keep_waiting`). One nothing reads after the `.await`
+  (`Err(e) => { log(e).await; return .. }`) is left alone; it was refused.
+- **A stricter check that would have caught it:** `task_expr` answers `None` for a task that pushes a
+  value. A task that pushes should have to name its expression by its type.
+
+### A closure's parameter of a trait object or fn pointer type (fixed in part, 2026-12-26)
+
+- **Fixed: positions one inner binder shares** (`&dyn for<'a> Fn(&'a A, &'a B)`, `fn(&mut T)`) were
+  given a region each, so calls through such a parameter were refused or borrowed too little. The
+  recorder writes `WrittenRegion::Inner { binder, var }` at the object's or pointer's own path, and
+  `'static` and named regions inside an object there too: a local's borrow given to
+  `&dyn Fn(&'static str)` is now E0597. Programs: `closures-taking-callables`, `..-refused`.
+- **Open:** `&|text| &text[1..]` passed as `&dyn Fn(&str) -> &str` (`ClosureObjectSigUnread`); a call
+  through a closure's own `&dyn Fn(&str) -> &str` or `&fn(&str) -> &str` parameter whose output borrows
+  (`CalleeValueUnknown`), and one with a named region inside the object;
+  `&|list, text| list.push(text)` under `for<'a> Fn(&'a mut Vec<&'a str>, &'a str)`
+  (`NestedOutlives`, Late to Late).
+
+### The bodies' freeze scratch was too small for one chain (raised, 2026-12-26)
+
+- An egui/winit/wgpu program froze a 270 MB chain in one task; 21 bodies stayed unchecked past the
+  256 MiB scratch. `FREEZE_SCRATCH` is 1 GiB of address space now (touched pages only cost memory).
+- **Open:** nothing is given back within a chain, and the note names "the shared stretch", not the
+  scratch that ran out.

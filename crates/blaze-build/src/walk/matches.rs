@@ -345,7 +345,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         });
         self.du_match_enter();
         let m = (self.matches.len() - 1) as u32;
-        self.work.push(Task::MatchEnd);
+        self.work.push(Task::MatchEnd(e));
         for i in (0..n).rev() {
             self.work.push(Task::Arm { m, i });
         }

@@ -1990,12 +1990,12 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
         let a = v.attr(n).map_err(|e| refuse(format!("{e:?}")))?;
         // The cooked string, as the native image reads it (links.rs `symbol_of`): escapes
-        // applied, a leading `\u{1}` kept as the exact-symbol mark, and a value written as a
+        // applied, a leading `\u{1}`, the exact-symbol mark, kept only for Apple, and a value written as a
         // macro call (ring's `concat!(prefix!(), stringify!(f))`) the names' row of the item,
         // expanded once by its crate's solve: the link table's symbol, over records too.
         let value = |attr: &'static str| {
             let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-            super::links::with_symbol_of(t, Some(values_at), |item| names.attr_value(item, attr), edition, |res| {
+            super::links::with_symbol_of(t, Some(values_at), |item| names.attr_value(item, attr), atoms, edition, |res| {
                 res.map(Box::<str>::from).map_err(|why| refuse(format!("`#[{attr} = {t}]`: {why:?}")))
             })
         };

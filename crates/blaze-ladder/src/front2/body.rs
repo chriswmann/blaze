@@ -1047,6 +1047,26 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             }
             _ => None,
         };
+        // The positions `inner` of the object or fn pointer at `path`, the first at `own`: each a
+        // binder binds (`WrittenRegion::Inner`), and each written `'static` or named. `false`: a
+        // count past `u32`.
+        let record_inner = |inner: &[super::types::Slot], path: u64, first: u32, out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion)| -> bool {
+            for (i, slot) in inner.iter().enumerate() {
+                let kind = match slot.kind {
+                    super::types::SlotKind::Late { binder, var } | super::types::SlotKind::Given(blaze_typeck::regions::Region::Late { binder, var }) => {
+                        blaze_typeck::WrittenRegion::Inner { binder, var }
+                    }
+                    super::types::SlotKind::Elided(_) => continue,
+                    _ => match kind_of(*slot) {
+                        Some(kind) => kind,
+                        None => continue,
+                    },
+                };
+                let Some(own) = u32::try_from(i).ok().and_then(|i| first.checked_add(i)) else { return false };
+                out(blaze_typeck::ClosureParamRegion { closure, param, path, own, kind });
+            }
+            true
+        };
         while let Some(top) = sp.checked_sub(1) {
             sp = top;
             steps += 1;
@@ -1084,6 +1104,12 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 }
                 blaze_typeck::PNode::Tuple(l) | blaze_typeck::PNode::FnPtr(l, _) => {
                     let Ok(elems) = tys.list(l) else { return false };
+                    if matches!(node, blaze_typeck::PNode::FnPtr(..)) && !whole_record {
+                        let Some(inner) = slots_in(ty).and_then(|n| slots.get(cursor..cursor.checked_add(n)?)) else { return false };
+                        if !record_inner(inner, path, 1, out) {
+                            return false;
+                        }
+                    }
                     for (ci, &child) in elems.iter().enumerate().rev() {
                         let Ok(ci_u32) = u32::try_from(ci) else { return false };
                         let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, ci_u32) else { return false };
@@ -1161,7 +1187,8 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                             out(blaze_typeck::ClosureParamRegion { closure, param, path, own: 0, kind });
                         }
                         let Some(next_cursor) = cursor.checked_add(total) else { return false };
-                        if next_cursor > slots.len() {
+                        let Some(inner) = slots.get(cursor + 1..next_cursor) else { return false };
+                        if !whole_record && !record_inner(inner, path, 1, out) {
                             return false;
                         }
                         cursor = next_cursor;
@@ -2873,16 +2900,20 @@ pub fn hrtb_alias_and_tuple<'a>() {
         let root = ClosureParamRegion::ROOT;
 
         // Elided `fn(&mut Tx)` (Tempo `retired_root_error_order_and_access_gas` shape):
-        // its parameter lifetime is late-bound by the fn pointer, so 0 free entries.
-        assert_eq!(&lower_regions(src, "elided_fn_ptr", alloc)[..], &[]);
+        // its parameter lifetime is late-bound by the fn pointer, so the pointer's record alone.
+        assert_eq!(&lower_regions(src, "elided_fn_ptr", alloc)[..], &[(0, root, 1, WrittenRegion::Inner { binder: 0, var: 0 })]);
 
         // Return-type lifetime elision on bare fn pointers inherits the single input lifetime
         // (`'static` or outer named `'a`) via `RegionSink::fn_ptr`.
         assert_eq!(
             &lower_regions(src, "elided_ret_from_static_and_named", alloc)[..],
             &[
+                (0, root, 1, WrittenRegion::Static),
+                (0, root, 2, WrittenRegion::Static),
                 (0, step(root, 0), 0, WrittenRegion::Static),
                 (0, step(root, 1), 0, WrittenRegion::Static),
+                (1, root, 1, WrittenRegion::Named),
+                (1, root, 2, WrittenRegion::Named),
                 (1, step(root, 0), 0, WrittenRegion::Named),
                 (1, step(root, 1), 0, WrittenRegion::Named),
             ]
@@ -2893,11 +2924,18 @@ pub fn hrtb_alias_and_tuple<'a>() {
         assert_eq!(
             &lower_regions(src, "hrtb_alias_and_tuple", alloc)[..],
             &[
+                (0, root, 1, WrittenRegion::Inner { binder: 0, var: 0 }),
+                (0, root, 2, WrittenRegion::Named),
+                (0, root, 3, WrittenRegion::Inner { binder: 0, var: 0 }),
                 (0, step(root, 0), 0, WrittenRegion::Late(0)),
                 (0, step(root, 1), 0, WrittenRegion::Named),
                 (0, step(root, 2), 0, WrittenRegion::Late(0)),
+                (1, root, 1, WrittenRegion::Inner { binder: 0, var: 0 }),
+                (1, root, 2, WrittenRegion::Named),
+                (1, root, 3, WrittenRegion::Static),
                 (1, step(root, 1), 0, WrittenRegion::Named),
                 (1, step(root, 2), 0, WrittenRegion::Static),
+                (2, step(root, 0), 1, WrittenRegion::Inner { binder: 0, var: 0 }),
                 (2, step(root, 1), 0, WrittenRegion::Named),
             ]
         );
@@ -2982,6 +3020,12 @@ pub fn use_dyn<'a>() {
         let alloc = heap.alloc();
         let src = r#"#![no_core]
 pub struct Wrap<'a>(&'a u8);
+pub trait Takes<A> {}
+pub fn use_object() {
+    let _c = |m: &dyn for<'b> Takes<(&'b u8, &'static u8, &'b u8)>| {
+        let _ = m;
+    };
+}
 pub fn use_pick() {
     let _c = |pick: fn(&(u8, u8)) -> &u8, f: for<'a, 'b> fn(&'a u8, &'b u8) -> &'a u8, g: fn(&mut Wrap<'static>, u8) -> u8| {
         let _ = (pick, f, g);
@@ -2990,13 +3034,32 @@ pub fn use_pick() {
 "#;
         let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
         let root = ClosureParamRegion::ROOT;
+        let inner = |var: u32| WrittenRegion::Inner { binder: 0, var };
+        // A trait object's regions are the object's record: its bound at 0, then each position.
+        assert_eq!(
+            &lower_regions(src, "use_object", alloc)[..],
+            &[
+                (0, root, 0, WrittenRegion::Elided(0)),
+                (0, step(root, 0), 0, WrittenRegion::Elided(0)),
+                (0, step(root, 0), 1, inner(0)),
+                (0, step(root, 0), 2, WrittenRegion::Static),
+                (0, step(root, 0), 3, inner(0)),
+            ]
+        );
         assert_eq!(
             &lower_regions(src, "use_pick", alloc)[..],
             &[
+                (0, root, 1, inner(0)),
+                (0, root, 2, inner(0)),
                 (0, step(root, 0), 0, WrittenRegion::Late(0)),
                 (0, step(root, 1), 0, WrittenRegion::Late(0)),
+                (1, root, 1, inner(0)),
+                (1, root, 2, inner(1)),
+                (1, root, 3, inner(0)),
                 (1, step(root, 0), 0, WrittenRegion::Late(0)),
                 (1, step(root, 2), 0, WrittenRegion::Late(0)),
+                (2, root, 1, inner(0)),
+                (2, root, 2, WrittenRegion::Static),
                 (2, step(step(root, 0), 0), 0, WrittenRegion::Static),
             ]
         );

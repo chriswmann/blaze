@@ -1705,7 +1705,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     out.push(SigSlot::Owner(*owner));
                     *owner += 1;
                 }
-                None => out.push(SigSlot::Late(None)),
+                // A `let`'s record holds no `Inner` (blaze-ladder `written_regions`).
+                None | Some(blaze_typeck::WrittenRegion::Inner { .. }) => out.push(SigSlot::Late(None)),
             }
         };
         let mut stack: Vec<(PTy, Option<u64>), A> = Vec::new_in(self.alloc);
@@ -1814,8 +1815,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     out.push(SigSlot::Owner(*owner));
                     *owner += 1;
                 }
-                None => out.push(SigSlot::Late(None)),
+                None | Some(blaze_typeck::WrittenRegion::Inner { .. }) => out.push(SigSlot::Late(None)),
             }
+        };
+        // Position `at` of the trait object or fn pointer at `path`: the region the written type
+        // gave it, a binder in it told apart by parameter; a variable of `unread` (a binder no
+        // recorded one shares) where the type's regions were not recorded.
+        let inner_slot = |path: u64, own: u32, at: u32, unread: u32, owner: &mut u32| match ce.and_then(|c| self.body.closure_param_region(c, param, path, own)) {
+            Some(blaze_typeck::WrittenRegion::Inner { binder, var }) => SigSlot::InnerBound((param << 16) | (binder & 0xffff), var),
+            Some(blaze_typeck::WrittenRegion::Static) => SigSlot::Static,
+            Some(blaze_typeck::WrittenRegion::Named) => {
+                *owner += 1;
+                SigSlot::Owner(*owner - 1)
+            }
+            _ => SigSlot::InnerBound(unread, at),
         };
         let mut stack: Vec<(PTy, Option<u64>), A> = Vec::new_in(self.alloc);
         stack.push((root, Some(blaze_typeck::ClosureParamRegion::ROOT)));
@@ -1877,7 +1890,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                                 out.push(SigSlot::Owner(*owner));
                                 *owner += 1;
                             } else {
-                                out.push(SigSlot::InnerBound(u32::MAX - 1, slot_idx));
+                                out.push(inner_slot(p, slot_idx, slot_idx, u32::MAX - 1, owner));
                             }
                         }
                     }
@@ -1901,7 +1914,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                             out.push(SigSlot::Owner(*owner));
                             *owner += 1;
                         } else {
-                            out.push(SigSlot::InnerBound(u32::MAX - 2, slot_idx));
+                            out.push(inner_slot(p, slot_idx + 1, slot_idx, u32::MAX - 2, owner));
                         }
                     }
                 }

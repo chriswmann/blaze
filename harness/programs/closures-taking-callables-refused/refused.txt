@@ -1,0 +1,3 @@
+borrows src/main.rs:20
+borrows src/main.rs:23
+borrows src/main.rs:23

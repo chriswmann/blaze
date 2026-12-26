@@ -128,6 +128,8 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
         | Task::LoopEnd(e)
         | Task::Break(e, _)
         | Task::Match(e, _)
+        | Task::MatchEnd(e)
+        | Task::ShortEnd(_, e)
         | Task::Call(e)
         | Task::BecomeCall(e)
         | Task::OpCall(e)
@@ -149,6 +151,7 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
         | Task::InitDefaults(e)
         | Task::FormatArgs(e)
         | Task::FmtBorrow(e)
+        | Task::WaitingKept(e)
         | Task::Await(e)
         | Task::DoSuspend(e)
         | Task::Asm(e) => Some(e),
@@ -173,8 +176,6 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
         | Task::GuardAlts { .. }
         | Task::ArmMoves { .. }
         | Task::ArmEnd { .. }
-        | Task::MatchEnd
-        | Task::ShortEnd(_)
         | Task::InitAt { .. }
         | Task::LitBuilt { .. }
         | Task::DerefPlace

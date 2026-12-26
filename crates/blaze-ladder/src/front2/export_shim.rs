@@ -150,6 +150,7 @@ fn read_decl_attrs<'n, 'a, S: NamesSource<'n>>(
                     args,
                     Some(values_at),
                     |item| names.attr_value(item, "link_name"),
+                    atoms,
                     edition,
                     |res| res.map(|s| own_str(s, alloc)).map_err(|_| ()),
                 )?;
@@ -285,6 +286,7 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
                     args,
                     Some(key),
                     |item| names.attr_value(item, "export_name"),
+                    atoms,
                     edition,
                     |res| res.map(|s| own_str(s, alloc)).map_err(|_| attrs_err()),
                 )?;

@@ -785,7 +785,10 @@ const HEADS_STRETCH_KEEP: usize = 8 << 20;
 /// scratch frame ([`LazyBodySeed`]'s `SeededHeads`), reset and trimmed back to
 /// [`WorkerFrameCaps::freeze_scratch_keep`] after every freeze call so cold dependency head freezes
 /// never churn the `Global` heap.
-const FREEZE_SCRATCH: usize = 256 << 20;
+///
+/// Nothing in it is given back until the whole chain of heads one ask needs is frozen: one project's
+/// `check` (egui, winit, wgpu) froze one of 270 MB, so 256 MiB left 21 bodies unchecked.
+const FREEZE_SCRATCH: usize = 1 << 30;
 const FREEZE_SCRATCH_KEEP: usize = 4 << 20;
 
 /// Baseline worker count where per-worker frame retention caps remain at full Mac working-set

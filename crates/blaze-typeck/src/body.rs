@@ -479,11 +479,16 @@ pub enum WrittenRegion {
     /// `|pick: fn(&Pair) -> &Item|` or `|f: for<'a> fn(&'a T) -> &'a U|`, where input and output
     /// share `SlotKind::Late { binder: 0, var }`).
     Late(u32),
+    /// A position inside a parameter's trait object or fn pointer that a binder in it binds
+    /// (`|m: &dyn Fn(&str) -> u8|`: the `&str` of the `Fn` clause and its copy in the `Output`
+    /// clause are one variable). `binder` counts the parameter type's binders in pre-order.
+    Inner { binder: u32, var: u32 },
 }
 
 /// One explicit non-elided lifetime written in a closure parameter type annotation, located by
 /// structural child-index path from the parameter's root type (4 bits per step, depth in low 4
-/// bits) and the node's own lifetime index (`0` for `&`, `0..n` for an ADT's lifetime args).
+/// bits) and the node's own lifetime index (`0` for `&`, `0..n` for an ADT's lifetime args; for a
+/// trait object or fn pointer, one past the position within it, its own bound at `0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClosureParamRegion {
     pub closure: ExprId,

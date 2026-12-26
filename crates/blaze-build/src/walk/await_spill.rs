@@ -9,12 +9,20 @@
 //! on its stack; before the loop it LOOKS UP that local in the flow's table by the value's
 //! expression (walk/state_names.rs `waiting_local`), WRITES the value to a slot named as that
 //! local (placed at the local's offset in the state by the split), and on the Ready edge READS
-//! it back. A waiting value the flow saves no local for is refused, naming its expression.
+//! it back. A waiting value the flow saves no local for is read by nothing after the `.await`
+//! (every path from it leaves the expression); the split refuses one that is.
 //!
 //! A value made again after a resume is never written (blaze-lir coroutine.rs `REMADE`: a
 //! slot's address, a constant, a function's or data's address): a place operand whose pointer
 //! is a slot's address keeps its bytes in that slot, which is the local's own (named where the
 //! walk made it) or refused by the split when unnamed and read after the suspension.
+
+//!
+//! An `.await` under a branch (`(x.await, if c { y.await } else { 0 })`) suspends on one path to the
+//! join and not on another, so a value read back after it is one path's alone. The values waiting
+//! under a branching expression are therefore written once before it and read back once at its
+//! end; the `.await`s inside leave them alone ([`Walk::keep_waiting`]). Nothing inside reads
+//! them: what an exit drops of the stack is in memory (val_stack.rs: no scalar needs drop).
 
 use core::alloc::Allocator;
 
@@ -62,7 +70,86 @@ enum Form {
     Unsized(i32),
 }
 
+/// The waiting values a branching expression keeps in their saved locals while it is built.
+pub(super) struct Kept<A: Allocator> {
+    spilled: Vec<Spilled, A>,
+    /// The values below this height of the stack are kept.
+    below: usize,
+}
+
 impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+    /// `scan_flags`, once every expression has its parent: marks each expression that branches (a
+    /// path through it may skip a part of it) and holds an `.await` of this body. One step an
+    /// expression: a walk up ends where an earlier one went.
+    pub(super) fn mark_branching_awaits(&mut self) -> Result<(), BuildError> {
+        let body = self.body;
+        if !body.exprs.iter().any(|x| matches!(x, Expr::Await(_))) {
+            return Ok(());
+        }
+        let mut seen: Vec<bool, A> = Vec::with_capacity_in(body.exprs.len(), self.alloc);
+        seen.resize(body.exprs.len(), false);
+        self.branching_await.clear();
+        self.branching_await.resize(body.exprs.len(), false);
+        for (i, x) in body.exprs.iter().enumerate() {
+            if !matches!(x, Expr::Await(_)) {
+                continue;
+            }
+            let mut at = i;
+            while let Some(&(up, _)) = self.expr_parent.get(at)
+                && let Ok(up) = usize::try_from(up)
+                && let Some(&parent) = body.exprs.get(up)
+                && let Some(been) = seen.get_mut(up)
+                && !*been
+            {
+                *been = true;
+                let branches = match parent {
+                    // Another body's `.await`.
+                    Expr::Closure { .. } | Expr::AsyncBlock { .. } => break,
+                    Expr::If { .. } | Expr::Match { .. } | Expr::Loop { .. } => true,
+                    Expr::Binary { op, .. } => matches!(op, blaze_typeck::BinOp::And | blaze_typeck::BinOp::Or),
+                    Expr::Block { stmts, .. } => {
+                        let list = body.stmt_lists.get(stmts.range()).ok_or(malformed("a block's statements past `stmt_lists`"))?;
+                        self.break_target.get(up) == Some(&true)
+                            || list.iter().any(|s| matches!(body.stmts.get(s.ix()), Some(blaze_typeck::Stmt::Let { else_: Some(_), .. })))
+                    }
+                    _ => false,
+                };
+                if let Some(mark) = self.branching_await.get_mut(up) {
+                    *mark = branches;
+                }
+                at = up;
+            }
+        }
+        Ok(())
+    }
+
+    /// Before branching expression `e` with an `.await` inside is built: the values waiting are
+    /// written to their saved locals, for [`Walk::waiting_kept`] to read back at its end.
+    pub(super) fn keep_waiting(&mut self, e: ExprId) -> Result<(), BuildError> {
+        let below = self.vals.len();
+        if self.names.is_none() || !self.live || below == self.kept_below() || self.branching_await.get(e.ix()) != Some(&true) {
+            return Ok(());
+        }
+        let spilled = self.spill_waiting(e)?;
+        self.kept.push(Kept { spilled, below });
+        self.work.push(super::Task::WaitingKept(e));
+        Ok(())
+    }
+
+    /// The branching expression [`Walk::keep_waiting`] wrote for is built, its value on top.
+    pub(super) fn waiting_kept(&mut self) -> Result<(), BuildError> {
+        let kept = self.kept.pop().ok_or(malformed("waiting values read back that no branching expression kept"))?;
+        if self.live {
+            self.reload_waiting(&kept.spilled)?;
+        }
+        Ok(())
+    }
+
+    /// The height of the stack below which every waiting value is kept by a branching expression.
+    fn kept_below(&self) -> usize {
+        self.kept.last().map_or(0, |k| k.below)
+    }
+
     /// Whether `x` is made again after a resume (blaze-lir coroutine.rs `can_remat`).
     fn remade(&self, x: Value) -> bool {
         const MAX_DEPTH: u8 = 16;
@@ -269,7 +356,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if self.names.is_none() {
             return Ok(out);
         }
-        for at in 0..self.vals.len() {
+        for at in self.kept_below()..self.vals.len() {
             let Some(&val) = self.vals.get(at) else { continue };
             if let V::Place(p, 0) = val
                 && let Some(slot) = self.whole_slot((p, 0))
@@ -302,11 +389,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             let bytes = bits / 8;
             let (id, row) = match self.waiting_local(e, self.val_expr(at), bytes) {
                 Ok(found) => found,
-                Err(BuildError::Unsupported { what, .. })
-                    if what == crate::coroutine_state::UNNAMED_ACROSS
-                        && let Some((base, off, align)) = self.reload_from_state(x) =>
-                {
-                    out.push(Spilled::Reload { at, base, off, ty, align, form });
+                Err(BuildError::Unsupported { what, .. }) if what == crate::coroutine_state::UNNAMED_ACROSS => {
+                    // With no local of its own, it is read again from the binding or upvar it
+                    // came from, or the flow found nothing that reads it after this `.await`
+                    // (`(x, match y { Err(e) => { log(e).await; return }, Ok(v) => v })`): left
+                    // as it is. One that is read after all is refused by the split, whose state
+                    // has no field for it (`CoroutineError::ValueAcrossSuspend`).
+                    if let Some((base, off, align)) = self.reload_from_state(x) {
+                        out.push(Spilled::Reload { at, base, off, ty, align, form });
+                    }
                     continue;
                 }
                 Err(err) => return Err(err),

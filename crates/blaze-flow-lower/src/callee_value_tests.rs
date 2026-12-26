@@ -1501,8 +1501,8 @@ fn try_unwrapped_callable_traces_source_signature_soundly() {
 /// Closure parameter typed as `&dyn Fn(&S)` (`closing` in `blaze-report/src/frame/mod.rs`):
 /// - Positive: `|draw: &dyn Fn(&S)| { let s = mk(); draw(&s); }` with no explicit `'static`/named
 ///   regions in `closure_param_regions` checks cleanly.
-/// - Negative: if `closure_param_regions` records an explicit `'static` on `draw`, it is refused
-///   (`CalleeValueUnknown`) rather than unsoundly treating `&'static S` as higher-ranked.
+/// - Negative: `&dyn Fn(&'static S)` (recorded at the object's path, one past its position)
+///   lowers, and the borrow of the local is a finding.
 #[test]
 fn closure_dyn_fn_param_higher_ranked_positive_and_static_negative() {
     let mut items = None;
@@ -1543,8 +1543,8 @@ fn closure_dyn_fn_param_higher_ranked_positive_and_static_negative() {
         let written = [blaze_typeck::ClosureParamRegion {
             closure: cl,
             param: 0,
-            path: blaze_typeck::ClosureParamRegion::ROOT,
-            own: 0,
+            path: blaze_typeck::ClosureParamRegion::push_step(blaze_typeck::ClosureParamRegion::ROOT, 0).expect("a step"),
+            own: 1,
             kind: blaze_typeck::WrittenRegion::Static,
         }];
         if with_static_region {
@@ -1560,11 +1560,11 @@ fn closure_dyn_fn_param_higher_ranked_positive_and_static_negative() {
     let report = blaze_flow::check(&ok.lowered.flow, crate::region_fixture::alloc()).expect("flow check");
     assert!(report.moves.is_empty() && report.borrows.is_empty(), "POSITIVE: expected clean check: {:?}", report.borrows);
 
-    let bad = run(true);
+    let bad = run(true).expect("NEGATIVE: `&dyn Fn(&'static S)` lowers");
+    let report = blaze_flow::check(&bad.lowered.flow, crate::region_fixture::alloc()).expect("flow check");
     assert!(
-        matches!(bad, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
-        "NEGATIVE: explicit `'static` on `&dyn Fn` closure param must be refused, got {:?}",
-        bad.err()
+        !report.borrows.is_empty(),
+        "NEGATIVE: a local's borrow given to `&dyn Fn(&'static S)` is a finding"
     );
 }
 
@@ -1576,7 +1576,8 @@ fn closure_dyn_fn_param_higher_ranked_positive_and_static_negative() {
 /// - POSITIVE: that wrapper-only `Elided(0)` pair lowers cleanly and passes `blaze_flow::check`.
 /// - NEGATIVE 1 (borrow soundness): an active shared borrow of `pen` across `draw(pen)` is still
 ///   caught as a borrow error.
-/// - NEGATIVE 2: `WrittenRegion::Named` on the wrapper is refused (`CalleeValueUnknown`).
+/// - NEGATIVE 2: `WrittenRegion::Named` inside the object is refused (`CalleeValueUnknown`); on
+///   the object's bound (`&(dyn Fn(..) + 'a)`) it constrains no argument.
 /// - NEGATIVE 3: `WrittenRegion::Elided(0)` deeper than the peeled wrapper chain (inside `dyn Fn`
 ///   inputs) is refused (`CalleeValueUnknown`).
 /// - NEGATIVE 4: `WrittenRegion::Elided(0)` at `own > 0` on `dyn` is refused (`CalleeValueUnknown`).
@@ -1702,10 +1703,10 @@ fn closure_dyn_fn_param_elided_wrapper_positive_and_soundness_negatives() {
         "NEGATIVE 1: active `&*pen` across `draw(pen)` must report a borrow conflict"
     );
 
-    // NEGATIVE 2: `WrittenRegion::Named` on wrapper is refused.
-    let bad_named = run_dyn(false, &|cl| {
-        [Some(ClosureParamRegion { closure: cl, param: 1, path: step1, own: 0, kind: WrittenRegion::Named }), None, None]
-    });
+    // NEGATIVE 2: `WrittenRegion::Named` inside the object is refused; its bound's is not.
+    let named = |own: u32| run_dyn(false, &|cl| [Some(ClosureParamRegion { closure: cl, param: 1, path: step1, own, kind: WrittenRegion::Named }), None, None]);
+    named(0).expect("`&(dyn Fn(..) + 'a)` lowers");
+    let bad_named = named(1);
     assert!(
         matches!(bad_named, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
         "NEGATIVE 2: `WrittenRegion::Named` on `&dyn Fn` param must be refused, got {:?}",

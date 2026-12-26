@@ -10957,7 +10957,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             let mut total_entries = 0usize;
             for r in self.body.closure_param_regions.iter() {
-                if r.closure == ce && r.param == pi {
+                // The pointer's own record (`own > 0` at its path) says again what each
+                // position's says.
+                let of_pointer = r.path == blaze_typeck::ClosureParamRegion::ROOT && r.own > 0;
+                if r.closure == ce && r.param == pi && !of_pointer {
                     if !matches!(r.kind, blaze_typeck::WrittenRegion::Static | blaze_typeck::WrittenRegion::Late(_)) {
                         return Ok(false);
                     }
@@ -11019,7 +11022,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             Some(
                                 blaze_typeck::WrittenRegion::Named
                                 | blaze_typeck::WrittenRegion::Elided(_)
-                                | blaze_typeck::WrittenRegion::Inferred,
+                                | blaze_typeck::WrittenRegion::Inferred
+                                | blaze_typeck::WrittenRegion::Inner { .. },
                             ) => false,
                             None if is_output => false,
                             None => {
@@ -11112,6 +11116,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return Ok(false);
         }
         let mut dyn_wrapper_depth: Option<u32> = None;
+        let mut principal_first = false;
         let callable_arity_ok = if let Some((fp_ty, _)) = self.peel_body_fn_ptr(TyD::of(c_ty), e)?
             && let Ok(PNode::FnPtr(fn_list, _)) = self.node(fp_ty, c)
         {
@@ -11120,7 +11125,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             && let Ok(PNode::Dynamic(preds)) = self.node(dyn_ty, c)
         {
             let mut matched = false;
-            for &pred in self.list(preds, e)? {
+            for (i, &pred) in self.list(preds, e)?.iter().enumerate() {
                 if let PNode::ExTrait(tr, al) = self.node(pred, e)?
                     && facts.is_fn_trait(tr)
                     && let [tup] = self.list(al, e)?
@@ -11128,6 +11133,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     && self.list(tk, e)?.len() == args.len()
                 {
                     matched = true;
+                    principal_first = i == 0;
                     break;
                 }
             }
@@ -11141,34 +11147,35 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if !callable_arity_ok {
             return Ok(false);
         }
-        // If any explicit `'static`, named lifetime, or non-wrapper shared elided lifetime was
-        // written on this callable param, do not assume all input lifetimes are independent
-        // higher-ranked binders.
-        // Exception: `&dyn Fn(...)` (and nested `&`/`&mut`/smart-ptr wrappers around `dyn Fn(...)`)
-        // ties the outer reference's elided lifetime to the `dyn` object's default `+ '_` bound
-        // via `WrittenRegion::Elided(id)` at `own == 0` along the wrapper chain (`ROOT`..=`depth`).
-        // Those entries constrain only the trait object's borrow/capture lifetime (checked by
-        // evaluating `c`), never the `Fn` trait's higher-ranked input lifetimes.
-        let is_dyn_wrapper_elided = |r: &blaze_typeck::ClosureParamRegion| -> bool {
-            let Some(max_depth) = dyn_wrapper_depth else { return false };
-            if !matches!(r.kind, blaze_typeck::WrittenRegion::Elided(_)) || r.own != 0 {
-                return false;
+        // The object's own regions are those its written type gave it, after its bound at its
+        // path (`dyn for<'a> Fn(&'a A, &'a B)`: one variable; `dyn Fn(&'static A)`), its
+        // principal's arguments first. The regions of the wrappers around it and its bound
+        // (`&'static dyn ..`, `Box<dyn .. + 'a>`), at `own == 0` along the chain, constrain only
+        // the callee's own value (checked by evaluating `c`). Any other record is not read here.
+        let mut object: Option<u64> = None;
+        if let Some(depth) = dyn_wrapper_depth {
+            let mut path = Some(blaze_typeck::ClosureParamRegion::ROOT);
+            for _ in 0..depth {
+                path = path.and_then(|path| blaze_typeck::ClosureParamRegion::push_step(path, 0));
             }
-            let mut cur = blaze_typeck::ClosureParamRegion::ROOT;
-            for d in 0..=max_depth {
-                if r.path == cur {
-                    return true;
+            object = path;
+        }
+        let of_wrapper = |r: &blaze_typeck::ClosureParamRegion| -> bool {
+            let Some(depth) = dyn_wrapper_depth else { return false };
+            let mut cur = Some(blaze_typeck::ClosureParamRegion::ROOT);
+            for _ in 0..=depth {
+                if cur == Some(r.path) {
+                    return r.own == 0 && r.kind != blaze_typeck::WrittenRegion::Inferred;
                 }
-                if d < max_depth {
-                    let Some(next) = blaze_typeck::ClosureParamRegion::push_step(cur, 0) else {
-                        return false;
-                    };
-                    cur = next;
-                }
+                cur = cur.and_then(|cur| blaze_typeck::ClosureParamRegion::push_step(cur, 0));
             }
             false
         };
-        if self.body.closure_param_regions.iter().any(|r| r.closure == ce && r.param == pi && !is_dyn_wrapper_elided(r)) {
+        let of_object = |r: &blaze_typeck::ClosureParamRegion| {
+            principal_first && Some(r.path) == object && r.own > 0 && matches!(r.kind, blaze_typeck::WrittenRegion::Static | blaze_typeck::WrittenRegion::Inner { .. })
+        };
+        let bound = |r: &blaze_typeck::ClosureParamRegion| matches!(r.kind, blaze_typeck::WrittenRegion::Inner { .. });
+        if self.body.closure_param_regions.iter().any(|r| r.closure == ce && r.param == pi && !bound(r) && !of_wrapper(r) && !of_object(r)) {
             return Ok(false);
         }
         let mut ends: Vec<u32, A> = Vec::new_in(self.alloc);
@@ -11177,9 +11184,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             at += self.npos_d(v.ty, e)?;
             ends.push(at);
         }
+        let written = |k: u32| self.body.closure_param_region(ce, pi, object.filter(|_| principal_first)?, k + 1);
+        // The object's binder is the first of those its positions name; one inside an argument's
+        // type is a region of its own.
+        let mut own_binder = u32::MAX;
+        for k in 0..at {
+            if let Some(blaze_typeck::WrittenRegion::Inner { binder, .. }) = written(k) {
+                own_binder = own_binder.min(binder);
+            }
+        }
         let mut regions: Vec<Region, A> = Vec::new_in(self.alloc);
         for k in 0..at {
-            regions.push(Region::Late { binder: 0, var: k });
+            regions.push(match written(k) {
+                Some(blaze_typeck::WrittenRegion::Static) => Region::Static,
+                this @ Some(blaze_typeck::WrittenRegion::Inner { binder, .. }) if binder == own_binder => {
+                    Region::Late { binder: 0, var: (0..k).find(|&j| written(j) == this).unwrap_or(k) }
+                }
+                _ => Region::Late { binder: 0, var: k },
+            });
         }
         let laid = Laid { regions: &regions, ends: &ends, bounds: &[] };
         self.call_laid(laid, &[], args, dest, dest_ty, e)
