@@ -1332,6 +1332,14 @@ fn data_read_cells<'n>(job: &JobCx<'_, '_, 'n, '_, '_>, from: usize) -> Option<V
     let slice = data.get(from..).unwrap_or(&[]);
     let mut out: Vec<CellId, Alloc<'static>> = Vec::with_capacity_in(slice.len(), job.g);
     for &(path, _, bytes) in slice {
+        // A variable of the command's environment: its `Given` cell, which no task defines the
+        // first time it is asked, so that head is entered once more at the next request.
+        if path.starts_with(crate::ambient::ENV_FILES)
+            && let Some((given, _)) = crate::engine_script_reads::file_read(path, bytes)
+        {
+            out.push(CellId { of: given, cell: WHOLE });
+            continue;
+        }
         let file = CellId { of: Name::file(path.as_bytes()), cell: WHOLE };
         let seen = bytes.map_or_else(crate::data_include::absent_out, crate::data_include::data_out);
         if job.view.cell(&file) == seen {

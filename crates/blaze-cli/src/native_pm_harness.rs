@@ -2195,6 +2195,7 @@ pub fn make_item() {}
                 cert_file: None,
                 cert_dir: None,
                 rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+                ambient: None,
                 home: Some(home_str),
                 max_store_bytes: None,
                 cargo_home: None,

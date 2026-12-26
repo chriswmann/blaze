@@ -6165,7 +6165,7 @@ impl<'f> BodiesStage<'f> {
             tally.parts.own_records_ns = tally.parts.own_records_ns.saturating_add(lap(handles.clock, &mut member_mark));
             // The member's environment, its script run's record handed by the Scripts stage:
             // made for every member in both arms (a refused one drops its row in both).
-            let env = crate::body_types::owner_env_by(cx, store, &|script| names.input_of(script), &list, member, handles.env.home, frame)?;
+            let env = crate::body_types::owner_env_by(cx, store, &|script| names.input_of(script), &list, member, (handles.env.home, handles.env.ambient), frame)?;
             let (env, script, env_refused) = match env {
                 Ok((env, script)) => (env, script.map(|(name, _)| name), None),
                 Err(why) => (None, None, Some(why)),

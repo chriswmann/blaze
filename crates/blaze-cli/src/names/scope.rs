@@ -257,6 +257,10 @@ impl<'t, 'n> SourceTexts<'n> for ParTexts<'t, 'n> {
         self.inner.crate_env(krate)
     }
 
+    fn ambient_var(&self, krate: usize, name: &str) -> Result<Option<&'n str>, blaze_scope::crate_env::EnvUnknown> {
+        self.inner.ambient_var(krate, name)
+    }
+
     fn attr_plant(&self) -> blaze_scope::resolve::AttrPlant {
         self.inner.attr_plant()
     }

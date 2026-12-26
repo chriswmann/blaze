@@ -518,6 +518,16 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         }
     }
 
+    /// The command's variable `name`, listed in `data` as the read of its file in the fact mount
+    /// (ambient.rs), set or not: with no calling file, as no checkout file reads it.
+    fn ambient_var(&self, krate: usize, name: &str) -> Result<Option<&'n str>, blaze_scope::crate_env::EnvUnknown> {
+        let Some(ambient) = self.crate_env(krate).and_then(|env| env.ambient()) else { return Ok(None) };
+        let value: Option<&'n str> = ambient.var(name)?.map(|value| held_str(value, self.frame));
+        let path = held_str(&blaze_own::format_in!(self.frame, "{}{name}", crate::ambient::ENV_FILES), self.frame);
+        self.data.borrow_mut().push((path, "", value.map(str::as_bytes)));
+        Ok(value)
+    }
+
     /// The runner key of the names job's crate when it is a proc-macro crate: its module
     /// identity's key (proc_runner.rs). It does not depend on whether the store has the
     /// module, so a missing module is refused at each call and named by the `MacroModule` task,

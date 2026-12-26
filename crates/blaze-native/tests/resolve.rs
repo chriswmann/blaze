@@ -58,6 +58,22 @@ fn pulls_only_what_roots_need() {
     assert_eq!(resolution_of(&plan, b"_c"), None);
 }
 
+/// glibc's `libc.so` is `GROUP ( libc.so.6 libc_nonshared.a .. )`: `atexit` is in the archive
+/// alone, so a member that calls it gets the image's own, which imports `__cxa_atexit`. TWINS:
+/// the functions nothing asked for are not pulled, and with no such input `atexit` is an import.
+#[test]
+fn a_function_glibc_leaves_to_the_image_is_defined_in_it() {
+    let glibc = || Input { from: origin("glibc"), bytes: &[], kind: InputKind::GlibcStatic };
+    let wanted = || Wanted { roots: &[b"atexit"], rust: &[], libraries: &[] };
+    let of = |inputs: &[Input<'static>]| plan(Platform::LinuxX86_64, inputs, wanted(), FixedState, Alloc::global()).expect("resolves");
+    let made = of(&[glibc()]);
+    assert_eq!(pulled(&made), vec![(0, 0)]);
+    assert_eq!(resolution_of(&made, b"atexit"), Some(Resolution::Defined { object: 0, symbol: 0 }));
+    assert_eq!(resolution_of(&made, b"__dso_handle"), Some(Resolution::Linker));
+    assert_eq!(made.imports.iter().copied().collect::<Vec<_>>(), [b"__cxa_atexit".as_slice()]);
+    assert_eq!(resolution_of(&of(&[]), b"atexit"), None);
+}
+
 /// The c-kzg -> blst shape: a member of the first archive references a name only the second
 /// archive defines; ld64 "will continually search", so the second archive's member is pulled,
 /// and its unreferenced sibling is not. Prints `pulled [(0, 0), (1, 0)]`.

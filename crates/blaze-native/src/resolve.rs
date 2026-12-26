@@ -47,11 +47,14 @@ pub struct Origin<'a> {
     pub file: &'a str,
 }
 
-/// What an input is: an archive (whole when `+whole-archive`), or one plain object.
+/// What an input is: an archive (whole when `+whole-archive`), one plain object, or glibc's
+/// functions that no shared object defines ([`crate::glibc_static`]: no bytes, and last in link
+/// order, as `cc` links libc).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InputKind {
     Archive { whole: bool },
     Object,
+    GlibcStatic,
 }
 
 /// One input on the link line, in link order (NATIVE.md 3.2).
@@ -300,6 +303,15 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     })?;
                     let slot = self.add_slot(Slot { input: input_index, member: u32::MAX, name: input.from.file.as_bytes(), object: Some(object) }, too_many)?;
                     eager.try_push(slot).map_err(|_| ResolveError::Alloc)?;
+                }
+                InputKind::GlibcStatic => {
+                    for (position, function) in crate::glibc_static::FUNCTIONS.iter().enumerate() {
+                        let name = function.name.as_bytes();
+                        let member_index = u32::try_from(position).map_err(|_| too_many)?;
+                        let object = function.object(alloc).map_err(|why| ResolveError::Read { from: input.from, member: name, why })?;
+                        let slot = self.add_slot(Slot { input: input_index, member: member_index, name, object: Some(object) }, too_many)?;
+                        self.lazy.try_get_or_insert_with(&name, |n| (*n, slot)).map_err(|_| ResolveError::Alloc)?;
+                    }
                 }
                 InputKind::Archive { whole } => {
                     let archive = ar::read(input.bytes, alloc).map_err(|why| ResolveError::Ar { from: input.from, why })?;

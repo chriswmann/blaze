@@ -173,6 +173,17 @@ pub trait SourceTexts<'a> {
         None
     }
 
+    /// The variable `name` of the environment the command was started in, for the crate at
+    /// `krate`, whose own environment ([`SourceTexts::crate_env`]) leaves it unset: what `env!`
+    /// and `option_env!` of it give. A source that records what a crate read records it, set
+    /// or not (blaze-cli job_texts.rs).
+    fn ambient_var(&self, krate: usize, name: &str) -> Result<Option<&'a str>, crate::crate_env::EnvUnknown> {
+        match self.crate_env(krate) {
+            Some(env) => env.ambient_var(name),
+            None => Ok(None),
+        }
+    }
+
     /// The planted bug of the attribute-path tests (rule 23,
     /// tests/attr_path_from_expansion.rs): [`AttrPlant::Spelling`] finds an attribute or derive
     /// call on its item by the path's text with the spaces taken out, as before, so a `$crate`
@@ -3469,6 +3480,11 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
         {
             return Ok(Some(arch));
         }
+        if value.is_none() && env.ambient().is_some() {
+            // A read of the command's environment is kept, which one thread does.
+            self.needs_serial.set(true);
+            return Err(refused);
+        }
         Ok(value)
     }
 
@@ -4401,7 +4417,10 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
         {
             return Ok(Some(arch));
         }
-        Ok(value)
+        match value {
+            None => self.sources.ambient_var(self.krate, name).map_err(|_| refused),
+            value => Ok(value),
+        }
     }
 
     /// A predicate the cfg does not read is false, as the lowering takes it.

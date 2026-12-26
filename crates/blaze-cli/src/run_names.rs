@@ -1747,16 +1747,18 @@ pub(crate) struct RunEnvs<'n> {
     snapshot: &'n StoreSnapshot,
     /// The home whose file area holds a native script's stored `OUT_DIR` files.
     home: Option<&'n str>,
+    /// The command's environment, read by a member's crate (ambient.rs).
+    ambient: Option<&'n crate::ambient::AmbientVars>,
     frame: &'n Frame,
     /// Reader crate `k`'s environment, or the words of why it could not be made: made once.
     made: Vec<core::cell::OnceCell<Result<&'n blaze_scope::crate_env::CrateEnv<'n>, &'static str>>, &'n Frame>,
 }
 
 impl<'n> RunEnvs<'n> {
-    pub(crate) fn new(list: &'n CrateList<'static>, rows: &'n [usize], scripts: &'n [(usize, Input)], snapshot: &'n StoreSnapshot, home: Option<&'n str>, frame: &'n Frame) -> RunEnvs<'n> {
+    pub(crate) fn new(list: &'n CrateList<'static>, rows: &'n [usize], scripts: &'n [(usize, Input)], snapshot: &'n StoreSnapshot, (home, ambient): (Option<&'n str>, Option<&'n crate::ambient::AmbientVars>), frame: &'n Frame) -> RunEnvs<'n> {
         let mut made = Vec::with_capacity_in(rows.len(), frame);
         made.resize_with(rows.len(), core::cell::OnceCell::new);
-        RunEnvs { list, rows, scripts, snapshot, home, frame, made }
+        RunEnvs { list, rows, scripts, snapshot, home, ambient, frame, made }
     }
 
     /// The one making of list row `at`'s environment.
@@ -1778,7 +1780,7 @@ impl<'n> RunEnvs<'n> {
                 }
             }
         };
-        crate::body_types::row_env(self.list, at, script, self.home, self.frame)
+        crate::body_types::row_env(self.list, at, script, (self.home, self.ambient), self.frame)
     }
 }
 
@@ -1957,7 +1959,7 @@ pub(crate) fn names_in<'n>(
     let trees = SharedTrees::new(packs, from.fs, dirs, seen);
     // Every crate's environment, each made at its first ask ([`RunEnvs`]): a body lowered by
     // need reads its own crate's, as `blaze check` gives a body its owner's.
-    let envs: &'n RunEnvs<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(RunEnvs::new(list, rows, scripts, snapshot, from.home, frame), frame));
+    let envs: &'n RunEnvs<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(RunEnvs::new(list, rows, scripts, snapshot, (from.home, from.ambient), frame), frame));
     let envs = Envs { owner: None, rest: Some(envs) };
     let trees = (trees, None);
     let scope = match opened {

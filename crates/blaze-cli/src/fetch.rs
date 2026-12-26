@@ -260,6 +260,9 @@ pub struct FetchEnv<'f> {
     /// `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS` and the two config variables of cargo's rustflags
     /// rule, read at the edge (rule 75): the units' `--cfg`s (graph.rs `target`).
     pub rustflags: blaze_manifest::rustflags::RustflagsEnv<'f>,
+    /// The environment the command was started in, as its members' crates read it (ambient.rs).
+    /// `None`: a command given none, whose crates see their own environments alone.
+    pub ambient: Option<&'f crate::ambient::AmbientVars>,
     /// The user's home, read at the edge (rule 75): the shared store is under it (the module
     /// store, macros.rs). `None` when `HOME` is not set.
     pub home: Option<&'f str>,

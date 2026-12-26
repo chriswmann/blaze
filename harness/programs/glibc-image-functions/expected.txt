@@ -1,0 +1,6 @@
+before the fork
+in the child
+at_quick_exit, in the child
+the child exited 3
+atexit: second registered, first run
+atexit: first registered, last run

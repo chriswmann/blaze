@@ -4544,6 +4544,7 @@ impl HeadsStage {
         let procs = names.stage().names.as_ref().and_then(|names| names.procs());
         let root = handles.root;
         let fs = &handles.env.fs;
+        let ambient = handles.env.ambient;
         let outlined = handles.outlined;
         let clock = handles.clock;
         let subjects = &subjects[..];
@@ -4721,7 +4722,7 @@ impl HeadsStage {
                         scope.may_overlap("engine heads", HEADS_FRAME, move |cx: &Cx| {
                             let began = clock.now();
                             let on_board = OnBoard { board, clock, shows };
-                            let made = work::unwinding(|| heads_of(cx, root, fs, outlined, packs, corrected, procs, &list, job, scope_records, setup, tasks, subjects, view, expansion_reads, heap, once, listings, head_jobs.listings, on_board, snapshot, at_phase, workers));
+                            let made = work::unwinding(|| heads_of(cx, root, fs, outlined, packs, corrected, procs, &list, ambient, job, scope_records, setup, tasks, subjects, view, expansion_reads, heap, once, listings, head_jobs.listings, on_board, snapshot, at_phase, workers));
                             Ok::<_, Infallible>((made, clock.now().since(began).map_or(0, crate::engine_times::ns), crate::engine_times::ns(began.since_start())))
                         }),
                     ));
@@ -5082,6 +5083,8 @@ struct HeadEnvs<'n> {
     list: &'n blaze_world::crate_list::CrateList<'static>,
     own: usize,
     rest: &'n [crate::front_load::Unopened],
+    /// The command's environment, read by a member's crate (ambient.rs).
+    ambient: Option<&'n crate::ambient::AmbientVars>,
     frame: &'n Frame,
     made: Vec<core::cell::OnceCell<Option<&'n blaze_scope::crate_env::CrateEnv<'n>>>, &'n Frame>,
 }
@@ -5091,11 +5094,12 @@ impl<'n> HeadEnvs<'n> {
         list: &'n blaze_world::crate_list::CrateList<'static>,
         own: usize,
         rest: &'n [crate::front_load::Unopened],
+        ambient: Option<&'n crate::ambient::AmbientVars>,
         frame: &'n Frame,
     ) -> HeadEnvs<'n> {
         let mut made = Vec::with_capacity_in(1 + rest.len(), frame);
         made.resize_with(1 + rest.len(), core::cell::OnceCell::new);
-        HeadEnvs { list, own, rest, frame, made }
+        HeadEnvs { list, own, rest, ambient, frame, made }
     }
 }
 
@@ -5105,7 +5109,7 @@ impl<'n> crate::job_texts::EnvsByNeed<'n> for HeadEnvs<'n> {
         let world_at = if krate == 0 { self.own } else { self.rest.get(krate - 1)?.world_at };
         *slot.get_or_init(|| {
             if matches!(crate::body_types::owner_script(self.list, world_at), Ok(None)) {
-                crate::body_types::row_env(self.list, world_at, None, None, self.frame).ok()
+                crate::body_types::row_env(self.list, world_at, None, (None, self.ambient), self.frame).ok()
             } else {
                 None
             }
@@ -5299,6 +5303,7 @@ fn heads_of<'p>(
     corrected: &'static [(u32, &'static str, &'static str)],
     procs: Option<&'static crate::proc_runner::ProcRunner<'static>>,
     list: &blaze_world::crate_list::CrateList<'static>,
+    ambient: Option<&crate::ambient::AmbientVars>,
     job: &ItemJob<'_, '_>,
     scope_records: &dyn crate::front_load::OpenByNeed,
     setup: &CrateSetup<'p>,
@@ -5318,7 +5323,7 @@ fn heads_of<'p>(
     let frame = cx.frame();
     let g = heap.alloc();
     let scope_crates = job.scope_crates(scope_records);
-    let head_envs = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(HeadEnvs::new(list, job.own.world_at, &job.rest, frame), frame));
+    let head_envs = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(HeadEnvs::new(list, job.own.world_at, &job.rest, ambient, frame), frame));
     let envs = crate::run_names::Envs { owner: crate::job_texts::EnvsByNeed::env_of(head_envs, 0), rest: Some(head_envs) };
     let opened = open_scope_by_need(cx, root, fs, outlined, scope_crates, packs, corrected, procs, envs, frame, g, snapshot).map_err(OpenScopeRefused::message)?;
     let records = opened.records;

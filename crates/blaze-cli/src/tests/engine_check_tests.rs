@@ -39,6 +39,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
             cert_file: None,
             cert_dir: None,
             rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            ambient: None,
             home: Some("/h"),
             max_store_bytes: None,
             cargo_home: None,

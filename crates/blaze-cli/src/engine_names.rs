@@ -917,7 +917,7 @@ impl<'f> NamesStage<'f> {
                                     }
                                 }
                             }
-                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, script: script_bytes, macro_module, home, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve };
+                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, script: script_bytes, macro_module, home, ambient: None, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve };
                             job.run(cx, root, task, outlined, alloc)
                         });
                         shown.end(board.now(clock));
@@ -1991,7 +1991,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         }
         let env = if gate.is_ok() && let Some(source) = world.texts.crate_env(at) {
             match EnvLent::new(source).copy_in(self.bump) {
-                Ok(copy) => Some(EnvLent::new(self.frame.alloc(copy))),
+                Ok(copy) => Some(EnvLent::new(self.frame.alloc(copy.with_ambient(handles.env.ambient.map(|ambient| -> &dyn blaze_scope::crate_env::Ambient { ambient }))))),
                 Err(error) => {
                     gate = Err((refused("a crate's environment"), Some(blaze_own::format_in!(alloc, "crate `{krate}`: its environment's build-script record did not open again: {error:?}"))));
                     None
@@ -2007,7 +2007,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         if self.shared_prepares.is_none() {
             self.shared_prepares = crate::names::SharedPrepares::new(handles.env.heap.shared()).ok();
         }
-        let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, script: script_bytes, macro_module, home: handles.env.home, env, packs: columns.packs,
+        let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, script: script_bytes, macro_module, home: handles.env.home, ambient: handles.env.ambient, env, packs: columns.packs,
             corrected: columns.corrected, procs: gate.as_ref().ok().copied().flatten(), kept: handles.env.heap.shared(),
             shared_prepares: self.shared_prepares.as_ref().map(crate::names::SharedPrepares::share),
             workers, oracle: handles.oracle, clock: &handles.env.clock, board: handles.board, serve: handles.serve() };
@@ -2196,6 +2196,8 @@ struct Job<'j, 'd> {
     /// `proc_exports` (Rule 21).
     macro_module: Option<(Input, bool)>,
     home: Option<&'j str>,
+    /// The command's environment, which `env` is over when the crate is a member's (ambient.rs).
+    ambient: Option<&'j crate::ambient::AmbientVars>,
     env: Option<EnvLent<'j, 'j>>,
     packs: crate::job_texts::SyncPacks<'j>,
     corrected: &'j [(u32, &'j str, &'j str)],
@@ -2490,7 +2492,7 @@ impl Job<'_, '_> {
                     Ok(env) => env,
                     Err(error) => return Ok(refuse("a crate's environment", blaze_own::format_in!(alloc, "crate `{}`: its environment's build-script record did not open again: {error:?}", input.name))),
                 };
-                joined = env.joined(outputs, bump);
+                joined = env.joined(outputs, bump).with_ambient(env.ambient());
                 Some(EnvLent::new(&joined))
             }
             (env, _) => env,
@@ -2570,7 +2572,7 @@ impl Job<'_, '_> {
         found.outlined.sort_unstable_by_key(|one| one.name);
         found.probes.sort_unstable_by_key(|(slot, ..)| Name::file(slot));
         let implicit_entry_root = input.implicit.entry.then(|| input.root.strip_prefix("/0/")).flatten();
-        let mut answer = finish(task, input.name, implicit_entry_root, resolved, ok, unresolved, oracle, &order, &exports, snap_ref, script_input, self.macro_module, outlined, found, alloc, local, bump, self.kept)?;
+        let mut answer = finish(task, input.name, implicit_entry_root, resolved, ok, unresolved, oracle, &order, &exports, snap_ref, script_input, self.macro_module, self.ambient, outlined, found, alloc, local, bump, self.kept)?;
         answer.scope_bytes = scope_bytes;
         Ok(answer)
     }
@@ -2605,6 +2607,10 @@ fn unoutlined<'p>(task: Name, krate: &str, resolved: &'p Resolved, outlined: &[O
     let modules = files.iter().map(|path| (Name::new(Kind::Surface, Name::file(path.as_bytes()).subject), path.as_str()));
     let datas = data.iter().map(|(path, _)| (Name::file(path.as_bytes()), path.as_str()));
     for (read, path) in modules.chain(datas) {
+        // A variable of the command's environment is no file (`finish` reads its cell).
+        if path.starts_with(crate::ambient::ENV_FILES) {
+            continue;
+        }
         // Held, even as a failed outline (that failure is its own row's, `finish` stops on it):
         // only a file no entry holds is a need. A module read (`Kind::Surface`) is NOT satisfied
         // by a `DATA_FILE` outline (no Rust surface): it must be outlined as Rust.
@@ -2642,7 +2648,7 @@ fn unseen_file(task: Name, read: Name, krate: &str, path: &str, heap: SharedAllo
 }
 
 #[expect(clippy::too_many_arguments, reason = "one resolved crate and the inputs it was handed")]
-fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, script: Option<Input>, macro_module: Option<(Input, bool)>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
+fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, script: Option<Input>, macro_module: Option<(Input, bool)>, ambient: Option<&crate::ambient::AmbientVars>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
     let name = task.planned.name;
     // A file this crate found and its worker outlined (which may upgrade a walk `DATA_FILE` to a
     // Rust outline), else one the request's outlines hold.
@@ -2747,6 +2753,13 @@ fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>,
         reads.push((CellId { of: file, cell: crate::engine_tasks::SURFACE }, digest));
     }
     for (path, _) in data {
+        if path.starts_with(crate::ambient::ENV_FILES) {
+            let answer = ambient.and_then(|ambient| ambient.answer(path)).ok_or_else(|| unseen(Name::file(path.as_bytes()), path))?;
+            let given = crate::engine_script_reads::cell_name(crate::engine_script_reads::ReadKind::File, path);
+            record.reads.push((given, answer));
+            reads.push((CellId { of: given, cell: WHOLE }, answer));
+            continue;
+        }
         let file = Name::file(path.as_bytes());
         let record_of = outline_of(file, path).ok_or_else(|| unseen(file, path))?;
         // A dual-included Rust source file defines its raw bytes digest on `DATA` (`WHOLE` is its

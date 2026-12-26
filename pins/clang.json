@@ -195,9 +195,9 @@
         "runs": "",
         "needed_by": "pyo3-build-config",
         "used_through": "",
-        "question": "import os.path, platform, struct, sys; from sysconfig import get_config_var, get_platform; get_config_var('LIBDIR'); get_platform(); platform.python_implementation(); platform.system(); struct.calcsize('P'); os.path.exists(os.path.join(sys.base_prefix, 'conda-meta'))",
+        "question": "import __future__, os.path, platform, struct, sys; from sysconfig import get_config_var, get_platform; get_config_var('LIBDIR'); get_platform(); platform.python_implementation(); platform.system(); struct.calcsize('P'); os.path.exists(os.path.join(sys.base_prefix, 'conda-meta'))",
         "runs_out_dir": "no",
-        "interim": "D240: pyo3-build-config's script asks the interpreter for its version and its library. `question` imports what that script's own question imports, so it reads what that reads."
+        "interim": "D240: pyo3-build-config's script asks the interpreter for its version and its library. `question` imports what that script's own question imports, so it reads what that reads (`__future__`: pyo3 0.21 and before)."
       },
       "names": "lld make perl pkg-config python3"
     }

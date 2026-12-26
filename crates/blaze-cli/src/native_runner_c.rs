@@ -834,7 +834,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     if std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Ok((folder, digest.0));
     }
-    let from = PackHome { home: c.home, fs: c.fs, heap: c.heap };
+    let from = PackHome { home: c.home, fs: c.fs, heap: c.heap, ambient: None };
     let view = open_row(cx, from, row, k, &mut c.dirs, scratch).map_err(|words| lay(format_args!("{words}")))?;
     if view.tree().0 != files {
         return Err(lay(format_args!("its pack holds other files than its crate list row names")));

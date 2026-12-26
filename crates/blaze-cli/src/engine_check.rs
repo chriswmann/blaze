@@ -943,7 +943,9 @@ fn edge_at<'l, R>(
     // cargo's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for this machine's target (rustflags.rs).
     let target_rustflags_var = blaze_manifest::rustflags::target_variable(crate::graph::TRIPLE, heap.alloc());
     let max_store_bytes = crate::gc::budget_from_env(env)?;
+    let ambient = env.map(crate::ambient::AmbientVars::new);
     let place = Place {
+        ambient: ambient.as_ref(),
         checkout: served.root_text().unwrap_or(checkout_at),
         served,
         cert_file: var("SSL_CERT_FILE")?,
@@ -2575,7 +2577,9 @@ pub(crate) fn open_pinned_standing<R>(
         .map_err(EngineCheckError::ServedRoot)?;
     let target_rustflags_var = blaze_manifest::rustflags::target_variable(crate::graph::TRIPLE, heap.alloc());
     let max_store_bytes = crate::gc::budget_from_env(env)?;
+    let ambient = env.map(crate::ambient::AmbientVars::new);
     let place = Place {
+        ambient: ambient.as_ref(),
         checkout: served.root_text().unwrap_or(checkout_abs),
         served,
         cert_file: var("SSL_CERT_FILE")?,
@@ -3247,6 +3251,8 @@ pub(crate) struct Place<'f> {
     pub(crate) cert_dir: Option<&'f str>,
     /// The rustflags variables (fetch.rs `FetchEnv::rustflags`).
     pub(crate) rustflags: blaze_manifest::rustflags::RustflagsEnv<'f>,
+    /// The command's environment (fetch.rs `FetchEnv::ambient`).
+    pub(crate) ambient: Option<&'f crate::ambient::AmbientVars>,
     /// `HOME`: the store and the sources are beneath it.
     pub(crate) home: Option<&'f str>,
     /// `BLAZE_STORE_MAX_BYTES` / `BLAZE_STORE_MAX_GB` parsed once at the CLI edge.
@@ -3270,6 +3276,7 @@ impl<'f> Place<'f> {
             cert_file: self.cert_file,
             cert_dir: self.cert_dir,
             rustflags: self.rustflags,
+            ambient: self.ambient,
             home: self.home,
             cargo_home: self.cargo_home,
             start: self.start,
@@ -4344,7 +4351,7 @@ fn checking<'f, 's: 'f>(
         let dep_probes_fn = |kind| resolve_dep_probes(&env, kind);
         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
         let follow_began = phases.clock().now();
-        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &pointer.leaves, marked.as_deref(), script_sweep.as_mut(), Some(&sdk_digest_fn), Some(&dep_probes_fn), frame)?;
+        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &pointer.leaves, marked.as_deref(), script_sweep.as_mut(), Some(&sdk_digest_fn), Some(&dep_probes_fn), env.ambient, frame)?;
         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
         sweep_counts = journal.counts(statted, u32::try_from(pointer.leaves.len()).unwrap_or(u32::MAX)).with_parts(journal.parts(&pointer.leaves, frame)).with_looks(followed.looks, follow_ns);
         // Set, then borrowed SHARED: `Option::insert` hands back a `&mut`, and `today_slots` below
@@ -4501,7 +4508,7 @@ fn checking<'f, 's: 'f>(
         let dep_probes_fn = |kind| resolve_dep_probes(&env, kind);
         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
         let follow_began = phases.clock().now();
-        let (whole_followed, whole_statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &whole_ptr.leaves, whole_marked.as_deref(), None, Some(&sdk_digest_fn), Some(&dep_probes_fn), frame)?;
+        let (whole_followed, whole_statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &whole_ptr.leaves, whole_marked.as_deref(), None, Some(&sdk_digest_fn), Some(&dep_probes_fn), env.ambient, frame)?;
         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
         let whole_moved = whole_followed.layout_moved
             || whole_followed.now.rows.iter().zip(whole_followed.was.iter()).any(|(now, was)| now.state() != *was);
@@ -4654,7 +4661,7 @@ fn checking<'f, 's: 'f>(
                         let dep_probes_fn = |kind| resolve_dep_probes(&env, kind);
                         let follow = sweep::Follow { stamps: FromMeta::now(phases.clock()), plant: sweep::Plant::None };
                         let follow_began = phases.clock().now();
-                        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &new_ptr.leaves, None, script_sweep.as_mut(), Some(&sdk_digest_fn), Some(&dep_probes_fn), frame)?;
+                        let (followed, statted) = follow.follow_served_with_sdk(cx, root, Some(opened.home.dir()), place.home, &new_ptr.leaves, None, script_sweep.as_mut(), Some(&sdk_digest_fn), Some(&dep_probes_fn), env.ambient, frame)?;
                         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
                         sweep_counts = journal.counts(statted, u32::try_from(new_ptr.leaves.len()).unwrap_or(u32::MAX)).with_parts(journal.parts(&new_ptr.leaves, frame)).with_looks(followed.looks, follow_ns);
                         followed_kept = Some(followed);
@@ -5772,7 +5779,9 @@ fn checking<'f, 's: 'f>(
         // of the cell's readers a followed or fresh read (its readers page).
         let refused = core::cell::Cell::new(None);
         let followed_all_kept = !finished.answer.any_reader_removed_of(Kind::Given);
-        scripts.script_rows(followed_kept.as_ref().map(|followed| &followed.now), bodies.data_files(), followed_all_kept, |name, from_followed| {
+        let ambient = env.ambient.map_or(blaze_own::Vec::new_in(std::alloc::Global), crate::ambient::AmbientVars::asked);
+        let read_as_data = bodies.data_files().chain(crate::ambient::rows(&ambient));
+        scripts.script_rows(followed_kept.as_ref().map(|followed| &followed.now), read_as_data, followed_all_kept, |name, from_followed| {
             let cell = CellId { of: name, cell: WHOLE };
             if from_followed && !finished.answer.reader_removed(cell) {
                 return true;
@@ -5895,7 +5904,7 @@ fn checking<'f, 's: 'f>(
         drop(store);
         #[cfg(not(test))]
         let store_mapped_all = false;
-        let new_data_file = bodies.data_files().any(|(kind, path, _)| {
+        let new_data_file = bodies.data_files().chain(crate::ambient::rows(&ambient)).any(|(kind, path, _)| {
             followed_kept.as_ref().is_none_or(|f| {
                 !f.now.rows.iter().any(|leaf| leaf.kind == kind.leaf() && f.now.path(leaf) == path)
             })

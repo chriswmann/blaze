@@ -108,7 +108,10 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
 
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError> {
         let env = self.0.crate_env(krate).ok_or(refused(HostAsk::Env))?;
-        env.get(name).map_err(|_| refused(HostAsk::Env))
+        match env.get(name).map_err(|_| refused(HostAsk::Env))? {
+            None => self.0.ambient_var(krate, name).map_err(|_| refused(HostAsk::Env)),
+            value => Ok(value),
+        }
     }
 
     fn folder(&self, krate: usize) -> Option<&str> {

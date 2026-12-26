@@ -1668,3 +1668,39 @@ crate that showed it.
   256 MiB scratch. `FREEZE_SCRATCH` is 1 GiB of address space now (touched pages only cost memory).
 - **Open:** nothing is given back within a chain, and the note names "the shared stretch", not the
   scratch that ran out.
+
+### `env!` of the environment blaze was started in (built for workspace members, 2026-12-26)
+
+- `env!("DATABASE_PASSWORD")` in a member, set in the shell as cargo projects do, was always
+  `EnvNotDefined`. A member's crate now reads the command's environment for a name neither cargo's
+  variables nor its build script set (`blaze-scope` `crate_env.rs` `Ambient`, `blaze-cli`
+  `ambient.rs`). Each read, set or not, is a keyed one, `/blaze/facts/env/<name>`, answered again by
+  every command, so only what read a changed variable reruns. Program: `ambient-env`.
+- **Open:** registry and git crates, build scripts' and proc macros' own crates still see no such
+  variable (their records are shared by every checkout of a home), and a proc macro that calls
+  `std::env::var` itself (sqlx's `DATABASE_URL`) sees none.
+- **Open:** a head's read has a `Given` cell no task defines the first time, so that head is entered
+  once more at the next request.
+
+### pyo3 0.21's script asked python something the pin does not list (fixed, 2026-12-26)
+
+- pyo3-build-config 0.21 begins its question with `from __future__ import ..`, so the first import
+  the interim pin compares was `__future__`. It is in the pinned question now (`pins/clang.json`).
+
+### One unread closure call withholds a body's genuine errors (open, 2026-12-26)
+
+- A body whose borrow check stops at `ClosureCallSig` reports none of the E0597 or E0505 errors its
+  other statements have; it is said as not checked, never as clean. The step should be the call's
+  alone. Seen while writing `closures-taking-callables-refused`.
+
+### `atexit` was left an import no library defines (fixed on x86-64, 2026-12-26)
+
+- glibc keeps `atexit`, `at_quick_exit` and `pthread_atfork` in `libc_nonshared.a`, which its
+  `libc.so` linker script adds to each image. blaze imported them, so an executable whose C code
+  calls `atexit` did not start ("undefined symbol: atexit"). An x86-64 Linux image holds blaze's own
+  now (`crates/blaze-native/src/glibc_static.rs`). Program: `glibc-image-functions`.
+- **Open:** the arm64 forms.
+- **A stricter check that would have caught it:** the open item above, an import no library defines
+  is written with no error.
+- **Open, `blaze run`:** a function first called in a forked child stops it with exit 127 (the
+  launcher says so by name); the release build runs it.

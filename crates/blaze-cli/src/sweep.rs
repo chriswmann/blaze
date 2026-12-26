@@ -47,6 +47,8 @@ pub(crate) const HOST_FILES: &str = "/blaze/facts/host/";
 /// same pins used by ScriptSetup::open before a script can receive a successful reply.
 #[derive(Default)]
 struct FactFiles<'a> {
+    /// The command's environment, for a variable's file (ambient.rs).
+    ambient: Option<&'a crate::ambient::AmbientVars>,
     setting: Option<blaze_proc_macro::spawn_route::SpawnSetting>,
     exe_dir: Option<&'a str>,
     home: Option<(&'a Cx, &'a Dir<ReadWrite>)>,
@@ -218,6 +220,9 @@ impl<'a> FactFiles<'a> {
     }
 
     fn read(&mut self, path: &str, alloc: blaze_own::Alloc<'_>) -> Result<ContentId, CliError> {
+        if path.starts_with(crate::ambient::ENV_FILES) {
+            return self.ambient.and_then(|ambient| ambient.answer(path)).ok_or(CliError::Text { what: "a saved read of an environment variable, in a command that was given no environment to read it from" });
+        }
         if let Some(subject) = path.strip_prefix(HOST_FILES) {
             // The same answer the run recorded just after it ran (host_reads.rs).
             return match blaze_proc_macro::host_reads::answer(subject, alloc) {
@@ -1266,7 +1271,7 @@ impl<S: Stamps> Follow<S> {
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_with_sdk(cx, root, home, None, last, marked, served, None, None, frame)
+        self.follow_served_with_sdk(cx, root, home, None, last, marked, served, None, None, None, frame)
     }
 
     /// [`Follow::follow_served`] carrying lazy active SDK identity and dependency-probe resolvers
@@ -1283,9 +1288,10 @@ impl<S: Stamps> Follow<S> {
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
         dep_probes: Option<&dyn Fn(ProbeKind) -> Result<ContentId, CliError>>,
+        ambient: Option<&crate::ambient::AmbientVars>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, dep_probes, frame)
+        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, dep_probes, ambient, frame)
     }
 
     /// A served script observation can depend on paths beyond its recorded name, including
@@ -1304,7 +1310,7 @@ impl<S: Stamps> Follow<S> {
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, None, frame)
+        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, None, None, frame)
     }
 
     #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
@@ -1319,6 +1325,7 @@ impl<S: Stamps> Follow<S> {
         mut served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
         dep_probes: Option<&dyn Fn(ProbeKind) -> Result<ContentId, CliError>>,
+        ambient: Option<&crate::ambient::AmbientVars>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
         let cx = cx.span("sweep: stat each path the last answer read, and read only what its stamp does not prove");
@@ -1330,6 +1337,7 @@ impl<S: Stamps> Follow<S> {
         let erased = blaze_own::Erased::new(frame);
         let mut fact_files = FactFiles {
             setting: None,
+            ambient,
             exe_dir: None,
             home: home.map(|dir| (&cx, dir)),
             home_path,
@@ -2162,7 +2170,7 @@ mod tests {
             let failing_sdk = || Err(CliError::Text { what: "simulated SDK resolution I/O failure" });
             // Matched by variant: the closure's error comes back through `?` unchanged.
             let follow = Follow { stamps: &model, plant: Plant::None };
-            match follow.follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), None, frame) {
+            match follow.follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), None, None, frame) {
                 Err(CliError::Text { what: "simulated SDK resolution I/O failure" }) => {}
                 Err(other) => panic!("unexpected SDK sweep error: {other}"),
                 Ok(_) => panic!("SDK resolution failure must propagate during c-probe sweep"),

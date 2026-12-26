@@ -516,7 +516,7 @@ impl<'f> SyncLazyTrees<'f> {
         let mut newly_opened = false;
         let got = slot.get_or_make(cx, |cx| {
             newly_opened = true;
-            let from = PackHome { home: self.home, fs, heap: self.heap };
+            let from = PackHome { home: self.home, fs, heap: self.heap, ambient: None };
             let opened = match dirs {
                 Some(shared) => open_tree_shared(cx, from, &self.list, k, shared, scratch).map_err(|r| r.0),
                 None => {
@@ -644,11 +644,13 @@ pub(crate) struct PackHome<'e> {
     pub(crate) home: Option<&'e str>,
     pub(crate) fs: &'e bstd::fs::Fs,
     pub(crate) heap: &'static blaze_own::Heap,
+    /// The command's environment, for a run's crates (run_names.rs `RunEnvs`).
+    pub(crate) ambient: Option<&'e crate::ambient::AmbientVars>,
 }
 
 impl<'e> PackHome<'e> {
     pub(crate) fn of(env: &'e crate::fetch::FetchEnv<'_>) -> PackHome<'e> {
-        PackHome { home: env.home, fs: &env.fs, heap: env.heap }
+        PackHome { home: env.home, fs: &env.fs, heap: env.heap, ambient: env.ambient }
     }
 }
 
@@ -970,7 +972,7 @@ pub(crate) fn owner_env_by<'j>(
     handed: &dyn Fn(Name) -> Option<Input>,
     list: &CrateList<'static>,
     at: usize,
-    home: Option<&str>,
+    (home, ambient): (Option<&str>, Option<&crate::ambient::AmbientVars>),
     jobs: &'j Frame,
 ) -> Result<Result<OwnerEnv<'j>, &'static str>, CliError> {
     let script = match owner_script(list, at) {
@@ -990,7 +992,7 @@ pub(crate) fn owner_env_by<'j>(
             Some(bytes)
         }
     };
-    match row_env(list, at, payload, home, jobs) {
+    match row_env(list, at, payload, (home, ambient), jobs) {
         Ok(env) => Ok(Ok((Some(EnvLent::new(env)), read))),
         Err(refused) => Ok(Err(refused)),
     }
@@ -1001,11 +1003,12 @@ pub(crate) fn owner_env_by<'j>(
 /// body is lowered by need (run_names.rs `RunEnvs`) are made here, so a body sees one
 /// environment whichever path lowers it. `CrateEnv::of` of the list's facts of the crate (the
 /// ones the world made its item-level environment from) and, when it has a build script,
-/// `script`: the payload of its run's `Script` record, whose `rustc-env` pairs and `OUT_DIR`
+/// `script`, over the command's environment `ambient` (a member's: ambient.rs):
+/// the payload of its run's `Script` record, whose `rustc-env` pairs and `OUT_DIR`
 /// files join (the files read from the home's file area as the names task reads them). Made in
 /// `jobs`. Refused by name: a script record that is not an outputs record, a version that is
 /// not SemVer.
-pub(crate) fn row_env<'j>(list: &CrateList<'static>, at: usize, script: Option<&'j [u8]>, home: Option<&str>, jobs: &'j Frame) -> Result<&'j blaze_scope::crate_env::CrateEnv<'j>, &'static str> {
+pub(crate) fn row_env<'j>(list: &CrateList<'static>, at: usize, script: Option<&'j [u8]>, (home, ambient): (Option<&str>, Option<&crate::ambient::AmbientVars>), jobs: &'j Frame) -> Result<&'j blaze_scope::crate_env::CrateEnv<'j>, &'static str> {
     let erased: &'j blaze_own::Erased<&'j Frame> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(blaze_own::Erased::new(jobs), jobs));
     let alloc = erased.handle();
     let mut facts: blaze_scope::crate_env::EnvFacts<'j> = list.env_facts(at);
@@ -1022,6 +1025,10 @@ pub(crate) fn row_env<'j>(list: &CrateList<'static>, at: usize, script: Option<&
     let Ok(env) = blaze_scope::crate_env::CrateEnv::of(facts, alloc) else {
         return Err("a crate's package version is not MAJOR.MINOR.PATCH (the cargo book, \"The `version` field\")");
     };
+    let env = env.with_ambient(ambient.map(|ambient| -> &'j dyn blaze_scope::crate_env::Ambient {
+        // clone: two refcounts, so the environment borrows its frame alone.
+        blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ambient.clone(), jobs))
+    }));
     Ok(blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(env, jobs)))
 }
 
@@ -1099,7 +1106,7 @@ mod shared_pack_tests {
 
         let dirs = SyncPackDirs::default();
         assert_eq!(dirs.opened_count(), 0);
-        let from = PackHome { home: Some(home), fs: &fs, heap };
+        let from = PackHome { home: Some(home), fs: &fs, heap, ambient: None };
         let row = TreeRow { origin: PackOrigin::Source { key }, kind: PackKind::Crate, files: verified.tree().0 };
 
         for _ in 0..64 {

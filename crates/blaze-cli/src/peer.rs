@@ -2069,6 +2069,7 @@ mod tests {
                 cert_file: None,
                 cert_dir: None,
                 rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+                ambient: None,
                 home: Some(client_home_abs.as_str()),
                 cargo_home: Some(client_cargo_abs.as_str()),
                 start: None,

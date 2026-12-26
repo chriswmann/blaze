@@ -20,6 +20,7 @@
 #![feature(macro_attr, allocator_api, alloc_error_hook)]
 #![forbid(unsafe_code)]
 
+mod ambient;
 mod body_types;
 // The code index over the home's store: run_parent.rs `Lazy` finds and keeps a program's code
 // entries there across commands.

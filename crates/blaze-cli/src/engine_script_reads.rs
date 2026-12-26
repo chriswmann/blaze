@@ -432,9 +432,10 @@ pub(crate) fn made<'a>(read: &CheckoutRead, by: Name, tools: &Tools, alloc: Shar
 /// cell and one leaf row whoever read it (rule 30), followed by the sweep ([`now`]) and planned
 /// as its `Given` task ([`plan`]) from the next request on. Its answer is what the body was
 /// handed (`bytes`), as the sandbox digests a file ([`script_sandbox::file_answer`]), [`NONE`]
-/// when it had nothing. `None`: the path is no checkout-relative one, so no cell names it.
+/// when it had nothing. A variable of the command's environment is read so too (ambient.rs).
+/// `None`: the path is neither, so no cell names it.
 pub(crate) fn file_read(path: &str, bytes: Option<&[u8]>) -> Option<(Name, ContentId)> {
-    (relative(path) && !path.is_empty()).then(|| (cell_name(ReadKind::File, path), bytes.map_or(NONE, script_sandbox::file_answer)))
+    ((relative(path) && !path.is_empty()) || path.starts_with(crate::ambient::ENV_FILES)).then(|| (cell_name(ReadKind::File, path), bytes.map_or(NONE, script_sandbox::file_answer)))
 }
 
 /// Pushes onto `out` the leaf rows of the checkout reads the answer still reads: each followed

@@ -19,7 +19,9 @@ const DOC: &str = r#"programs: builds and runs each program of harness/programs,
 
 Prints one line per program and exits 0 only when each builds with no unbuilt function, exits 0 and
 prints its expected.txt; one with a refused.txt instead is checked, and must be refused with exactly
-the errors that file lists (`<code> <file>:<line>`, in order of line). The home is <work>/home, with the machine's toolchain shelf linked in.
+the errors that file lists (`<code> <file>:<line>`, in order of line). Each command runs with BLAZE_PROGRAM=first; a program with a
+rebuilt.txt is then built again with BLAZE_PROGRAM=second, and must print that file.
+The home is <work>/home, with the machine's toolchain shelf linked in.
 "#;
 
 use std::{
@@ -70,18 +72,18 @@ fn logged(log: &Path, end: &str) -> Result<String, String> {
     std::fs::read(&file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).map_err(at(&file))
 }
 
-/// Runs `argv` in `dir`, its output logged at `log`.
-fn launch(argv: &[&Path], dir: &Path, home: &Path, log: &Path, limit: Duration) -> Result<Ended, String> {
+/// Runs `argv` in `dir`, its output logged at `log`; `given` is the value of `BLAZE_PROGRAM`.
+fn launch(argv: &[&Path], dir: &Path, home: &Path, given: &str, log: &Path, limit: Duration) -> Result<Ended, String> {
     let mut words = Vec::new_in(Global);
     words.extend(argv.iter().map(|word| word.display().to_string()));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let env = [("HOME", home.as_os_str()), ("PATH", path.as_os_str()), ("LANG", "C.UTF-8".as_ref())];
+    let env = [("HOME", home.as_os_str()), ("PATH", path.as_os_str()), ("LANG", "C.UTF-8".as_ref()), ("BLAZE_PROGRAM", given.as_ref())];
     child::run_logged(&words, dir, &env, log, limit)
 }
 
 /// Runs `argv` in `dir`; its standard output, or how it failed with the tail of its errors.
-fn step(argv: &[&Path], dir: &Path, home: &Path, log: &Path, limit: Duration) -> Result<String, String> {
-    let why = match launch(argv, dir, home, log, limit)? {
+fn step(argv: &[&Path], dir: &Path, home: &Path, given: &str, log: &Path, limit: Duration) -> Result<String, String> {
+    let why = match launch(argv, dir, home, given, log, limit)? {
         Ended::Exited(run) if run.status == 0 => return logged(log, "out"),
         Ended::Exited(run) => format!("exited {}", run.status),
         Ended::TimedOut { after } => format!("timed out after {after:?}"),
@@ -109,7 +111,7 @@ fn errors_of(printed: &str) -> Vec<(u32, String)> {
 
 /// A program that must be refused: checked, its errors compared with `wanted`.
 fn refused(blaze: &Path, dir: &Path, home: &Path, log: &Path, wanted: &str) -> Result<(), String> {
-    match launch(&[blaze, "check".as_ref(), ".".as_ref()], dir, home, log, BUILD_LIMIT)? {
+    match launch(&[blaze, "check".as_ref(), ".".as_ref()], dir, home, "first", log, BUILD_LIMIT)? {
         Ended::Exited(run) if run.status == 1 => {}
         Ended::Exited(run) => return Err(format!("the check exited {}, expected 1", run.status)),
         Ended::TimedOut { after } => return Err(format!("the check timed out after {after:?}")),
@@ -130,16 +132,28 @@ fn program(blaze: &Path, work: &Path, home: &Path, source: &Path, name: &str) ->
         let wanted = std::fs::read_to_string(&refusal).map_err(at(&refusal))?;
         return refused(blaze, &dir, home, &work.join(format!("{name}-check")), &wanted);
     }
+    let expected = source.join("expected.txt");
+    let expected = std::fs::read_to_string(&expected).map_err(at(&expected))?;
+    built(blaze, work, home, &dir, name, "first", &expected)?;
+    let rebuilt = source.join("rebuilt.txt");
+    if !rebuilt.exists() {
+        return Ok(());
+    }
+    let expected = std::fs::read_to_string(&rebuilt).map_err(at(&rebuilt))?;
+    built(blaze, work, home, &dir, name, "second", &expected).map_err(|why| format!("built again: {why}"))
+}
+
+/// The program `name` copied to `dir`, built with `BLAZE_PROGRAM` as `given`: it holds no unbuilt
+/// function and prints `expected`.
+fn built(blaze: &Path, work: &Path, home: &Path, dir: &Path, name: &str, given: &str, expected: &str) -> Result<(), String> {
     let exe = work.join(format!("{name}.exe"));
     let argv = [blaze, "build".as_ref(), "--release".as_ref(), "-o".as_ref(), &exe, ".".as_ref()];
-    step(&argv, &dir, home, &work.join(format!("{name}-build")), BUILD_LIMIT).map_err(|why| format!("the build {why}"))?;
+    step(&argv, dir, home, given, &work.join(format!("{name}-build")), BUILD_LIMIT).map_err(|why| format!("the build {why}"))?;
     let bytes = std::fs::read(&exe).map_err(at(&exe))?;
     if bytes.windows(UNBUILT.len()).any(|window| window == UNBUILT) {
         return Err(format!("{} holds an unbuilt function (`strings` names it)", exe.display()));
     }
-    let printed = step(&[&exe], &dir, home, &work.join(format!("{name}-run")), RUN_LIMIT).map_err(|why| format!("the program {why}"))?;
-    let expected_file = source.join("expected.txt");
-    let expected = std::fs::read_to_string(&expected_file).map_err(at(&expected_file))?;
+    let printed = step(&[&exe], dir, home, given, &work.join(format!("{name}-run")), RUN_LIMIT).map_err(|why| format!("the program {why}"))?;
     if printed == expected {
         return Ok(());
     }

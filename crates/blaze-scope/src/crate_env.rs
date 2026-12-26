@@ -48,8 +48,10 @@
 //! UNKNOWN: a read of it is
 //! refused by name ([`EnvUnknown`]), never answered unset (rule 3: an unset answer would turn a
 //! valid program into a false `env!` error, or an `option_env!` into a wrong `None`). Any other
-//! name is unset: blaze's builds see no ambient environment (rule 75), so `env!` of it is the
-//! Reference's compile error naming the variable (blaze-expand's `Diagnostic::EnvNotDefined`).
+//! name is asked of the environment the command was started in ([`Ambient`], passed in by name,
+//! rule 75) when the crate is a workspace member's, as cargo passes its own to the compiler; a
+//! name unset there too, or of a crate given none, is unset, so `env!` of it is the Reference's
+//! compile error naming the variable (blaze-expand's `Diagnostic::EnvNotDefined`).
 //!
 //! The reads: the expander records every answer (`ReadKind::Env`, the name, the value) in the
 //! expansion's read list (blaze-expand builtin.rs `env`), which the item's or body's read list
@@ -203,8 +205,18 @@ pub struct EnvFacts<'p> {
     pub meta: Option<PackageMetaVars<'p>>,
 }
 
+/// The environment the command was started in, which a workspace member's crate reads the
+/// variables of that its own environment does not hold. Its reader keeps each read
+/// ([`crate::resolve::SourceTexts::ambient_var`]): the variable's value is an input of the task.
+pub trait Ambient: Sync {
+    /// The variable `name`: `None` when it is unset; [`EnvUnknown`] when it may not be read.
+    fn var(&self, name: &str) -> Result<Option<&str>, EnvUnknown>;
+}
+
 /// A crate's environment: see the module's doc.
 pub struct CrateEnv<'a> {
+    /// The command's environment ([`CrateEnv::with_ambient`]); not part of the crate's facts.
+    ambient: Option<&'a dyn Ambient>,
     /// Each variable with its value, sorted by name, each name once.
     vars: AVec<'a, (AString<'a>, AString<'a>)>,
     /// The names cargo sets for this crate whose values are not known, sorted.
@@ -367,6 +379,7 @@ impl<'a> CrateEnv<'a> {
         let package = facts.package.map(|(name, version)| (AString::from_str_in(name, alloc), AString::from_str_in(version, alloc)));
         let meta = facts.package.and(facts.meta).map(|meta| meta.values().map(|value| AString::from_str_in(value, alloc)));
         Ok(CrateEnv {
+            ambient: None,
             vars,
             unknown,
             test_or_bench: facts.test_or_bench,
@@ -381,6 +394,26 @@ impl<'a> CrateEnv<'a> {
             meta,
             root_read: core::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// This environment over the command's own, `ambient`, when its crate is a workspace
+    /// member's. Any other crate's stays closed: its records are shared by every checkout of
+    /// the home. [`CrateEnv::clone_in`] and [`CrateEnv::joined`], which borrow nothing of this
+    /// value, leave it behind; [`EnvLent::copy_in`] keeps it.
+    #[must_use]
+    pub fn with_ambient(mut self, ambient: Option<&'a dyn Ambient>) -> CrateEnv<'a> {
+        self.ambient = ambient.filter(|_| matches!(self.seen.placed(), SeenRoot::Member { .. }));
+        self
+    }
+
+    /// The variable `name` of the command's environment, `None` for a crate that reads none.
+    pub fn ambient_var(&self, name: &str) -> Result<Option<&'a str>, EnvUnknown> {
+        self.ambient.map_or(Ok(None), |ambient| ambient.var(name))
+    }
+
+    /// The command's environment, when this crate reads it ([`CrateEnv::with_ambient`]).
+    pub fn ambient(&self) -> Option<&'a dyn Ambient> {
+        self.ambient
     }
 
     /// The kept metadata as the table's borrowed values.
@@ -440,6 +473,7 @@ impl<'a> CrateEnv<'a> {
             Some(record) => Some(OutputsRef::open(alloc.alloc_slice_copy(record.bytes()))?),
         };
         Ok(CrateEnv {
+            ambient: None,
             vars,
             unknown,
             test_or_bench: self.test_or_bench,
@@ -497,6 +531,7 @@ impl<'a> CrateEnv<'a> {
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
         CrateEnv {
+            ambient: None,
             vars,
             unknown,
             test_or_bench: self.test_or_bench,
@@ -614,6 +649,7 @@ impl<'e, 'a> EnvLent<'e, 'a> {
         'a: 'b,
     {
         let mut copy = self.0.clone_in(alloc)?;
+        copy.ambient = self.0.ambient;
         if let (Some(record), Some(area)) = (copy.script, self.0.script.and_then(|lent| lent.area())) {
             copy.script = Some(record.with_area(area));
         }

@@ -2218,6 +2218,7 @@ mod shared_command_probes_dst {
             cert_file: None,
             cert_dir: None,
             rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            ambient: None,
             home: Some("/h"),
             cargo_home: None,
             start: None,
@@ -2855,7 +2856,7 @@ mod shared_command_probes_dst {
             plant: crate::sweep::Plant::None,
         };
         let (plain_followed, _) = follow
-            .follow_served_with_sdk(&cx, &root, None, None, &plain_leaves, None, None, None, Some(&plain_cb), frame)
+            .follow_served_with_sdk(&cx, &root, None, None, &plain_leaves, None, None, None, Some(&plain_cb), None, frame)
             .expect("follow plain");
         assert_eq!(plain_calls.load(Ordering::SeqCst), 0, "workspaces without DepProbes leaf must pay zero probe overhead");
         assert!(!plain_followed.now.rows.iter().zip(plain_followed.was.iter()).any(|(n, w)| n.state() != *w));
@@ -2906,7 +2907,7 @@ mod shared_command_probes_dst {
             Ok(hex.to_content_id())
         };
         let (cert_followed, _) = follow
-            .follow_served_with_sdk(&cx, &root, None, None, &stored_leaves, Some(&[false]), None, None, Some(&cert_cb), frame)
+            .follow_served_with_sdk(&cx, &root, None, None, &stored_leaves, Some(&[false]), None, None, Some(&cert_cb), None, frame)
             .expect("follow cert hit");
         let cert_moved = cert_followed.layout_moved
             || cert_followed.now.rows.iter().zip(cert_followed.was.iter()).any(|(n, w)| n.state() != *w);
@@ -2943,7 +2944,7 @@ mod shared_command_probes_dst {
             Ok(hex.to_content_id())
         };
         let (drift_followed, _) = follow
-            .follow_served_with_sdk(&cx, &root, None, None, &stored_leaves, Some(&[false]), None, None, Some(&drift_cb), frame)
+            .follow_served_with_sdk(&cx, &root, None, None, &stored_leaves, Some(&[false]), None, None, Some(&drift_cb), None, frame)
             .expect("follow drifted closure");
         let drift_moved = drift_followed.layout_moved
             || drift_followed.now.rows.iter().zip(drift_followed.was.iter()).any(|(n, w)| n.state() != *w);
@@ -2971,7 +2972,7 @@ mod shared_command_probes_dst {
             Ok(hex.to_content_id())
         };
         let (pin_followed, _) = follow
-            .follow_served_with_sdk(&cx, &root, None, None, &stored_leaves, Some(&[false]), None, None, Some(&pin_cb), frame)
+            .follow_served_with_sdk(&cx, &root, None, None, &stored_leaves, Some(&[false]), None, None, Some(&pin_cb), None, frame)
             .expect("follow pin drift");
         let pin_moved = pin_followed.layout_moved
             || pin_followed.now.rows.iter().zip(pin_followed.was.iter()).any(|(n, w)| n.state() != *w);

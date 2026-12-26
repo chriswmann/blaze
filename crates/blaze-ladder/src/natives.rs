@@ -84,7 +84,8 @@ use crate::front2::links::{CrateLinks, LinkKind};
 /// 3: a library's load command names the install name its SDK stub states (blaze-native
 /// libraries.rs, tbd.rs: Foundation and AppKit under `Versions/C`), and a `\u{1}` name is the
 /// exact symbol (resolve.rs `mangle`): a record of 2 under the same inputs holds other bytes.
-pub(crate) const NATIVE_FORMAT: u32 = 3;
+/// 4: an x86-64 Linux image defines the functions glibc leaves to it (glibc_static.rs).
+pub(crate) const NATIVE_FORMAT: u32 = 4;
 
 const KEY_DOMAIN: &str = "blaze native library record key";
 
@@ -260,9 +261,12 @@ fn native_layout_parts<'a>(
     let libraries: &'a [Linked<'a>] = bump.alloc_slice_copy(&linked);
 
     let LinkLine { inputs: listed, libraries: _ } = line;
-    let mut objects: AVec<'a, Input<'a>> = AVec::try_with_capacity_in(listed.len(), alloc).map_err(|_| NativeError::Alloc)?;
+    let mut objects: AVec<'a, Input<'a>> = AVec::try_with_capacity_in(listed.len() + 1, alloc).map_err(|_| NativeError::Alloc)?;
     for entry in listed.iter() {
         push(&mut objects, Input { from: entry.from, bytes: entry.bytes, kind: entry.kind() })?;
+    }
+    if platform == Platform::LinuxX86_64 {
+        push(&mut objects, Input { from: Origin { package: "glibc", file: "libc_nonshared.a" }, bytes: &[], kind: InputKind::GlibcStatic })?;
     }
 
     let plan = resolve::plan(platform, &objects, Wanted { roots, rust, libraries }, seed, alloc).map_err(NativeError::Resolve)?;
@@ -631,6 +635,7 @@ fn key_of(inputs: &NativeInputs<'_, '_>, line: &LinkLine<'_>, linked: &[Linked<'
             InputKind::Archive { whole: false } => 0u8,
             InputKind::Archive { whole: true } => 1,
             InputKind::Object => 2,
+            InputKind::GlibcStatic => 3,
         };
         h.id(&input.outputs).part(input.from.package.as_bytes()).part(input.from.file.as_bytes()).update(&[kind]);
     }

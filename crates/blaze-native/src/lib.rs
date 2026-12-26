@@ -10,6 +10,8 @@
 //! | [`macho`] | Mach-O `MH_OBJECT` for `CPU_TYPE_ARM64`: sections, `nlist_64` symbols, `ARM64_RELOC_*` (ADDEND and SUBTRACTOR pairs folded), `__LD,__compact_unwind` rows |
 //! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64` or `EM_X86_64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
 //!
+//! [`glibc_static`] holds the few functions glibc leaves to each image.
+//!
 //! Sans-IO: bytes in, tables out, every name and section's bytes borrowed from the input in place.
 //! Every offset is bounds-checked before a read; a form the readers do not handle is refused by
 //! name, never guessed. The output is a function of the bytes alone: tables in file order,
@@ -29,6 +31,7 @@ extern crate std;
 pub mod ar;
 pub mod descriptor;
 pub mod elf;
+pub mod glibc_static;
 pub mod image;
 pub mod layout;
 pub mod libraries;
