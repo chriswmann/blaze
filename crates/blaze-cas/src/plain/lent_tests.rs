@@ -17,7 +17,7 @@ use super::super::{
     core::{PlainConfig, TAGS},
     driven::Driven,
 };
-use super::{Lent, LentPlant};
+use super::{Lent, LentPlant, Put};
 use crate::Key;
 
 const TAG: Tag = Tag(1);
@@ -472,4 +472,30 @@ fn needs_housekeeping_clean_and_each_trigger_condition() {
 
     // Trigger 4: expired retired file past GRACE_NS -> true.
     assert!(store.needs_housekeeping(after_compact + GRACE_NS), "retired file past grace triggers housekeeping");
+}
+
+/// A record no root names, swept while this process holds its segment mapped: read as before,
+/// but no longer held for anyone else, so a put of it is written again.
+#[test]
+fn a_record_swept_under_a_reader_is_read_still_and_written_again_by_a_put() {
+    let root = super::super::test_root();
+    let mut w = Driven::with(Sim::new(31, Faults::default()), Path::new("/sim"), reached_cfg(0, u64::MAX, &root), &root).expect("the writer opens");
+    for n in 0..10 {
+        w.put(key(n), Namespace::LOCAL, TAG, &value(n)).unwrap();
+    }
+    w.release_lease();
+    w.commit_with(&[]).unwrap();
+    let r = Driven::with(w.into_driver(), Path::new("/sim"), reached_cfg(1, u64::MAX, &root), &root).expect("the reader opens");
+    let lent = Lent::new(r, &root);
+    let early = lent.get(&key(3)).unwrap().expect("committed").bytes.as_ptr();
+    let slices = lent.compact_foreground(4).unwrap();
+    assert!(slices.iter().any(|it| it.segments > 0 && !it.aborted), "nothing was swept: {slices:?}");
+    let still = lent.get(&key(3)).unwrap().expect("read before the sweep, and after it");
+    assert_eq!((still.bytes, still.bytes.as_ptr()), (&value(3)[..], early));
+    assert!(!lent.holds(&key(3), &value(3)).unwrap(), "held for this process alone");
+    assert!(matches!(lent.put(&key(3), Namespace::LOCAL, TAG, &value(3)).unwrap(), Put::Written));
+    assert!(matches!(lent.put(&key(3), Namespace::LOCAL, TAG, &value(3)).unwrap(), Put::Same));
+    assert!(lent.put(&key(4), Namespace::LOCAL, TAG, b"other bytes").is_err(), "two values under one key");
+    lent.commit().unwrap();
+    assert!(lent.holds(&key(3), &value(3)).unwrap(), "committed again");
 }

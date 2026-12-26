@@ -162,6 +162,14 @@ impl<A: Allocator + Clone> Plain<A> {
         self.view.clear();
         self.view.extend((0..segs.len()).filter(|&row| segs[row].local && !dropped.contains(&segs[row].id)));
         self.view.sort_unstable_by(|&a, &b| segs[b].count.cmp(&segs[a].count).then(b.cmp(&a)));
+        self.unnamed.clear();
+        let mut named: Vec<u64, A> = Vec::with_capacity_in(self.view.len(), self.alloc.clone());
+        named.extend(self.view.iter().map(|&row| segs[row].id));
+        named.sort_unstable();
+        self.unnamed.extend((0..self.maps.len()).filter(|&at| {
+            let id = self.maps[at].seg().id;
+            named.binary_search(&id).is_err() && !self.rotted.contains(&id)
+        }));
         self.last_hit = None;
     }
 
@@ -286,6 +294,11 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Ok(probe);
                 }
             }
+            // Last, what this process mapped and a slice of another replaced since.
+            if let Some((map, entry)) = self.find_unnamed(*space, key) {
+                self.probes.probes += 1;
+                return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: *space, at: At::Mapped { map, entry } }));
+            }
             if every {
                 break;
             }
@@ -396,6 +409,16 @@ impl<A: Allocator + Clone> Plain<A> {
         self.checks.set(checks);
         let mapped = &self.maps[map];
         Got { tag: entry.tag, namespace: mapped.seg().namespace, bytes: mapped.payload(&entry) }
+    }
+
+    /// Whether the store holds what was found for every process: uncommitted here, or in a
+    /// segment this generation names. False for a record only this process can still read, which
+    /// a put must write again.
+    pub fn stands(&self, found: Found) -> bool {
+        match found.at {
+            At::Held => true,
+            At::Mapped { map, .. } => !self.unnamed.contains(&map),
+        }
     }
 
     /// Where what [`Plain::find`] found lies, for a `pread` into the caller's buffer; `None`

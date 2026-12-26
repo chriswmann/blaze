@@ -50,7 +50,7 @@ Proven 2026-12-08: a pure-Rust script's `OUT_DIR` and `rustc-cfg`, and a project
 serde_json, anyhow, thiserror, libc and clap, build and run with native scripts; a no-op rebuild
 stands on its certificate.
 
-Built 2026-12-08: the host's real pkg-config (`pins/clang.json` `host_tools`, `/usr/bin/pkgconf`)
+Built 2026-12-08: the host's real pkg-config (`pins/clang.json` `host_tools`, `/usr/bin/pkg-config`)
 runs inside the sandbox, and every file a run opens, looks at or lists outside its keyed folders
 is traced (seccomp user notification, `blaze_proc_macro::host_reads`) and held in the record as a
 `host:`/`host-list:` read, answered again by each command (`/blaze/facts/host/<subject>`).
@@ -63,7 +63,7 @@ Built 2026-12-08: a Linux `-l<name>` outside glibc's table (`Source::Host`) link
 `DT_SONAME` of `lib<name>.so`, looked for after the run in the script's own host
 `rustc-link-search` folders, then the pinned linker folders (`pins/clang.json`
 `library_folders`); each look is a `host:` read and the found name is held in the record's
-`sonames` (`bzbsout8`). The ladder takes a host search folder but looks for no archive in it.
+`sonames` (record format `bzbsout9`). The ladder takes a host search folder but looks for no archive in it.
 `blaze build --release` and `blaze run` of a project using openssl-sys link `libssl.so.3` and
 `libcrypto.so.3` and run; changing a library's soname reruns the script and relinks.
 
@@ -73,6 +73,18 @@ holds (`probe::print_cfg`); the child's `RUSTC_BOOTSTRAP=-1` prints a stable rel
 output matches the pinned rustc's on five targets. `--print target-features` is answered the same
 way (2026-12-25). Any other `--print`, or a flag that moves the
 cfgs, is refused and fails the run.
+
+Built 2026-12-25, for the crates of ordinary x86_64 projects (D236 to D240): a script may write in
+its own copy of its package and pass machine paths on through `DEP_*`; a macro's C library is
+absent by a stated `links` override; `env!("CARGO_MANIFEST_DIR")` in a script's crates is a
+folder opened at a numbered slot; a function a macro's module cannot have stops only the macro
+that calls it; a script run as a module may start `python3`. Stubs in a release build:
+`strings <exe> | grep 'called unbuilt function'` gives each one's reason.
+
+`harness/programs/` holds small programs, each with the output it must print, for shapes that
+once built wrongly on x86-64. Run them with a release blaze:
+`target/debug/programs '{"blaze": "<blaze>", "work": "<empty folder>"}'`
+(`scripts/src/bin/programs.rs`; CI runs it). Add one for each miscompile or stub fixed.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).

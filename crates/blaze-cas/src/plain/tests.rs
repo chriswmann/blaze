@@ -3697,6 +3697,51 @@ fn the_oracle_catches_a_segment_marked_scrubbed_before_its_walk_ends() {
     assert!(caught.is_some(), "no seed of 16 caught a segment marked scrubbed before its walk ended");
 }
 
+/// A process that mapped a sealed segment before another's pass retired it for a rotted record,
+/// then adopted a later generation: what it reads of the segment's rotted record, and of a whole
+/// one.
+fn read_after_anothers_scrub(plant: Plant) -> (bool, bool) {
+    let root = test_root();
+    let mut sim = Sim::new(5, Faults::default());
+    let mut ledger = Ledger::default();
+    let mut w = [Actor::new(cfg(0, 1, true, &root), &root, Plant::None)];
+    settle(&mut sim, &mut w);
+    let segment = commit_local(&mut sim, &mut w, 1..9, &mut ledger);
+    assert!(w[0].store.seal(&mut w[0].effects), "a tail to seal");
+    settle(&mut sim, &mut w);
+    let (row, bytes) = w[0].store.segment(segment).expect("named");
+    let index = row.run(bytes.expect("mapped here"));
+    let target = Entry::read(&index[..ENTRY]);
+    let bad = (1..9).find(|&n| key(n).0 == target.key).expect("the record's key");
+    let whole = (1..9).find(|&n| n != bad).expect("another record");
+    drop(w);
+    sim.crash();
+    let file = FileName::new(&format!("plain/seg-{segment:016x}")).expect("a name");
+    let was = sim.contents(&file)[target.at as usize];
+    sim.rot(&file, target.at, &[!was]);
+    let mut holder = [reader_with(&mut sim, 1, 2, plant, &root)];
+    let mut scrubber = [reader(&mut sim, 2, 2, &root)];
+    while let Some(slice) = scrubber[0].store.scrub_next(1, &mut scrubber[0].effects) {
+        settle(&mut sim, &mut scrubber);
+        if let Some(rot) = slice.rot {
+            assert_eq!(rot.key, key(bad));
+        }
+    }
+    assert!(named_lost(&scrubber[0].store).contains(&segment), "the pass lost the segment by name");
+    commit_local(&mut sim, &mut holder, 100..101, &mut ledger);
+    assert!(!holder[0].store.stands_at(&key(whole)), "the holder adopted the generation without the segment");
+    let read = |n: u32| holder[0].store.get(&key(n)).is_some();
+    (read(bad), read(whole))
+}
+
+/// A record in a segment another process retired is served by its CRC: a whole one is, a rotted
+/// one never. The control serves both.
+#[test]
+fn rot_another_process_retired_is_not_served_from_a_mapping_that_outlives_it() {
+    assert_eq!(read_after_anothers_scrub(Plant::None), (false, true));
+    assert_eq!(read_after_anothers_scrub(Plant::UnnamedUnchecked), (true, true));
+}
+
 /// A key every worker puts each round, with equal bytes.
 const SHARED: u32 = 900_000;
 

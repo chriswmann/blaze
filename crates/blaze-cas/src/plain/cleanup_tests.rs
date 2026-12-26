@@ -136,6 +136,9 @@ enum Job {
     /// targets: `true`, pointed at its first record; `false`, read as they are, or pointed so
     /// when they name nothing the store holds.
     Answer { root: String, records: Vec<u32>, points: Vec<(u32, bool)>, life_ns: u64, fold: bool },
+    /// A long command: puts what its view lacks of `records` as it opens and remembers the rest
+    /// as held, commits `stages` times under its lease, and only then roots them all.
+    Stages { root: String, records: Vec<u32>, stages: u32 },
     /// Commits `records` (taking a lease) and dies before any answer.
     Dies { records: Vec<u32> },
     /// The background gc a command leaves behind: `slices` slices, one after the other, each of
@@ -148,6 +151,7 @@ enum Step {
     Folding,
     Committing,
     Cleaning { left: u32 },
+    Staging { left: u32 },
     Done,
 }
 
@@ -241,6 +245,18 @@ fn commit(w: &mut World<'_>, p: &mut Proc<'_>) {
     }
 }
 
+/// A long command's commit before its answer: one record of its own, under its lease.
+fn stage(w: &mut World<'_>, p: &mut Proc<'_>, left: u32) {
+    let n = 7_000_000 + left;
+    if p.store.get(&key(n)).is_none() {
+        p.store.put(key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put");
+    }
+    if let Err(why) = p.store.commit(&[&p.points], w.sim.wall_ns(), &mut p.effects) {
+        w.errors.push(format!("a stage's commit was refused at once: {why}"));
+        p.step = Step::Done;
+    }
+}
+
 /// `p`'s next step, its store ready.
 fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
     if let Some(why) = p.store.broken() {
@@ -256,6 +272,17 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
                     p.store.slice_by(1, 1 << 10);
                     p.step = Step::Cleaning { left: *slices };
                     return;
+                }
+                Job::Stages { records, stages, .. } => {
+                    let (records, left) = (records.clone(), *stages);
+                    for n in records {
+                        w.model.insert(key(n), n);
+                        if p.store.get(&key(n)).is_none() {
+                            p.store.put(key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put");
+                        }
+                    }
+                    p.step = Step::Staging { left };
+                    return stage(w, p, left);
                 }
                 Job::Answer { root, records, points, life_ns, fold } => (records.clone(), points.clone(), Some((root.clone(), *life_ns, *fold))),
                 Job::Dies { records } => (records.clone(), Vec::new_in(Global), None),
@@ -322,6 +349,25 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
                 w.slices += 1;
             }
             p.step = Step::Done;
+        }
+        Step::Staging { left } => {
+            match p.store.take_committed() {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => w.errors.push(format!("a stage's commit failed: {why}")),
+                None => w.errors.push("a stage's commit ended with no outcome".to_owned()),
+            }
+            if left > 1 {
+                p.step = Step::Staging { left: left - 1 };
+                return stage(w, p, left - 1);
+            }
+            let Job::Stages { root, records, .. } = &p.job else { unreachable!("a long command's stage") };
+            let named: Vec<Key> = records.iter().map(|n| key(*n)).collect();
+            if let Some(n) = records.iter().find(|n| p.store.get(&key(**n)).is_none()) {
+                w.errors.push(format!("record {n}, held as the command opened, is absent as it answers"));
+            }
+            p.store.root_for(root, &named, ROOT_LIFE_NS).expect("a root");
+            p.store.release_lease();
+            commit(w, p);
         }
         Step::Cleaning { left } => {
             if let Some(slice) = p.store.take_sliced()
@@ -723,8 +769,9 @@ fn forty_histories_refuse_no_commit_and_a_carried_segment_named_as_a_retired_one
 
 /// One answer whose every record lies dead in one of many segments, committed while the gc the
 /// last command left behind takes those segments slice after slice: how many times it was
-/// refused, what does not read, and how many records it carried.
-fn answer_under_a_gc(seed: u64, lag: u32, plant: Plant, root: &Frame) -> (u32, Vec<String>, u64) {
+/// refused, what does not read, and how many records it carried. With `stages`, the answer is a
+/// long command's ([`Job::Stages`]).
+fn answer_under_a_gc(seed: u64, lag: u32, stages: u32, plant: Plant, root: &Frame) -> (u32, Vec<String>, u64) {
     let mut w = World::new(seed, Plant::None, root);
     let mut rng = Rng(seed);
     let mut every = Vec::new_in(Global);
@@ -739,7 +786,9 @@ fn answer_under_a_gc(seed: u64, lag: u32, plant: Plant, root: &Frame) -> (u32, V
     }
     w.plant = plant;
     w.lag = lag;
-    wave(&mut w, vec![answer("all".to_owned(), every, ROOT_LIFE_NS), Job::Cleans { slices: 40 }], None);
+    let long = Job::Stages { root: "all".to_owned(), records: every.clone(), stages };
+    let one = if stages == 0 { answer("all".to_owned(), every, ROOT_LIFE_NS) } else { long };
+    wave(&mut w, vec![one, Job::Cleans { slices: 40 }], None);
     let mut wrong = unreadable(&mut w);
     wrong.append(&mut w.errors);
     (w.swept_under, wrong, w.carried)
@@ -753,15 +802,35 @@ fn a_commit_outlasts_a_gc_that_sweeps_a_segment_of_its_a_round() {
     let (mut carried, mut planted) = (0, 0);
     for seed in 0..40 {
         for lag in [1, 8, 32] {
-            let (refused, wrong, records) = answer_under_a_gc(seed, lag, Plant::None, &root);
+            let (refused, wrong, records) = answer_under_a_gc(seed, lag, 0, Plant::None, &root);
             assert!(refused == 0 && wrong.is_empty(), "seed {seed}, lag {lag}: {refused} refused, {wrong:?}");
             carried += u32::from(records > 0);
-            planted += answer_under_a_gc(seed, lag, Plant::CarriesOnlySwept, &root).0;
+            planted += answer_under_a_gc(seed, lag, 0, Plant::CarriesOnlySwept, &root).0;
         }
     }
     assert!(carried > 60, "the gc swept under {carried} of 120 commits");
     assert!(planted > 60, "carrying only what was swept was refused {planted} of 120 times");
     println!("cleanup: 120 commits under a gc, {carried} carried records, none refused; planted CarriesOnlySwept: {planted} refused");
+}
+
+/// A long command found records as it opened, committed stages of its own while a gc swept their
+/// segments, and names them at its end: they read as they did, and are kept. Its view forgetting
+/// the segments its generation names no more, they are gone.
+#[test]
+fn what_a_command_read_is_there_as_it_answers_whatever_a_gc_swept_meanwhile() {
+    let root = test_root();
+    let (mut carried, mut planted) = (0, 0);
+    for seed in 0..40 {
+        for (lag, stages) in [(1, 2), (8, 4), (32, 1)] {
+            let (refused, wrong, records) = answer_under_a_gc(seed, lag, stages, Plant::None, &root);
+            assert!(refused == 0 && wrong.is_empty(), "seed {seed}, lag {lag}, {stages} stages: {refused} refused, {wrong:?}");
+            carried += u32::from(records > 0);
+            planted += u32::from(!answer_under_a_gc(seed, lag, stages, Plant::ForgetsUnnamed, &root).1.is_empty());
+        }
+    }
+    assert!(carried > 60, "the gc swept under {carried} of 120 commands");
+    assert!(planted > 60, "forgetting the unnamed segments was caught {planted} of 120 times");
+    println!("cleanup: 120 staged commands under a gc, {carried} carried records; planted ForgetsUnnamed caught in {planted}");
 }
 
 /// Twelve commands of two checkouts that each change half their records, then a wave of two

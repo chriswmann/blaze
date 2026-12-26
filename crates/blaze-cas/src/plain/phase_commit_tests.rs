@@ -358,7 +358,7 @@ fn stale_lease_does_not_block_tiered_compaction_and_preserves_leased_records_unt
         assert_eq!(gc.got(got).bytes, value(n).as_slice());
     }
     for &(_, k) in &dead_keys {
-        assert!(gc.get(&k).expect("get dead after expiry").is_none(), "expired dead lease's unrooted records must be swept");
+        assert!(!gc.core().stands_at(&k), "expired dead lease's unrooted records must be swept");
     }
 }
 

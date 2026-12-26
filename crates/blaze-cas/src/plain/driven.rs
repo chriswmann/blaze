@@ -574,6 +574,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.got(found)
     }
 
+    /// Whether what was found is in the store for every process ([`Plain::stands`]).
+    pub fn stands(&self, found: Found) -> bool {
+        self.core.stands(found)
+    }
+
     pub fn has(&mut self, key: &Key) -> Result<bool, StoreError> {
         Ok(self.get(key)?.is_some())
     }

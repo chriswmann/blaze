@@ -533,7 +533,7 @@ fn indexed_roots_charge_shared_records_to_newest_root() {
         assert_eq!(got.bytes, value(id, 2500, &root).as_slice());
     }
     for id in [10u32, 11] {
-        assert!(gc.get(&key(id)).is_none(), "old-only record {id} must be reclaimed");
+        assert!(!gc.stands_at(&key(id)), "old-only record {id} must be reclaimed");
     }
 }
 
@@ -578,7 +578,7 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
     let (_, evicted) = compact_until_clean(&mut sim, &mut gc, 16);
     assert!(evicted >= 2, "GC evicted oldest roots: {evicted}");
     assert!(gc.root_named("c0").is_none(), "c0 evicted by GC");
-    assert!(gc.get(&key(0)).is_none(), "record 0 swept by GC");
+    assert!(!gc.stands_at(&key(0)), "record 0 swept by GC");
 
     // Lock-free reader STILL reads every single pre-eviction record intact with zero locks!
     for id in 0..5u32 {
@@ -687,7 +687,7 @@ fn carry_skipped_control_catches_concurrent_eviction_hole() {
 
     let mut gc = open_whole(&mut sim, 31, 1, CAP, false, Plant::None, &root);
     compact_until_clean(&mut sim, &mut gc, 16);
-    assert!(gc.get(&key(0)).is_none(), "record 0 swept");
+    assert!(!gc.stands_at(&key(0)), "record 0 swept");
 
     writer.release_lease();
     commit_ok(&mut sim, &mut writer);

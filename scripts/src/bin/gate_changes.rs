@@ -35,6 +35,8 @@ const SCRIPT: &str = "gate_changes.py";
 const CODE: &[&str] = &[
     // The workspace's crates, with their test data.
     "crates/",
+    // The programs the merge gate builds and runs (scripts/src/bin/programs.rs).
+    "harness/programs/",
     // The patched crates of [patch.crates-io].
     "vendor/",
     // ix's linter and rewriter, workspace members.

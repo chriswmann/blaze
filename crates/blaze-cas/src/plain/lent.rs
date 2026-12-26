@@ -727,6 +727,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let Some(found) = inner.store.get(key).map_err(stopped("checking whether a record is held"))? else {
             return Ok(false);
         };
+        if !inner.store.stands(found) {
+            return Ok(false);
+        }
         let got = inner.store.got(found);
         if got.tag == ReservedTag::Pointer.tag() {
             return Err(LentError::PointerTag { key: *key });
@@ -766,12 +769,15 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         if let Some(found) = inner.store.get(key).map_err(stopped("checking a put against the store"))? {
             let got = inner.store.got(found);
-            if parts_equal(got.bytes, parts) && got.tag == tag {
+            if !parts_equal(got.bytes, parts) || got.tag != tag {
+                let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                return Err(held.against(key, namespace, tag, &joined(parts, &self.alloc)));
+            }
+            // One readable here alone (its segment was swept since) is written again.
+            if inner.store.stands(found) {
                 inner.counts.puts_same += 1;
                 return Ok(Put::Same);
             }
-            let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
-            return Err(held.against(key, namespace, tag, &joined(parts, &self.alloc)));
         }
         let (place, block, len) = self.copy_in(inner, key, tag, parts)?;
         let at = PutAt { place, block, len, tag, namespace, order: inner.order.len() as u32 };

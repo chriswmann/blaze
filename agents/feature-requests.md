@@ -1471,3 +1471,21 @@ crate that showed it.
   saves no local it names"). blaze-lir's split took a slot whose address escapes ANYWHERE as read after a
   suspension; the flow layer, which owns the question, follows paths and scopes. The split does too now,
   while the slot's storage lasts (`escaped_into_a_suspend`). Program: `harness/programs/locals-borrowed-beside-an-await`.
+- **Open: compiled proc macros and build scripts are never let go of** (`~/.blaze/v2/{proc-macro,build-script}/
+  {modules,compiled}`): each blaze binary compiles its own set, and `blaze gc` looks at the store only. After
+  about forty builds of blaze over thirty projects they held 11 GB in 4,000 folders. Wanted: they are roots of
+  the store like any other record, so that one budget and one gc cover them.
+- **Open: `blaze gc` cannot help on a full disk.** A slice writes its copy before it retires what it replaces,
+  and a retired file waits out its grace, so a gc begun with 4 GB free ended at 0 with "No space left on
+  device" and nothing freed. Wanted: a gc that first unlinks what needs no copy (retired, wholly dead), and
+  plans its slices within the space there is.
+- **Fixed 2026-12-26: a command forgot what it had read once another process's gc swept it.** A
+  command finds a record as it starts, so it does not put it again. No root or lease keeps that
+  record, another process's gc sweeps its segment, and the command's next commit adopts a
+  generation without it. The file was still mapped, but lookups walked only the named segments, so
+  the command failed with "a names record its page lists is not in the store" (seen once in a survey,
+  beside the gc of the build before it). Lookups now end with the mapped segments no generation
+  names (`Plain::find_unnamed`), each hit checked against its CRC in case the segment was retired
+  for rot; a put does not count such a record as held, and the commit that roots it carries it.
+  Limit: these segments have no Bloom filter in the lookup, so each absent key costs one binary
+  search in each of them.

@@ -1266,6 +1266,13 @@ pub(crate) enum Plant {
     /// Every round of a commit's carry takes only what slices swept since the last, so a gc
     /// that sweeps another of its segments each round outlasts it (cleanup_tests).
     CarriesOnlySwept,
+    /// A segment another process's slice replaced is read no more once a later generation is
+    /// adopted, though it is mapped: what a command read there before a commit of its own is
+    /// absent after it (cleanup_tests).
+    ForgetsUnnamed,
+    /// A record in a segment named no more is served without its CRC compared: one that rotted,
+    /// and was retired for it by another process, is read (tests).
+    UnnamedUnchecked,
     /// Reach takes an indexed root's record as a plain root's: the indexes it names are live,
     /// the keys they hold are not (index_tests).
     IndexNotFollowed,
@@ -2364,6 +2371,11 @@ pub struct Plain<A: Allocator + Clone> {
     /// This generation's local rows not lost, as indices into `manifest.segments`, in probe
     /// order (largest first, ties newest first: [`Plain::order_view`]). A row may be unmapped.
     pub(super) view: Vec<usize, A>,
+    /// The proved segments mapped here (indices into `maps`) that this generation names no more:
+    /// a slice of another process replaced them since. What a command read there it may still
+    /// name, so a read finds it after every named row ([`Plain::find_ever`]), and the commit that
+    /// roots it carries it forward ([`Plain::carry`]). A put never takes one for held.
+    pub(super) unnamed: Vec<usize, A>,
     /// Earlier-boot unsealed segments a probe mapped, length checked, not yet proved: each is
     /// checked whole at its first hit, or by [`Plain::map_all`] (probe.rs).
     unchecked: BTreeMap<u64, Unverified>,
@@ -2388,6 +2400,8 @@ pub struct Plain<A: Allocator + Clone> {
     /// segments lost, files named by no generation.
     checked: BTreeSet<u64>,
     dropped: BTreeSet<u64>,
+    /// Every segment this process ever lost: never read again, named or not ([`Plain::unnamed`]).
+    pub(super) rotted: BTreeSet<u64>,
     orphans: Vec<(u64, bool), A>,
     /// The segments this open found lost, with why: the next flip marks the rows that retire
     /// them "lost, not yet reported" in the same manifest ([`Retired::lost`]).
@@ -2842,6 +2856,7 @@ impl<A: Allocator + Clone> Plain<A> {
             reach_epoch: 0,
             reach_cache: None,
             view: Vec::new_in(a()),
+            unnamed: Vec::new_in(a()),
             unchecked: BTreeMap::new(),
             eager: false,
             opened_ns: 0,
@@ -2849,6 +2864,7 @@ impl<A: Allocator + Clone> Plain<A> {
             roots_pending: Vec::new_in(a()),
             checked: BTreeSet::new(),
             dropped: BTreeSet::new(),
+            rotted: BTreeSet::new(),
             orphans: Vec::new_in(a()),
             marks: Vec::new_in(a()),
             unreported: Vec::new_in(a()),
@@ -3704,6 +3720,32 @@ impl<A: Allocator + Clone> Plain<A> {
         })
     }
 
+    /// [`Plain::find_in`], then the segments mapped here that this generation names no more: a
+    /// record this process may have read, whose segment another process's slice has swept since.
+    fn find_ever(&self, spaces: &[Namespace], key: &Key) -> Option<(usize, Entry)> {
+        self.find_in(spaces, key).or_else(|| spaces.iter().find_map(|space| self.find_unnamed(*space, key)))
+    }
+
+    /// `key` in a segment of `space` mapped here and named no more. Never a pointer: its value is
+    /// what the named rows hold, or nothing. Its bytes are checked against their CRC: another
+    /// process may have retired the segment because a record in it rotted.
+    pub(super) fn find_unnamed(&self, space: Namespace, key: &Key) -> Option<(usize, Entry)> {
+        if self.plant() == Plant::ForgetsUnnamed {
+            return None;
+        }
+        self.unnamed
+            .iter()
+            .filter(|&&at| self.maps[at].seg().namespace == space)
+            .find_map(|&at| self.probe(at, key))
+            .filter(|(at, entry)| !ReservedTag::Pointer.is(entry.tag) && (record_crc(&entry.key, entry.tag, self.maps[*at].payload(entry)) == entry.crc || self.plant() == Plant::UnnamedUnchecked))
+    }
+
+    /// Whether every process can find `key` in a namespace this one reads: it is held here
+    /// uncommitted, or a segment this generation names holds it.
+    pub fn stands_at(&self, key: &Key) -> bool {
+        self.cfg.reads.iter().any(|space| self.held_in(*space, key).is_some()) || self.find_in(&self.cfg.reads, key).is_some()
+    }
+
     fn probe(&self, at: usize, key: &Key) -> Option<(usize, Entry)> {
         let run = self.maps[at].run();
         format::find(run, &key.0).map(|i| (at, Entry::read(&run[i * ENTRY..(i + 1) * ENTRY])))
@@ -3724,7 +3766,7 @@ impl<A: Allocator + Clone> Plain<A> {
             if let Some(got) = self.held_get(*space, key) {
                 return Some(got);
             }
-            if let Some((at, entry)) = self.find_in(core::slice::from_ref(space), key)
+            if let Some((at, entry)) = self.find_ever(core::slice::from_ref(space), key)
                 && let Some(mapped) = self.maps.get(at)
             {
                 let mut checks = self.checks.get();
@@ -7098,7 +7140,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
         for root in &sets {
             if !prior_direct.contains_key(&root.0.0)
-                && let Some((at, _)) = self.find_in(&[Namespace::LOCAL], root)
+                && let Some((at, _)) = self.find_ever(&[Namespace::LOCAL], root)
                 && let Some(map) = self.maps.get(at)
             {
                 pending.insert(root.0.0, map.seg().id);
@@ -7116,7 +7158,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         pending.remove(&bytes);
                         continue;
                     }
-                    if let Some((at, _)) = self.find_in(&[Namespace::LOCAL], &Key(ContentId(bytes))) {
+                    if let Some((at, _)) = self.find_ever(&[Namespace::LOCAL], &Key(ContentId(bytes))) {
                         set_index_checks += 1;
                         if !other_followed_loaded {
                             if set_index_checks <= 32 {
@@ -7155,7 +7197,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         if prior_diff_keys.contains_key(&key_bytes) || prior_direct.contains_key(&key_bytes) {
                             continue;
                         }
-                        if let Some((at, _)) = self.find_in(&[Namespace::LOCAL], &Key(ContentId(key_bytes)))
+                        if let Some((at, _)) = self.find_ever(&[Namespace::LOCAL], &Key(ContentId(key_bytes)))
                             && let Some(map) = self.maps.get(at)
                         {
                             pending.insert(key_bytes, map.seg().id);
@@ -7168,7 +7210,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     if prior_direct.contains_key(&bytes) || prior_diff_keys.contains_key(&bytes) {
                         continue;
                     }
-                    if let Some((at, _)) = self.find_in(&[Namespace::LOCAL], &Key(ContentId(bytes)))
+                    if let Some((at, _)) = self.find_ever(&[Namespace::LOCAL], &Key(ContentId(bytes)))
                         && let Some(map) = self.maps.get(at)
                     {
                         pending.insert(bytes, map.seg().id);
@@ -7304,7 +7346,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if self.carried_in_commit.as_ref().is_some_and(|done| done.binary_search(&k).is_ok()) {
                     return;
                 }
-                if let Some((at, _)) = self.find_in(&[Namespace::LOCAL], &Key(k))
+                if let Some((at, _)) = self.find_ever(&[Namespace::LOCAL], &Key(k))
                     && let Some(map) = self.maps.get(at)
                 {
                     let seg_id = map.seg().id;
@@ -8403,7 +8445,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut out = Batch::new(Namespace::LOCAL);
         for &(segment, key) in carrying.iter() {
             // Each key once: `reused` lists it with the one segment its lookup found.
-            let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(key)) else {
+            let Some((at, entry)) = self.find_ever(&[Namespace::LOCAL], &Key(key)) else {
                 // Not mapped here any more: nothing to carry from. The typed stop.
                 return self.commit_refused(StoreError::SweptUnder { key, segment, why: Swept::Unmapped.what() }, roots);
             };
@@ -8636,6 +8678,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// retires it (a later open's report of the mark says [`LostMark::why`]).
     fn lose(&mut self, seg: Segment, file: FileName, kind: LostKind, why: String) {
         self.dropped.insert(seg.id);
+        self.rotted.insert(seg.id);
         self.invalidate_reach();
         self.marks.push((seg.id, LostMark { kind, records: Some(seg.count) }));
         self.unreported.push(seg.id);
