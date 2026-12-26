@@ -1,0 +1,7 @@
+"W0a rest" Ok((" rest", "W0a"))
+"W7c;" Ok((";", "W7c"))
+"W13d" Ok(("", "W13d"))
+"LAST one" Ok((" one", "LAST"))
+"LASTone" Err("LASTone")
+"W5bx" Err("W5bx")
+"none" Err("none")

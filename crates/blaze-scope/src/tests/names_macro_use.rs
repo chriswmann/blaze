@@ -148,6 +148,53 @@ fn a_macro_use_crates_root_reexport_is_imported() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// `k1` names `k0`'s `vec` for itself alone: a private import of its root enters the prelude of a
+/// crate that `#[macro_use]`s it (rustc's `private_macro_use`, capped in a dependency), after every
+/// crate that names it publicly: beside `k3`, whose `vec` is its own, `k3`'s is meant whichever is
+/// written first.
+#[test]
+fn a_private_import_of_a_macro_use_crates_root_comes_last() {
+    const PRIVATE: &str = "#![no_core]
+use k0::vec;
+#[macro_export]
+macro_rules! eprintln { () => {} }
+";
+    static ALONE: Texts = Texts(&[&[("/k0/lib.rs", K0)], &[("/k1/lib.rs", PRIVATE)], &[("/k2/lib.rs", K2)]]);
+    let (fresh, read, [k0, _, k2]) = solved(&ALONE);
+    let [want, _] = macro_at(&fresh, &read, k0, "vec");
+    for (side, got) in ["fresh", "records"].into_iter().zip(macro_at(&fresh, &read, k2, "vec")) {
+        assert_eq!(got.map(|r| r.def), want.map(|r| r.def), "`vec` from k2's root ({side})");
+    }
+    static FIRST: Texts = Texts(&[
+        &[("/k0/lib.rs", K0)],
+        &[("/k1/lib.rs", PRIVATE)],
+        &[("/k3/lib.rs", K0)],
+        &[("/k2/lib.rs", "#![no_core]\n#[macro_use]\nextern crate k1;\n#[macro_use]\nextern crate k3;\nvec!();\n")],
+    ]);
+    static LAST: Texts = Texts(&[
+        &[("/k0/lib.rs", K0)],
+        &[("/k1/lib.rs", PRIVATE)],
+        &[("/k3/lib.rs", K0)],
+        &[("/k2/lib.rs", "#![no_core]\n#[macro_use]\nextern crate k3;\n#[macro_use]\nextern crate k1;\nvec!();\n")],
+    ]);
+    for texts in [&FIRST, &LAST] {
+        let bump = super::SyncFrame::leaked();
+        let g = bump.alloc();
+        let inputs = [
+            input("k0", "/k0/lib.rs", &[]),
+            input("k1", "/k1/lib.rs", &[("k0", 0)]),
+            input("k3", "/k3/lib.rs", &[]),
+            input("k2", "/k2/lib.rs", &[("k1", 1), ("k3", 2)]),
+        ];
+        let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), texts, &Serial, &Ready::serial(WAIT), bump).unwrap_or_else(|e| panic!("solve: {e:?}"));
+        let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
+        assert!(all.iter().all(|c| c.notes.is_empty()), "notes");
+        let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
+        let at = |module| path(&fresh, module, Namespace::Macros, Written { kind: PathKind::Plain, segments: &["vec"][..] }, g).map(|r| r.def);
+        assert_eq!(at(fresh.root(3)), at(fresh.root(2)), "k3's own `vec`");
+    }
+}
+
 /// 3. CONTROL: without `k1`'s `pub use k0::vec;` nothing imports `vec`, and `eprintln` still is.
 #[test]
 fn control_without_the_reexport_vec_is_not_found() {

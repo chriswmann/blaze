@@ -22,8 +22,9 @@ use crate::scope::{Binding, Entry, Target};
 use crate::{At, BodyFacts, Construct, Lower, LowerError, MOST_POSITIONS};
 
 impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
-    fn edition_2024(&self) -> bool {
-        matches!(self.body.edition, Edition::E2024)
+    /// Whether `e`'s first word is of edition 2024: a macro's is of its crate's edition.
+    fn edition_2024(&self, e: ExprId) -> bool {
+        matches!(self.body.expr_edition(e), Edition::E2024)
     }
 
     /// `{ stmts; tail }` into `dest`. A block a `break` names is a target: its exit is after it.
@@ -41,7 +42,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             self.stmt(s, e)?;
         }
         match tail {
-            Some(t) if self.edition_2024() => {
+            Some(t) if self.edition_2024(e) => {
                 self.open();
                 self.lower_into(dest, t)?;
                 self.close(span)?;
@@ -341,7 +342,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     ) -> Result<(), LowerError> {
         if self.cond_has_let(cond)? {
             let links = self.links_of(cond)?;
-            if !self.edition_2024()
+            if !self.edition_2024(e)
                 && let [only] = links.as_slice()
                 && let Expr::Let { pat, init } = self.expr(*only)?
             {
@@ -407,7 +408,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         self.emit_exit(tm, span)?;
         self.goto(join, span);
         self.b.start(eb);
-        if self.edition_2024() {
+        if self.edition_2024(e) {
             self.emit_exit(tm, span)?;
             self.else_into(dest, e, else_)?;
         } else {

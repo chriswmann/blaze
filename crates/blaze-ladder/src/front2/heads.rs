@@ -3275,7 +3275,9 @@ fn bad(key: LibKey) -> impl Fn(Why) -> HeadError {
 /// `Preds::impl_bounds` from this list and the binding lowers to its `Param(i)` through
 /// `env.anon`. A binding's type follows the path's type arguments, which is text order: a
 /// binding is written after every argument of its segment, and only on a trait path's last
-/// segment. Not walked to, so refused where made ("an `impl Trait` type outside a fn's
+/// segment. One in a declared parameter's own bound (`fn with<I: IntoIterator<Item = impl
+/// Into<String>>>(..)`, polars' `CloudOptions::with_aws`) is one too, and comes before those of
+/// the parameters; one in a `where` clause is E0562. Not walked to, so refused where made ("an `impl Trait` type outside a fn's
 /// parameters and return type"): an `impl` in a parenthesized `Fn(..) -> ..` bound, in a
 /// binding's own arguments (`Out<impl X> = Y`) or under an associated type bound
 /// (`Item: Into<impl X>`). Note: `impl Into<impl Show>` is accepted here and refused by rustc
@@ -3286,6 +3288,20 @@ pub(super) fn anon_params(v: &View<'_>, base: u32, out: &mut blaze_own::Vec<(lf:
     for &n in v.rows(v.list(head::PARAMS))?.iter().rev() {
         todo.extend(lf::Param::decode(n)?.ty);
     }
+    // The declared parameters' own bounds come before the parameters in the text. A bound that
+    // writes no `impl` is not walked: `bound_path_kids` refuses forms a declared bound may have.
+    for &n in v.rows(v.list(head::GENERICS))? {
+        let lf::GenericParam::Type { bounds, .. } = lf::GenericParam::decode(n)? else { continue };
+        for &b in v.rows(bounds)? {
+            if let lf::Bound::Trait { ty, .. } = lf::Bound::decode(b)?
+                && v.text_at(v.type_range(ty)?)?.contains("impl")
+                && !super::bound_kids::bound_path_kids(v, ty, &mut kids)?
+            {
+                kids.push(ty);
+            }
+        }
+    }
+    todo.extend(kids.iter().rev().copied());
     while let Some(t) = todo.pop() {
         kids.clear();
         if let lf::TypeRef::Impl(bounds) = v.ty(t)? {

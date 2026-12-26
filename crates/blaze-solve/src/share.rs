@@ -54,7 +54,7 @@ use crate::term::Certainty;
 
 /// The solver's code id in every shared key: bumped with any change to what a goal answers or
 /// to the key's layout, so a table never serves an answer of other rules (rule 52).
-pub const SOLVER_CODE_ID: u32 = 1;
+pub const SOLVER_CODE_ID: u32 = 2;
 
 /// The most words a shared key holds (rule 18): an environment and a goal of
 /// `canon::MAX_WORDS` each.

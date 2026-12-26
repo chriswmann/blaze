@@ -1,0 +1,5 @@
+[package]
+name = "closures-nested-in-closures-types"
+version = "0.1.0"
+edition = "2021"
+[workspace]

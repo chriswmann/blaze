@@ -472,22 +472,10 @@ pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: 
         let joined = |rel: &str, name: &str| if rel.is_empty() { name.to_owned() } else { format!("{rel}/{name}") };
         let from_text = joined(&out_rel, &file.name);
         let from = bstd::path::Path::new(&from_text).map_err(|_| named("not a relative path".to_owned()))?;
-        let opened = root.open_read(&cx, &from).map_err(|e| named(e.to_string()))?;
-        let mut sha = blaze_sha256::Sha256::new();
-        let mut at = 0u64;
-        loop {
-            chunk.clear();
-            let n = opened.read_at(&cx, at, CHUNK, &mut chunk).map_err(|e| named(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            sha.update(chunk.as_slice());
-            at += n as u64;
-        }
+        let (sha256, at) = digest_of(&root, &cx, &from, &mut chunk).map_err(|e| named(e.to_string()))?;
         if at != file.len {
             return Err(named(format!("it was listed with {} bytes and read with {at}: it changed after its script ended", file.len)));
         }
-        let sha256 = sha.finish();
         let to_text = joined(&area_rel, &blaze_hex::Hex(&sha256).to_string());
         let to = bstd::path::Path::new(&to_text).map_err(|_| named(format!("{to_text}: not a relative path")))?;
         match root.stat(&cx, &to).map_err(|e| named(e.to_string()))? {
@@ -658,6 +646,33 @@ pub(crate) fn remove(folder: &str, name: &str) -> Result<(), NativeScriptError> 
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     let path = bstd::path::Path::new(name).map_err(|_| failed(format!("{name}: not a relative path")))?;
     root.remove(&cx, &path, Durable::No).map_err(|e| failed(format!("{name}: {e}")))
+}
+
+/// The SHA-256 of `path` under `root` and its length, read [`CHUNK`] at a time into `chunk`.
+fn digest_of(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, cx: &bstd::cx::Cx, path: &bstd::path::Path, chunk: &mut bstd::mem::Bytes<'_>) -> Result<([u8; 32], u64), bstd::fs::FsError> {
+    let opened = root.open_read(cx, path)?;
+    let mut sha = blaze_sha256::Sha256::new();
+    let mut at = 0u64;
+    loop {
+        chunk.clear();
+        let n = opened.read_at(cx, at, CHUNK, chunk)?;
+        if n == 0 {
+            return Ok((sha.finish(), at));
+        }
+        sha.update(chunk.as_slice());
+        at += n as u64;
+    }
+}
+
+/// The SHA-256 of the file `name` in `folder`, whatever its length (the shelf's `lld` is 213 MB):
+/// streamed, never held whole.
+pub(crate) fn digest_file(folder: &str, name: &str) -> Result<[u8; 32], std::string::String> {
+    let (io, root) = native_world(Path::new(folder)).map_err(|e| e.to_string())?;
+    let mem = io.mem().ok_or("the world over it offers no memory to stream a digest through")?;
+    let arena = mem.arena(DIGEST_ARENA_NAME, DIGEST_ARENA).map_err(|e| format!("{e:?}"))?;
+    let cx = io.cx(Duration::from_secs(600), TASK_FRAME).map_err(|_| "its world stopped".to_owned())?;
+    let path = bstd::path::Path::new(name).map_err(|_| "not a relative path".to_owned())?;
+    digest_of(&root, &cx, &path, &mut arena.bytes()).map(|(sha256, _)| sha256).map_err(|e| e.to_string())
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

@@ -1466,10 +1466,10 @@ fn declared_all_toolchain(declared: &DeclaredList<'_>, ids: &dyn BodyIds) -> boo
 
 /// Maximum body-local keys and same-crate declarer enclosers tracked for one walked row
 /// (`const_eval_select!` -> `is_null::runtime`, `thread_local!` closures, nested `fn`s).
-pub const MAX_LOCAL_ENCLOSERS: usize = 8;
+pub const MAX_LOCAL_ENCLOSERS: usize = 16;
 
 /// Body-local item keys (`LibKey::INNER` set) in a row's tabled key or generic arguments together
-/// with their outermost-first same-crate declarer chain from [`Walk::declarer`].
+/// with the bodies that may have written them ([`local_enclosers_of`]).
 #[derive(Clone, Copy)]
 pub struct LocalEnclosers {
     pub locals: [ItemKey; MAX_LOCAL_ENCLOSERS],
@@ -1497,15 +1497,53 @@ impl LocalEnclosers {
     pub fn enclosers(&self) -> &[ItemKey] {
         self.items.get(..self.len).unwrap_or(&[])
     }
+
+    fn push_encloser(&mut self, item: ItemKey) {
+        if !self.enclosers().contains(&item)
+            && let Some(slot) = self.items.get_mut(self.len)
+        {
+            *slot = item;
+            self.len += 1;
+        }
+    }
+}
+
+/// The most declarers one item's writer is looked for through: a chain of calls that hand an
+/// item on (a parallel iterator's, `bridge` to `join_context` and round again) is this long at most
+/// before a search of the crate answers instead.
+const MOST_HOPS: usize = 1 << 12;
+
+/// The row whose body wrote the local item `key`, for a row at or below it: the nearest declarer
+/// whose own instance does not mention `key`. Every row between was handed it in its generic
+/// arguments. (A local item a callee hands back in an opaque type has no such writer above it: the
+/// row found then writes no such item, which [`LazyProgram::prepare_local`] passes over.)
+///
+/// [`LazyProgram::prepare_local`]: crate::front2::program::lazy::LazyProgram
+fn writer_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> Option<usize> {
+    let mut cur = row;
+    for _ in 0..MOST_HOPS {
+        cur = walk.declarer(cur)?;
+        let mut mentions = walk.tabled(cur) == key;
+        let name = walk.name(cur);
+        if !mentions && !name.is_empty() {
+            let _ = each_item(name, |k| mentions |= k == key);
+        }
+        if !mentions {
+            return Some(cur);
+        }
+    }
+    None
 }
 
 /// Collects any body-local keys (`LibKey::INNER` set) in `key` or the encoded generic arguments of
-/// `row`, together with their outermost-first same-crate declarer chain from [`Walk::declarer`]
-/// (fast-path returns empty in ~20 ns when no key is local).
+/// `row`, with the bodies that may have written them: for each, outermost first, the bodies its
+/// writer ([`writer_of`]) is itself declared in, and the writer; then the nearest declarers of the
+/// same crate. (Fast-path returns empty in ~20 ns when no key is local.)
 pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnclosers {
+    use crate::front2::program::lazy::typed::is_local;
     let mut out = LocalEnclosers::default();
     let mut push_local = |k: ItemKey| {
-        if crate::front2::program::lazy::typed::is_local(k)
+        if is_local(k)
             && !out.locals().contains(&k)
             && let Some(slot) = out.locals.get_mut(out.locals_len)
         {
@@ -1521,26 +1559,45 @@ pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnc
     if out.locals_len == 0 {
         return out;
     }
-    let mut cur = row;
-    let mut hops = 0usize;
-    while let Some(parent) = walk.declarer(cur) {
-        hops += 1;
-        if hops > MAX_LOCAL_ENCLOSERS * 2 || out.len >= MAX_LOCAL_ENCLOSERS {
-            break;
+    let locals = out.locals;
+    for &local in locals.iter().take(out.locals_len) {
+        let mut chain = [ItemKey(0); MAX_LOCAL_ENCLOSERS];
+        let mut len = 0usize;
+        let (mut at, mut item) = (row, local);
+        while let Some(writer) = writer_of(walk, at, item)
+            && let Some(slot) = chain.get_mut(len)
+        {
+            (at, item) = (writer, walk.tabled(writer));
+            *slot = item;
+            len += 1;
+            if !is_local(item) {
+                break;
+            }
         }
+        for &item in chain.iter().take(len).rev() {
+            out.push_encloser(item);
+        }
+    }
+    // The nearest declarers of a local's crate, outermost first, in the room left.
+    let mut near = [ItemKey(0); MAX_LOCAL_ENCLOSERS];
+    let mut len = 0usize;
+    let mut cur = row;
+    for _ in 0..MAX_LOCAL_ENCLOSERS * 2 {
+        let Some(parent) = walk.declarer(cur) else { break };
         let tabled = walk.tabled(parent);
         let prefix = tabled.0 >> 64;
         if out.locals().iter().any(|l| (l.0 >> 64) == prefix && *l != tabled)
             && !out.enclosers().contains(&tabled)
-            && let Some(slot) = out.items.get_mut(out.len)
+            && !near[..len].contains(&tabled)
+            && out.len + len < MAX_LOCAL_ENCLOSERS
         {
-            *slot = tabled;
-            out.len += 1;
+            near[len] = tabled;
+            len += 1;
         }
         cur = parent;
     }
-    if let Some(slice) = out.items.get_mut(..out.len) {
-        slice.reverse();
+    for &item in near[..len].iter().rev() {
+        out.push_encloser(item);
     }
     out
 }
@@ -1648,6 +1705,38 @@ mod tests {
         fn make_thread_local(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
             panic!("the five-instance model declares no thread-local");
         }
+    }
+
+    /// An item a macro wrote in `writer`'s body, handed as a type argument down forty calls of its
+    /// own crate: its writer is found from the last of them, and a writer that is itself local
+    /// brings the body it lies in first. Control: a walk of the nearest declarers alone, sixteen
+    /// deep, stops short of both.
+    #[test]
+    fn the_writer_of_a_local_item_is_found_through_any_depth_of_calls() {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let inner = u128::from_be_bytes([0, 0, 0, 0, 0, 0, 0, 0, blaze_id::ItemKey::INNER, 0, 0, 0, 0, 0, 0, 0]);
+        const LIB: u128 = 7 << 64;
+        let (outer, writer, item) = (LIB | 1, LIB | inner | 2, LIB | inner | 3);
+        let mut walk = Walk::new_in(alloc);
+        let mut at = None;
+        let calls = [(MAIN, None), (outer, None), (writer, None)].into_iter().chain((0..40).map(|n| (LIB | (100 + n), Some(item))));
+        for (tabled, arg) in calls {
+            let mut name: AVec<'_, u8> = Vec::new_in(alloc);
+            name_of(tabled, arg, &mut name);
+            let entry = (ItemKey(tabled), name.as_slice());
+            at = Some(match at {
+                None => walk.root::<()>(entry, 64).expect("the root"),
+                Some(by) => walk.root_from::<()>(by, entry, 64).expect("a call"),
+            });
+        }
+        let last = at.expect("the last call");
+        let found = local_enclosers_of(&walk, last, walk.tabled(last));
+        assert_eq!(found.locals(), [ItemKey(item)]);
+        assert_eq!(&found.enclosers()[..2], [ItemKey(outer), ItemKey(writer)]);
+        assert_eq!(writer_of(&walk, last, ItemKey(item)).map(|row| walk.tabled(row)), Some(ItemKey(writer)));
+        assert!(!found.enclosers()[2..].iter().any(|k| [outer, writer].contains(&k.0)), "the nearest alone do not reach it");
     }
 
     /// The statics model: `main` (crate `app`) names static `S` (crate `app`), whose value

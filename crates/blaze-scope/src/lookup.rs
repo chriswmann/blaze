@@ -820,7 +820,11 @@ impl<'a, N: Name> Resolver<'a, N> {
                 }
             }
             if lq.ns == Namespace::Macros {
+                // The latest crate whose binding this module may name; else the first whose root
+                // names it privately, which rustc's `private_macro_use` lint lets a dependency
+                // use (num-bigint-dig's `vec!`, smallvec's `use alloc::vec`).
                 let mut r = Res::None;
+                let mut private = Res::None;
                 for entry in self.macro_use.iter().rev() {
                     if !entry.allows(lq.name.as_ref()) {
                         continue;
@@ -828,11 +832,15 @@ impl<'a, N: Name> Resolver<'a, N> {
                     match self.layer_name(entry.root, Namespace::Macros, lq.name, Layer::MacroUsePrelude, env, sink) {
                         Res::None => {}
                         Res::Found(hit) if !matches!(hit.def.kind, DefKind::Macro(s) if s.in_macro_use_prelude()) => {}
+                        Res::Found(hit) if !hit.vis.visible_from(self.asker()) => private = Res::Found(hit),
                         other => {
                             r = other;
                             break;
                         }
                     }
+                }
+                if matches!(r, Res::None) {
+                    r = private;
                 }
                 if let Some(stop) = self.layer(r, &lq, &mut inner, &mut undet, sink) {
                     return stop;

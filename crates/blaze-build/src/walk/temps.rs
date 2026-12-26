@@ -346,7 +346,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn scan_temp_scopes(&mut self) -> Result<(), BuildError> {
         let body = self.body;
         self.scope_at(body.root)?;
-        for x in body.exprs.iter() {
+        for (e, x) in (0u32..).map(ExprId).zip(body.exprs.iter()) {
             match *x {
                 Expr::If { cond, then, else_ } => {
                     self.scope_at(cond)?;
@@ -368,7 +368,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         self.scope_at(arm.body)?;
                     }
                 }
-                Expr::Block { tail: Some(t), .. } if body.edition >= Edition::E2024 => self.scope_at(t)?,
+                // By the edition of the block's own `{`: a macro's block is in its crate's, so
+                // `format!`'s ends its temporaries in a body of any edition.
+                Expr::Block { tail: Some(t), .. } if body.expr_edition(e) >= Edition::E2024 => self.scope_at(t)?,
                 _ => {}
             }
         }

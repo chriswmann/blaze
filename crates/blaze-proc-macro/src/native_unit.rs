@@ -226,6 +226,11 @@ fn read_file(folder: &str, name: &str) -> Result<std::vec::Vec<u8>, NativeUnitEr
     Ok(bytes.as_slice().to_vec())
 }
 
+/// A file's SHA-256, whatever its length.
+fn digest_file(folder: &str, name: &str) -> Result<[u8; 32], NativeUnitError> {
+    crate::native_script::digest_file(folder, name).map_err(|why| NativeUnitError::Read { path: format!("{folder}/{name}"), why })
+}
+
 /// Deadline for staging or cleaning a native build-script work tree (`fresh_folder`,
 /// `remove_tree_under`). Large C crates like `aws-lc-sys` write thousands of source files
 /// concurrently with other workers, so 60s can trip under load; 300s remains a hard bound
@@ -418,7 +423,7 @@ pub fn native_outputs<'a>(
     let program = format!("{module}/script.bin");
     // D238: the packages whose folders its code names, each opened for the run at its slot.
     let asked_slots = script_slots::asked(Path::new(&module), graph, script).map_err(|why| NativeUnitError::Slots { package: pkg(), why })?;
-    let module_digest = blaze_sha256::digest(&read_file(&module, "script.bin")?);
+    let module_digest = digest_file(&module, "script.bin")?;
 
     // The same environment as the wasm path: the unit's features, the served unit's cfg.
     let serves_unit = &graph.units[serves.index()];
@@ -471,7 +476,7 @@ pub fn native_outputs<'a>(
         }
         let read = real.to_str().ok_or_else(|| NativeUnitError::Read { path: program.to_owned(), why: "it leads to a path that is not UTF-8".to_owned() })?;
         let (dir, file) = read.rsplit_once('/').unwrap_or(("/", read));
-        let digest = blaze_sha256::digest(&read_file(if dir.is_empty() { "/" } else { dir }, file)?);
+        let digest = digest_file(if dir.is_empty() { "/" } else { dir }, file)?;
         tool_keys.push(HostToolKey::of(tool, name.as_str(), digest));
     }
 

@@ -8,11 +8,20 @@
 //! its children, then a header word (`tag | arity << 8`), then the kind's payload words. A
 //! region other than `'static` is written as `ReErased` (regions are not related: solve.md,
 //! "Not ported"), so two goals that differ only in regions share a key.
+//!
+//! A term whose words pass [`TREE_WORDS`] is written in the SHARED form instead: `T_SHARED`,
+//! then each distinct sub-term once, numbered from 0 as it ends, and `T_BACK` with its number
+//! wherever it is met again. A closure's type names its generic arguments and what it captures,
+//! so a closure over a closure's type written as a tree doubles at each level (nom's `alt` of
+//! `alt`s, fourteen deep). Which form a term takes, and what is met again, is by structure
+//! alone, never by handle: equal terms still have equal words.
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::assembly::{EnvId, Goal, Via};
 use crate::error::{Limit, Malformed, SolveError};
+use crate::search::WordRows;
 use crate::term::{
     AliasKind, Certainty, Constness, Def, FloatTy, FnPtrHeader, GoalSource, IntTy, List, Mutbl, Polarity, Pred, Rigid, Ty, TyKind,
     TypingMode, UintTy, ValTy, Var, VarKind,
@@ -21,6 +30,9 @@ use crate::tys::{Relate, Tys};
 
 /// The most words one canonical form holds (rule 18).
 pub const MAX_WORDS: usize = 1 << 20;
+
+/// The most words of a term written as a tree; a longer one is written in the shared form.
+pub const TREE_WORDS: usize = 1 << 12;
 
 /// The highest variable index a [`Decode`] accepts (rule 18): its slot table's cap, over every
 /// form it decodes until `reset` (a certificate's rows share one numbering).
@@ -66,6 +78,10 @@ const T_RECORD: u32 = 35;
 const T_UNION: u32 = 36;
 const T_RE_BOUND: u32 = 37;
 const T_RE_PLACEHOLDER: u32 = 38;
+/// The start of a term in the shared form.
+const T_SHARED: u32 = 39;
+/// The sub-term of that number, met again.
+const T_BACK: u32 = 40;
 
 // Predicate tags.
 const P_TRAIT: u32 = 64;
@@ -145,11 +161,32 @@ pub struct Canon<'a> {
     /// The variables' terms in the arena, by canonical index: the form's original values.
     pub orig: Vec<Ty, Alloc<'a>>,
     work: Vec<(Ty, bool), Alloc<'a>>,
+    /// The most words of a tree ([`TREE_WORDS`]; a test sets less).
+    pub(crate) tree_words: usize,
+    /// The shared form's sub-terms: each its own words, then its children's numbers.
+    nodes: WordRows<'a>,
+    /// The number of each arena term already written in the shared form.
+    numbers: Map<u32, u32, FixedState, Alloc<'a>>,
+    /// The numbers of the sub-terms written and not yet taken by the term over them.
+    kids: Vec<u32, Alloc<'a>>,
+    /// Where each term under way began in `out`.
+    starts: Vec<usize, Alloc<'a>>,
+    node: Vec<u32, Alloc<'a>>,
 }
 
 impl<'a> Canon<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Canon<'a> {
-        Canon { vars: Vec::new_in(alloc), orig: Vec::new_in(alloc), work: Vec::new_in(alloc) }
+        Canon {
+            vars: Vec::new_in(alloc),
+            orig: Vec::new_in(alloc),
+            work: Vec::new_in(alloc),
+            tree_words: TREE_WORDS,
+            nodes: WordRows::new_in(alloc),
+            numbers: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            kids: Vec::new_in(alloc),
+            starts: Vec::new_in(alloc),
+            node: Vec::new_in(alloc),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -173,12 +210,15 @@ impl<'a> Canon<'a> {
     /// Writes `root` (resolved) to `out`.
     pub fn term<T: Tys>(&mut self, tys: &T, out: &mut Vec<u32, Alloc<'_>>, root: Ty) -> Result<(), SolveError> {
         let base = self.work.len();
+        let start = out.len();
         self.work.push((root, false));
         while self.work.len() > base {
             let Some((t, after)) = self.work.pop() else { break };
-            if out.len() > MAX_WORDS {
+            if out.len() - start > self.tree_words {
+                // Both forms meet the variables in one order, so the numbers given stand.
                 self.work.truncate(base);
-                return Err(SolveError::Limit(Limit::CanonicalSize));
+                out.truncate(start);
+                return self.shared_term(tys, out, root);
             }
             if after {
                 emit(tys, out, tys.kind(t));
@@ -198,30 +238,103 @@ impl<'a> Canon<'a> {
                 },
                 TyKind::ReParam(_) | TyKind::ReErased => out.push(header(T_RE_ERASED, 0)),
                 _ => {
-                    let c = crate::term::children(k);
                     self.work.push((t, true));
-                    // Children are written in order: push them reversed.
-                    match c {
-                        crate::term::Children::None => {}
-                        crate::term::Children::One(a) => self.work.push((a, false)),
-                        crate::term::Children::Two(a, b) => {
-                            self.work.push((b, false));
-                            self.work.push((a, false));
-                        }
-                        crate::term::Children::List(l) => {
-                            for i in (0..l.len).rev() {
-                                self.work.push((tys.list_get(l, i), false));
-                            }
-                        }
-                        crate::term::Children::ListThen(l, x) => {
-                            self.work.push((x, false));
-                            for i in (0..l.len).rev() {
-                                self.work.push((tys.list_get(l, i), false));
-                            }
-                        }
-                    }
+                    self.push_children(tys, k);
                 }
             }
+        }
+        if out.len() > MAX_WORDS {
+            return Err(SolveError::Limit(Limit::CanonicalSize));
+        }
+        Ok(())
+    }
+
+    /// The children of `k` to be written in order, so pushed reversed; how many.
+    fn push_children<T: Tys>(&mut self, tys: &T, k: TyKind) -> usize {
+        let base = self.work.len();
+        match crate::term::children(k) {
+            crate::term::Children::None => {}
+            crate::term::Children::One(a) => self.work.push((a, false)),
+            crate::term::Children::Two(a, b) => {
+                self.work.push((b, false));
+                self.work.push((a, false));
+            }
+            crate::term::Children::List(l) => {
+                for i in (0..l.len).rev() {
+                    self.work.push((tys.list_get(l, i), false));
+                }
+            }
+            crate::term::Children::ListThen(l, x) => {
+                self.work.push((x, false));
+                for i in (0..l.len).rev() {
+                    self.work.push((tys.list_get(l, i), false));
+                }
+            }
+        }
+        self.work.len() - base
+    }
+
+    /// Writes `root` (resolved) to `out` in the shared form (this file's head).
+    fn shared_term<T: Tys>(&mut self, tys: &T, out: &mut Vec<u32, Alloc<'_>>, root: Ty) -> Result<(), SolveError> {
+        self.nodes.clear();
+        self.numbers.clear();
+        self.kids.clear();
+        self.starts.clear();
+        out.push(header(T_SHARED, 0));
+        let base = self.work.len();
+        self.work.push((root, false));
+        while self.work.len() > base {
+            let Some((t, after)) = self.work.pop() else { break };
+            if out.len() > MAX_WORDS {
+                self.work.truncate(base);
+                return Err(SolveError::Limit(Limit::CanonicalSize));
+            }
+            let t = tys.shallow_resolve(t);
+            if !after {
+                if let Some(&n) = self.numbers.get(&t.0) {
+                    out.push(header(T_BACK, 0));
+                    out.push(n);
+                    self.kids.push(n);
+                    continue;
+                }
+                self.starts.push(out.len());
+                self.work.push((t, true));
+                self.push_children(tys, tys.kind(t));
+                continue;
+            }
+            let start = self.starts.pop().ok_or(SolveError::Malformed(Malformed::Canonical { at: 0 }))?;
+            let own = out.len();
+            let k = tys.kind(t);
+            match k {
+                TyKind::Infer(v) if v.kind != VarKind::Region => {
+                    let c = self.var(v, t);
+                    out.push(header(T_CANON, 0));
+                    out.push(c);
+                    out.push(var_kind_word(v.kind));
+                }
+                TyKind::Infer(_) => out.push(header(T_RE_ERASED, 0)),
+                _ => emit(tys, out, k),
+            }
+            // The children's numbers, which `push_children` counts without writing them.
+            let marks = self.work.len();
+            let arity = self.push_children(tys, k);
+            self.work.truncate(marks);
+            let kids = self.kids.len().checked_sub(arity).ok_or(SolveError::Malformed(Malformed::Canonical { at: 0 }))?;
+            self.node.clear();
+            self.node.extend_from_slice(&out[own..]);
+            self.node.extend_from_slice(&self.kids[kids..]);
+            self.kids.truncate(kids);
+            // By structure, not by handle: a term equal to one before it once resolved, or but
+            // for its regions, is that one. All its children were met before then, so nothing
+            // numbered is taken back.
+            let (n, new) = self.nodes.intern(&self.node)?;
+            if !new {
+                out.truncate(start);
+                out.push(header(T_BACK, 0));
+                out.push(n);
+            }
+            self.numbers.insert(t.0, n);
+            self.kids.push(n);
         }
         Ok(())
     }
@@ -470,13 +583,15 @@ pub struct Decode<'a> {
     tys: Vec<Ty, Alloc<'a>>,
     lists: Vec<List, Alloc<'a>>,
     kids: Vec<Ty, Alloc<'a>>,
+    /// The shared form's sub-terms, by number.
+    nodes: Vec<Ty, Alloc<'a>>,
     /// The arena term each canonical variable stands for (`Ty::NONE`: not yet made).
     pub slots: Vec<Ty, Alloc<'a>>,
 }
 
 impl<'a> Decode<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Decode<'a> {
-        Decode { tys: Vec::new_in(alloc), lists: Vec::new_in(alloc), kids: Vec::new_in(alloc), slots: Vec::new_in(alloc) }
+        Decode { tys: Vec::new_in(alloc), lists: Vec::new_in(alloc), kids: Vec::new_in(alloc), nodes: Vec::new_in(alloc), slots: Vec::new_in(alloc) }
     }
 
     fn slot<T: Tys>(&mut self, tys: &mut T, i: u32, kind: VarKind) -> Result<Ty, SolveError> {
@@ -516,6 +631,7 @@ impl<'a> Decode<'a> {
         let bad = |at: usize| SolveError::Malformed(Malformed::Canonical { at: at as u32 });
         let mut i = 0usize;
         let mut pred = None;
+        let mut shared = false;
         while i < w.len() {
             let h = w[i];
             let tag = h & 0xff;
@@ -664,6 +780,20 @@ impl<'a> Decode<'a> {
                     i += 2;
                     let v = self.slot(tys, w[at + 1], word_var_kind(w[at + 2]))?;
                     self.tys.push(v);
+                    if shared {
+                        self.nodes.push(v);
+                    }
+                    continue;
+                }
+                T_SHARED => {
+                    self.nodes.clear();
+                    shared = true;
+                    continue;
+                }
+                T_BACK => {
+                    need(1)?;
+                    i += 1;
+                    self.tys.push(*self.nodes.get(w[at + 1] as usize).ok_or(bad(at))?);
                     continue;
                 }
                 T_ERROR => TyKind::Error,
@@ -715,6 +845,9 @@ impl<'a> Decode<'a> {
             };
             let t = tys.mk(k)?;
             self.tys.push(t);
+            if shared {
+                self.nodes.push(t);
+            }
         }
         Ok(pred)
     }

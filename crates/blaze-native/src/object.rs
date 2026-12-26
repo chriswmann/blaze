@@ -42,7 +42,7 @@ pub struct Section<'a> {
 }
 
 /// What a section is to a link. `Other` is an allocated ELF section of a name and type the
-/// reader does not classify (`.note.gnu.property`, `.preinit_array`, a named section kept for
+/// reader does not classify (`.preinit_array`, a named section kept for
 /// `__start_`/`__stop_` symbols): the layout decides it and refuses it by its name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SectionKind {

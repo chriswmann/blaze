@@ -332,6 +332,11 @@ fn kind_of(name: &[u8], h: &Shdr) -> Result<SectionKind, ReadError> {
     if name == b".note.GNU-stack" || name == b".comment" || name.starts_with(b".debug_") || name == b".llvm_addrsig" {
         return Ok(SectionKind::Skip);
     }
+    // What an object says of itself (built for CET, the ISA it needs). A linker keeps a feature
+    // only where every input has it, and blaze's own code says nothing: none is kept.
+    if name == b".note.gnu.property" {
+        return Ok(SectionKind::Skip);
+    }
     if h.flags & SHF_ALLOC == 0 {
         return Ok(SectionKind::Skip);
     }

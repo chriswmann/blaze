@@ -191,13 +191,60 @@ pub struct Prov {
 /// The most nested-goal ids a cache entry keeps (rule 18); past it, see `Entry::nested`.
 pub const MAX_NESTED: usize = 4096;
 
-/// The canonical inputs, interned, with their caches.
-pub struct Inputs<'a> {
-    pub words: Vec<u32, Alloc<'a>>,
+/// Runs of words, each held once and numbered from 0 as it is first met.
+pub(crate) struct WordRows<'a> {
+    words: Vec<u32, Alloc<'a>>,
     rows: Vec<(u32, u32), Alloc<'a>>,
-    /// Hash of the words to the first row with it; `next` chains rows of equal hash.
+    /// Hash of the words to the last row with it; `next` chains rows of equal hash.
     map: Map<u64, u32, FixedState, Alloc<'a>>,
     next: Vec<u32, Alloc<'a>>,
+}
+
+impl<'a> WordRows<'a> {
+    pub(crate) fn new_in(alloc: Alloc<'a>) -> WordRows<'a> {
+        WordRows {
+            words: Vec::new_in(alloc),
+            rows: Vec::new_in(alloc),
+            map: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            next: Vec::new_in(alloc),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.words.clear();
+        self.rows.clear();
+        self.map.clear();
+        self.next.clear();
+    }
+
+    fn of(&self, id: u32) -> &[u32] {
+        let (s, l) = self.rows[id as usize];
+        &self.words[s as usize..(s + l) as usize]
+    }
+
+    /// The number of `w`, and whether it is new.
+    pub(crate) fn intern(&mut self, w: &[u32]) -> Result<(u32, bool), SolveError> {
+        let h = hash_words(w);
+        let mut at = self.map.get(&h).copied().unwrap_or(NONE);
+        while at != NONE {
+            if self.of(at) == w {
+                return Ok((at, false));
+            }
+            at = self.next[at as usize];
+        }
+        let id = crate::error::row(self.rows.len())?;
+        let start = crate::error::row(self.words.len())?;
+        self.words.extend_from_slice(w);
+        self.rows.push((start, w.len() as u32));
+        let head = self.map.insert(h, id).unwrap_or(NONE);
+        self.next.push(head);
+        Ok((id, true))
+    }
+}
+
+/// The canonical inputs, interned, with their caches.
+pub struct Inputs<'a> {
+    rows: WordRows<'a>,
     /// Per input: its global cache entry.
     pub success: Vec<Option<Entry>, Alloc<'a>>,
     pub overflow: Vec<OverflowEntry, Alloc<'a>>,
@@ -235,10 +282,7 @@ pub(crate) fn finish_mix(mut h: u64) -> u64 {
 impl<'a> Inputs<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Inputs<'a> {
         Inputs {
-            words: Vec::new_in(alloc),
-            rows: Vec::new_in(alloc),
-            map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            next: Vec::new_in(alloc),
+            rows: WordRows::new_in(alloc),
             success: Vec::new_in(alloc),
             overflow: Vec::new_in(alloc),
             on_stack: Vec::new_in(alloc),
@@ -252,37 +296,25 @@ impl<'a> Inputs<'a> {
     }
 
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows.rows.is_empty()
     }
 
     pub fn words_of(&self, id: u32) -> &[u32] {
-        let (s, l) = self.rows[id as usize];
-        &self.words[s as usize..(s + l) as usize]
+        self.rows.of(id)
     }
 
     /// The id of the input `w`, interning it.
     pub fn intern(&mut self, w: &[u32]) -> Result<u32, SolveError> {
-        let h = hash_words(w);
-        let mut at = self.map.get(&h).copied().unwrap_or(NONE);
-        while at != NONE {
-            if self.words_of(at) == w {
-                return Ok(at);
-            }
-            at = self.next[at as usize];
+        let (id, new) = self.rows.intern(w)?;
+        if new {
+            self.success.push(None);
+            self.on_stack.push(NONE);
+            self.prov_head.push(NONE);
         }
-        let id = crate::error::row(self.rows.len())?;
-        let start = crate::error::row(self.words.len())?;
-        self.words.extend_from_slice(w);
-        self.rows.push((start, w.len() as u32));
-        let head = self.map.insert(h, id).unwrap_or(NONE);
-        self.next.push(head);
-        self.success.push(None);
-        self.on_stack.push(NONE);
-        self.prov_head.push(NONE);
         Ok(id)
     }
 

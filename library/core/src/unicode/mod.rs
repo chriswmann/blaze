@@ -8,7 +8,9 @@ pub use unicode_data::conversions;
 
 #[rustfmt::skip]
 pub(crate) use unicode_data::alphabetic::lookup as Alphabetic;
-pub(crate) use unicode_data::case_ignorable::lookup as Case_Ignorable;
+// blaze: public under `unicode_internals`, with `Cased` below (`library/UPSTREAM`).
+#[allow(unreachable_pub)]
+pub use unicode_data::case_ignorable::lookup as Case_Ignorable;
 pub(crate) use unicode_data::cf::lookup as Cf;
 pub(crate) use unicode_data::cn_planes_0_3::lookup as Cn_planes_0_3;
 pub(crate) use unicode_data::default_ignorable_code_point::lookup as Default_Ignorable_Code_Point;
@@ -23,6 +25,14 @@ pub(crate) use unicode_data::xid_start::lookup as XID_Start;
 
 #[allow(unreachable_pub)]
 pub mod unicode_data;
+
+/// blaze: what `char::is_cased` is, under the name this module gave it until 2026
+/// (`library/UPSTREAM`).
+#[allow(non_snake_case)]
+#[inline]
+pub fn Cased(c: char) -> bool {
+    c.is_cased()
+}
 
 /// The version of [Unicode](https://www.unicode.org/) that the Unicode parts of
 /// `char` and `str` methods are based on.

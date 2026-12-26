@@ -24,7 +24,7 @@ use std::vec::Vec;
 use blaze_own::Vec as OwnVec;
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
-use crate::canon::Canon;
+use crate::canon::{Canon, Decode};
 use crate::error::SolveError;
 use crate::term::{Def, List, Mutbl, Ty, TyKind, UintTy, VarKind};
 use crate::testing::tys::TestTys;
@@ -162,6 +162,8 @@ fn build(tys: &mut TestTys, m: &M, vars: &[Ty]) -> Result<Ty, Broken<KeyBroken>>
 enum KeyBroken {
     /// The keys' equality is not the terms' equality up to renaming.
     Disagree { keys_equal: bool, a: String, b: String },
+    /// What a key decodes to has another key.
+    NotBack { a: String },
 }
 
 impl core::fmt::Display for KeyBroken {
@@ -170,6 +172,7 @@ impl core::fmt::Display for KeyBroken {
             KeyBroken::Disagree { keys_equal, a, b } => {
                 write!(f, "keys equal: {keys_equal}, equal up to renaming: {} ({a} / {b})", a == b)
             }
+            KeyBroken::NotBack { a } => write!(f, "the key of {a} decodes to a term of another key"),
         }
     }
 }
@@ -223,6 +226,10 @@ fn keys_case(tape: &Tape, plant: KeyPlant) -> Result<(), Broken<KeyBroken>> {
     let tb = build(&mut tys, &mb, &b_vars)?;
 
     let mut canon = Canon::new_in(alloc);
+    // Either form of a term: as a tree, or shared from its first repeat.
+    if tape.coin("shared form") {
+        canon.tree_words = 0;
+    }
     let (mut ka, mut kb) = (OwnVec::new_in(alloc), OwnVec::new_in(alloc));
     canon.term(&tys, &mut ka, ta).map_err(|e| harness("canonicalising a", e))?;
     if plant != KeyPlant::SharedCanon {
@@ -235,7 +242,60 @@ fn keys_case(tape: &Tape, plant: KeyPlant) -> Result<(), Broken<KeyBroken>> {
     if keys_equal != (a == b) {
         return Err(Broken::Oracle(KeyBroken::Disagree { keys_equal, a, b }));
     }
+    // What a key decodes to has that key.
+    let mut decode = Decode::new_in(alloc);
+    decode.run(&mut tys, &ka).map_err(|e| harness("decoding a's key", e))?;
+    let back = decode.take_ty().ok_or(Broken::Harness("a key that decodes to no term".into()))?;
+    let mut again = OwnVec::new_in(alloc);
+    canon.clear();
+    canon.term(&tys, &mut again, back).map_err(|e| harness("canonicalising a decoded", e))?;
+    if again.as_slice() != ka.as_slice() {
+        return Err(Broken::Oracle(KeyBroken::NotBack { a }));
+    }
     Ok(())
+}
+
+/// A term that holds the last one twice, forty deep, has a short key, and decodes to itself; as
+/// a tree it would be 2^40 terms. Its sub-terms met again are found by what they are: with a
+/// variable resolved to `u8` in one place and `u8` itself in the other, the key is the same.
+#[test]
+fn a_term_that_doubles_at_each_level_has_a_short_key() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = TestTys::new();
+    let byte = tys.mk(TyKind::Uint(UintTy::U8)).expect("u8");
+    let var = tys.fresh(VarKind::Ty).expect("a variable");
+    let nest = |tys: &mut TestTys, first: Ty, second: Ty| {
+        let (mut a, mut b) = (first, second);
+        for _ in 0..40 {
+            let both = tys.mk_list(&[a, b]).expect("a pair");
+            a = tys.mk(TyKind::Tuple(both)).expect("a tuple");
+            b = a;
+        }
+        a
+    };
+    // A pair of two equal terms: one arena term twice, then two made apart.
+    let one = nest(&mut tys, byte, byte);
+    let two = nest(&mut tys, var, byte);
+    let twice = tys.mk_list(&[one, one]).expect("a pair");
+    let plain = tys.mk(TyKind::Tuple(twice)).expect("a tuple");
+    let apart = tys.mk_list(&[one, two]).expect("a pair");
+    let through = tys.mk(TyKind::Tuple(apart)).expect("a tuple");
+    let mut deferred = OwnVec::new_in(alloc);
+    assert!(tys.unify(var, byte, crate::tys::Relate::Structural, &mut deferred).expect("unify"));
+    let mut canon = Canon::new_in(alloc);
+    let mut key = |tys: &TestTys, t: Ty| {
+        let mut out = OwnVec::new_in(alloc);
+        canon.clear();
+        canon.term(tys, &mut out, t).expect("a key");
+        out
+    };
+    let words = key(&tys, plain);
+    assert!(words.len() < 200, "{} words", words.len());
+    assert_eq!(words.as_slice(), key(&tys, through).as_slice());
+    let mut decode = Decode::new_in(alloc);
+    decode.run(&mut tys, &words).expect("it decodes");
+    let back = decode.take_ty().expect("a term");
+    assert_eq!(words.as_slice(), key(&tys, back).as_slice());
 }
 
 /// The invariant: `Canon::term`'s keys of two terms are equal exactly when the terms are equal

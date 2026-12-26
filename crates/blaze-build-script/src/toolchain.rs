@@ -587,7 +587,7 @@ pub const MACOS_MIN: &str = "11.0";
 
 /// The variables a native script runs with so that `cc` and `bindgen` find only the pinned
 /// toolchain and the granted headers, never by searching the machine's `PATH` (which is empty):
-/// `CC`, `CXX`, `AR`, `CFLAGS`, `CXXFLAGS`, `SDKROOT` (so `cc` asks no `xcrun`),
+/// `CC`, `CXX`, `AR`, `RANLIB`, `CFLAGS`, `CXXFLAGS`, `SDKROOT` (so `cc` asks no `xcrun`),
 /// `LIBCLANG_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`, `MACOSX_DEPLOYMENT_TARGET`, `SOURCE_DATE_EPOCH`.
 /// The flags make the outputs the same bytes from any folder (rule 25): `OUT_DIR` and the
 /// package are mapped, the debug folder is `.`; `-MD` leaves each object's header list beside
@@ -614,6 +614,7 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
     ]);
     let mut env: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
     let mut put = |k: &str, v: AString<'a>| env.push((text(&[k]), v));
+    let ranlib = text(&[ar.as_str(), " s"]);
     put("AR", ar);
     // D112 N5: libclang in the script's process finds no builtin headers by itself.
     let resource_dir = c.shelf.resource_dir(alloc);
@@ -624,6 +625,8 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
     put("CXXFLAGS", flags);
     put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
     put("MACOSX_DEPLOYMENT_TARGET", text(&[c.macos_min]));
+    // `llvm-ar s` writes the archive's symbol table, which is all that ranlib does.
+    put("RANLIB", ranlib);
     put("SDKROOT", text(&[c.sysroot]));
     put("SOURCE_DATE_EPOCH", text(&["0"]));
     env

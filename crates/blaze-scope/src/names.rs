@@ -599,6 +599,11 @@ fn lexical<'w, N: Name, W: World<N>>(
         // `through`: `in_source` here, `read_name` there; the `#[macro_export]` rows first are
         // the records' index of the root's own macros (an exported macro is the root's binding
         // for other crates, crate_scope.rs), read without a walk.
+        //
+        // A binding this module may not name comes last, the first crate's: rustc imports it
+        // where the prelude has no such name yet, and lints it (`private_macro_use`, denied,
+        // and capped in a dependency). num-bigint-dig calls `vec!` by smallvec's `use alloc::vec`.
+        let mut private = None;
         for i in (0..root.macro_use_len()).rev() {
             let Some((krate_root, allowed)) = root.macro_use(i, name) else {
                 continue;
@@ -619,10 +624,15 @@ fn lexical<'w, N: Name, W: World<N>>(
             })?;
             if let Some(p) = found
                 && matches!(p.def.kind, DefKind::Macro(shapes) if shapes.in_macro_use_prelude())
-                && visible(p.vis, chain, head.krate)
             {
-                return Ok(p.def);
+                if visible(p.vis, chain, head.krate) {
+                    return Ok(p.def);
+                }
+                private = Some(p.def);
             }
+        }
+        if let Some(def) = private {
+            return Ok(def);
         }
     }
     if ns == Namespace::Types {

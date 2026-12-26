@@ -1034,7 +1034,7 @@ impl TreeRunner for ShelfTree<'_> {
                     return Err(fail(&["the process tree's `", name, "` names a jobserver, which a tree run alone cannot be given"]));
                 }
                 let mut value = to_host(value, &pairs, alloc);
-                if matches!(name, "CC" | "CXX" | "AR") {
+                if matches!(name, "CC" | "CXX" | "AR" | "RANLIB") {
                     let (word, rest) = value.as_str().split_once(' ').unwrap_or((value.as_str(), ""));
                     if let Some(member) = shelf_program(word) {
                         let space = if rest.is_empty() { "" } else { " " };

@@ -1489,3 +1489,43 @@ crate that showed it.
   for rot; a put does not count such a record as held, and the commit that roots it carries it.
   Limit: these segments have no Bloom filter in the lookup, so each absent key costs one binary
   search in each of them.
+- **Fixed: `format!`'s temporaries lived too long in a body of edition 2015 to 2021.** Its block is
+  alloc's, of edition 2024, so its tail's temporaries end with it; the builder (and
+  blaze-body-lower) asked for the body's edition, the flow layer for the block's own. A temporary
+  `format!` made was then dropped at the end of the statement, and one alive across an `.await`
+  became a stub (sqlx-mysql's `connect`). An `if let`'s edition is its own word's too now. Program:
+  `harness/programs/temporaries-of-a-macros-block`. Wanted: `BodyView::edition` out of reach of
+  code that has an expression to ask about.
+- **Fixed: a closure over closures over closures passed the solver's bound on a goal's size**
+  (sqlformat's fourteen nested nom `alt`s). A closure's type names its list of parsers twice, and a
+  goal's key wrote the type as a tree, twice as long at each level. A long term's key writes each
+  distinct sub-term once (blaze-solve canon.rs, the shared form).
+- **Fixed: a local item handed back in an opaque type was looked for in too few bodies** (rayon's
+  `multizip` over two parts): the hint stopped at 8 enclosing bodies.
+- **Fixed: openssl-src's `make install` ran a machine `ranlib` it may not reach**: scripts are told
+  `RANLIB` (`llvm-ar s`) beside `AR`.
+- **Fixed: a script that ran the pinned `lld` failed as its digest was taken** (aws-lc-sys): the
+  213 MB file was read whole into a 64 MB frame. Digests of files stream.
+- **Fixed: polars-ops 0.43 to 0.52 import `core::unicode::{Case_Ignorable, Cased}`**, gone from the
+  pinned nightly (`library/UPSTREAM`). Their scripts turn on nightly features because the shim
+  calls itself a nightly. Wanted: a script told the channel its workspace asks for (stable where
+  it names none), with try-compiles answered as that channel answers them; it moves every
+  project's script answers, so it is a change of its own.
+- **Fixed: a linked C archive's `.note.gnu.property` stopped the build** (vendored OpenSSL's
+  libcrypto). A linker keeps the features it states only where every input states them; none is kept.
+- **Fixed: `impl Trait` inside a generic parameter's own bound** (`fn with<I: IntoIterator<Item =
+  impl Into<String>>>(..)`, polars' `CloudOptions::with_aws`) was refused; it is an anonymous type
+  parameter. Program: `harness/programs/impl-trait-in-a-generic-bound`.
+- **Open: `.flatten()` over a type parameter's own iterator in generic code cannot be borrow checked**
+  (`fn f<X: IntoIterator>(rows: Vec<X>) -> usize { rows.into_iter().flatten().count() }`), so the
+  function may not be built. `Flatten`'s impl has a parameter `U` that only the clause
+  `<I::Item as IntoIterator>::IntoIter == U` binds, and here its left side is rigid: the caller's
+  bound proves it and names no impl. blaze-borrow's `proj_of_in` binds a parameter to a side that is
+  a type of the tables, and a clause's alias is no type of its own there. Wanted: the head records
+  hold each projection clause's alias as a type beside the clause (`ClauseView`), and `proj_of_in`
+  binds the parameter to it where selection answers `GenericSelf`. `Vec<X>` with `X: Iterator`
+  builds.
+- **Fixed: a macro the root of a `#[macro_use]` crate imports privately was not found in a body**
+  (num-bigint-dig 0.8.4's `vec!`, by smallvec's `use alloc::vec`). rustc lets it in after every
+  public one and lints it (`private_macro_use`, denied, capped in a dependency). Missing: the lint
+  itself for a workspace's own crates.

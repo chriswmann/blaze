@@ -41,7 +41,8 @@
 //!   is the iteration's, dropped at the body's end each time, and before the `break` on the
 //!   miss.
 //!
-//! The edition is the body's (`BodyView::edition`, the crate's edition as the checker read it).
+//! The edition is that of the `if`'s own word (`BodyView::expr_edition`: a macro's `if` is in the
+//! edition of the crate that defines the macro), a guard's that of its first word.
 //! Edition 2021 and earlier: the region holds only the bindings; a scrutinee temporary anchors
 //! past the `if` (`let_anchor`: `LetAnchor::Above`), to the enclosing statement or the scope
 //! the `if` sits in, dropped there on both paths; a `let` chain there is refused by name (chains
@@ -66,16 +67,16 @@ pub(in crate::walk) enum LetAnchor {
 }
 
 impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
-    /// Whether this body follows the edition-2024 rule for `if let` temporaries.
-    pub(in crate::walk) fn if_let_2024(&self) -> bool {
-        self.body.edition >= Edition::E2024
+    /// Whether `e`, an `if` or a guard, follows the edition-2024 rule for `if let` temporaries.
+    pub(in crate::walk) fn if_let_2024(&self, e: ExprId) -> bool {
+        self.body.expr_edition(e) >= Edition::E2024
     }
 
     /// The start of `if let` expression `e` (condition `cond`, `links` links): opens its region
     /// (the module's doc). `true` when the temporary scope was opened too (edition 2024): the
     /// caller then queues `Task::TempScopeEnd(cond)` after the region's `Task::ScopeEnd`.
     pub(in crate::walk) fn if_let_open(&mut self, e: ExprId, cond: ExprId, links: usize) -> Result<bool, BuildError> {
-        let edition_2024 = self.if_let_2024();
+        let edition_2024 = self.if_let_2024(e);
         if links > 1 && !edition_2024 {
             return Err(unsupported(e, "a `let` chain before edition 2024 (chains are an edition-2024 form)"));
         }
@@ -104,12 +105,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             match self.expr(ExprId(up))? {
                 Expr::Binary { op: BinOp::And, .. } | Expr::Paren(_) => c = up,
                 Expr::If { cond, .. } if cond.0 == c => {
-                    return Ok(if self.if_let_2024() { LetAnchor::Cond(cond.0) } else { LetAnchor::Above(ExprId(up)) });
+                    return Ok(if self.if_let_2024(ExprId(up)) { LetAnchor::Cond(cond.0) } else { LetAnchor::Above(ExprId(up)) });
                 }
                 Expr::Match { arms, .. } => {
                     let list = self.body.arms.get(arms.range()).ok_or(malformed("a match's arms past `arms`"))?;
                     if list.iter().any(|a| a.guard.is_some_and(|g| g.0 == c)) {
-                        return Ok(if self.if_let_2024() { LetAnchor::Cond(c) } else { LetAnchor::Above(ExprId(up)) });
+                        return Ok(if self.if_let_2024(ExprId(c)) { LetAnchor::Cond(c) } else { LetAnchor::Above(ExprId(up)) });
                     }
                     return Err(unsupported(l, "a `let` expression that is not a link of an `if`, `while`, or match guard condition"));
                 }
