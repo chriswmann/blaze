@@ -1529,3 +1529,10 @@ crate that showed it.
   (num-bigint-dig 0.8.4's `vec!`, by smallvec's `use alloc::vec`). rustc lets it in after every
   public one and lints it (`private_macro_use`, denied, capped in a dependency). Missing: the lint
   itself for a workspace's own crates.
+- **Fixed: a native object's `.init` section was refused** (OpenSSL's `x86_64cpuid.o`). On x86-64
+  each piece is laid as a function of its own and is the image's first initializers. `.fini` is
+  still refused by name, as are `.init` pieces on arm64 and in a cut C unit.
+- **Fixed: a native library with destructors was refused** (`.fini_array`; aws-lc-sys). On ELF its
+  pointers are one run at the end of `Data` (`Image::terms`), named by `DT_FINI_ARRAY` in a
+  release executable and in the dev path's shared object. Mach-O's `__mod_term_func` is still
+  refused. Open: a priority (`.init_array.101`, `.fini_array.101`) is laid in link order, not sorted.

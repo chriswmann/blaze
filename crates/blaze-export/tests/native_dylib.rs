@@ -116,6 +116,7 @@ fn image(word_pointer: bool) -> Image<'static> {
         unwind: Vec::new_in(a),
         frames: Vec::new_in(a),
         eh_pointers: Vec::new_in(a),
+        terms: None,
     }
 }
 

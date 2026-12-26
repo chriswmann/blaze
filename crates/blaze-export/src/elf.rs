@@ -82,6 +82,8 @@ pub(crate) const DT_SYMENT: u64 = 11;
 const DT_DEBUG: u64 = 21;
 const DT_INIT_ARRAY: u64 = 25;
 const DT_INIT_ARRAYSZ: u64 = 27;
+pub(crate) const DT_FINI_ARRAY: u64 = 26;
+pub(crate) const DT_FINI_ARRAYSZ: u64 = 28;
 pub(crate) const DT_FLAGS: u64 = 30;
 pub(crate) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 pub(crate) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
@@ -166,14 +168,15 @@ const ID_DOMAIN: &str = "blaze-export elf build id 1";
 
 /// The layout plan an ELF file with no native image needs: the dynamic section heads the const region.
 pub fn plan() -> Plan {
-    plan_for(None, false)
+    plan_for(None, false, false)
 }
 
 /// The layout plan for an ELF file with an optional merged native image: reserves room at the head
-/// of the const region for every `DT_NEEDED` soname and optional `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ`.
-pub fn plan_for(native_libraries: Option<&[AString<'_>]>, has_inits: bool) -> Plan {
+/// of the const region for every `DT_NEEDED` soname and optional `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ`
+/// and `DT_FINI_ARRAY` / `DT_FINI_ARRAYSZ`.
+pub fn plan_for(native_libraries: Option<&[AString<'_>]>, has_inits: bool, has_terms: bool) -> Plan {
     let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
-    let init_entries = if has_inits { 2u64 } else { 0u64 };
+    let init_entries = 2 * (u64::from(has_inits) + u64::from(has_terms));
     let dyn_count = DYN_COUNT + extra_libs + init_entries;
     Plan { page: PAGE, text_at: TEXT_AT, const_head: dyn_count * 16 }
 }
@@ -628,6 +631,10 @@ pub fn write_native_par<'a, R: ExportRunner>(
     if let Some((vaddr, len)) = elf_inits {
         dyn_entries.push((DT_INIT_ARRAY, vaddr));
         dyn_entries.push((DT_INIT_ARRAYSZ, len));
+    }
+    if let Some(terms) = native.and_then(|m| m.terms) {
+        dyn_entries.push((DT_FINI_ARRAY, terms.vaddr));
+        dyn_entries.push((DT_FINI_ARRAYSZ, terms.len));
     }
     dyn_entries.extend_from_slice(&version_entries);
     let dt_flags = if native.is_some_and(|m| m.static_tls) { DF_BIND_NOW | DF_STATIC_TLS } else { DF_BIND_NOW };

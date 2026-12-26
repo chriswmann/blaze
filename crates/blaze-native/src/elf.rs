@@ -346,6 +346,9 @@ fn kind_of(name: &[u8], h: &Shdr) -> Result<SectionKind, ReadError> {
     if h.kind == SHT_NOBITS {
         return Ok(if h.flags & SHF_TLS != 0 { SectionKind::ThreadZero } else { SectionKind::ZeroFill });
     }
+    if name == b".init" {
+        return Ok(SectionKind::InitCode);
+    }
     for (prefix, kind) in BY_NAME {
         if named(name, prefix) {
             if matches!(kind, SectionKind::ZeroFill | SectionKind::ThreadZero) {

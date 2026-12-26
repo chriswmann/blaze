@@ -171,6 +171,7 @@ pub fn export_par<'a, R: ExportRunner>(
             Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
     };
+    let has_terms = natives.as_ref().is_some_and(|(image, _)| image.terms.is_some());
     let (plan, initial_root, native_tail_len) = match platform {
         Platform::MacosArm64 => (macho::plan_for(natives.as_ref().map(|(_, libraries)| &libraries[..])), 0u64, 0u64),
         Platform::LinuxArm64 => {
@@ -180,7 +181,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for(libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len)
+            (elf::plan_for(libs, has_inits, has_terms), root_off | blaze_code::tls::ROOT_OWN, native_tail_len)
         }
         // The same ELF plan; the root is x86-64's (TLS variant II, below `%fs:0`).
         Platform::LinuxX86_64 => {
@@ -190,7 +191,7 @@ pub fn export_par<'a, R: ExportRunner>(
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root = elf::tls_root_word_x64(natives.as_ref().map(|(image, _)| *image))?;
-            (elf::plan_for(libs, has_inits), root, native_tail_len)
+            (elf::plan_for(libs, has_inits, has_terms), root, native_tail_len)
         }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };

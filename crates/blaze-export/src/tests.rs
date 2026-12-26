@@ -918,6 +918,7 @@ fn linux_native_image(
         unwind: Vec::new_in(alloc),
         frames,
         eh_pointers,
+        terms: None,
     }
 }
 
@@ -931,7 +932,8 @@ fn elf_native_merge_full_end_to_end() {
     use crate::input::CExport;
 
     let alloc = blaze_own::testing::heap().alloc();
-    let img = linux_native_image(alloc, true, 0x3_0080, 3);
+    let mut img = linux_native_image(alloc, true, 0x3_0080, 3);
+    img.terms = Some((0x3_0060, 8));
     // `main` calls `c_entry` (defined by native image -> direct RELATIVE!) and `exit` (external).
     let main_rec = rec(
         &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
@@ -1050,6 +1052,7 @@ fn elf_native_merge_full_end_to_end() {
     assert_eq!(find_tag(25), Some(0x3_0070 + shift), "DT_INIT_ARRAY points to shifted Inits");
     assert_eq!(find_tag(27), Some(8), "DT_INIT_ARRAYSZ == 8");
     assert_eq!(facts.init_array, Some((0x3_0070 + shift, 8)));
+    assert_eq!(facts.fini_array, Some((0x3_0060 + shift, 8)), "DT_FINI_ARRAY is the image's destructors");
     assert_eq!(find_tag(0x6FFF_FFF9), Some(5), "DT_RELACOUNT == 5");
     assert_eq!(find_tag(30), Some(0x8 | 0x10), "DT_FLAGS sets DF_BIND_NOW | DF_STATIC_TLS");
 

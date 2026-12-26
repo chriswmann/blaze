@@ -40,7 +40,16 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// W7) folds it into its key; bump it with any change to an image's bytes. 2: the linker's own
 /// names (synthetic.rs) are laid in the image (a pointer to `___dso_handle` was an import).
 /// 3: x86-64 images (8-byte `jmp *cell(%rip)` stubs, rel32 fields).
-pub const LAYOUT_VERSION: u32 = 3;
+/// 4: x86-64 ELF's `.init` pieces ([`INIT_ENTER`]).
+pub const LAYOUT_VERSION: u32 = 4;
+
+/// What an x86-64 `.init` piece is laid between, so that it is a function of its own, called
+/// through a pointer before every other initializer. A linker lays every object's piece end to
+/// end between `crti.o`'s `sub $8, %rsp` and `crtn.o`'s `add $8, %rsp; ret` and the loader calls
+/// that before `.init_array`: the same code in the same order, a piece having nothing to tell
+/// the next but by memory (System V ABI: registers hold nothing across `.init`'s pieces).
+const INIT_ENTER: [u8; 4] = [0x48, 0x83, 0xec, 0x08];
+const INIT_LEAVE: [u8; 5] = [0x48, 0x83, 0xc4, 0x08, 0xc3];
 
 /// An image's page and header room, and the platform it is for (named, not inferred from the
 /// two sizes, which x86-64 Linux and arm64 Linux share).
@@ -468,6 +477,7 @@ struct Lay<'p, 'a> {
     stubs_at: u64,
     veneers_at: u64,
     words_at: u64,
+    terms: Option<(u64, u64)>,
     tls_start: u64,
     /// The image's end (past its zero fill and commons), set once every region is placed:
     /// a rebase target past it is refused ([`Reach::Rebase`]).
@@ -523,6 +533,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let absolute = relocs.iter().any(|r| r.kind == RelocKind::Abs64);
                 let class = match sec.kind {
                     SectionKind::Code => Class::Lay(Region::Text),
+                    SectionKind::InitCode if self.platform == Platform::LinuxX86_64 => Class::Lay(Region::Text),
                     // Read-only data with an absolute pointer needs a fixup: a writable region
                     // (ld64's `__DATA_CONST`; no relro here).
                     SectionKind::ReadOnly | SectionKind::ExceptTable if absolute => Class::Lay(Region::Data),
@@ -534,17 +545,19 @@ impl<'p, 'a> Lay<'p, 'a> {
                     SectionKind::ThreadVars => Class::Lay(Region::ThreadVars),
                     SectionKind::InitPointers => Class::Lay(Region::Inits),
                     SectionKind::TermPointers if sec.size == 0 => Class::Skip,
+                    SectionKind::TermPointers if self.platform != Platform::MacosArm64 => Class::Lay(Region::Data),
                     SectionKind::TermPointers => return Err(LayoutError::TermFunctions { from: self.origin(o as u32) }),
                     SectionKind::EhFrame => Class::EhFrame,
                     // Its rows are read from `Object::unwind`.
                     SectionKind::CompactUnwind | SectionKind::Skip => Class::Skip,
-                    SectionKind::Other => {
+                    SectionKind::Other | SectionKind::InitCode => {
                         return Err(LayoutError::Section { from: self.origin(o as u32), segment: sec.segment, name: sec.name });
                     }
                 };
-                // Initializer pointers are 8-byte cells laid back to back (Image::inits counts
-                // them): a size or alignment that breaks that is refused by the section's name.
-                if class == Class::Lay(Region::Inits) && (sec.size % 8 != 0 || sec.align_log2 > 3) {
+                // Initializer and destructor pointers are 8-byte cells laid back to back
+                // (Image::inits, Image::terms): a size or alignment that breaks that is refused by the section's name.
+                let cells = matches!(sec.kind, SectionKind::InitPointers | SectionKind::TermPointers);
+                if cells && class != Class::Skip && (sec.size % 8 != 0 || sec.align_log2 > 3) {
                     return Err(LayoutError::Section { from: self.origin(o as u32), segment: sec.segment, name: sec.name });
                 }
                 push(&mut self.secs, Sec { class, at: NOT_PLACED })?;
@@ -908,22 +921,37 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Places region `region`'s sections from `at` (aligned to the region); returns its end.
+    /// Data's `.fini_array` pointers are one run after the rest of it (`Image::terms`).
     fn place(&mut self, region: Region, at: u64) -> u64 {
         let log2 = self.regions[ri(region)].2.max(self.region_align(region));
         let start = align(at, log2);
-        let mut at = start;
+        let mut at = self.place_kind(region, start, false);
+        if region == Region::Data {
+            let run = align(at, 3);
+            let end = self.place_kind(region, run, true);
+            if end > run {
+                self.terms = Some((run, end - run));
+                at = end;
+            }
+        }
+        self.regions[ri(region)] = (start, at - start, log2);
+        at
+    }
+
+    /// Places `region`'s `.fini_array` sections, or its others, from `at`; returns their end.
+    fn place_kind(&mut self, region: Region, mut at: u64, terms: bool) -> u64 {
         let plan = self.plan;
         for (o, pulled) in plan.objects.iter().enumerate() {
             for (s, sec) in pulled.object.sections.iter().enumerate() {
                 let x = self.sec_mut(o as u32, s as u32);
-                if x.class == Class::Lay(region) {
-                    at = align(at, sec.align_log2);
+                if x.class == Class::Lay(region) && (sec.kind == SectionKind::TermPointers) == terms {
+                    let around = if sec.kind == SectionKind::InitCode { (INIT_ENTER.len() as u64, INIT_LEAVE.len() as u64) } else { (0, 0) };
+                    at = align(at + around.0, sec.align_log2);
                     x.at = at;
-                    at += sec.size;
+                    at += sec.size + around.1;
                 }
             }
         }
-        self.regions[ri(region)] = (start, at - start, log2);
         at
     }
 
@@ -1500,6 +1528,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         stubs_at: 0,
         veneers_at: 0,
         words_at: 0,
+        terms: None,
         tls_start: 0,
         end: 0,
         file_start: layout.header_reserve,
@@ -1556,9 +1585,23 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     me.regions[ri(Region::Data)].1 = data_end - descriptor_at;
     me.words_at = align(at, 3);
     at = me.set_region(Region::Words, me.words_at, 8 * plan.words.len() as u64, 3);
-    at = me.place(Region::Inits, at);
-    let inits_at = me.region_at(Region::Inits);
-    let inits = me.regions[ri(Region::Inits)].1 / 8;
+    // A pointer to each `.init` piece first, in link order, then the `.init_array` pointers.
+    let mut pieces: AVec<'a, u64> = Vec::new_in(alloc);
+    for (o, pulled) in plan.objects.iter().enumerate() {
+        for (s, sec) in pulled.object.sections.iter().enumerate() {
+            if sec.kind == SectionKind::InitCode
+                && let Some(Sec { class: Class::Lay(_), at }) = me.sec(o as u32, s as u32)
+            {
+                push(&mut pieces, at)?;
+            }
+        }
+    }
+    let inits_at = align(at, 3);
+    let pointers_at = inits_at + 8 * pieces.len() as u64;
+    at = me.place(Region::Inits, pointers_at);
+    let inits = (at - inits_at) / 8;
+    let inits_log2 = me.regions[ri(Region::Inits)].2;
+    at = me.set_region(Region::Inits, inits_at, at - inits_at, inits_log2);
     at = me.place(Region::ThreadVars, at);
     // The TLV template is ThreadData then ThreadZero: aligned to the larger of the two.
     let tls_log2 = me.region_align(Region::ThreadData).max(me.region_align(Region::ThreadZero));
@@ -1595,8 +1638,18 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 let i = (x.at - layout.header_reserve) as usize;
                 let n = sec.bytes.len().min(sec.size as usize);
                 me.bytes[i..i + n].copy_from_slice(&sec.bytes[..n]);
+                if sec.kind == SectionKind::InitCode {
+                    let end = i + sec.size as usize;
+                    me.bytes[i - INIT_ENTER.len()..i].copy_from_slice(&INIT_ENTER);
+                    me.bytes[end..end + INIT_LEAVE.len()].copy_from_slice(&INIT_LEAVE);
+                }
             }
         }
+    }
+    for (k, &piece) in pieces.iter().enumerate() {
+        let (at, enter) = (inits_at + 8 * k as u64, piece - INIT_ENTER.len() as u64);
+        me.put64(at, enter);
+        push(&mut me.fixups, Fixup { at, to: FixTo::rebase(enter) })?;
     }
     let i = (eh_at - layout.header_reserve) as usize;
     let n = me.eh.len();
@@ -1787,6 +1840,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         exports,
         words,
         inits: inits as u32,
+        terms: me.terms,
         descriptor_at,
         libraries,
         unwind: unwind_rows,

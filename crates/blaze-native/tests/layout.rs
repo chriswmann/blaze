@@ -370,6 +370,41 @@ fn init_pointers_land_in_inits_region() {
     println!("init_pointers_land_in_inits_region: 1 init at {inits:#x}, descriptor at {d:#x}");
 }
 
+/// x86-64 ELF's `.init` (OpenSSL's x86_64cpuid.o: `call OPENSSL_cpuid_setup`): the piece is a
+/// function of its own, `sub $8, %rsp; piece; add $8, %rsp; ret`, whose pointer comes before the
+/// `.init_array` ones; the call in it still reaches its target. On arm64 it is refused by name.
+#[test]
+fn an_x86_64_init_piece_is_the_first_initializer() {
+    let p = plan(
+        object(
+            [
+                section(b"", b".init_array", SectionKind::InitPointers, 3, zeros(8), 0..1),
+                section(b"", b".text", SectionKind::Code, 4, le(&[0xc3c3_c3c3]), 1..1),
+                Section { size: 5, bytes: &[0xe8, 0, 0, 0, 0], ..section(b"", b".init", SectionKind::InitCode, 0, &[], 1..2) },
+            ],
+            [sym(b"setup", Def::In { section: 1, offset: 1 }, Bind::Local)],
+            [reloc(0, 0, RelocKind::Abs64, 0), Reloc { addend: -4, ..reloc(2, 1, RelocKind::Call32, 0) }],
+        ),
+        [],
+        [],
+        [],
+    );
+    let image = lay(&p, &inputs(), Layout::LINUX_X86_64, a()).unwrap_or_else(|e| panic!("lay refused: {e:?}"));
+    let (text, text_len) = at(&image, Region::Text);
+    let (inits, inits_len) = at(&image, Region::Inits);
+    assert_eq!((inits_len, image.inits), (16, 2));
+    let enter = dword(&image, inits);
+    assert!(image.fixups.contains(&Fixup { at: inits, to: FixTo::rebase(enter) }));
+    assert!(image.fixups.contains(&Fixup { at: inits + 8, to: FixTo::rebase(text + 1) }));
+    let i = (enter - image.file_start) as usize;
+    let f = &image.bytes[i..i + 14];
+    assert_eq!((&f[..5], &f[9..]), (&[0x48, 0x83, 0xec, 0x08, 0xe8][..], &[0x48, 0x83, 0xc4, 0x08, 0xc3][..]));
+    let rel = i32::from_le_bytes(f[5..9].try_into().expect("four bytes"));
+    assert_eq!((enter + 9).wrapping_add_signed(i64::from(rel)), text + 1, "the call reaches `setup`");
+    assert!(enter + 14 <= text + text_len, "the whole function is in Text");
+    assert!(matches!(lay(&p, &inputs(), Layout::LINUX_ARM64, a()), Err(LayoutError::Section { name: b".init", .. })));
+}
+
 /// NATIVE.md 3.6 and dyld's `struct TLVDescriptor { thunk, key, offset }`: the thunk word
 /// binds to `__tlv_bootstrap` (an import), the key is dyld's, and the offset is the variable's
 /// offset in the TLV template (`__thread_data` then `__thread_bss`), a number, not a pointer.
@@ -438,7 +473,34 @@ fn unwind_info_round_trips() {
     println!("unwind_info_round_trips: 2 entries, personality {:#x}, lsda ({:#x}, {:#x}), end {:#x}", u(personalities), u(lsdas), u(lsdas + 4), u(end));
 }
 
-/// NATIVE.md 3.4: `__mod_term_func`/`.fini_array` are refused `TermFunctions` (C++ registers
+/// ELF's `.fini_array` pointers are one run at the end of Data, whatever is written after them.
+#[test]
+fn elf_destructors_are_one_run_at_the_end_of_data() {
+    let p = plan(
+        object(
+            [
+                section(b"", b".fini_array", SectionKind::TermPointers, 3, zeros(8), 0..1),
+                section(b"", b".data", SectionKind::Data, 0, &[7, 7, 7], 1..1),
+                section(b"", b".fini_array", SectionKind::TermPointers, 3, zeros(8), 1..2),
+                section(b"", b".text", SectionKind::Code, 4, le(&[0xc3c3_c3c3]), 2..2),
+            ],
+            [sym(b"a", Def::In { section: 3, offset: 0 }, Bind::Local), sym(b"b", Def::In { section: 3, offset: 1 }, Bind::Local)],
+            [reloc(0, 0, RelocKind::Abs64, 0), reloc(2, 0, RelocKind::Abs64, 1)],
+        ),
+        [],
+        [],
+        [],
+    );
+    let image = lay(&p, &inputs(), Layout::LINUX_X86_64, a()).unwrap_or_else(|e| panic!("lay refused: {e:?}"));
+    let (text, _) = at(&image, Region::Text);
+    let (data, data_len) = at(&image, Region::Data);
+    let Some((run, len)) = image.terms else { panic!("no run of destructors") };
+    assert_eq!((len, run + len), (16, data + data_len));
+    assert_eq!((dword(&image, run), dword(&image, run + 8)), (text, text + 1));
+    assert_eq!(image.inits, 0);
+}
+
+/// NATIVE.md 3.4: `__mod_term_func` are refused `TermFunctions` (C++ registers
 /// destructors with `__cxa_atexit`, which works in a loaded image).
 /// Prints "term_functions_refused: TermFunctions { from: Origin { package: "t@0.1.0", file: "libt.a" } }".
 #[test]

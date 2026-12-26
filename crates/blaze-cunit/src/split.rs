@@ -100,7 +100,8 @@ impl AtomKind {
             SectionKind::ThreadZero => AtomKind::ThreadZero,
             SectionKind::ThreadVars => AtomKind::ThreadVars,
             SectionKind::ExceptTable => AtomKind::ExceptTable,
-            SectionKind::InitPointers
+            SectionKind::InitCode
+            | SectionKind::InitPointers
             | SectionKind::TermPointers
             | SectionKind::EhFrame
             | SectionKind::CompactUnwind

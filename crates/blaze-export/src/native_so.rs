@@ -47,6 +47,7 @@
 //! (`DF_BIND_NOW`, and `DF_STATIC_TLS` when any `TlsReloc::TpRel` exists), `DT_FLAGS_1`
 //! (`DF_1_NOW`), `DT_NULL`. No `DT_INIT_ARRAY`: the members' initializers are
 //! `.data.blaze_inits`, which the launcher runs after it has filled the words (NATIVE.md 3.4).
+//! Its destructors (`Image::terms`) are `DT_FINI_ARRAY`: the loader calls them at exit.
 //!
 //! Relocations (`.rela.dyn`, every cell's file bytes 0, the value in the addend):
 //! - `FixTo::Rebase` -> `R_AARCH64_RELATIVE`, first, sorted by address (`DT_RELACOUNT` of them).
@@ -530,6 +531,10 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
     }
     if let Some(tables) = &version_tables {
         dynamic(&mut dyn_bytes, elf_versions::DT_VERNEEDNUM, tables.files);
+    }
+    if let Some((at, len)) = image.terms {
+        dynamic(&mut dyn_bytes, elf::DT_FINI_ARRAY, at);
+        dynamic(&mut dyn_bytes, elf::DT_FINI_ARRAYSZ, len);
     }
     dynamic(&mut dyn_bytes, DT_FLAGS, flags);
     dynamic(&mut dyn_bytes, DT_FLAGS_1, DF_1_NOW);

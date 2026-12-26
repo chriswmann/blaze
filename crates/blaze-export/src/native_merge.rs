@@ -234,7 +234,7 @@ pub(crate) struct ElfTls {
     pub align: u64,
 }
 
-/// Native `DT_INIT_ARRAY` metadata on ELF (when `Region::Inits` is non-empty).
+/// A run of native initializer or destructor pointers on ELF.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ElfInits {
     pub vaddr: u64,
@@ -275,6 +275,8 @@ pub struct MergedElf<'a, 'i> {
     pub(crate) linked: &'i [Linked<'i>],
     /// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when `Region::Inits` is non-empty.
     pub(crate) inits: Option<ElfInits>,
+    /// `DT_FINI_ARRAY` / `DT_FINI_ARRAYSZ` when the image has destructors (`Image::terms`).
+    pub(crate) terms: Option<ElfInits>,
     /// Native C TLS template when `.tdata` / `.tbss` is non-empty.
     pub(crate) tls: Option<ElfTls>,
     /// True when any `TlsReloc::TpRel` is present (`DF_STATIC_TLS`).
@@ -701,6 +703,7 @@ pub fn merge_elf<'a, 'i>(
         libraries,
         linked: &image.libraries,
         inits,
+        terms: image.terms.map(|(at, len)| ElfInits { vaddr: at + shift, len }),
         tls,
         static_tls,
     })
@@ -833,6 +836,7 @@ mod tests {
             unwind,
             frames,
             eh_pointers,
+            terms: None,
         }
     }
 

@@ -108,6 +108,9 @@ pub struct Image<'a> {
     pub exports: AVec<'a, (&'a [u8], u64)>, // roots it defines, plus `__blaze_native_v1`; sorted by name
     pub words: AVec<'a, &'a [u8]>,
     pub inits: u32,
+    /// ELF: the members' `.fini_array` pointers, one run at the end of the `Data` region
+    /// (address, bytes). A writer names it by `DT_FINI_ARRAY`: the loader calls them at exit.
+    pub terms: Option<(u64, u64)>,
     pub descriptor_at: u64,
     pub libraries: AVec<'a, Linked<'a>>, // Plan::libraries, load order
     /// Mach-O: the unwind rows the `UnwindInfo` region encodes, as data (sorted by start; a

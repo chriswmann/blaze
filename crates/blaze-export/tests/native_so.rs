@@ -151,6 +151,7 @@ fn image(tp_rel: bool) -> Image<'static> {
         unwind: Vec::new_in(a),
         frames: Vec::new_in(a),
         eh_pointers: Vec::new_in(a),
+        terms: None,
     }
 }
 

@@ -47,6 +47,8 @@ pub struct Section<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SectionKind {
     Code,
+    /// ELF's `.init`: a piece of a function, run in order with every other object's.
+    InitCode,
     ReadOnly,
     CStrings,
     Data,
