@@ -1605,15 +1605,13 @@ fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> 
 }
 
 pub(crate) fn chmod_path(path: &str, mode: blaze_sys::posix::types::mode_t, tables: Alloc<'static>) -> Result<(), BinStubError> {
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat};
-    use blaze_sys::posix::proc::change_mode;
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::change_mode_at;
 
     with_cstr(path, tables, |cstr| {
-        let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-            .map_err(|errno| BinStubError::Stub { path: owned_text(path, tables), errno })?;
-        change_mode(fd.fd(), mode)
-            .map_err(|errno| BinStubError::Stub { path: owned_text(path, tables), errno })?;
-        Ok(())
+        // By name, never by an open of it: a socket does not open (`ENXIO` on Linux).
+        change_mode_at(CWD, blaze_sys::Path::new(cstr), mode)
+            .map_err(|errno| BinStubError::Stub { path: owned_text(path, tables), errno })
     })
 }
 

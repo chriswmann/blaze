@@ -1741,3 +1741,26 @@ crate that showed it.
   snapshot too, as it answers (control: `SnapshotPlant::ForgetsUnnamed`).
 - **A stricter check that would have caught it:** one list of what a store reads, taken by the
   store's lookups and the snapshot alike.
+
+### What running the projects' own tests found (2026-12-26)
+
+- **The high half of a 32-bit product was 0 in x86-64 release builds (fixed).** The simplifier makes
+  `((a as u64 * b as u64) >> 32) as u32` an `Umulhi` of `I32`; the Sota x86-64 selector multiplied in
+  64 bits and took RDX, the half above bit 64. `Smulhi` too. jiff's dates lost the year within the
+  century (2026 read 2000). Program: `narrow-high-halves`.
+- **A stricter check that would have caught it:** a differential test of each LIR integer operation
+  at each width, the evaluator (`blaze-lir` eval.rs) against the emitted x86-64. `integer-operations`
+  tests what the source can say, not what the simplifier makes of it.
+- **`blaze test` of a package with a binary failed on Linux (fixed):** the `CARGO_BIN_EXE_*` stub's
+  socket got its mode through an open of it, and a socket does not open (`ENXIO`). The mode is set by
+  name now (`change_mode_at`).
+- **A glob in `default-members` was refused as no member (fixed):** `layout::entry_names`.
+- **Open: `std::env::current_exe()` in a test is `blaze-launcher`'s path**, which the test sandbox
+  hides: its metadata is refused, and a program that looks for its own name in it (cargo's is
+  `target/debug/deps/<crate>-<hash>`) finds another.
+- **Open: a test can open no pseudo-terminal** (`/dev/ptmx` is refused with `EACCES`).
+- **Open: a test cannot reach the network,** and the opt-out `docs/v2/plan/design/test.md` names is
+  not built.
+- **Open: heap corruption in about 1 of 100 runs** of a test whose detached thread ends while the
+  main thread allocates ("corrupted double-linked list"), under `blaze test` only: the same bodies are
+  clean in a release build under valgrind, and in 486 runs under `blaze run`.

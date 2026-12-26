@@ -381,7 +381,10 @@ enum DefaultPaths {
     Listed,
 }
 
-/// Visit the members named by the root's `workspace.default-members`. An explicitly empty
+/// Visit the members named by the root's `workspace.default-members`, each entry a path or a glob
+/// as `members` has them (the Cargo book, "Workspaces", "The `default-members` field"; cargo's
+/// `find_workspace_default_members` expands both by one function). An entry that names no member
+/// is refused; a directory beside the members a glob matches as well is not. An explicitly empty
 /// array selects zero test packages. The existing single-program picker treats it as absent.
 fn for_defaults<'u, 'a>(
     root_text: &str, members: &'u [Member<'a>], frame: &Frame, mut visit: impl FnMut(&'u Member<'a>),
@@ -392,20 +395,26 @@ fn for_defaults<'u, 'a>(
     if !item.is_array() {
         return Err(PickError::DefaultMembers { line, column });
     }
+    let scratch = blaze_own::Erased::new(frame);
     let mut paths = DefaultPaths::Empty;
     for entry in item.children() {
         let Some(path) = entry.as_str() else {
             let (line, column) = entry.line_col();
             return Err(PickError::DefaultMembers { line, column });
         };
-        let mut path = path.trim_end_matches('/');
-        while let Some(rest) = path.strip_prefix("./") {
-            path = rest;
+        let mut found = false;
+        for member in members {
+            if blaze_manifest::layout::entry_names(path, member.dir.as_str(), scratch.handle()).map_err(|_| {
+                let (line, column) = entry.line_col();
+                PickError::DefaultMembers { line, column }
+            })? {
+                found = true;
+                visit(member);
+            }
         }
-        let path = if path == "." { "" } else { path };
-        let member = members.iter().find(|member| member.dir.as_str() == path)
-            .ok_or_else(|| PickError::DefaultNotMember { path: owned(path) })?;
-        visit(member);
+        if !found {
+            return Err(PickError::DefaultNotMember { path: owned(path) });
+        }
         paths = DefaultPaths::Listed;
     }
     Ok(paths)
@@ -1139,11 +1148,13 @@ mod tests {
     fn test_selection_honors_workspace_defaults_before_the_root_package() {
         let project = std::format!("{}\n{THREE}", package("here"));
         let explicit = std::format!("{project}default-members = [\"./tool/\", \"lib\", \"tool\"]\n");
+        let globs = std::format!("{project}default-members = [\"[at]*\"]\n");
         let empty = std::format!("{project}default-members = []\n");
         for (manifest, expected) in [
             (THREE, &["app", "lib", "tool"][..]),
             (project.as_str(), &["here"][..]),
             (explicit.as_str(), &["lib", "tool"][..]),
+            (globs.as_str(), &["app", "tool"][..]),
             (empty.as_str(), &[][..]),
         ] {
             virtual_three(manifest, |files| {
@@ -1197,6 +1208,13 @@ mod tests {
         });
         virtual_three("[workspace]\nmembers = [\"app\", \"tool\", \"lib\"]\ndefault-members = [\"gone\"]\n", |files| {
             assert_eq!(picked(files, Select::NONE), Err(PickError::DefaultNotMember { path: owned("gone") }));
+        });
+        // A glob is one too, a component at a time; one that matches no member is refused.
+        virtual_three("[workspace]\nmembers = [\"app\", \"tool\", \"lib\"]\ndefault-members = [\"to?l\", \"l*\"]\n", |files| {
+            assert_eq!(picked(files, Select::NONE), Ok(triple("tool", "tool/Cargo.toml", "tool/src/main.rs")));
+        });
+        virtual_three("[workspace]\nmembers = [\"app\", \"tool\", \"lib\"]\ndefault-members = [\"*/x\"]\n", |files| {
+            assert_eq!(picked(files, Select::NONE), Err(PickError::DefaultNotMember { path: owned("*/x") }));
         });
     }
 

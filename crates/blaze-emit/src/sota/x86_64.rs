@@ -6193,7 +6193,26 @@ pub(crate) fn emit_sota_x64<'a>(
                     let rb = load_adj(&mut code, rb_v, R11)?;
                     x64::mov_rr(&mut code, true, R11, rb);
                     x64::mov_rr(&mut code, true, RAX, ra);
+                    if bits < 64 && matches!(op, Op::Sdiv | Op::Srem | Op::Smulhi) {
+                        // A narrow value is held zero-extended: a signed operation reads its sign.
+                        for operand in [RAX, R11] {
+                            match bits {
+                                8 => x64::movsx_b(&mut code, operand, operand),
+                                16 => x64::movsx_w(&mut code, operand, operand),
+                                32 => x64::movsxd(&mut code, operand, operand),
+                                _ => {}
+                            }
+                        }
+                    }
                     match op {
+                        // The high half at the type's own width: a product of two narrow values fits
+                        // the register, and its bits from `bits` up are the answer (narrowed below).
+                        // The one-operand multiply's RDX is the half above bit 64, which is no part of it.
+                        Op::Umulhi | Op::Smulhi if bits < 64 => {
+                            x64::imul_rr(&mut code, true, RAX, R11);
+                            x64::shift_ri(&mut code, true, 5, RAX, u8_of(bits));
+                            x64::mov_rr(&mut code, true, R10, RAX);
+                        }
                         Op::Umulhi => {
                             x64::mul_r64(&mut code, R11);
                             x64::mov_rr(&mut code, true, R10, RDX);
@@ -6208,23 +6227,6 @@ pub(crate) fn emit_sota_x64<'a>(
                             x64::mov_rr(&mut code, true, R10, if op == Op::Udiv { RAX } else { RDX });
                         }
                         Op::Sdiv | Op::Srem => {
-                            if bits < 64 {
-                                match bits {
-                                    8 => {
-                                        x64::movsx_b(&mut code, RAX, RAX);
-                                        x64::movsx_b(&mut code, R11, R11);
-                                    }
-                                    16 => {
-                                        x64::movsx_w(&mut code, RAX, RAX);
-                                        x64::movsx_w(&mut code, R11, R11);
-                                    }
-                                    32 => {
-                                        x64::movsxd(&mut code, RAX, RAX);
-                                        x64::movsxd(&mut code, R11, R11);
-                                    }
-                                    _ => {}
-                                }
-                            }
                             x64::cqo(&mut code);
                             x64::idiv_r64(&mut code, R11);
                             x64::mov_rr(&mut code, true, R10, if op == Op::Sdiv { RAX } else { RDX });

@@ -1363,6 +1363,28 @@ fn parent<'a>(dir: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
     Some(String::from_str_in(&dir[..dir.rfind('/').unwrap_or(0)], alloc))
 }
 
+/// Whether the entry `glob` of `members` or `default-members` names the directory `dir`, both from
+/// the workspace's root: component by component, as a `members` glob is expanded (a `*` never
+/// crosses a `/`), a `.` and an empty component skipped. A `**` is no component pattern here, so
+/// it names nothing.
+pub fn entry_names(glob: &str, dir: &str, alloc: Alloc<'_>) -> Result<bool, blaze_glob::PatternError> {
+    let written = |path: &str| !path.is_empty() && path != ".";
+    let mut parts = glob.split('/').filter(|part| written(part));
+    let mut names = dir.split('/').filter(|part| written(part));
+    let mut same = true;
+    loop {
+        match (parts.next(), names.next()) {
+            (None, None) => return Ok(same),
+            (Some(part), name) => {
+                // Each part is parsed, matched or not, so a bad pattern is refused wherever it is.
+                let pattern = blaze_glob::Pattern::new_in(part, alloc)?;
+                same &= part != "**" && name.is_some_and(|name| if pattern.has_metachars() { pattern.matches(name) } else { part == name });
+            }
+            (None, Some(_)) => return Ok(false),
+        }
+    }
+}
+
 /// Whether `path` is `dir` or under it.
 fn within(path: &str, dir: &str) -> bool {
     dir.is_empty() || path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
