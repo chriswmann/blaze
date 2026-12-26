@@ -1694,6 +1694,13 @@ impl Entry {
         Ok(Entry::read(bytes))
     }
 
+    /// Whether the record's bytes in `file`, its segment, are the ones put: by its CRC, read from
+    /// the entry, whose place its proved segment vouches for.
+    pub(crate) fn is_whole(&self, file: &[u8]) -> bool {
+        let payload = &file[self.at as usize..(self.at + u64::from(self.len)) as usize];
+        record_crc(&self.key, self.tag, payload) == self.crc
+    }
+
     /// The entry at `bytes[..ENTRY]` of a proved segment: nothing checked (its segment's one
     /// check covered it, decision 18).
     pub(crate) fn read(bytes: &[u8]) -> Entry {

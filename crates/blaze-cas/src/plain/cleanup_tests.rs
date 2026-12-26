@@ -50,6 +50,7 @@ use blaze_mem::Frame;
 use super::{
     core::{Batch, GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, Probe, ROOT_LIFE_NS, TAGS},
     format::aligned,
+    snapshot::{Snapshot, SnapshotPlant},
     test_root,
 };
 use crate::Key;
@@ -188,6 +189,8 @@ struct World<'f> {
     /// Records commits carried forward, a slice having swept their segment under the commit
     /// (`Plain::carried`): the reach point of the carry.
     carried: u64,
+    /// Long commands whose snapshot, not listing the segments named no more, lost a record.
+    planted_snapshots: u32,
     /// Every other refusal or break, by what it was.
     errors: Vec<String>,
     /// Completions seen: where a cut is.
@@ -213,6 +216,7 @@ impl<'f> World<'f> {
             plant,
             model: BTreeMap::new(),
             waits_on_cleanup: 0,
+            planted_snapshots: 0,
             slices: 0,
             swept_under: 0,
             carried: 0,
@@ -366,6 +370,16 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
             if let Some(n) = records.iter().find(|n| p.store.get(&key(**n)).is_none()) {
                 w.errors.push(format!("record {n}, held as the command opened, is absent as it answers"));
             }
+            // The engine's workers read by a snapshot, never by the store.
+            let absent = |plant| {
+                let snapshot = Snapshot::of(&p.store, Global, plant).expect("a whole store");
+                records.iter().filter(|n| snapshot.get(&key(**n)).expect("a read") != Some(&value(**n)[..])).count()
+            };
+            let lost = absent(SnapshotPlant::None);
+            if lost > 0 {
+                w.errors.push(format!("{lost} records, held as the command opened, are absent from its snapshot as it answers"));
+            }
+            w.planted_snapshots += u32::from(absent(SnapshotPlant::ForgetsUnnamed) > 0);
             p.store.root_for(root, &named, ROOT_LIFE_NS).expect("a root");
             p.store.release_lease();
             commit(w, p);
@@ -763,11 +777,23 @@ fn forty_histories_refuse_no_commit() {
     }
 }
 
+/// What [`answer_under_a_gc`] saw.
+struct UnderAGc {
+    /// How many times a commit was refused.
+    refused: u32,
+    /// What does not read, and every error.
+    wrong: Vec<String>,
+    /// Records its commits carried.
+    carried: u64,
+    /// [`World::planted_snapshots`].
+    planted_snapshots: u32,
+}
+
 /// One answer whose every record lies dead in one of many segments, committed while the gc the
 /// last command left behind takes those segments slice after slice: how many times it was
 /// refused, what does not read, and how many records it carried. With `stages`, the answer is a
 /// long command's ([`Job::Stages`]).
-fn answer_under_a_gc(seed: u64, lag: u32, stages: u32, plant: Plant, root: &Frame) -> (u32, Vec<String>, u64) {
+fn answer_under_a_gc(seed: u64, lag: u32, stages: u32, plant: Plant, root: &Frame) -> UnderAGc {
     let mut w = World::new(seed, Plant::None, root);
     let mut rng = Rng(seed);
     let mut every = Vec::new_in(Global);
@@ -787,7 +813,7 @@ fn answer_under_a_gc(seed: u64, lag: u32, stages: u32, plant: Plant, root: &Fram
     wave(&mut w, vec![one, Job::Cleans { slices: 40 }], None);
     let mut wrong = unreadable(&mut w);
     wrong.append(&mut w.errors);
-    (w.swept_under, wrong, w.carried)
+    UnderAGc { refused: w.swept_under, wrong, carried: w.carried, planted_snapshots: w.planted_snapshots }
 }
 
 /// A gc that takes another of the segments a commit reuses on each of its rounds refuses it no
@@ -798,10 +824,10 @@ fn a_commit_outlasts_a_gc_that_sweeps_a_segment_of_its_a_round() {
     let (mut carried, mut planted) = (0, 0);
     for seed in 0..40 {
         for lag in [1, 8, 32] {
-            let (refused, wrong, records) = answer_under_a_gc(seed, lag, 0, Plant::None, &root);
+            let UnderAGc { refused, wrong, carried: records, .. } = answer_under_a_gc(seed, lag, 0, Plant::None, &root);
             assert!(refused == 0 && wrong.is_empty(), "seed {seed}, lag {lag}: {refused} refused, {wrong:?}");
             carried += u32::from(records > 0);
-            planted += answer_under_a_gc(seed, lag, 0, Plant::CarriesOnlySwept, &root).0;
+            planted += answer_under_a_gc(seed, lag, 0, Plant::CarriesOnlySwept, &root).refused;
         }
     }
     assert!(carried > 60, "the gc swept under {carried} of 120 commits");
@@ -815,16 +841,18 @@ fn a_commit_outlasts_a_gc_that_sweeps_a_segment_of_its_a_round() {
 #[test]
 fn what_a_command_read_is_there_as_it_answers_whatever_a_gc_swept_meanwhile() {
     let root = test_root();
-    let (mut carried, mut planted) = (0, 0);
+    let (mut carried, mut planted, mut snapshots) = (0, 0, 0);
     for seed in 0..40 {
         for (lag, stages) in [(1, 2), (8, 4), (32, 1)] {
-            let (refused, wrong, records) = answer_under_a_gc(seed, lag, stages, Plant::None, &root);
+            let UnderAGc { refused, wrong, carried: records, planted_snapshots } = answer_under_a_gc(seed, lag, stages, Plant::None, &root);
             assert!(refused == 0 && wrong.is_empty(), "seed {seed}, lag {lag}, {stages} stages: {refused} refused, {wrong:?}");
             carried += u32::from(records > 0);
-            planted += u32::from(!answer_under_a_gc(seed, lag, stages, Plant::ForgetsUnnamed, &root).1.is_empty());
+            planted += u32::from(!answer_under_a_gc(seed, lag, stages, Plant::ForgetsUnnamed, &root).wrong.is_empty());
+            snapshots += planted_snapshots;
         }
     }
     assert!(carried > 60, "the gc swept under {carried} of 120 commands");
+    assert!(snapshots > 60, "a snapshot without the unnamed segments was caught {snapshots} of 120 times");
     assert!(planted > 60, "forgetting the unnamed segments was caught {planted} of 120 times");
     println!("cleanup: 120 staged commands under a gc, {carried} carried records; planted ForgetsUnnamed caught in {planted}");
 }

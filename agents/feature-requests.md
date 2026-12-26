@@ -1728,3 +1728,16 @@ crate that showed it.
   texts differ: their offsets do not map (`local_head_owner`).
 - **A stricter check that would have caught it:** one text of an expansion for both layers, or a
   type for each spelling with no `==` between them.
+
+### A snapshot forgot what an earlier one read (fixed, 2026-12-26)
+
+- **Found.** One build of a survey of 34 failed with "names record could not be read: not in the
+  store"; run again it passed. The build before it had left its background gc running.
+- **Cause.** The fix of `33b6fdb6` (a command still reads what another process's gc swept after it
+  was found) was in the store's own lookups. The engine's workers read by `Snapshot`, which listed
+  the segments its generation names and no others.
+- **Fix.** `Snapshot::of` lists the mapped segments no generation names last; a hit there is checked
+  against its CRC and is never a pointer. The simulation's long command reads its records by a
+  snapshot too, as it answers (control: `SnapshotPlant::ForgetsUnnamed`).
+- **A stricter check that would have caught it:** one list of what a store reads, taken by the
+  store's lookups and the snapshot alike.

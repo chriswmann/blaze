@@ -51,6 +51,7 @@ use super::{
     driven::{Cut, Driven, LocalDir},
     format::{self, Entry, FORMAT, SEGMENT_FORMAT, Slot, check_segment, seal_segment},
     handle::{LaneId, PlainStore},
+    snapshot::{Snapshot, SnapshotPlant},
     test_root,
 };
 use crate::Key;
@@ -3730,6 +3731,9 @@ fn read_after_anothers_scrub(plant: Plant) -> (bool, bool) {
     assert!(named_lost(&scrubber[0].store).contains(&segment), "the pass lost the segment by name");
     commit_local(&mut sim, &mut holder, 100..101, &mut ledger);
     assert!(!holder[0].store.stands_at(&key(whole)), "the holder adopted the generation without the segment");
+    let snapshot = Snapshot::of(&holder[0].store, Global, SnapshotPlant::None).expect("a whole store");
+    let by_snapshot = [bad, whole].map(|n| snapshot.get(&key(n)).expect("a read").is_some());
+    assert_eq!(by_snapshot, [false, true], "a snapshot serves such a segment by CRC, as the store does");
     let read = |n: u32| holder[0].store.get(&key(n)).is_some();
     (read(bad), read(whole))
 }

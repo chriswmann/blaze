@@ -3742,7 +3742,13 @@ impl<A: Allocator + Clone> Plain<A> {
             .iter()
             .filter(|&&at| self.maps[at].seg().namespace == space)
             .find_map(|&at| self.probe(at, key))
-            .filter(|(at, entry)| !ReservedTag::Pointer.is(entry.tag) && (record_crc(&entry.key, entry.tag, self.maps[*at].payload(entry)) == entry.crc || self.plant() == Plant::UnnamedUnchecked))
+            .filter(|(at, entry)| !ReservedTag::Pointer.is(entry.tag) && (entry.is_whole(self.maps[*at].mapping().bytes()) || self.plant() == Plant::UnnamedUnchecked))
+    }
+
+    /// The segments mapped here that this generation names no more, as [`Plain::mapped_at`] takes
+    /// them: what a snapshot lists last.
+    pub(super) fn unnamed_maps(&self) -> &[usize] {
+        if self.plant() == Plant::ForgetsUnnamed { &[] } else { &self.unnamed }
     }
 
     /// Whether every process can find `key` in a namespace this one reads: it is held here

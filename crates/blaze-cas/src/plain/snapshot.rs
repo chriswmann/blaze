@@ -13,6 +13,13 @@
 //! commit, a compaction or another put may run while it lives. Nothing else: no arena, no held
 //! batch, no lock, no cell.
 //!
+//! LAST, THE SEGMENTS NAMED NO MORE. A command reads a record through one snapshot, commits, and
+//! asks for it through the next. Between the two another process's slice may have swept the
+//! record's segment, so the generation adopted by the commit does not name it. The segment is
+//! still mapped here ([`Plain`]'s `unnamed`), and the take lists it after every named one, as
+//! [`Plain::get`] probes it. A hit there is checked against its CRC (the segment may have been
+//! retired for rot), and a pointer there is not read.
+//!
 //! WHAT MAKES IT SOUND, each a stated assumption with its test (no `unsafe` here: every byte is
 //! borrowed from a `Mapping` the snapshot owns, through safe slicing):
 //!
@@ -153,6 +160,9 @@ pub(crate) enum SnapshotPlant {
     /// `Visibility::InArena`: the take's block watermark one block short, as a take that
     /// published a run before its last record's bytes would leave it.
     ShortWatermark,
+    /// The segments mapped here that the generation names no more are not listed: what an earlier
+    /// snapshot of this process read there is absent (cleanup_tests).
+    ForgetsUnnamed,
 }
 
 /// One listed segment: its manifest row (where its index lies), its mapping, shared, the
@@ -163,6 +173,8 @@ struct Listed {
     map: Mapping,
     proof: Proof,
     bloom: Option<BloomRef>,
+    /// The generation names it: a hit is served unchecked. If not, by its CRC alone.
+    named: bool,
 }
 
 /// A record read through a snapshot with the store's proof beside its bytes: the bytes lie in a
@@ -221,7 +233,11 @@ impl<A: Allocator> Snapshot<A> {
             return Err(SnapshotError::NotWhole { generation });
         }
         let reads = plain.reads();
-        let segments: usize = reads.iter().map(|&space| in_space(plain, space).count()).sum();
+        let unnamed = |space: Namespace| {
+            let listed = if plant == SnapshotPlant::ForgetsUnnamed { &[][..] } else { plain.unnamed_maps() };
+            listed.iter().copied().filter(move |&at| plain.mapped_at(at).seg().namespace == space)
+        };
+        let segments: usize = reads.iter().map(|&space| in_space(plain, space).count() + unnamed(space).count()).sum();
         if segments > SNAPSHOT_SEGMENTS_MOST {
             return Err(SnapshotError::TooManySegments { generation, segments, most: SNAPSHOT_SEGMENTS_MOST });
         }
@@ -235,7 +251,13 @@ impl<A: Allocator> Snapshot<A> {
                 let seg = *verified.seg();
                 let bloom = plain.bloom_ref_for(&seg);
                 // Within the reserve: no reallocation.
-                listed.push(Listed { seg, map: verified.mapping().share(), proof: verified.proof(branded), bloom });
+                listed.push(Listed { seg, map: verified.mapping().share(), proof: verified.proof(branded), bloom, named: true });
+            }
+        }
+        for &space in reads {
+            for at in unnamed(space) {
+                let verified = plain.mapped_at(at);
+                listed.push(Listed { seg: *verified.seg(), map: verified.mapping().share(), proof: verified.proof(branded), bloom: None, named: false });
             }
         }
         Ok(Snapshot { listed, bloom_mapped, generation, plant, arena: None })
@@ -298,6 +320,9 @@ impl<A: Allocator> Snapshot<A> {
             let run = listed.seg.run(file);
             let Some(i) = self.find(run, &key.0) else { continue };
             let entry = Entry::read(&run[i * ENTRY..(i + 1) * ENTRY]);
+            if !listed.named && (ReservedTag::Pointer.is(entry.tag) || !entry.is_whole(file)) {
+                continue;
+            }
             if ReservedTag::Pointer.is(entry.tag) {
                 // Found in probe order, which may be an older value of the name.
                 return Err(SnapshotError::PointerTag { key: *key });
@@ -315,7 +340,7 @@ impl<A: Allocator> Snapshot<A> {
         self.generation
     }
 
-    /// How many segments it lists: what a negative lookup probes.
+    /// How many segments it lists, named or not: what a negative lookup probes.
     pub fn segments(&self) -> usize {
         self.listed.len()
     }
@@ -325,7 +350,7 @@ impl<A: Allocator> Snapshot<A> {
     fn find(&self, run: &[u8], key: &ContentId) -> Option<usize> {
         match self.plant {
             SnapshotPlant::ShortPrefix => find_by_prefix(run, key),
-            SnapshotPlant::None | SnapshotPlant::CommitsFirst | SnapshotPlant::SkipsMapAll | SnapshotPlant::SeesLater | SnapshotPlant::ShortWatermark => format::find(run, key),
+            SnapshotPlant::None | SnapshotPlant::CommitsFirst | SnapshotPlant::SkipsMapAll | SnapshotPlant::SeesLater | SnapshotPlant::ShortWatermark | SnapshotPlant::ForgetsUnnamed => format::find(run, key),
         }
     }
 }
