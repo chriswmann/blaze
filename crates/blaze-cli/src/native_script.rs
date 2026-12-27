@@ -294,7 +294,7 @@ pub(crate) fn emit_native_from_records<'n, G: Grant + Copy>(
         let space = match walk.kind(row) {
             RowKind::Instance => {
                 let raw = CodeView::read(rec_bytes).map_err(|why| shown!("a code record", Some(row), &why))?;
-                let view = materialize_positionless(symbol, raw, |item, site| records.source_position(item, site, alloc), &frame, bump, heap)
+                let view = materialize_positionless(symbol, raw, |item, site| records.source_position(item, site), &frame, bump, heap)
                     .map_err(|e| shown!("a code record's positions", Some(row), &e))?;
                 functions.push(Function { symbol, record: view, tier: Tier::Fast });
                 None

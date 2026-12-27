@@ -1020,7 +1020,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         builder: &Builder,
     ) {
         if let Some(verified) = maker.verified.as_mut() {
-            verified.record_made(symbol, tabled, name, entry, under, ids, builder, self.tables);
+            verified.record_made(symbol, tabled, name, entry, under, ids, builder);
         }
     }
 
@@ -1054,8 +1054,7 @@ pub(crate) fn record_publication<'h>(
         // A store hit can be the first need of the run. Resolving the coordinates from
         // today's names records needs neither a body check nor a maker.
         let records = names()?.records;
-        let alloc = *values.allocator();
-        position_values(&view, symbol, values, |item, site| records.source_position(item, site, alloc))?;
+        position_values(&view, symbol, values, |item, site| records.source_position(item, site))?;
     }
     Ok(false)
 }

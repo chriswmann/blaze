@@ -744,6 +744,16 @@ struct ExportPhaseTimes {
     assemble_ns: u64,
     link_times: ExportLinkTimes,
     io_ns: u64,
+    export_frame: ExportFrameUse,
+}
+
+/// What the export frame ([`EXPORT_FRAME_RESERVE`]) held, in bytes: it frees nothing until the
+/// command ends, so what grows with the program shows here before the frame is full.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct ExportFrameUse {
+    /// When every function was made, before the link's inputs were assembled.
+    walked: usize,
+    assembled: usize,
 }
 
 /// Borrowed comparison key shared by [`FnCompileStat`] and [`blaze_ladder::run::make_one::MakeSizes`]
@@ -1135,11 +1145,29 @@ pub(crate) fn materialize_positionless<'a>(
     bump: Bump<'a>,
     heap: &'static blaze_own::Heap,
 ) -> Result<CodeView<'a>, ExportCliError> {
-    let pos_count = view.positions();
-    if pos_count == 0 {
+    if view.positions() == 0 {
         return Ok(view);
     }
-    let alloc = bump.alloc();
+    // The parts and the encoding they grow end here; `bump` keeps the encoded bytes alone.
+    let bytes = blaze_mem::frame::task(blaze_mem::Tag::Other, |scratch| {
+        let erased = Erased::new(scratch);
+        positionless_bytes(symbol, view, &mut source, frame, erased.bump().alloc(), heap).map(|encoded| bump.alloc_slice_copy(encoded.as_slice()))
+    })?;
+    CodeView::read(bytes).map_err(|why| ExportCliError::Materialize {
+        symbol: symbol.0,
+        shown: owned_fmt(format_args!("read back: {why}"), frame, heap.alloc()),
+    })
+}
+
+/// The encoded record of [`materialize_positionless`], in `alloc`.
+fn positionless_bytes<'s>(
+    symbol: CodeSymbol,
+    view: CodeView<'_>,
+    source: &mut dyn FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
+    frame: &Frame,
+    alloc: Alloc<'s>,
+    heap: &'static blaze_own::Heap,
+) -> Result<AVec<'s, u8>, ExportCliError> {
     // The copy is the same code: the same architecture.
     let mut rec = CodeRecord::new_in(view.arch(), alloc);
     rec.code.extend_from_slice(view.code());
@@ -1149,7 +1177,7 @@ pub(crate) fn materialize_positionless<'a>(
     rec.relro_align = view.relro_align();
 
     let mut previous: Option<((ItemKey, u32), (u32, u32))> = None;
-    for i in 0..pos_count {
+    for i in 0..view.positions() {
         let row = view.position(i);
         let site = (ItemKey(row.item), row.site);
         let answer = match previous {
@@ -1227,13 +1255,9 @@ pub(crate) fn materialize_positionless<'a>(
         symbol: symbol.0,
         shown: owned_fmt(format_args!("seal: {why}"), frame, heap.alloc()),
     })?;
-    let mut encoded: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut encoded: AVec<'s, u8> = Vec::new_in(alloc);
     sealed.encode(&mut encoded);
-    let bytes: &'a [u8] = bump.alloc_slice_copy(encoded.as_slice());
-    CodeView::read(bytes).map_err(|why| ExportCliError::Materialize {
-        symbol: symbol.0,
-        shown: owned_fmt(format_args!("read back: {why}"), frame, heap.alloc()),
-    })
+    Ok(encoded)
 }
 
 /// Decodes `datum_bytes` and appends it to `data` if `target` has not been seen yet (O(1) set
@@ -3097,7 +3121,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                         }
                         Stepped::Made(key) => {
                             *compiled += 1;
-                            verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, ids, builder, alloc);
+                            verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, ids, builder);
                             if let Some(top) = top_stats.as_deref_mut()
                                 && let Some(sizes) = maker.take_last_make()
                             {
@@ -3222,7 +3246,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                         }
                         Stepped::Made(key) => {
                             *compiled += 1;
-                            verified.record_made(symbol, walk.tabled(row), walk.name(row), entry_bytes.as_slice(), key, ids, builder, alloc);
+                            verified.record_made(symbol, walk.tabled(row), walk.name(row), entry_bytes.as_slice(), key, ids, builder);
                             if let (Some((machine, producer_digest)), Some(lir)) = (lto_lir_capture, done.lir_bytes.as_deref()) {
                                 persist_walk_built_lir(
                                     lent,
@@ -3329,7 +3353,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                         }
                         Stepped::Made(key) => {
                             *compiled += 1;
-                            verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, ids, builder, alloc);
+                            verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, ids, builder);
                             if let Some(top) = top_stats.as_deref_mut()
                                 && let Some(sizes) = maker.take_last_make()
                             {
@@ -3990,7 +4014,7 @@ fn export_program<'f>(
                     }
                     Stepped::Made(key) => {
                         compiled += 1;
-                        verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, &ids, &builder, alloc);
+                        verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, &ids, &builder);
                         if let (Some((machine, producer_digest)), Some(lir)) = (walk_lto_capture, maker.take_captured_lir()) {
                             persist_walk_built_lir(
                                 lent,
@@ -4311,7 +4335,7 @@ fn export_program<'f>(
                 }
                 Stepped::Made(key) => {
                     compiled += 1;
-                    verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, &ids, &builder, alloc);
+                    verified.record_made(symbol, tabled, walk.name(row), scratch.made(), key, &ids, &builder);
                     if let Some(top) = top_stats.as_mut()
                         && let Some(sizes) = maker.take_last_make()
                     {
@@ -4437,6 +4461,7 @@ fn export_program<'f>(
     // Assemble `ProgramIn` functions and data (zero-copy for cached positionless records, O(1)
     // datum deduplication, and zero-leak cached symbol formatting).
     let assemble_began = phases.now();
+    let walked = export_frame.used();
     let mut functions: AVec<'_, Function<'_>> = Vec::with_capacity_in(outcomes.len() + 2, alloc);
     let mut symbol_names: AVec<'_, (CodeSymbol, &'_ str)> = Vec::with_capacity_in(outcomes.len() + 2, alloc);
     let mut sym_name_buf: AString<'_> = String::new_in(alloc);
@@ -4483,7 +4508,7 @@ fn export_program<'f>(
             let view = materialize_positionless(
                 symbol,
                 raw_view,
-                |item, site| names.records.source_position(item, site, alloc),
+                |item, site| names.records.source_position(item, site),
                 frame,
                 export_bump,
                 heap,
@@ -4510,7 +4535,7 @@ fn export_program<'f>(
             let view = materialize_positionless(
                 symbol,
                 raw_view,
-                |item, site| names.records.source_position(item, site, alloc),
+                |item, site| names.records.source_position(item, site),
                 frame,
                 export_bump,
                 heap,
@@ -4553,7 +4578,7 @@ fn export_program<'f>(
                 let view = materialize_positionless(
                     symbol,
                     raw_view,
-                    |item, site| names.records.source_position(item, site, alloc),
+                    |item, site| names.records.source_position(item, site),
                     frame,
                     export_bump,
                     heap,
@@ -4679,6 +4704,7 @@ fn export_program<'f>(
     };
 
     let assemble_ns = phases.since(assemble_began);
+    let export_frame_use = ExportFrameUse { walked, assembled: export_frame.used() };
     let export_runner = CliExportRunner {
         cx,
         workers: standing.workers,
@@ -4739,6 +4765,7 @@ fn export_program<'f>(
             assemble_ns,
             link_times,
             io_ns,
+            export_frame: export_frame_use,
         },
         shared_front_stats: shared_front.stats(),
         top_stats,
@@ -4988,7 +5015,7 @@ fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
 }
 
 /// Formats fine-grained link/Mach-O/ELF export sub-phase wall times for `--stats`.
-fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: ExportLinkTimes, io_ns: u64) {
+fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: ExportLinkTimes, io_ns: u64, held: ExportFrameUse) {
     let assemble_ms = assemble_ns / 1_000_000;
     let eh_room_ms = t.eh_room_ns / 1_000_000;
     let order_ms = t.order_ns / 1_000_000;
@@ -5002,7 +5029,10 @@ fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: Expor
     let io_ms = io_ns / 1_000_000;
     let _ = write!(
         out,
-        "link phases: assemble={assemble_ms}ms eh_room={eh_room_ms}ms order={order_ms}ms fold={fold_ms}ms reloc={reloc_ms}ms fixups={fixups_ms}ms eh={eh_ms}ms write={write_ms}ms uuid={uuid_ms}ms sign={sign_ms}ms io={io_ms}ms"
+        "link phases: assemble={assemble_ms}ms eh_room={eh_room_ms}ms order={order_ms}ms fold={fold_ms}ms reloc={reloc_ms}ms fixups={fixups_ms}ms eh={eh_ms}ms write={write_ms}ms uuid={uuid_ms}ms sign={sign_ms}ms io={io_ms}ms export_frame={}KB,{}KB (of {}KB)",
+        held.walked >> 10,
+        held.assembled >> 10,
+        EXPORT_FRAME_RESERVE >> 10
     );
 }
 
@@ -5139,6 +5169,7 @@ fn print_summary(
             summary.phase_times.assemble_ns,
             summary.phase_times.link_times,
             summary.phase_times.io_ns,
+            summary.phase_times.export_frame,
         );
         err.line(cx, format_args!("{}", link_line.as_str()))?;
         let sf = summary.shared_front_stats;
@@ -6441,10 +6472,11 @@ mod tests {
                 sign_ns: 9_000_000,
             },
             10_000_000,
+            ExportFrameUse { walked: 2048, assembled: 3 << 20 },
         );
         assert_eq!(
             link_line.as_str(),
-            "link phases: assemble=11ms eh_room=1ms order=2ms fold=3ms reloc=4ms fixups=5ms eh=6ms write=7ms uuid=8ms sign=9ms io=10ms"
+            "link phases: assemble=11ms eh_room=1ms order=2ms fold=3ms reloc=4ms fixups=5ms eh=6ms write=7ms uuid=8ms sign=9ms io=10ms export_frame=2KB,3072KB (of 4194304KB)"
         );
     }
 

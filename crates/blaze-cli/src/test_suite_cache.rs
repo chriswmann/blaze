@@ -651,7 +651,7 @@ impl<'h> SuiteCache<'h> {
                 None
             } else {
                 let s_name = self.walk.name(at);
-                let ik = instance_key(CodeSymbol(static_sym), s_tabled, s_name, ids, &self.builder, &self.builder.producer, self.tables);
+                let ik = instance_key(CodeSymbol(static_sym), s_tabled, s_name, ids, &self.builder, &self.builder.producer);
                 let entered = ik.map(|ik| {
                     let mut name_copy = Vec::with_capacity_in(s_name.len(), self.tables);
                     name_copy.extend_from_slice(s_name);
@@ -689,7 +689,7 @@ impl<'h> SuiteCache<'h> {
             None
         } else {
             let name_slice = self.walk.name(row);
-            let inst_key = instance_key(code_sym, tabled, name_slice, ids, &self.builder, &self.builder.producer, self.tables);
+            let inst_key = instance_key(code_sym, tabled, name_slice, ids, &self.builder, &self.builder.producer);
             let entered = inst_key.map(|ik| {
                 let mut name_copy = Vec::with_capacity_in(name_slice.len(), self.tables);
                 name_copy.extend_from_slice(name_slice);
@@ -1107,7 +1107,7 @@ impl<'h> SuiteCache<'h> {
                 watch.see(Step::Answered(Answered::Made));
                 let tabled = self.walk.tabled(row);
                 let name_slice = self.walk.name(row);
-                if let Some(ik) = instance_key(CodeSymbol(flight.symbol), tabled, name_slice, ids, &self.builder, &self.builder.producer, self.tables) {
+                if let Some(ik) = instance_key(CodeSymbol(flight.symbol), tabled, name_slice, ids, &self.builder, &self.builder.producer) {
                     let is_closed = is_closed_verified_entry(tabled, name_slice, entry, ids);
                     let inserted = if is_closed {
                         self.verified_closed.insert((ik.0.0, under.0.0))

@@ -6564,8 +6564,8 @@ mod zero_spawn_tests {
         let specs1 = make_specs(&ids1);
         let name0 = instance_name_bytes(item0);
         let name1 = instance_name_bytes(item1);
-        let Some(code_key0) = blaze_ladder::body_ids::instance_key(blaze_code::record::Symbol(sym0.0), item0, &name0, &ids1, &builder, &builder.producer, heap).map(|k| k.0.0) else { panic!("instance_key 0") };
-        let Some(code_key1) = blaze_ladder::body_ids::instance_key(blaze_code::record::Symbol(sym1.0), item1, &name1, &ids1, &builder, &builder.producer, heap).map(|k| k.0.0) else { panic!("instance_key 1") };
+        let Some(code_key0) = blaze_ladder::body_ids::instance_key(blaze_code::record::Symbol(sym0.0), item0, &name0, &ids1, &builder, &builder.producer).map(|k| k.0.0) else { panic!("instance_key 0") };
+        let Some(code_key1) = blaze_ladder::body_ids::instance_key(blaze_code::record::Symbol(sym1.0), item1, &name1, &ids1, &builder, &builder.producer).map(|k| k.0.0) else { panic!("instance_key 1") };
 
         let cert1 = crate::start_list::Certificate::for_tests([0xaa; 32]);
         let Some(lent1) = open_sim_lent(Sim::new(11, Faults::default()), 1, heap) else { panic!("open sim lent 1") };

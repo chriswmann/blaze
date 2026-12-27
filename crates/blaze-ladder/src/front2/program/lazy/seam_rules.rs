@@ -1129,8 +1129,15 @@ impl<'n> crate::front2::source::Records<'n> {
 
     /// Places a stored caller site before a code-store hit has constructed a lazy program.
     /// Members are indexed separately by their library key in the member owners section.
-    pub fn source_position(&'n self, item: ItemKey, site: u32, alloc: Alloc<'_>) -> Result<(u32, u32), PositionGap> {
-        position_of_source_key(self, item, site, alloc)
+    ///
+    /// It may outline the item's whole file, so it takes no allocator: the outline ends with the
+    /// answer. A link asks once for each site of its program, and those outlines filled its 4 GiB
+    /// frame on a program of 818,000 functions (2026-12-27).
+    pub fn source_position(&'n self, item: ItemKey, site: u32) -> Result<(u32, u32), PositionGap> {
+        blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let erased = blaze_own::Erased::new(frame);
+            position_of_source_key(self, item, site, erased.bump().alloc())
+        })
     }
 }
 

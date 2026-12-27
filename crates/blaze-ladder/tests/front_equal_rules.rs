@@ -701,7 +701,7 @@ fn a_stored_caller_site_uses_the_current_file_before_building_a_body() {
         let kept = frame.alloc(Kept(moved));
         let log = frame.alloc(Log::new(&["ladder"], a));
         let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[c.key]), kept, log, frame, a));
-        assert_eq!(records.source_position(key, site, a), Ok((line + 3, 5)));
+        assert_eq!(records.source_position(key, site), Ok((line + 3, 5)));
         assert!(records.errors().is_empty(), "{:?}", records.errors());
         println!("stored caller site: three lines later in the current file, still column 5");
     });
@@ -727,7 +727,7 @@ fn cold_position(names: &Names<'_>, current: &'static str, item: ItemKey, offset
     let keys = frame.alloc_slice_copy(&[names.krate(0).key]);
     let log = frame.alloc(Log::new(&["ladder"], a));
     let records = frame.alloc(Records::new(keys, kept, log, frame, a));
-    let result = records.source_position(item, offset, a);
+    let result = records.source_position(item, offset);
     if result.is_ok() {
         assert!(records.errors().is_empty(), "{:?}", records.errors());
     }

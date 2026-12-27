@@ -614,9 +614,8 @@ impl VerifiedCache {
         under: CodeKey,
         ids: &RunIds<'_>,
         builder: &Builder,
-        alloc: Alloc<'_>,
     ) {
-        if let Some(ik) = instance_key(symbol, tabled, name, ids, builder, &builder.producer, alloc) {
+        if let Some(ik) = instance_key(symbol, tabled, name, ids, builder, &builder.producer) {
             self.record_verified(ik, under, tabled, name, entry, ids);
         }
     }
@@ -1584,7 +1583,6 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                             ids,
                             builder,
                             &builder.producer,
-                            alloc,
                         )
                         .map(|k| k.0.0);
                         f.now_key = now;

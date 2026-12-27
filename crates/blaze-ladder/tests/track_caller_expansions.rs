@@ -161,7 +161,7 @@ fn cold_position(names: &Names<'_>, current: &'static str, item: ItemKey, offset
     let keys = frame.alloc_slice_copy(&[names.krate(0).key]);
     let log = frame.alloc(Log::new(&["ladder"], a));
     let records = frame.alloc(Records::new(keys, kept, log, frame, a));
-    let result = records.source_position(item, offset, a);
+    let result = records.source_position(item, offset);
     if result.is_ok() {
         assert!(records.errors().is_empty(), "{:?}", records.errors());
     }

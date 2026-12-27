@@ -159,7 +159,6 @@ pub fn instance_key(
     ids: &dyn BodyIds,
     builder: &Builder,
     producer: &ProducerId<CodeBuilder>,
-    alloc: Alloc<'_>,
 ) -> Option<CodeKey> {
     let body = ids.body_check(tabled)?;
     if body.reads.is_empty() {
@@ -170,17 +169,22 @@ pub fn instance_key(
             return None;
         }
     }
-    let mut items: AVec<'_, ItemKey> = Vec::new_in(alloc);
-    each_item(name, |item| items.push(item)).ok()?;
-    items.sort_unstable();
-    items.dedup();
-    let mut facts: AVec<'_, Read> = Vec::with_capacity_in(items.len(), alloc);
-    for &item in items.iter() {
-        facts.push(ids.crate_fact(item)?);
-    }
-    facts.sort_unstable();
-    facts.dedup();
-    Some(record_key(symbol, &body, facts.as_slice(), builder, producer))
+    // Asked once for each function of a program: the lists end with the answer.
+    blaze_mem::frame::task(blaze_mem::Tag::Other, |frame| {
+        let erased = blaze_own::Erased::new(frame);
+        let alloc = erased.bump().alloc();
+        let mut items: AVec<'_, ItemKey> = Vec::new_in(alloc);
+        each_item(name, |item| items.push(item)).ok()?;
+        items.sort_unstable();
+        items.dedup();
+        let mut facts: AVec<'_, Read> = Vec::with_capacity_in(items.len(), alloc);
+        for &item in items.iter() {
+            facts.push(ids.crate_fact(item)?);
+        }
+        facts.sort_unstable();
+        facts.dedup();
+        Some(record_key(symbol, &body, facts.as_slice(), builder, producer))
+    })
 }
 
 /// Why an instance name's items cannot be listed.

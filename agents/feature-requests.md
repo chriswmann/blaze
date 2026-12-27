@@ -1851,3 +1851,17 @@ crate that showed it.
 - **A test owed:** the engine's names stage in the simulation, with a gc of another process between
   two of its dispatches. The store's own simulation reads whole records and keeps no proof between
   snapshots, so it could not see this.
+
+### The link's frame filled on a large program (2026-12-27)
+
+- **A cold release build of 819,000 functions (polars, connectorx) stopped at the link's assembly:
+  the 4 GiB export frame was full (fixed).** Nothing in that frame is freed before the command
+  ends, and it held what one lookup needs only while it runs: three copies of each function with a
+  panic site (its parts, the growing encoding, the bytes), the outline of the whole source file for
+  each site (`Records::source_position`), and the lists of each `instance_key`. All three have a
+  task's frame of their own now, and the last two take no allocator.
+- Measured with `--stats` ("link phases: … export_frame=<walked>,<assembled>"). fmql, 61,000
+  functions: assembly kept 105 MB with none of it, 98 MB with the two lookups fixed, 45 MB with
+  all three. The large program builds: 1.81 GB when every function was made, 2.66 GB assembled.
+- **Open: the walk keeps 2.2 KB a function in that frame** (1.81 GB over 819,000), not traced. At
+  that rate a program of about 1.3 million functions fills it.
