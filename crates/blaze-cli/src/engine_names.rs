@@ -1400,7 +1400,8 @@ impl<'j> LazyExports<'j> {
 
 /// Worker-side once-verified exports slot for an uncommitted shared-arena record in a
 /// `StoreSnapshot`: `CheckedHead::check_header` runs lazily once on the first dependent worker
-/// thread and subsequent readers rebind in O(1) without pinning `Lent::kept_arenas`.
+/// thread and subsequent readers are lent it in O(1) without pinning `Lent::kept_arenas`. A later
+/// snapshot may hold the record at another place (`CheckedHead::lend`).
 struct LazyUncommitted<'j> {
     offset: usize,
     len: usize,
@@ -2368,22 +2369,15 @@ impl Job<'_, '_> {
                         let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end)) else {
                             return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports slice out of bounds", krate.input.name));
                         };
-                        match lazy.verify(slice) {
-                            Ok((head, _digest)) => {
-                                let rebound = match bitmap {
-                                    Some(bitmap) => head.rebind_with_bitmap(slice, bitmap),
-                                    None => head.rebind(slice),
-                                };
-                                rebound.ok_or_else(|| {
-                                    blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports identity mismatch", krate.input.name)
-                                })
-                            }
-                            Err(error) => Err(blaze_own::format_in!(
+                        let unchecked = |error: &blaze_scope::crate_scope::RecordRead| {
+                            blaze_own::format_in!(
                                 alloc,
                                 "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
                                 krate.input.name
-                            )),
-                        }
+                            )
+                        };
+                        let (head, _digest) = lazy.verify(slice).map_err(unchecked)?;
+                        head.lend(slice, bitmap).map_err(|error| unchecked(&error))
                     })();
                     match res {
                         Ok(proof) => verified_deps.push(Some(proof)),

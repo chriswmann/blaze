@@ -707,8 +707,7 @@ impl<'a> Verified<'a> {
 
 /// A checked exports record header tied to the immutable address and length of the bytes that
 /// passed [`CheckedHead::check`] or [`CheckedHead::check_header`] (such as a record inside a
-/// shared `AppendVec` store arena). Re-lends [`Verified`] in O(1) without re-checking while the
-/// owning snapshot stays alive, and refuses any mismatched slice by returning `None`.
+/// shared `AppendVec` store arena), lent again by [`CheckedHead::lend`].
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedHead {
     head: Head,
@@ -732,25 +731,16 @@ impl CheckedHead {
         Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: false })
     }
 
-    /// Re-lends [`Verified<'a>`] in O(1) if `bytes` is the exact slice previously checked.
-    pub fn rebind<'a>(self, bytes: &'a [u8]) -> Option<Verified<'a>> {
-        if bytes.as_ptr().addr() == self.addr && bytes.len() == self.len {
-            let mode = if self.full { CheckMode::Full } else { CheckMode::Lazy(&[]) };
-            Some(Verified { bytes, head: self.head, mode })
-        } else {
-            None
-        }
-    }
-
-    /// Re-lends [`Verified<'a>`] in O(1) with a branded per-module verification bitmap when
-    /// checked header-only, so each accessed module verifies at most once across readers.
-    pub fn rebind_with_bitmap<'a, const WORDS: usize>(self, bytes: &'a [u8], bitmap: &'a ModuleBitmap<'a, WORDS>) -> Option<Verified<'a>> {
-        if bytes.as_ptr().addr() == self.addr && bytes.len() == self.len {
-            let mode = if self.full { CheckMode::Full } else { CheckMode::Lazy(bitmap.slice_for(bytes)) };
-            Some(Verified { bytes, head: self.head, mode })
-        } else {
-            None
-        }
+    /// The proof for `bytes`, the same record as was checked, with `bitmap` (its per-module
+    /// verification) when it was checked header-only. Where `bytes` are the bytes that were
+    /// checked, nothing is read. A record may lie in two places (a segment another process's gc
+    /// swept, still mapped here, and the arena it was put into again), and a later snapshot may
+    /// give the other: the header is checked there, a proof being of one place's bytes.
+    pub fn lend<'a, const WORDS: usize>(self, bytes: &'a [u8], bitmap: Option<&'a ModuleBitmap<'a, WORDS>>) -> Result<Verified<'a>, RecordRead> {
+        let here = bytes.as_ptr().addr() == self.addr && bytes.len() == self.len;
+        let CheckedHead { head, full, .. } = if here { self } else { CheckedHead::check_header(bytes)? };
+        let mode = if full { CheckMode::Full } else { CheckMode::Lazy(bitmap.map_or(&[], |bitmap| bitmap.slice_for(bytes))) };
+        Ok(Verified { bytes, head, mode })
     }
 }
 

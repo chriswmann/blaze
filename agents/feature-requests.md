@@ -1836,3 +1836,18 @@ crate that showed it.
 - **Open: a trait method that returns `impl Future<Output = Result<Self::Output, ()>>`,** awaited
   where its body is `async move { Ok(self.await) }`, is refused by the flow lowering (`OneRule`,
   two opaque heads). The program is case C's `case_c_ext_ok` with a hand-written poll loop.
+
+### A record in two places under a gc (2026-12-27)
+
+- **A build beside another command's gc could fail for 35 crates and pass when run again (fixed).** A
+  names worker keeps the proof of a dependency's exports record by the address it was checked at. A
+  gc sweeps the record's segment, which this command still reads; a put then writes the record again
+  into the arena (`33b6fdb6`), and the next snapshot finds it there first: another address, refused
+  as "exports identity mismatch". `CheckedHead::lend` checks the header at the second place. Tests
+  `a_record_swept_and_put_again_lies_in_two_places` (blaze-cas) and
+  `a_checked_head_is_lent_at_each_place_its_record_lies` (blaze-scope).
+- Met once, in the last of 34 builds run one after another; the same build alone passed, and it has
+  not been made to fail on demand.
+- **A test owed:** the engine's names stage in the simulation, with a gc of another process between
+  two of its dispatches. The store's own simulation reads whole records and keeps no proof between
+  snapshots, so it could not see this.

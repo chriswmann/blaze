@@ -591,3 +591,29 @@ fn previous_scope_version_9_is_rejected() {
         "version-9 CrateScope record must be rejected as NotThisRecord"
     );
 }
+
+/// A checked record's proof is lent where the record was checked and where it lies again, and not
+/// for bytes that are no record.
+#[test]
+fn a_checked_head_is_lent_at_each_place_its_record_lies() {
+    use crate::scope_record::{CheckedHead, ModuleBitmap};
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("test frame");
+    let erased = Erased::new(&frame);
+    let g = erased.bump();
+    let inputs = [input("k0", "/k0/lib.rs", &[])];
+    let (solved, _) = resolve_by_records_in(&inputs, Sysroot::default(), &TEXTS, &Serial, &Ready::serial(WAIT), false, Form::InPlace, g)
+        .unwrap_or_else(|e| panic!("k0: {e:?}"));
+    let (one, other) = (aligned(&solved[0].record, g), aligned(&solved[0].record, g));
+    assert!(!core::ptr::eq(one, other), "the copies are one place");
+    let head = CheckedHead::check_header(one).unwrap_or_else(|e| panic!("k0: {e:?}"));
+    for place in [one, other] {
+        let bitmap: ModuleBitmap<'_> = ModuleBitmap::for_bytes(place);
+        let proof = head.lend(place, Some(&bitmap)).unwrap_or_else(|e| panic!("k0: {e:?}"));
+        assert!(core::ptr::eq(proof.bytes(), place), "a proof of another place's bytes");
+        let whole = DepRecord::open(Verified::check(place).unwrap_or_else(|e| panic!("k0: {e:?}")));
+        assert_eq!(DepRecord::open(proof).root(), whole.root());
+    }
+    let mut torn: Vec<u8> = one.to_vec();
+    torn[0] ^= 1;
+    assert!(head.lend::<32>(aligned(&torn, g), None).is_err(), "bytes that are no record were lent as one");
+}

@@ -499,3 +499,29 @@ fn a_record_swept_under_a_reader_is_read_still_and_written_again_by_a_put() {
     lent.commit().unwrap();
     assert!(lent.holds(&key(3), &value(3)).unwrap(), "committed again");
 }
+
+/// Two snapshots with no commit between them may give one record at two addresses: in the segment
+/// a gc swept, still mapped here, and in the arena it was put into again. So a proof of the bytes
+/// at one does not stand for the other (blaze-scope `CheckedHead::lend`).
+#[test]
+fn a_record_swept_and_put_again_lies_in_two_places() {
+    let root = super::super::test_root();
+    let mut w = Driven::with(Sim::new(31, Faults::default()), Path::new("/sim"), reached_cfg(0, u64::MAX, &root), &root).expect("the writer opens");
+    for n in 0..10 {
+        w.put(key(n), Namespace::LOCAL, TAG, &value(n)).unwrap();
+    }
+    w.release_lease();
+    w.commit_with(&[]).unwrap();
+    let r = Driven::with(w.into_driver(), Path::new("/sim"), reached_cfg(1, u64::MAX, &root), &root).expect("the reader opens");
+    let shared = super::super::arena::Visibility::InArena { shared: blaze_mem::Kept(blaze_mem::Tag::Store) };
+    let lent = Lent::with_visibility(r, &root, shared);
+    lent.map_all().unwrap();
+    lent.compact_foreground(4).unwrap();
+    let before = lent.snapshot_in(&root).unwrap();
+    assert!(matches!(lent.put(&key(3), Namespace::LOCAL, TAG, &value(3)).unwrap(), Put::Written), "nothing was swept");
+    let after = lent.snapshot_in(&root).unwrap();
+    let (was, is) = (before.get(&key(3)).unwrap().expect("still mapped"), after.get(&key(3)).unwrap().expect("put again"));
+    assert_eq!((was, is), (&value(3)[..], &value(3)[..]));
+    assert!(!core::ptr::eq(was, is), "one place");
+    assert_eq!(lent.counts().commits, 0);
+}
