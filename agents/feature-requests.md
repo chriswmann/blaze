@@ -1779,3 +1779,32 @@ crate that showed it.
   out. It has both now, with callers found by scanning the stack for words that follow a call.
 - **The link table refused a crate whose `#[test]` fn declares an `extern` block in its body (fixed):**
   out of a test build such a fn has no key and is passed over.
+
+### What the last whole builds found (2026-12-27)
+
+- **A second build with nothing edited left functions unbuilt (fixed).** A project of 818,000
+  functions built with none, then with 8, among them `sqlx`'s `PgConnection::establish`, which ends
+  the program when called. A stored entry's reads are asked again, and a read may name a closure or an
+  `impl Trait` type of another function, whose check answers it. A make checks that function and asks
+  again; the re-asking (`run/make_one.rs` `verify_instance`) did so for some kinds of row and took the
+  rest as the instance's refusal. The owner is unchecked only when its own entry came from the cache
+  of verified entries and its reader's did not. `check_owners_named` checks the owners a refusal
+  names, everywhere it asks. Shown on a small `sqlx` program with the cache cut to 20,000 pairs: one
+  stub without it, none with it, and it ran 20 times in one build.
+- **The cache of verified entries kept 524,288 pairs of 821,357 (fixed):** each later build asked
+  300,000 entries again, 549 s. It keeps as many as a walk reaches.
+- **The link-time stage held every record it wrote (fixed).** `HomeLtoCache` read back its own
+  puts through `Lent::get`, which keeps the put's whole arena to the command's end: 2.9 GB, of a build
+  the kernel then killed at 13.8 GB. It reads them through `Lent::with_bytes`.
+- **A test owed:** a program of `harness/programs/` built, edited and built again. Each is built once,
+  so none meets a stored entry.
+- **Measured after the three** (4 cores, 818,430 functions): a build from an empty store 2,779 s, its
+  anonymous memory at most 7.3 GB in samples 20 s apart (10.8 before), the store's part 0.1 GB; the
+  next, nothing edited, 115 s (706 before), the same functions and no stub.
+- **Open: what is left of the peak:** the code workers' frames (2 GB), chunks (1 GB) and 3.5 GB of
+  the global heap, whose owners are not counted. The front the workers share bounds its tables by
+  entries and not by bytes.
+- **Open: a warm build's executable differs from a cold one's** with the same functions: 55.2 MB
+  against 50.4 MB on the small program, 536 MB against 605 MB on the large one. Not traced.
+- **Open: a dependency added to `Cargo.toml` is not added to `Cargo.lock`:** the build is refused
+  ("is not in Cargo.lock"), where cargo resolves it from the lock's own packages or the index.

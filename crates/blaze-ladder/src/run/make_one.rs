@@ -2522,33 +2522,25 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                     }
                     break;
                 }
-                Err(
-                    BuildError::OpaqueOwnerUnchecked { owner, .. }
-                    | BuildError::ClosureOwnerUnchecked { owner, .. }
-                    | BuildError::CoroutineOwnerUnchecked { owner, .. },
-                ) if rounds < crate::front2::check::MOST_ROUNDS => {
-                    rounds += 1;
-                    let Some(at) = unless_gone(core.ensure(program, typing, owner, checks, fn_alloc))? else {
-                        return Ok(gone);
-                    };
-                    if at.is_none() {
-                        return Err(unchecked_owner(&*program, i, owner));
-                    }
-                }
                 // As the make's `pull_constants`: what the worlds noted is made and the walk
                 // asked again (bounded, rule 18); nothing made, the refusal is the instance's.
                 // What was noted naming an item gone today ([`unless_gone`]): stale.
                 Err(error) => {
+                    let refusal = RunError::Build { function: program.function(i).named(), error, range: None };
                     if rounds < crate::front2::check::MOST_ROUNDS {
-                        let Some(made) = unless_gone(program.make_asked(i))? else {
-                            return Ok(gone);
-                        };
-                        if made {
-                            rounds += 1;
-                            continue;
+                        rounds += 1;
+                        match check_owners_named(program, typing, core, checks, i, &refusal, fn_alloc)? {
+                            None => return Ok(gone),
+                            Some(true) => continue,
+                            Some(false) => {}
+                        }
+                        match make_asked_or_checked(program, typing, core, checks, i, fn_alloc)? {
+                            None => return Ok(gone),
+                            Some(true) => continue,
+                            Some(false) => {}
                         }
                     }
-                    return Err(RunError::Build { function: program.function(i).named(), error, range: None });
+                    return Err(refusal);
                 }
             }
         }
@@ -2596,8 +2588,13 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 if lays > crate::front2::check::MOST_ROUNDS as usize {
                     return Err(e);
                 }
+                match check_owners_named(program, typing, core, checks, i, &e, fn_alloc)? {
+                    None => return Ok(stale),
+                    Some(true) => continue,
+                    Some(false) => {}
+                }
                 // What was noted naming an item gone today ([`unless_gone`]): stale.
-                match unless_gone(program.make_asked(i))? {
+                match make_asked_or_checked(program, typing, core, checks, i, fn_alloc)? {
                     None => return Ok(stale),
                     Some(false) => return Err(e),
                     Some(true) => {}
@@ -2625,7 +2622,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 break;
             };
             if pulled < crate::front2::check::MOST_ROUNDS {
-                match unless_gone(program.make_asked(i)) {
+                match make_asked_or_checked(program, typing, core, checks, i, fn_alloc) {
                     Ok(Some(true)) => {
                         pulled += 1;
                         continue;
@@ -2639,7 +2636,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
             let path = program.item_named(refusal.need.item());
             break 'asked Err(RunError::ConstAt { function: program.function(i).named(), refusal, path });
         }
-        verify_rows(program, core, i, tabled, &view, &relaid, fn_alloc)
+        verify_rows(program, typing, core, checks, i, tabled, &view, &relaid, fn_alloc)
     };
     // The states laid again above were built into nothing: forgotten, so a make that follows
     // lays and builds them (lay_states.rs `forget_laid`).
@@ -2673,6 +2670,67 @@ pub(crate) fn unless_gone<T>(asked: Result<T, RunError>) -> Result<Option<T>, Ru
             ..
         })) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// The fns whose checks `refusal` says are missing (an `impl Trait` type's defining fn, the
+/// owner of a closure or a coroutine), each checked here as a make checks them
+/// ([`ensure_unchecked_owner`]). `Some(true)`: one was checked, so what was refused may be asked
+/// again; `Some(false)`: the refusal names none, or none left to check; `None`: an owner is gone
+/// today ([`unless_gone`]).
+///
+/// A row may name another body's closure in any type it holds. Its owner is checked by then only
+/// if this run made or asked again the owner's own entry: found verified in the cache, it is not
+/// (a second build of an unedited program left eight fns unbuilt for it, 2026-12-27).
+fn check_owners_named<'n, T: Typing<RecordsProgram<'n>>>(
+    program: &mut RecordsProgram<'n>,
+    typing: &mut T,
+    core: &mut MakerCore,
+    checks: &mut CheckCount,
+    i: usize,
+    refusal: &RunError,
+    fn_alloc: Alloc<'_>,
+) -> Result<Option<bool>, RunError> {
+    use crate::front2::check::CheckFail;
+    use crate::front2::world_items::Gap;
+    let mut owners: AVec<'_, (Option<ItemKey>, ItemKey)> = blaze_own::Vec::new_in(fn_alloc);
+    owners.extend(unchecked_owner_of(refusal));
+    if let RunError::Front2(Front2Refusal::Asked { error: CheckFail::Gap { gaps, .. }, .. }) = refusal {
+        owners.extend(gaps.iter().filter_map(|gap| match gap {
+            Gap::ForeignClosure { owner, .. } | Gap::CoroutineRow { owner, .. } | Gap::HiddenRow { owner, .. } => Some((None, *owner)),
+            _ => None,
+        }));
+    }
+    let mut checked = false;
+    for &(opaque, owner) in owners.iter() {
+        if !owner_needs_check(&*program, core, opaque, owner) {
+            continue;
+        }
+        if unless_gone(ensure_unchecked_owner(program, typing, core, checks, i, opaque, owner, fn_alloc))?.is_none() {
+            return Ok(None);
+        }
+        checked = true;
+    }
+    Ok(Some(checked))
+}
+
+/// What the asking noted, made (`FrontEnd::make_asked`), or the owners its refusal names checked
+/// ([`check_owners_named`]): `Some(true)` when either made something, so the rows are asked again.
+fn make_asked_or_checked<'n, T: Typing<RecordsProgram<'n>>>(
+    program: &mut RecordsProgram<'n>,
+    typing: &mut T,
+    core: &mut MakerCore,
+    checks: &mut CheckCount,
+    i: usize,
+    fn_alloc: Alloc<'_>,
+) -> Result<Option<bool>, RunError> {
+    let refusal = match unless_gone(program.make_asked(i)) {
+        Ok(made) => return Ok(made),
+        Err(refusal) => refusal,
+    };
+    match check_owners_named(program, typing, core, checks, i, &refusal, fn_alloc)? {
+        Some(false) => Err(refusal),
+        checked => Ok(checked),
     }
 }
 
@@ -2723,7 +2781,18 @@ fn verify_held<'n, T: Typing<RecordsProgram<'n>>>(
 /// [`verify_instance`]'s asking: every row of `view` asked again (code_reads.rs
 /// `verify_today`) over the states laid again (`relaid`), by rounds while the program makes
 /// what the rows noted unmade.
-fn verify_rows<'n>(program: &mut RecordsProgram<'n>, core: &mut MakerCore, i: usize, tabled: ItemKey, view: &EntryView<'_>, relaid: &[(blaze_build::CoroutineOf, ContentId)], fn_alloc: Alloc<'_>) -> Result<Verdict, RunError> {
+#[expect(clippy::too_many_arguments, reason = "the instance's program, checker and core, as `verify_instance` holds them")]
+fn verify_rows<'n, T: Typing<RecordsProgram<'n>>>(
+    program: &mut RecordsProgram<'n>,
+    typing: &mut T,
+    core: &mut MakerCore,
+    checks: &mut CheckCount,
+    i: usize,
+    tabled: ItemKey,
+    view: &EntryView<'_>,
+    relaid: &[(blaze_build::CoroutineOf, ContentId)],
+    fn_alloc: Alloc<'_>,
+) -> Result<Verdict, RunError> {
     let refused = |program: &RecordsProgram<'n>, error| RunError::CodeRecord { function: program.function(i).named(), error };
     let mut rounds = AskProgress::new_in(fn_alloc);
     loop {
@@ -2749,7 +2818,7 @@ fn verify_rows<'n>(program: &mut RecordsProgram<'n>, core: &mut MakerCore, i: us
             // about a type no crate of today's program holds) is a row that cannot hold: stale.
             needs @ Verdict::Needs { kind, item, .. } => {
                 if rounds.allow_key(Some(AskKey::Row(kind, item))) {
-                    match unless_gone(program.make_asked(i))? {
+                    match make_asked_or_checked(program, typing, core, checks, i, fn_alloc)? {
                         Some(true) => continue,
                         Some(false) => {}
                         None => return Ok(Verdict::Stale { kind, item }),
@@ -2761,7 +2830,7 @@ fn verify_rows<'n>(program: &mut RecordsProgram<'n>, core: &mut MakerCore, i: us
             // a fact asked of another, unmade record) and they are asked again; nothing made,
             // or what they noted names an item gone today, the entry is stale.
             stale @ Verdict::Stale { kind, item } => {
-                if rounds.allow_key(Some(AskKey::Row(kind, item))) && unless_gone(program.make_asked(i))? == Some(true) {
+                if rounds.allow_key(Some(AskKey::Row(kind, item))) && make_asked_or_checked(program, typing, core, checks, i, fn_alloc)? == Some(true) {
                     continue;
                 }
                 return Ok(stale);

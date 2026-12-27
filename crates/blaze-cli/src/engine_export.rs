@@ -1689,44 +1689,39 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
     }
 
     fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
-        if self.io_error.borrow().is_some() {
-            return None;
+        let mut out: Option<Vec<u8, SharedAlloc<'static>>> = None;
+        self.get_slice_with(key, &mut |bytes| {
+            let mut copied = Vec::with_capacity_in(bytes.len(), alloc);
+            copied.extend_from_slice(bytes);
+            out = Some(copied);
+        })?;
+        if out.is_some() {
+            self.touched_program.borrow_mut().push(blaze_cas::Key(blaze_ids::ContentId(key)));
         }
-        let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-        match self.lent.get(&cas_key) {
-            Ok(Some(rec)) => {
-                if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    self.keep_fault(LtoCacheFault::Tag { key, tag: rec.tag });
-                    return None;
-                }
-                self.touched_program.borrow_mut().push(cas_key);
-                let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(rec.bytes.len(), alloc);
-                out.extend_from_slice(rec.bytes);
-                Some(out)
-            }
-            Ok(None) => None,
-            Err(why) => {
-                self.keep_fault(LtoCacheFault::Read { key, why });
-                None
-            }
-        }
+        out
     }
 
+    /// The record's bytes read inside `on_hit`, never lent past it (`Lent::with_bytes`). This
+    /// stage reads back what it has just put: one lend of a put not yet committed keeps its whole
+    /// arena to the command's end, and so 2.9 GB stayed over 820,000 functions (2026-12-27).
     fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
         if self.io_error.borrow().is_some() {
             return Some(false);
         }
-        let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-        match self.lent.get(&cas_key) {
-            Ok(Some(rec)) => {
-                if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    self.keep_fault(LtoCacheFault::Tag { key, tag: rec.tag });
-                    return Some(false);
-                }
-                on_hit(rec.bytes);
-                Some(true)
+        let read = self.lent.with_bytes(&blaze_cas::Key(blaze_ids::ContentId(key)), |tag, _, bytes| {
+            if !blaze_keyed::kind::ReservedTag::Code.is(tag) {
+                return Err(tag);
             }
+            on_hit(bytes);
+            Ok(())
+        });
+        match read {
+            Ok(Some(Ok(()))) => Some(true),
             Ok(None) => Some(false),
+            Ok(Some(Err(tag))) => {
+                self.keep_fault(LtoCacheFault::Tag { key, tag });
+                Some(false)
+            }
             Err(why) => {
                 self.keep_fault(LtoCacheFault::Read { key, why });
                 Some(false)

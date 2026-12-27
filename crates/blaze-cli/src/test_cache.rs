@@ -72,8 +72,10 @@ const VERIFIED_MAGIC: [u8; 4] = *b"BZTV";
 /// keyed by `closed_crates_digest` (preserved across workspace edits) and workspace entries keyed
 /// by per-suite `suite_cert`.
 const VERIFIED_VERSION: u32 = 2;
-/// Cap on verified `(instance_key, content_key)` pairs persisted per section (`closed` and `workspace`) per suite.
-const MOST_VERIFIED_PERSISTED: usize = 524_288;
+/// Cap on verified `(instance_key, content_key)` pairs persisted per section (`closed` and `workspace`) per suite:
+/// as many as one walk reaches. A pair left out is an entry asked again by every later build
+/// (300,000 of 821,357 at the cap this replaces, 549 s each time).
+const MOST_VERIFIED_PERSISTED: usize = blaze_ladder::run::make_one::MOST_WALKED;
 /// Cap on historical `BZTR` result keys kept per suite beyond those referenced by the current
 /// `Head` (bounded MRU undo-history ring so `SuiteState` and CAS roots never grow unboundedly).
 const MOST_EXTRA_RESULT_KEYS: usize = 64;
