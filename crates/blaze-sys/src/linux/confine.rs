@@ -987,6 +987,16 @@ fn pivot_root_with_bins(bins_tree: LocalFd) -> Result<(), TestConfineError> {
     Ok(())
 }
 
+/// The process's own executable, shown to a test at a path of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnExe<'a> {
+    /// The executable's path outside the sandbox. By name, not `/proc/self/exe`: that link leads
+    /// to the mount of the namespace the process has left, which can't be cloned.
+    pub file: &'a CStr,
+    /// Where the test sees it: a path under `/tmp`.
+    pub at: &'a CStr,
+}
+
 /// Enters the full Linux test sandbox in the current (single-threaded) process (`test.md`, piece 9):
 /// 1. Unshares private user, network, IPC, and mount namespaces (`CLONE_NEWUSER | CLONE_NEWNET |
 ///    CLONE_NEWIPC | CLONE_NEWNS`) and maps the caller's effective UID/GID 1:1.
@@ -996,14 +1006,16 @@ fn pivot_root_with_bins(bins_tree: LocalFd) -> Result<(), TestConfineError> {
 /// 3. Isolates the mount namespace: makes `/` recursively `MS_PRIVATE` and `MOUNT_ATTR_RDONLY`
 ///    (refusing writes AND metadata mutations like `chmod`/`chown`/`utime*`/`*xattr` everywhere
 ///    outside `$TMPDIR` with `EROFS`), masks `/run`, `/var/tmp`, `/dev/shm`, and `/tmp` with empty
-///    read-only `tmpfs` (hiding host daemon pathname UNIX sockets), preserves any `keep_ro`
+///    read-only `tmpfs` (hiding host daemon pathname UNIX sockets), mounts a fresh `devpts` over
+///    `/dev/pts` (the test's own pseudo-terminals), preserves any `keep_ro`
 ///    directories (e.g. code store, workspace checkout, or private socket dir when located under
 ///    `/tmp`) as read-only mounts, bind-mounts `bins_dir` (when provided) read-only at
-///    `/target/debug/bin` via a private `pivot_root`, and bind-mounts `temp` (`$TMPDIR`) read-write
+///    `/target/debug/bin` via a private `pivot_root`, bind-mounts this process's own executable
+///    read-only where `own_exe` says (when provided), and bind-mounts `temp` (`$TMPDIR`) read-write
 ///    at a short non-colliding mountpoint under `/tmp` (returned to the caller).
 /// 4. Drops all capabilities via `capset(0)`, sets `RLIMIT_CORE = 0`, sets `PR_SET_NO_NEW_PRIVS`,
 ///    enforces Landlock ABI >= 6 (`LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`
-///    plus filesystem read/exec on `/`, writable `temp`, and `/dev/null`), and installs the
+///    plus filesystem read/exec on `/`, writable `temp`, `/dev/null` and its own terminals), and installs the
 ///    seccomp-bpf filter ([`build_test`]).
 ///
 /// Must be called while the process is single-threaded (before spawning any control thread or
@@ -1015,6 +1027,7 @@ pub fn enter_test_sandbox(
     keep_ro: &[&CStr],
     cwd: Option<&CStr>,
     bins_dir: Option<&CStr>,
+    own_exe: Option<OwnExe<'_>>,
 ) -> Result<&'static CStr, TestConfineError> {
     let uid = super::host::geteuid();
     let gid = super::host::getegid();
@@ -1036,6 +1049,10 @@ pub fn enter_test_sandbox(
     mount(None, Path::new(c"/"), None, MountFlags::RECURSIVE.with(MountFlags::PRIVATE), None)
         .map_err(|errno| TestConfineError::Mount { which: "MS_PRIVATE /", errno })?;
     let temp_tree = open_tree_clone("open_tree temp", temp)?;
+    let exe_tree = match own_exe {
+        Some(exe) => Some(open_tree_clone("open_tree own exe", exe.file)?),
+        None => None,
+    };
     let bins_tree = match bins_dir {
         Some(path) => Some(open_tree_clone("open_tree bins_dir", path)?),
         None => None,
@@ -1071,6 +1088,21 @@ pub fn enter_test_sandbox(
         }
     }
 
+    // The test's own pseudo-terminals: a fresh `devpts` instance over the host's, so `/dev/ptmx`
+    // (a link to `pts/ptmx`, or a node whose opener takes the `pts` beside it) makes a terminal of
+    // this namespace, and no terminal of the host can be named. A host with no `/dev/pts` has none.
+    let own_pts = match mount(
+        Some(Path::new(c"devpts")),
+        Path::new(c"/dev/pts"),
+        Some(Path::new(c"devpts")),
+        MountFlags::NO_SUID.with(MountFlags::NO_EXEC),
+        Some(c"newinstance,ptmxmode=0666,mode=0620"),
+    ) {
+        Ok(()) => true,
+        Err(Errno::NoEnt) | Err(Errno::NotDir) => false,
+        Err(errno) => return Err(TestConfineError::Mount { which: "mount devpts", errno }),
+    };
+
     // Re-attach any saved `keep_ro` subtrees inside the fresh tmpfs and lock them read-only.
     for (&path, slot) in keep_ro.iter().zip(saved_ro.iter_mut()) {
         if let Some((tree, prefix_len)) = slot.take() {
@@ -1083,6 +1115,25 @@ pub fn enter_test_sandbox(
 
     // Create the short, non-colliding `$TMPDIR` mountpoint inside the fresh empty `/tmp` tmpfs.
     mkdir_under_masked("mkdir temp_mount", temp_mount, b"/tmp/".len())?;
+
+    // The process's own executable at the path the test is told it has.
+    if let (Some(tree), Some(OwnExe { at: path, .. })) = (exe_tree, own_exe) {
+        let bytes = path.to_bytes();
+        let folder = bytes.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
+        let mut folder_buf = [0u8; 512];
+        let (true, Some(folder_c)) = (
+            bytes.starts_with(b"/tmp/"),
+            make_prefixed_cstr(&mut folder_buf, b"", bytes.get(..folder).unwrap_or(&[])),
+        ) else {
+            return Err(TestConfineError::Mount { which: "own exe's path", errno: Errno::Inval });
+        };
+        mkdir_under_masked("mkdir own exe", folder_c, b"/tmp/".len())?;
+        let create_flags = OpenFlags::CREATE.with(OpenFlags::WRITE).with(OpenFlags::CLOSE_ON_EXEC);
+        drop(openat(CWD, Path::new(path), create_flags, 0o600).map_err(|errno| TestConfineError::Mount { which: "create own exe", errno })?);
+        move_mount_empty("move_mount own exe", &tree, path)?;
+        drop(tree);
+        mount_setattr_ro("mount_setattr own exe ro", path, false)?;
+    }
 
     // Lock the fresh empty tmpfs masks themselves read-only (non-recursive so `keep_ro` stays).
     for (&(dir, _), &mounted) in MASKED_DIRS.iter().zip(masked_mounted.iter()) {
@@ -1137,6 +1188,10 @@ pub fn enter_test_sandbox(
         .with(AccessFs::TRUNCATE)
         .with(AccessFs::IOCTL_DEV);
     add_path("/dev/null", c"/dev/null", path_flags, null_access)?;
+    if own_pts {
+        add_path("/dev/pts", c"/dev/pts", dir_flags, null_access.with(AccessFs::READ_DIR))?;
+        add_path("/dev/ptmx", c"/dev/ptmx", path_flags, null_access)?;
+    }
 
     // 5. Drop all capabilities in the new user namespace before installing no_new_privs/seccomp.
     drop_all_capabilities()?;

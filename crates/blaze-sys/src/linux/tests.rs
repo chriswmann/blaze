@@ -1870,3 +1870,28 @@ fn a_denied_probe_reads_denied() {
     let facts = kernel_facts();
     assert_ne!(facts.presence(Fact::PidfdOpen), Presence::Denied, "the control: unfiltered");
 }
+
+/// `OwnMemory` reads across a page edge up to the first page that can't be read, and an unmapped
+/// address gives no bytes and no fault.
+#[test]
+fn own_memory_reads_up_to_the_unmapped_page() {
+    use crate::posix::io::{MapFlags, Prot, mmap, munmap};
+    const PAGE: usize = 4096;
+    let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS;
+    // SAFETY: a fresh anonymous mapping of three pages; the third is unmapped again and never used.
+    let base = unsafe {
+        let base = mmap(None, 3 * PAGE, Prot::READ | Prot::WRITE, flags, None, 0).expect("three pages").cast::<u8>();
+        munmap(base.add(2 * PAGE).cast(), PAGE).expect("the third page away");
+        base.add(PAGE - 2).write_bytes(7, 4);
+        base
+    };
+    let at = base.as_ptr() as usize;
+    let memory = super::task::OwnMemory::new().expect("a pipe");
+    let mut buf = [0u8; 8];
+    assert_eq!((memory.read(at + PAGE - 4, &mut buf), buf), (8, [0, 0, 7, 7, 7, 7, 0, 0]));
+    assert_eq!(memory.read(at + 2 * PAGE - 3, &mut buf), 3);
+    assert_eq!(memory.read(at + 2 * PAGE, &mut buf), 0);
+    assert_eq!(memory.read(0, &mut buf), 0);
+    // SAFETY: the two pages mapped above, used by nothing after this.
+    unsafe { munmap(base.cast(), 2 * PAGE) }.expect("the pages away");
+}

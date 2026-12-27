@@ -12,8 +12,56 @@
 //! takes the address of one FDE; libgcc's and LLVM's on ELF take a run of entries that a
 //! zero length ends. Both symbols are in the library the launcher is linked against
 //! (libSystem; libgcc_s), and `tests::every_macos_symbol_resolves` looks them up.
+//!
+//! **As the process ends** libgcc's destructor frees the entries it was told, while a detached
+//! thread of the program may still be making first calls. So both calls pass a [`Gate`], closed by
+//! an `atexit` function made with the first entry: it runs after the program's own `atexit`
+//! functions and before any library's destructor. A function placed after that has no entry, so a
+//! panic in it ends the process instead of unwinding; the process is ending.
+
+use core::ffi::c_int;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use blaze_launch::record::Unwind;
+
+mod gate;
+use gate::Gate;
+
+/// Between the program's threads and the unwinder's registry.
+static GATE: Gate = Gate::new();
+/// The process whose entries these are (0: none yet). A child it forked has none of its other
+/// threads, so a count they left in the gate never falls there.
+static OWNER: AtomicI32 = AtomicI32::new(0);
+/// How many 1 ms waits the exit gives a registration that is under way (rule 18): 2 s.
+const CLOSE_LOOKS: u32 = 2000;
+
+/// Closes the gate as the process exits. Past the bound the exit goes on, and says so.
+extern "C" fn close_gate() {
+    use blaze_sys::{Fd, Timespec, posix::{io, thread::getpid}};
+    let looks = if getpid() == OWNER.load(Ordering::Acquire) { CLOSE_LOOKS } else { 0 };
+    let closed = GATE.close(looks, || {
+        let _ = io::poll(&mut [], Some(Timespec { sec: 0, nsec: 1_000_000 }));
+    });
+    if !closed && looks != 0 {
+        let _ = io::write(Fd::STDERR, b"blaze run: the process exits while a function's unwind entry is still being registered (2 s waited)\n");
+    }
+}
+
+/// Has [`close_gate`] run at exit, once a process.
+fn close_at_exit() {
+    unsafe extern "C" {
+        fn atexit(call: extern "C" fn()) -> c_int;
+    }
+    if OWNER.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let me = blaze_sys::posix::thread::getpid();
+    if OWNER.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        // SAFETY: a function of no arguments that lives as long as the process.
+        let kept = unsafe { atexit(close_gate) };
+        assert_eq!(kept, 0, "blaze run: atexit has no room for the unwind registry's close");
+    }
+}
 
 unsafe extern "C" {
     fn __register_frame(entry: *const u8);
@@ -56,9 +104,10 @@ fn handle(at: usize, fde: usize) -> *const u8 {
 /// [`deregister`] is called for the same entry; the function it describes is placed at the
 /// address the entry says.
 pub unsafe fn register(at: usize, fde: usize) {
+    close_at_exit();
     // SAFETY: the caller's contract: a whole, ended run of entries that outlives its
-    // registration.
-    unsafe { __register_frame(handle(at, fde)) }
+    // registration. Not run once the exit freed the registry (the gate).
+    let _ = GATE.pass(|| unsafe { __register_frame(handle(at, fde)) });
 }
 
 /// Takes back what [`register`] told.
@@ -68,6 +117,7 @@ pub unsafe fn register(at: usize, fde: usize) {
 /// `at` and `fde` are those of an entry [`register`] was called with, once, and no thread
 /// is, or will be, in the function it describes.
 pub unsafe fn deregister(at: usize, fde: usize) {
-    // SAFETY: the caller's contract: registered, and deregistered once.
-    unsafe { __deregister_frame(handle(at, fde)) }
+    // SAFETY: the caller's contract: registered, and deregistered once. Not run once the exit
+    // freed the registry (the gate).
+    let _ = GATE.pass(|| unsafe { __deregister_frame(handle(at, fde)) });
 }

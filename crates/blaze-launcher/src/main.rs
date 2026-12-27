@@ -495,6 +495,23 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
     };
+    #[cfg(target_os = "linux")]
+    let own_exe = match (env::var_os("BLAZE_LAUNCH_TEST_EXE"), sandbox_temp.is_some()) {
+        (None, _) => None,
+        (Some(_), false) => stop(CANNOT_RUN, "BLAZE_LAUNCH_TEST_EXE is set outside the test sandbox"),
+        (Some(raw), true) => match CString::new(raw.into_vec()) {
+            // It lives as long as the process: every `readlink` of the program reads it.
+            Ok(at) => {
+                let at: &'static core::ffi::CStr = Box::leak(at.into_boxed_c_str());
+                match env::current_exe().map(|file| CString::new(file.into_os_string().into_vec())) {
+                    Ok(Ok(file)) => Some((file, at)),
+                    Ok(Err(_)) => stop(CANNOT_RUN, "the launcher's own path holds a NUL byte"),
+                    Err(why) => stop(CANNOT_RUN, &format!("the launcher's own path could not be read: {why}")),
+                }
+            }
+            Err(_) => stop(CANNOT_RUN, "BLAZE_LAUNCH_TEST_EXE holds a NUL byte"),
+        },
+    };
     let bin_map = match (env::var_os("BLAZE_LAUNCH_BIN_MAP"), start.form) {
         (None, _) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
@@ -528,6 +545,7 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         "BLAZE_LAUNCH_NATIVE",
         "BLAZE_LAUNCH_UNWOUND_FILE",
         "BLAZE_LAUNCH_SANDBOX_TEMP",
+        "BLAZE_LAUNCH_TEST_EXE",
         "BLAZE_LAUNCH_BINS_DIR",
         "BLAZE_LAUNCH_BINS_SOCK_DIR",
         "BLAZE_LAUNCH_BIN_MAP",
@@ -609,10 +627,14 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
             keep_ro,
             Some(cwd_c.as_c_str()),
             bins_c.as_deref(),
+            own_exe.as_ref().map(|(file, at)| blaze_sys::linux::confine::OwnExe { file, at }),
         ) {
             Ok(mount) => mount,
             Err(why) => stop(CANNOT_RUN, &format!("Linux test sandbox refused: {why:?}")),
         };
+        if let Some((_, at)) = own_exe {
+            run_mode::bin_remap::install_own_exe(at);
+        }
         if let Ok(mount_str) = temp_mount.to_str() {
             // SAFETY: still single-threaded before any launcher/guest thread starts; point
             // `$TMPDIR` at the exact non-colliding short mount chosen for this test's temp folder.

@@ -36,7 +36,7 @@ use crate::{Slot, Thread, Tier};
 /// dynamically on a live run and `Down::Promote` carries an optimized record's inlined callee
 /// read list for automatic hook-toggle deoptimization. 6: `Down::Bytes` carries a record's bytes
 /// inline, in parts, before the message that names it (wire/bytes.rs).
-pub const RUN_SCHEMA: u32 = 6;
+pub const RUN_SCHEMA: u32 = 7;
 
 pub use super::bytes::{BYTES_HELD_MOST, BYTES_PART_MOST, BYTES_RECORD_MOST};
 

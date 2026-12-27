@@ -6,7 +6,7 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::fault::{Fault, Placed, Signal, Spot};
 use blaze_launch::wire::run::{Symbol, Up};
 use blaze_launch::wire::{RecordId, split};
-use blaze_sys::posix::signal::{SIGABRT, SIGSEGV, SIGTRAP};
+use blaze_sys::posix::signal::{SIGTERM, SIGSEGV, SIGTRAP};
 
 use super::fault_report::{Kind, Row, Struck, fault_frame, fault_of};
 
@@ -29,7 +29,7 @@ fn a_trap_is_told_to_the_parent_as_the_place_it_struck() {
     let segv = fault_of(Struck { sig: SIGSEGV, pc: Some(pc), address: AREA + 0x48, write: Some(true) }, &[s, f]).expect("a SIGSEGV is reported");
     assert_eq!(segv.touched.map(|spot| (spot.placed, spot.offset)), Some((Placed::WritableDatum, 8)));
     assert_eq!(fault_of(Struck { sig: SIGSEGV, pc: None, address: 0x10, write: None }, &[s, f]).map(|it| (it.at, it.touched)), Some((None, None)));
-    assert_eq!(fault_of(Struck { sig: SIGABRT, pc: Some(pc), address: 0, write: None }, &[f]), None, "SIGABRT is not the handler's");
+    assert_eq!(fault_of(Struck { sig: SIGTERM, pc: Some(pc), address: 0, write: None }, &[f]), None, "SIGTERM is not the handler's");
 
     let room = blaze_own::Inline::<1024>::new();
     let mut frame = std::vec::Vec::with_capacity_in(1024, &room);

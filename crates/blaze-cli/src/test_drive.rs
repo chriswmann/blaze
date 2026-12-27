@@ -3906,6 +3906,8 @@ impl<'c> Launched<'c, '_, '_> {
                 && !bin_env_pairs.iter().any(|(set, _)| set == name)
         });
         run_parent::launch_env(command, self.store, entry.as_str(), None, &mut vars);
+        #[cfg(target_os = "linux")]
+        let own_exe = test_exe(self.package, self.target, frame);
         let lazy_native = self.native.filter(|_| !eager_native).map(|send| bstd::mem::format_in!(frame, "lazy:{}", send.hex));
         if let Some(send) = self.native {
             let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
@@ -3927,6 +3929,7 @@ impl<'c> Launched<'c, '_, '_> {
         #[cfg(target_os = "linux")]
         {
             vars.push(("BLAZE_LAUNCH_SANDBOX_TEMP", temp.as_str()));
+            vars.push(("BLAZE_LAUNCH_TEST_EXE", own_exe.as_str()));
             if let Some(dir) = bin_dir_text.as_ref() {
                 vars.push(("BLAZE_LAUNCH_BINS_DIR", dir.as_str()));
             }
@@ -3965,7 +3968,7 @@ impl<'c> Launched<'c, '_, '_> {
         };
         #[cfg(target_os = "linux")]
         let (Started { child: mut run, pipes: given }, mut unwound_channel) = {
-            let spec = RunSpec { program: self.launcher, arg0: None, args: self.args, env: vars.as_slice(), dir: self.place.dir, streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST };
+            let spec = RunSpec { program: self.launcher, arg0: Some(own_exe.as_str()), args: self.args, env: vars.as_slice(), dir: self.place.dir, streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST };
             let sandbox = bstd::procs::TestSandbox {
                 temp: temp.as_str(),
                 unwound_channel: self.tests.harnessed(),
@@ -4909,6 +4912,23 @@ fn drain_pipes(cx: &Cx, pipes: &mut [Option<OutPipe>; 2], output: &mut Output<'_
 
 /// `name` beneath `dir`, made; one already there taken as it is (a folder is the state wanted);
 /// anything else fails naming it.
+/// The path a test of `target` in `package` is told its executable has: the shape of cargo's
+/// (`<target>/debug/deps/<crate>-<16 hex>`), in the sandbox's own `/tmp`. The digits are of the two
+/// names alone: nothing of the machine.
+#[cfg(target_os = "linux")]
+fn test_exe<'f>(package: &str, target: &str, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
+    let name = target.rsplit_once(':').map_or(package, |(_, name)| name);
+    let digest = [package, "/", target].iter().flat_map(|part| part.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let mut path = bstd::mem::format_in!(frame, "/tmp/target/debug/deps/");
+    for letter in name.chars() {
+        path.push(if letter == '-' { '_' } else { letter });
+    }
+    path.push_str(bstd::mem::format_in!(frame, "-{digest:016x}").as_str());
+    path
+}
+
 /// Whether a file is at `launcher` (an absolute path, own_process.rs `launcher_beside`): its
 /// folder is opened as a tree of its own (bstd `Fs::home` over the folder's parent, the folder's
 /// name beneath it) and the file's name is stat'ed there; one stat per command.

@@ -40,6 +40,13 @@
 //! `x29` each `[fp]` is the caller's `fp` and `[fp + 8]` its return address. Each record is read
 //! only inside the thread's stack (`stack_bounds`) and strictly above the one before it, at
 //! most 32: the walk never reads a wild address and always ends.
+//!
+//! x86-64 code keeps no frame record, so there the callers are found by a scan ([`scan_stack`]):
+//! the first [`SCAN_WORDS`] words of the stack that are addresses in the placed code just past a
+//! call instruction. A word an ended call left behind may be among them, and the report says so.
+//!
+//! `SIGABRT` is reported on Linux too: libc's own `abort` (its heap check found the heap broken)
+//! says nothing of where. It has no address: `si_addr` is the sender's ids.
 
 use core::ffi::{c_int, c_void};
 use core::ptr;
@@ -50,7 +57,11 @@ use blaze_launch::wire::RecordId;
 use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Regs, Signal, Spot, WalkEnd};
 #[cfg(target_arch = "aarch64")]
 use blaze_launch::wire::fault::Arm64;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use blaze_launch::wire::fault::X86_64;
 use blaze_launch::wire::run::{Symbol as WireSymbol, Up};
+#[cfg(target_os = "linux")]
+use blaze_sys::linux::task::OwnMemory;
 use blaze_sys::posix::{io, signal as os, types::sighandler_t};
 use blaze_sys::{Errno, Fd, Timespec};
 
@@ -159,9 +170,12 @@ static DROPPED: AtomicUsize = AtomicUsize::new(0);
 static EDGES: [AtomicU64; REGION_NAMES.len() + 1] = [const { AtomicU64::new(0) }; REGION_NAMES.len() + 1];
 /// The signals reported, and the action each had before [`install`]: its handler word and
 /// flags (stored before the handler is installed, never changed after).
+#[cfg(target_os = "linux")]
+const SIGNALS: [c_int; 5] = [os::SIGSEGV, os::SIGBUS, os::SIGILL, os::SIGTRAP, os::SIGABRT];
+#[cfg(not(target_os = "linux"))]
 const SIGNALS: [c_int; 4] = [os::SIGSEGV, os::SIGBUS, os::SIGILL, os::SIGTRAP];
-static PREVIOUS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-static PREVIOUS_FLAGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static PREVIOUS: [AtomicUsize; SIGNALS.len()] = [const { AtomicUsize::new(0) }; SIGNALS.len()];
+static PREVIOUS_FLAGS: [AtomicUsize; SIGNALS.len()] = [const { AtomicUsize::new(0) }; SIGNALS.len()];
 
 /// Initializes one off-stack [`Scratch`] in place at `ptr` (caller guarantees `ptr` points to
 /// properly aligned, writable, unaliased memory of at least `size_of::<Scratch>()` bytes).
@@ -253,6 +267,8 @@ pub fn note(row: Row) {
 extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
     // SAFETY: the kernel hands an SA_SIGINFO handler a live `siginfo_t` and `ucontext_t`.
     let (address, (pc, write)) = unsafe { ((*info).si_addr() as u64, regs(ctx)) };
+    // An abort is sent, not a fault: the word `si_addr` reads holds the sender's ids.
+    let address = if sig == os::SIGABRT { 0 } else { address };
     // SAFETY: as above: the same live `ucontext_t`.
     let state = unsafe { thread_state(ctx) };
     let rows = ROWS.load(Ordering::Acquire);
@@ -346,6 +362,7 @@ fn signal_of(sig: c_int) -> Option<Signal> {
         os::SIGBUS => Some(Signal::Bus),
         os::SIGILL => Some(Signal::Ill),
         os::SIGTRAP => Some(Signal::Trap),
+        os::SIGABRT => Some(Signal::Abrt),
         _ => None,
     }
 }
@@ -411,6 +428,67 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
     (n as u8, rets, end)
 }
 
+/// How many words of the stack [`scan_stack`] looks at: 64 KiB.
+pub const SCAN_WORDS: usize = 8192;
+/// How many it reads at once.
+pub const SCAN_CHUNK: usize = 64;
+
+/// The return addresses among the words of the stack from `sp` up, innermost first, at most
+/// [`MOST_CALLERS`]: a word is one when `follows_call` says the placed code has a call ending just
+/// before it. `read` fills a chunk from an address and gives how many words it could read; the scan
+/// ends at the first chunk that is short ([`WalkEnd::Unread`] where that is the first word), or after
+/// [`SCAN_WORDS`]. Pure, so it is tested over a
+/// planted stack.
+pub fn scan_stack(
+    sp: u64,
+    read: &mut dyn FnMut(u64, &mut [u64; SCAN_CHUNK]) -> usize,
+    follows_call: &mut dyn FnMut(u64) -> bool,
+) -> (u8, [u64; MOST_CALLERS], WalkEnd) {
+    let mut rets = [0u64; MOST_CALLERS];
+    let mut n = 0usize;
+    let mut chunk = [0u64; SCAN_CHUNK];
+    let mut at = sp & !7;
+    for _ in 0..SCAN_WORDS / SCAN_CHUNK {
+        let got = read(at, &mut chunk).min(SCAN_CHUNK);
+        if got == 0 && at == sp & !7 {
+            return (0, rets, WalkEnd::Unread);
+        }
+        for &word in &chunk[..got] {
+            if follows_call(word) {
+                rets[n] = word;
+                n += 1;
+                if n == MOST_CALLERS {
+                    return (n as u8, rets, WalkEnd::Scanned);
+                }
+            }
+        }
+        if got < SCAN_CHUNK {
+            break;
+        }
+        at += (SCAN_CHUNK * 8) as u64;
+    }
+    (n as u8, rets, WalkEnd::Scanned)
+}
+
+/// Whether the bytes `before`, which end where a return address points, end in an x86-64 call:
+/// `call rel32` (`e8` and four bytes) or `call r/m64` (`ff /2`) in any of its lengths.
+pub fn ends_in_call(before: &[u8; 7]) -> bool {
+    let modrm = |at: usize| (before[at] == 0xff && (before[at + 1] >> 3) & 7 == 2).then_some(before[at + 1]);
+    // The operand's bytes past ModRM: a SIB byte where rm is 4, and the displacement mod says.
+    let length = |modrm: u8| {
+        let (mode, rm) = (modrm >> 6, modrm & 7);
+        let sib = usize::from(mode != 3 && rm == 4);
+        let disp = match mode {
+            0 if rm == 5 => 4,
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        2 + sib + disp
+    };
+    before[2] == 0xe8 || (0..6).any(|at| modrm(at).is_some_and(|m| length(m) == 7 - at))
+}
+
 /// The spot of return address `ret`: the placed code holding its call, the byte before it (a
 /// call that is a function's last instruction returns to the next row's first byte), with the
 /// return address's own offset.
@@ -429,16 +507,36 @@ pub fn callers_from(walked: (u8, [u64; MOST_CALLERS], WalkEnd), rows: &[Row]) ->
     callers
 }
 
-/// Walks the interrupted thread's callers from its `fp` (x29) and `sp` into `out` (`None` off
-/// AArch64). Marked `#[inline(never)]` so its stack frame does not overlap with `fault_frame`.
+/// Finds the interrupted thread's callers into `out`: AArch64's by its frame records from `fp`
+/// (x29), x86-64 Linux's by a scan of its stack; `None` elsewhere. Marked `#[inline(never)]` so its stack frame does not overlap with `fault_frame`.
 #[inline(never)]
 fn fill_callers_into(out: &mut Option<Callers>, regs: &Regs, rows: &[Row]) {
-    let Regs::Arm64(a) = regs else {
-        *out = None;
-        return;
+    #[cfg(target_os = "linux")]
+    let memory = OwnMemory::new();
+    let (len, ret, end) = match regs {
+        #[cfg(target_os = "linux")]
+        _ if memory.is_err() => (0, [0; MOST_CALLERS], WalkEnd::Unread),
+        #[cfg(target_os = "linux")]
+        Regs::Arm64(a) => walk_frames(a.x[29], stack_bounds(a.sp), &mut |at| memory.as_ref().ok().and_then(|it| read_stack_word(it, at))),
+        #[cfg(not(target_os = "linux"))]
+        Regs::Arm64(a) => walk_frames(a.x[29], stack_bounds(a.sp), &mut |at| read_stack_word(at)),
+        #[cfg(target_os = "linux")]
+        Regs::X86_64(_) => {
+            // The code area and the hot region: the last two of the run's regions.
+            let code = EDGES[REGION_NAMES.len() - 2].load(Ordering::Relaxed)..EDGES[REGION_NAMES.len()].load(Ordering::Relaxed);
+            scan_stack(regs.sp(), &mut |at, into| memory.as_ref().map_or(0, |it| read_stack_words(it, at, into)), &mut |word| {
+                // In range first: a row is looked for only for a word that may be code.
+                code.contains(&word)
+                    && word.checked_sub(7).is_some_and(|from| holding(from, rows).is_some_and(|row| row.kind == Kind::Code))
+                    && memory.as_ref().ok().and_then(|it| read_code(it, word - 7)).is_some_and(|before| ends_in_call(&before))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Regs::X86_64(_) => {
+            *out = None;
+            return;
+        }
     };
-    let bounds = stack_bounds(a.sp);
-    let (len, ret, end) = walk_frames(a.x[29], bounds, &mut |at| read_stack_word(at));
     let dst = out.get_or_insert(Callers { len: 0, ret: [0; MOST_CALLERS], at: [None; NAMED_CALLERS], end: WalkEnd::Top });
     dst.len = len;
     dst.ret = ret;
@@ -469,8 +567,8 @@ fn stack_bounds(sp: u64) -> Option<(u64, u64)> {
 /// Linux: the range a handler may name without reading `/proc/self/maps` (not readable in a
 /// handler) or calling `pthread_getattr_np` (it allocates and, for the main thread, reads that
 /// file): `sp` up to [`LINUX_STACK_REACH`] above it. That range is not known to be mapped, so
-/// every word is read by `process_vm_readv` of this process ([`read_stack_word`]), which
-/// answers EFAULT for an unmapped word and never faults.
+/// every word is read through the kernel ([`read_stack_word`]), which answers for an unmapped
+/// word and never faults.
 #[cfg(target_os = "linux")]
 fn stack_bounds(sp: u64) -> Option<(u64, u64)> {
     Some((sp, sp.checked_add(LINUX_STACK_REACH)?))
@@ -499,15 +597,31 @@ fn read_stack_word(at: u64) -> Option<u64> {
     Some(unsafe { ptr::read_volatile(at as *const u64) })
 }
 
-/// One word read by `process_vm_readv` of this very process: an unmapped word is EFAULT, never
-/// a fault in the handler (`process_vm_readv` is a system call, async-signal-safe).
+/// One word read through the kernel ([`OwnMemory`]): an unmapped word is an answer, never a fault
+/// in the handler.
 #[cfg(target_os = "linux")]
-fn read_stack_word(at: u64) -> Option<u64> {
-    use blaze_sys::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+fn read_stack_word(memory: &OwnMemory, at: u64) -> Option<u64> {
     let mut word = [0; 8];
-    let remote = RemoteSlice { base: at as usize, len: word.len() };
-    let n = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut word)], &[remote]);
-    (n == Ok(8)).then_some(u64::from_ne_bytes(word))
+    (memory.read(at as usize, &mut word) == word.len()).then_some(u64::from_ne_bytes(word))
+}
+
+/// A chunk of the stack from `at`, read the same way: how many words before the first unmapped
+/// page.
+#[cfg(target_os = "linux")]
+fn read_stack_words(memory: &OwnMemory, at: u64, into: &mut [u64; SCAN_CHUNK]) -> usize {
+    let mut bytes = [0u8; SCAN_CHUNK * 8];
+    let got = memory.read(at as usize, &mut bytes);
+    for (word, from) in into.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *word = u64::from_ne_bytes(*from);
+    }
+    got / 8
+}
+
+/// The seven bytes of code from `at`, read the same way.
+#[cfg(target_os = "linux")]
+fn read_code(memory: &OwnMemory, at: u64) -> Option<[u8; 7]> {
+    let mut bytes = [0u8; 7];
+    (memory.read(at as usize, &mut bytes) == bytes.len()).then_some(bytes)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -572,9 +686,19 @@ unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
     Some(Regs::Arm64(Arm64 { x: mc.regs, sp: mc.sp, pc: mc.pc, pstate: mc.pstate }))
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
+    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
+    let g = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext.gregs };
+    let reg = |at: usize| g[at].cast_unsigned();
+    // sys/ucontext.h's order is r8..r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp; the frame's is the
+    // encoding's: rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15.
+    let gpr = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7].map(reg);
+    Some(Regs::X86_64(X86_64 { gpr, rip: reg(os::REG_RIP as usize), rflags: reg(os::REG_EFL as usize) }))
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
 unsafe fn thread_state(_ctx: *mut c_void) -> Option<Regs> {
-    // Run mode is AArch64 only (`run_mode::run` refuses x86-64 before any code).
     None
 }
 
@@ -710,6 +834,11 @@ fn hand_on(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
     }
     // SAFETY: installs SIG_DFL, with no handler pointer or alternate-stack requirement.
     let _ = unsafe { os::set_action(sig, &os::sigaction::DEFAULT) };
+    // A fault repeats when the handler returns. An abort was sent, and x86-64's `int3` is behind the
+    // pc: each is sent again, blocked while this handler runs and delivered as it returns.
+    if matches!(sig, os::SIGABRT | os::SIGTRAP) {
+        let _ = os::raise_signal(sig);
+    }
 }
 
 /// The interrupted pc, and whether the fault was a write (macOS: the exception syndrome's WnR
@@ -732,9 +861,18 @@ unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
     (Some(mc.pc), None)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
+    /// The trap number of a page fault, whose error code's bit 1 is set for a write.
+    const PAGE_FAULT: i64 = 14;
+    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
+    let g = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext.gregs };
+    let write = (g[os::REG_TRAPNO as usize] == PAGE_FAULT).then_some(g[os::REG_ERR as usize] & 2 != 0);
+    (Some(g[os::REG_RIP as usize].cast_unsigned()), write)
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
 unsafe fn regs(_ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
-    // Run mode is AArch64 only (`run_mode::run` refuses x86-64 before any code).
     (None, None)
 }
 

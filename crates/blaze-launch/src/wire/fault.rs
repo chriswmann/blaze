@@ -20,7 +20,11 @@
 //! [uint]}`, its return addresses innermost first (at most [`MOST_CALLERS`]), the first
 //! [`NAMED_CALLERS`] of them as what is placed there (each spot the code holding the return
 //! address's call: its offset is the return address's own), and why the walk ended
-//! ([`WalkEnd`]). `null`: the host's handler does not walk (not AArch64).
+//! ([`WalkEnd`]). `null`: the host's handler does not walk.
+//!
+//! Run schema 7 added the signal `SIGABRT` (libc's `abort`: a failed heap check, `process::abort`)
+//! and the end `Scanned`: x86-64 code keeps no frame record, so its callers are the words of the
+//! stack that follow a call in the placed code, a stale one among them possible.
 
 use crate::sink::Bytes;
 
@@ -38,6 +42,7 @@ pub enum Signal {
     Bus,
     Ill,
     Trap,
+    Abrt,
 }
 
 impl Signal {
@@ -47,11 +52,12 @@ impl Signal {
             Signal::Bus => "SIGBUS",
             Signal::Ill => "SIGILL",
             Signal::Trap => "SIGTRAP",
+            Signal::Abrt => "SIGABRT",
         }
     }
 
     fn of(name: &str) -> Option<Signal> {
-        [Signal::Segv, Signal::Bus, Signal::Ill, Signal::Trap].into_iter().find(|signal| signal.name() == name)
+        [Signal::Segv, Signal::Bus, Signal::Ill, Signal::Trap, Signal::Abrt].into_iter().find(|signal| signal.name() == name)
     }
 }
 
@@ -177,6 +183,8 @@ pub enum WalkEnd {
     Unread,
     /// The faulting thread's stack bounds were not known: no frame was read.
     NoBounds,
+    /// No walk: the stack's words that follow a call in the placed code, to the scan's end.
+    Scanned,
 }
 
 impl WalkEnd {
@@ -189,6 +197,7 @@ impl WalkEnd {
             WalkEnd::Unaligned => "Unaligned",
             WalkEnd::Unread => "Unread",
             WalkEnd::NoBounds => "NoBounds",
+            WalkEnd::Scanned => "Scanned",
         }
     }
 
@@ -202,11 +211,12 @@ impl WalkEnd {
             WalkEnd::Unaligned => "a frame pointer off a 16-byte boundary",
             WalkEnd::Unread => "a frame record that could not be read",
             WalkEnd::NoBounds => "the thread's stack bounds were not known",
+            WalkEnd::Scanned => "return addresses found on the stack, some of them perhaps of calls that have ended",
         }
     }
 
     fn of(name: &str) -> Option<WalkEnd> {
-        [WalkEnd::Top, WalkEnd::Cap, WalkEnd::OutOfStack, WalkEnd::NotAbove, WalkEnd::Unaligned, WalkEnd::Unread, WalkEnd::NoBounds]
+        [WalkEnd::Top, WalkEnd::Cap, WalkEnd::OutOfStack, WalkEnd::NotAbove, WalkEnd::Unaligned, WalkEnd::Unread, WalkEnd::NoBounds, WalkEnd::Scanned]
             .into_iter()
             .find(|end| end.name() == name)
     }

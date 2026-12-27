@@ -781,7 +781,8 @@ impl<'a, 'c> Gather<'a, 'c> {
                 ItemDetail::ExternBlock { .. } => self.extern_block(item_text, index)?,
                 _ if in_block => self.foreign_entry(text, outline, &item, item_text, index, entry.key())?,
                 ItemDetail::Fn { .. } | ItemDetail::Static { .. } => {
-                    let off = self.exported(text, outline, &item, item_text, index, entry.key())?;
+                    let sig = cut(item_text, item.signature).ok_or(self.attr_err(index, "a signature outside its entry"))?;
+                    let off = self.is_test_out(sig, item_text, index)? || self.exported(text, outline, &item, item_text, index, entry.key())?;
                     if !off {
                         self.body_blocks(text, outline, item_text, index, entry.key())?;
                     }
@@ -843,6 +844,16 @@ impl<'a, 'c> Gather<'a, 'c> {
 
     fn is_cfg_out(&self, item_text: &str, at: ItemIndex) -> Result<bool, LinksError<'a>> {
         self.with_lower(item_text, at, |low, _| Ok(low.view().cfg_out()))
+    }
+
+    /// Whether `#[test]` or `#[bench]` takes the entry out: the crate is not built as tests, so
+    /// the names hold no such fn (blaze-scope `task/lower.rs`), nor anything its body declares.
+    /// `attrs` is a part of the entry that holds its attributes: read for the words first.
+    fn is_test_out(&self, attrs: &str, item_text: &'a str, at: ItemIndex) -> Result<bool, LinksError<'a>> {
+        if self.atoms.contains(&("test", None)) || !(attrs.contains("test") || attrs.contains("bench")) {
+            return Ok(false);
+        }
+        self.with_lower(item_text, at, |low, alloc| Ok(self.written(low, item_text, at, alloc)?.iter().any(|w| matches!(w.path, "test" | "bench"))))
     }
 
     /// The extern blocks declared inside the body of entry `at` (`item_text`: a fn's, const's
@@ -918,7 +929,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                     }
                     if walk_in {
                         // Its own `cfg` removes it with its body.
-                        if !(t.contains("cfg") && self.is_cfg_out(t, at)?) {
+                        if !((t.contains("cfg") && self.is_cfg_out(t, at)?) || self.is_test_out(t, t, at)?) {
                             work.try_push((t, false)).map_err(|_| LinksError::Alloc)?;
                         }
                         continue;
@@ -1433,6 +1444,27 @@ mod tests {
         let linux = links_of(text, &[("target_os", Some("linux")), ("unix", None)], bump)
             .unwrap_or_else(|e| panic!("refused: {e:?}"));
         assert_eq!(linux.decls.len(), 1);
+    }
+
+    /// A `#[test]` fn outside a test build is gone with the extern block in its body, though the
+    /// names give it no key ([`Entry::Unkeyed`]). CONTROL: the same text built as tests asks for
+    /// its key.
+    #[test]
+    fn a_test_fn_out_of_a_test_build_declares_nothing() {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let text = "#[test] fn t() { unsafe extern \"C\" { fn g(); } made!(unsafe { g() }); }\n";
+        let read = |atoms: &'static [(&'static str, Option<&'static str>)]| {
+            let outline = blaze_file_items::outline(text, Edition::E2021, bump.alloc());
+            let mut gather = Gather::new("t", Edition::E2021, atoms, &[], bump)?;
+            gather.text(TextOf::File("src/lib.rs"), text, &outline, &|_| Entry::Unkeyed)?;
+            gather.finish()
+        };
+        let links = read(&[("unix", None)]).unwrap_or_else(|e| panic!("refused: {e:?}"));
+        assert!(links.foreign.is_empty() && links.exports.is_empty());
+        let refused = read(&[("unix", None), ("test", None)]);
+        assert!(matches!(refused, Err(LinksError::Unkeyed { needs: KeyFor::Body, .. })), "{:?}", refused.as_ref().err());
     }
 
     /// An `extern "llvm-intrinsic"` block declares no symbol an image imports ([`NO_SYMBOL_ABIS`]):

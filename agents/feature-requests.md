@@ -1755,12 +1755,27 @@ crate that showed it.
   socket got its mode through an open of it, and a socket does not open (`ENXIO`). The mode is set by
   name now (`change_mode_at`).
 - **A glob in `default-members` was refused as no member (fixed):** `layout::entry_names`.
-- **Open: `std::env::current_exe()` in a test is `blaze-launcher`'s path**, which the test sandbox
-  hides: its metadata is refused, and a program that looks for its own name in it (cargo's is
-  `target/debug/deps/<crate>-<hash>`) finds another.
-- **Open: a test can open no pseudo-terminal** (`/dev/ptmx` is refused with `EACCES`).
+- **`std::env::current_exe()` in a test was `blaze-launcher`'s path, which the sandbox hid (fixed).**
+  The launcher's file is mounted at `/tmp/target/debug/deps/<crate>-<16 hex>` and `/proc/self/exe`
+  reads as that; `argv[0]` is it too.
+- **A test could open no pseudo-terminal (fixed):** the sandbox mounts a `devpts` of its own.
+- **Open: a test can't run a program in a terminal of its own:** the child's `setsid` is refused
+  (`TEST_EXTRA_EPERM`), because a test's processes are ended by their group. It needs another way to
+  end them all (a pid namespace, or a subreaper) before `setsid` can be let through.
+- **Open: a test with a short deadline can miss it on its first, cold run,** where making its
+  functions counts against its clock.
 - **Open: a test cannot reach the network,** and the opt-out `docs/v2/plan/design/test.md` names is
   not built.
-- **Open: heap corruption in about 1 of 100 runs** of a test whose detached thread ends while the
-  main thread allocates ("corrupted double-linked list"), under `blaze test` only: the same bodies are
-  clean in a release build under valgrind, and in 486 runs under `blaze run`.
+- **A program that exits while a detached thread makes a first call broke its own heap (fixed).**
+  libgcc's destructor frees its b-tree of registered unwind entries as the process exits, and the
+  launcher's control thread registers an entry for each function it places: the two met, and glibc
+  reported "corrupted double-linked list" or crashed. A gate (`crates/blaze-launch-rt/src/unwind/gate.rs`)
+  is closed by an `atexit` function first. With the fix 0 of 71 runs failed, without it 8 of 22, the
+  rest the same. Its interleaving model finds the planted bug.
+- **Still open there:** a panic that unwinds on a detached thread after libgcc's destructor ran finds
+  no entries and ends the process by `SIGABRT`. The launcher answering `_Unwind_Find_FDE` from its own
+  registry would close it.
+- **What would have found it sooner:** the crash report read no x86-64 registers and left `SIGABRT`
+  out. It has both now, with callers found by scanning the stack for words that follow a call.
+- **The link table refused a crate whose `#[test]` fn declares an `extern` block in its body (fixed):**
+  out of a test build such a fn has no key and is passed over.

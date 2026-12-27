@@ -13,7 +13,9 @@ use blaze_launch::wire::fault::{Arm64, Around, Fault, MOST_CALLERS, NAMED_CALLER
 use blaze_launch::wire::run::{Symbol, Up};
 use blaze_launch::wire::split;
 
-use super::fault_report::{Kind, Row, callers_from, fault_frame, return_spot, walk_frames};
+use super::fault_report::{
+    Kind, Row, SCAN_CHUNK, SCAN_WORDS, callers_from, ends_in_call, fault_frame, return_spot, scan_stack, walk_frames,
+};
 
 /// The planted stack's lowest address (16-byte aligned, as a thread's stack is).
 const BASE: u64 = 0x16f0_0000_0000;
@@ -155,4 +157,63 @@ fn the_callers_are_named_by_the_rows_and_fit_the_room() {
     let (item, _) = split(&frame).expect("a frame").expect("a whole frame");
     assert_eq!(Up::decode(item), Ok((0, Up::Fault { fault })));
     std::println!("fault walk: the longest frame is {} bytes", frame.len());
+}
+
+/// The x86-64 scan: the words that follow a call, innermost first, and no other; it stops where the
+/// stack can't be read, at the cap, and after `SCAN_WORDS` words.
+#[test]
+fn a_scan_takes_the_words_that_follow_a_call() {
+    let mut stack = [0u64; 3 * SCAN_CHUNK];
+    stack[1] = CODE + 0x154;
+    stack[2] = CODE + 0x155; // in the code, after no call
+    stack[SCAN_CHUNK + 3] = CODE + 0x1000;
+    stack[2 * SCAN_CHUNK + 9] = CODE + 0x2000; // past what can be read
+    let mapped = 2 * SCAN_CHUNK + 4;
+    let mut read = |at: u64, into: &mut [u64; SCAN_CHUNK]| {
+        let from = ((at - BASE) / 8) as usize;
+        let got = mapped.saturating_sub(from).min(SCAN_CHUNK);
+        into[..got].copy_from_slice(&stack[from..from + got]);
+        got
+    };
+    let (n, rets, end) = scan_stack(BASE, &mut read, &mut |word| word >= CODE && word % 4 == 0);
+    assert_eq!((&rets[..usize::from(n)], end), (&[CODE + 0x154, CODE + 0x1000][..], WalkEnd::Scanned));
+
+    let mut looked = 0usize;
+    let mut endless = |_: u64, into: &mut [u64; SCAN_CHUNK]| {
+        looked += SCAN_CHUNK;
+        *into = [CODE; SCAN_CHUNK];
+        SCAN_CHUNK
+    };
+    let (n, _, _) = scan_stack(BASE, &mut endless, &mut |_| false);
+    assert_eq!((n, looked), (0, SCAN_WORDS));
+    let mut full = |_: u64, into: &mut [u64; SCAN_CHUNK]| {
+        *into = [CODE; SCAN_CHUNK];
+        SCAN_CHUNK
+    };
+    assert_eq!(usize::from(scan_stack(BASE, &mut full, &mut |_| true).0), MOST_CALLERS);
+}
+
+/// The call forms x86-64 has, each ending where the return address points, and near misses.
+#[test]
+fn a_call_is_known_by_the_bytes_before_its_return() {
+    for call in [
+        [0x90, 0x90, 0xe8, 1, 2, 3, 4],                // call rel32
+        [0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0xd0],    // call rax
+        [0x90, 0x90, 0x90, 0x90, 0x41, 0xff, 0xd3],    // call r11
+        [0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0x10],    // call [rax]
+        [0x90, 0x90, 0x90, 0x90, 0xff, 0x50, 0x18],    // call [rax + 0x18]
+        [0x90, 0x90, 0x90, 0xff, 0x54, 0x24, 0x08],    // call [rsp + 8]
+        [0x90, 0xff, 0x15, 1, 2, 3, 4],                // call [rip + disp32]
+        [0xff, 0x94, 0x24, 1, 2, 0, 0],                // call [rsp + disp32]
+    ] {
+        assert!(ends_in_call(&call), "{call:02x?}");
+    }
+    for other in [
+        [0x90; 7],
+        [0x90, 0x90, 0xe9, 1, 2, 3, 4],             // jmp rel32
+        [0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0xe0], // jmp rax
+        [0x90, 0x90, 0x90, 0x90, 0xff, 0xd0, 0x90], // a call one byte earlier
+    ] {
+        assert!(!ends_in_call(&other), "{other:02x?}");
+    }
 }

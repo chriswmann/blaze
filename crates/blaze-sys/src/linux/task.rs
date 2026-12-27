@@ -34,6 +34,7 @@
 //! library state: this crate's system calls, `_exit`. The tree's callers of `libc::fork` and
 //! whether each fits that are in lane N5's report.
 
+use crate::posix::io::OwnedFd;
 use core::ffi::CStr;
 
 use super::{
@@ -209,6 +210,54 @@ pub fn process_vm_readv(pid: i32, local: &mut [IoSliceMut<'_>], remote: &[Remote
             0,
         )
     })
+}
+
+/// This process's own memory read at addresses that may not be mapped, through a pipe: the kernel
+/// copies in from the address (`write`) and out again (`read`), and an unmapped one is
+/// [`Errno::Fault`], never a fault here. It needs only calls every sandbox of blaze allows;
+/// [`process_vm_readv`] is refused in a test's. Async-signal-safe: a crash handler's reader.
+pub struct OwnMemory {
+    out: OwnedFd,
+    into: OwnedFd,
+}
+
+impl OwnMemory {
+    /// The most one [`read`](Self::read) copies: a page, which an empty pipe always holds.
+    pub const MOST: usize = 4096;
+
+    /// A reader over a new pipe, closed with it.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn new() -> Result<OwnMemory, Errno> {
+        let (out, into) = super::fs::pipe2(super::fs::PipeFlags::CLOSE_ON_EXEC)?;
+        Ok(OwnMemory { out, into })
+    }
+
+    /// Copies the bytes at `at` into `buf`, at most [`MOST`](Self::MOST), and gives how many
+    /// before the first page that can't be read.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn read(&self, at: usize, buf: &mut [u8]) -> usize {
+        let want = buf.len().min(Self::MOST);
+        let mut done = 0;
+        // One page at a time: a copy that meets an unmapped page part way gives nothing at all.
+        while done < want {
+            let Some(from) = at.checked_add(done) else { break };
+            let step = (want - done).min(4096 - from % 4096);
+            // SAFETY: the kernel reads `step` bytes at `from` and checks them itself: an unmapped
+            // or unreadable page is EFAULT.
+            let put = raw::check(unsafe { raw::syscall3(nr::WRITE, self.into.fd().raw() as usize, from, step) });
+            if put != Ok(step) {
+                break;
+            }
+            let Some(room) = buf.get_mut(done..done + step) else { break };
+            if super::fs::read(self.out.fd(), room) != Ok(step) {
+                break;
+            }
+            done += step;
+        }
+        done
+    }
 }
 
 // ---- a file's status ---------------------------------------------------------------------

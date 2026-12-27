@@ -893,6 +893,42 @@ pub fn install_workspace(host: &[u8], alloc: Alloc<'static>) -> Result<(), Works
     Ok(())
 }
 
+/// What the test is told its own executable's path is ([`install_own_exe`]); null: the kernel's
+/// answer, which is the launcher's path.
+static OWN_EXE: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
+
+/// Has the program read `/proc/self/exe` as `path`, where the sandbox mounted this executable
+/// (`enter_test_sandbox`'s `own_exe`): a test's `current_exe()` is then a file it can look at, of
+/// the name cargo gives a test's (`<target>/debug/deps/<crate>-<hash>`). Called at most once,
+/// before any program code.
+pub fn install_own_exe(path: &'static CStr) {
+    OWN_EXE.store(path.as_ptr().cast_mut(), Ordering::Release);
+}
+
+/// The told path when `path` is the link that names the running executable.
+fn own_exe(path: *const c_char) -> Option<&'static CStr> {
+    let own = OWN_EXE.load(Ordering::Acquire);
+    if own.is_null() || path.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's NUL-terminated path; `own` is `install_own_exe`'s `'static` one.
+    let (asked, own) = unsafe { (CStr::from_ptr(path), CStr::from_ptr(own)) };
+    (asked == c"/proc/self/exe").then_some(own)
+}
+
+/// `readlink`'s answer `target`: at most `room` of its bytes in `buf`, no NUL; how many.
+///
+/// # Safety
+///
+/// `buf` is writable for `room` bytes.
+unsafe fn answer_link(target: &CStr, buf: *mut c_char, room: usize) -> libc::ssize_t {
+    let bytes = target.to_bytes();
+    let len = bytes.len().min(room);
+    // SAFETY: `len` is within both, and the program's buffer is not this `'static` text.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), buf, len) };
+    libc::ssize_t::try_from(len).unwrap_or(libc::ssize_t::MAX)
+}
+
 /// One rewritten path's room, on the wrapper's stack (no allocation, async-signal-safe): it
 /// lives across the one libc call the rewritten pointer is passed to.
 pub(crate) struct PathScratch {
@@ -1378,6 +1414,7 @@ pub(crate) extern "C" fn remap_realpath(
     path: *const c_char,
     resolved: *mut c_char,
 ) -> *mut c_char {
+    let path = own_exe(path).map_or(path, CStr::as_ptr);
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
     unsafe { libc::realpath(remap_cstr(path, &mut PathScratch::new()), resolved) }
 }
@@ -1387,6 +1424,10 @@ pub(crate) extern "C" fn remap_readlink(
     buf: *mut c_char,
     bufsiz: libc::size_t,
 ) -> libc::ssize_t {
+    if let Some(own) = own_exe(path) {
+        // SAFETY: `readlink`'s own contract: `buf` holds `bufsiz` bytes.
+        return unsafe { answer_link(own, buf, bufsiz) };
+    }
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
     unsafe { libc::readlink(remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }
@@ -1397,6 +1438,10 @@ pub(crate) extern "C" fn remap_readlinkat(
     buf: *mut c_char,
     bufsiz: libc::size_t,
 ) -> libc::ssize_t {
+    if let Some(own) = own_exe(path) {
+        // SAFETY: `readlinkat`'s own contract: `buf` holds `bufsiz` bytes.
+        return unsafe { answer_link(own, buf, bufsiz) };
+    }
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
     unsafe { libc::readlinkat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }

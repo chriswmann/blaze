@@ -856,6 +856,22 @@ pub const REG_RBP: c_int = 10;
 /// replaces libc::REG_RAX
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const REG_RAX: c_int = 13;
+/// `REG_RSP`: `rsp`'s index in `gregs`, 15.
+/// replaces libc::REG_RSP
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_RSP: c_int = 15;
+/// `REG_EFL`: `rflags`'s index in `gregs`, 17.
+/// replaces libc::REG_EFL
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_EFL: c_int = 17;
+/// `REG_ERR`: the page fault's error code's index in `gregs`, 19; bit 1 set: a write.
+/// replaces libc::REG_ERR
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_ERR: c_int = 19;
+/// `REG_TRAPNO`: the trap number's index in `gregs`, 20; 14 is a page fault.
+/// replaces libc::REG_TRAPNO
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const REG_TRAPNO: c_int = 20;
 /// `REG_RIP`: `rip`'s index in `gregs`, 16.
 /// replaces libc::REG_RIP
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
