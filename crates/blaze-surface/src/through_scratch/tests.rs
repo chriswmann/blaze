@@ -16,6 +16,8 @@ use crate::through::{Asker, Node, Passed, SeenFrom, Sources, Through, merge};
 
 pub(super) const K1: CrateItemKey = CrateItemKey(ContentId([1; 32]));
 const K2: CrateItemKey = CrateItemKey(ContentId([2; 32]));
+/// A crate of no source of the graphs: a reader outside them all.
+const K3: CrateItemKey = CrateItemKey(ContentId([3; 32]));
 
 /// The item numbered `n`: the crate's 8 bytes, then `n` little-endian, then zeros.
 pub(super) fn item(n: u32) -> ItemKey {
@@ -53,11 +55,18 @@ pub(super) enum Spec {
 pub(super) struct Reader<'g> {
     graph: &'g [Spec],
     calls: AVec<'static, ItemKey>,
+    /// The reader's crate, `None` for one inside every crate of the graph.
+    reader: Option<CrateItemKey>,
 }
 
 impl<'g> Reader<'g> {
     pub(super) fn new(graph: &'g [Spec]) -> Reader<'g> {
-        Reader { graph, calls: Vec::new_in(heap()) }
+        Reader { graph, calls: Vec::new_in(heap()), reader: None }
+    }
+
+    /// A reader in `krate`: every other crate's modules are read from outside.
+    pub(super) fn from(graph: &'g [Spec], krate: CrateItemKey) -> Reader<'g> {
+        Reader { reader: Some(krate), ..Reader::new(graph) }
     }
 }
 
@@ -66,6 +75,10 @@ impl<'g> Sources<'g> for Reader<'g> {
 
     fn open(stop: &Halt) -> bool {
         *stop == Halt::Open
+    }
+
+    fn outside(&self, krate: CrateItemKey) -> bool {
+        self.reader.is_some_and(|r| r != krate)
     }
 
     fn node(&mut self, source: Def) -> Result<Node<'g>, Halt> {
@@ -138,12 +151,13 @@ pub(super) fn reference<'w, W: Sources<'w>>(
         Node::Value(v) => *v,
         Node::Edges { .. } => None,
     }));
-    let bound = 4 * nodes.len() + 2;
+    let bound = 7 * nodes.len() + 2;
     for _ in 0..bound {
         let mut changed = false;
         for i in 0..nodes.len() {
             let Node::Edges { edges, krate, chain } = nodes[i] else { continue };
             let asker = Asker { krate, chain };
+            let outside = sources.outside(krate);
             let mut acc = None;
             for (ei, e) in edges.iter().enumerate() {
                 if plant == Plant::LastEdgeIgnored && edges.len() > 1 && ei + 1 == edges.len() {
@@ -155,7 +169,7 @@ pub(super) fn reference<'w, W: Sources<'w>>(
                     continue;
                 }
                 let p = Passed { vis: Visibility::narrower(e.vis, p.vis, asker), ..p };
-                acc = Some(merge(acc, p, asker));
+                acc = Some(merge(acc, p, asker, outside));
             }
             if acc != vals[i] {
                 vals[i] = acc;
@@ -231,10 +245,12 @@ pub(super) fn draw(tape: &Tape) -> AVec<'static, Spec> {
 fn agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let graph = draw(tape);
     let root = Def::module(item(0));
-    let mut old = Reader::new(&graph);
+    let reader = [None, Some(K1), Some(K2)][tape.below(3, "reader") as usize];
+    let read = || Reader { reader, ..Reader::new(&graph) };
+    let mut old = read();
     let want = reference(&mut old, root, heap(), plant);
     let mut scratch = ThroughScratch::new_in(heap());
-    let mut new = Reader::new(&graph);
+    let mut new = read();
     let got = through_in(&mut new, root, &mut scratch);
     if got != want {
         return Err(Broke::Oracle(format!("through_in differs from the reference: {got:?} against {want:?}")));
@@ -247,7 +263,7 @@ fn agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         )));
     }
     let caps = scratch.capacities();
-    let mut again = Reader::new(&graph);
+    let mut again = read();
     let second = through_in(&mut again, root, &mut scratch);
     if second != got {
         return Err(Broke::Oracle(format!("a second walk in the same scratch gave {second:?}, the first {got:?}")));
@@ -268,6 +284,73 @@ fn agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 #[test]
 fn through_in_is_the_old_walk() {
     blaze_sim::control(Config::cases(300), Plant::None, Plant::LastEdgeIgnored, "differs from the reference", agrees);
+}
+
+/// `graph` with what no other crate can name taken out: every value and every edge that is not
+/// public.
+fn public_part(graph: &[Spec]) -> AVec<'static, Spec> {
+    let mut out: AVec<'static, Spec> = Vec::new_in(heap());
+    for spec in graph {
+        out.push(match spec {
+            Spec::Value(v) => Spec::Value(v.filter(|p| p.vis == Visibility::Public)),
+            Spec::Halt(h) => Spec::Halt(*h),
+            Spec::Edges { edges, krate, chain } => {
+                let mut kept = Vec::new_in(heap());
+                kept.extend(edges.iter().filter(|e| e.vis == Visibility::Public).copied());
+                let mut same = Vec::new_in(heap());
+                same.extend(chain.iter().copied());
+                Spec::Edges { edges: kept, krate: *krate, chain: same }
+            }
+        });
+    }
+    out
+}
+
+/// A random graph of up to eight sources of one crate, all readable, half of its values and
+/// edges public: small, so public and other bindings of one name often meet in a module.
+fn draw_small(tape: &Tape) -> AVec<'static, Spec> {
+    let n = 3 + tape.below(6, "sources") as u32;
+    let vis = |what: &'static str| if tape.coin(what) { Visibility::Public } else { Visibility::Crate(K1) };
+    let mut graph: AVec<'static, Spec> = Vec::new_in(heap());
+    for i in 0..n {
+        if i > 0 && tape.coin("a value") {
+            let def = Def::module(item(200_000 + tape.below(3, "def") as u32));
+            graph.push(Spec::Value(Some(Passed { def, vis: vis("public value"), state: BindingState::Determined })));
+            continue;
+        }
+        let mut edges = Vec::new_in(heap());
+        for _ in 0..tape.below(4, "edges") {
+            let to = tape.below(u64::from(n), "edge to") as u32;
+            edges.push(GlobEdge { source: Def::module(item(to)), vis: vis("public edge"), expansion: 0 });
+        }
+        let mut chain = Vec::new_in(heap());
+        chain.push(item(i));
+        graph.push(Spec::Edges { edges, krate: K1, chain });
+    }
+    graph
+}
+
+/// One case: a reader outside every crate of the graph finds the public binding, and its state,
+/// that the graph's public part alone gives.
+fn outside_reads_the_public_part(tape: &Tape, outside: bool) -> Result<(), Broke> {
+    let graph = draw_small(tape);
+    let part = public_part(&graph);
+    let root = Def::module(item(0));
+    let mut full = if outside { Reader::from(&graph, K3) } else { Reader::new(&graph) };
+    let got = crate::through(&mut full, root, heap()).map(|p| p.filter(|p| p.vis == Visibility::Public));
+    let want = crate::through(&mut Reader::from(&part, K3), root, heap());
+    if got != want {
+        return Err(Broke::Oracle(format!("a reader outside found {got:?}, the public part holds {want:?}")));
+    }
+    Ok(())
+}
+
+/// What is not public in another crate makes no public name of it ambiguous (polars-plan's
+/// `dsl::functions::max_horizontal`, beside a private glob that reaches polars-ops's). The
+/// control reads as from inside, where the two are ambiguous.
+#[test]
+fn a_private_glob_hides_no_public_name_from_another_crate() {
+    blaze_sim::control(Config::cases(300), true, false, "a reader outside found", |tape, outside| outside_reads_the_public_part(tape, outside));
 }
 
 /// The counter test: a ring of 40 glob nodes, a value entering at its far end, needs about 40

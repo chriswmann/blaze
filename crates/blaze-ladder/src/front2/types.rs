@@ -1571,14 +1571,28 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let node = tys.view().get(ty).copied().unwrap_or(PNode::Infer);
         let refused = || Why::ConstPath(Box::from(text), r);
         let ask = super::anon::Ask::in_body(body.module, node, text, owner, scope, self_).ok_or_else(refused)?;
-        let mut marks = v.marks_in(at, self.heads.mark_alloc().ok_or_else(refused)?)?;
-        // From `source`'s start to `text`'s.
-        let leading = (source.len() - source.trim_start().len()) as u32;
-        marks.retain_mut(|(start, _)| {
-            let inside = (leading..leading + text.len() as u32).contains(start);
-            *start = start.saturating_sub(leading);
-            inside
-        });
+        let alloc = self.heads.mark_alloc().ok_or_else(refused)?;
+        // A head's marks (a local item a macro wrote) are the builder's column, its view keeps
+        // none; a body's are its view's. tracing 0.1.44's `const NAME: FieldName<{ $crate::..
+        // }>` in a fn with a block glob lost its `$crate`s when only the view was read.
+        let of_head = match self.marks_for(text) {
+            Some(column) => super::anon::head_marks_with_edits(column, text, text, &[], alloc, r)?,
+            None => None,
+        };
+        let marks = match of_head {
+            Some(rows) => rows,
+            None => {
+                let mut marks = v.marks_in(at, alloc)?;
+                // From `source`'s start to `text`'s.
+                let leading = (source.len() - source.trim_start().len()) as u32;
+                marks.retain_mut(|(start, _)| {
+                    let inside = (leading..leading + text.len() as u32).contains(start);
+                    *start = start.saturating_sub(leading);
+                    inside
+                });
+                marks
+            }
+        };
         let ask = ask.carry_marks(marks);
         let need = ask.need;
         // Tried and refused by the evaluator: refused by its reason, never asked again.

@@ -246,6 +246,11 @@ struct OldScopes<'h, 'a, N> {
 impl<'h, 'a, N: crate::Name> Sources<'h> for OldScopes<'h, 'a, N> {
     type Stop = ();
 
+    /// Only this crate's scopes are read.
+    fn outside(&self, _: CrateItemKey) -> bool {
+        false
+    }
+
     fn node(&mut self, source: Def) -> Result<Node<'h>, ()> {
         let (cells, old): (&'h Cells<'a, N>, &'h ABTreeMap<'a, ItemKey, ScopeBuilder<'a, N>>) = (self.cells, self.old);
         // An enum source (`use self::Location::*;` in a block, aquamarine attrs.rs:295; `use

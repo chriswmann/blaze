@@ -2864,6 +2864,9 @@ fn scope_type(base: &Base<'_>, done: &Done, m: ItemKey, name: N) -> Option<Bindi
     }
     impl<'r> Sources<'r> for Records<'r> {
         type Stop = ();
+        fn outside(&self, _: CrateItemKey) -> bool {
+            false
+        }
         fn node(&mut self, source: Def) -> Result<Node<'r>, ()> {
             let Some(r) = self.done.get(&source.key) else { return Ok(Node::Value(None)) };
             if let Some(b) = r.scope.get(Namespace::Types, self.name) {

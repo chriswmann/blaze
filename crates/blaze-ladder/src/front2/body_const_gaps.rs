@@ -22,7 +22,6 @@ use blaze_typeck::{List, PNode, PTy, PTys};
 
 use super::body::{Body, identifiers};
 use super::check::{CheckFail, Records, const_eval_fail, const_nested_fail, eval_len};
-use super::locals::LocalNs;
 use super::source::NamesSource;
 use super::types::Heads as _;
 
@@ -98,12 +97,7 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
         if self_.is_none() && super::anon::mentions(inner, &body.params) {
             continue;
         }
-        let local = expr_scope.is_some_and(|scope| {
-            identifiers(inner).any(|ident| {
-                r.store.locals.find(body.owner, Some(scope.0), ident, LocalNs::Value).is_some()
-                    || r.store.locals.find(body.owner, Some(scope.0), ident, LocalNs::Type).is_some()
-            })
-        });
+        let local = expr_scope.is_some_and(|scope| r.store.locals.binds_a_word_of(body.owner, scope.0, inner));
         let use_body = local || (!marks.is_empty() && identifiers(inner).next().is_some());
         let written_in = r.store.library_item(body.owner, body.item);
         let ask = if use_body {

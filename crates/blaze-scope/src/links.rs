@@ -377,7 +377,7 @@ fn lookup_in<'b>(
                 // Kept only where this module may name it, narrowed by the glob (through.rs).
                 Hop::Found(p) if p.vis.visible_from(asker) => {
                     let p = Passed { vis: Visibility::narrower(glob.vis, p.vis, asker), ..p };
-                    acc = Some(merge(acc, p, asker));
+                    acc = Some(merge(acc, p, asker, false));
                 }
                 Hop::Found(_) => {}
                 h @ Hop::Unfollowed(..) => return Ok((h, Via::Later)),

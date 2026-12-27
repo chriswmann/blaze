@@ -166,6 +166,10 @@ impl<'e, 'a, N: Name> Sources<'e> for Live<'e, '_, 'a, N> {
         *stop != Stop::Answer
     }
 
+    fn outside(&self, krate: blaze_id::CrateItemKey) -> bool {
+        self.at.asker().krate != krate
+    }
+
     fn node(&mut self, source: Def) -> Result<Node<'e>, Stop> {
         let at = self.at;
         let passed = |r: Res| match r {

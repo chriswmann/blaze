@@ -1808,3 +1808,31 @@ crate that showed it.
   against 50.4 MB on the small program, 536 MB against 605 MB on the large one. Not traced.
 - **Open: a dependency added to `Cargo.toml` is not added to `Cargo.lock`:** the build is refused
   ("is not in Cargo.lock"), where cargo resolves it from the lock's own packages or the index.
+
+### Names two globs give, and constants under a block's glob (2026-12-27)
+
+- **A dependency's public name was refused as ambiguous because a private glob of the same module
+  gives it too (fixed).** polars-plan 0.44's `dsl::functions` has `pub use horizontal::*;` and
+  `use crate::dsl::*;`, and both give `max_horizontal`. To another crate only the public one is there
+  (`Sources::outside`, `through::merge`). Property test
+  `a_private_glob_hides_no_public_name_from_another_crate`, whose control reads as from inside;
+  program `public-names-beside-private-globs`.
+- **A macro's constant expression in a type lost its `$crate`s where a block of the body has a glob
+  import (fixed).** The glob may bind any word, so the expression is read in the block
+  (`Builder::block_const`), which took its marks from the view alone; a local item's marks are the
+  builder's column. h2's `recv_frame` was a stub, through tracing 0.1.44's
+  `FieldName<{ $crate::__macro_support::FieldName::len(..) }>`. Program
+  `macro-constants-under-block-globs`. `body_const_gaps.rs` had its own copy of the question "does a
+  block bind a word of this", without globs: it asks `Locals::binds_a_word_of` now.
+- **A stricter check that would have caught the second:** `View::marks_in` answers "no marks" for a
+  head's view, which keeps none, as it does for a text written in a file. A view that keeps no marks
+  should say so.
+- **Open: a name two public globs of a dependency's module give is refused,** where rustc takes the
+  first and lints it (`ambiguous_glob_imports`, capped in a registry crate).
+- **`front2_locals` on x86-64, each test in its own process:** 27 pass, 30 fail, the same with and
+  without these fixes. Those read fail because their trap watch reads a trap's context on AArch64
+  only. In one process the suite is killed for memory at
+  `deep_interior_stall::case_c_rpit_projection_positive_and_negative`, which alone peaks at 3.9 GB.
+- **Open: a trait method that returns `impl Future<Output = Result<Self::Output, ()>>`,** awaited
+  where its body is `async move { Ok(self.await) }`, is refused by the flow lowering (`OneRule`,
+  two opaque heads). The program is case C's `case_c_ext_ok` with a hand-written poll loop.

@@ -11,6 +11,13 @@
 //! routes is one binding, as visible as the widest; two items are ambiguous (the error is the
 //! user's, where the name is used). The merge is commutative, so the result does not depend on
 //! the order of the edges or of the walk.
+//!
+//! In a module of another crate than the reader's ([`Sources::outside`]) an item that is not
+//! public is none the reader could name, so it makes no public one ambiguous: polars-plan's
+//! `dsl::functions` has `pub use horizontal::*;` (its `max_horizontal`) beside a private
+//! `use crate::dsl::*;` that also reaches polars-ops's, and `polars::lazy::dsl::functions::
+//! max_horizontal` is the public one. (rustc resolves an ambiguous name of another crate to its
+//! first candidate and lints it, `ambiguous_glob_imports`.) Two public items stay ambiguous.
 
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
@@ -126,6 +133,10 @@ pub trait Sources<'w> {
         false
     }
 
+    /// Whether the reader of this lookup is in another crate than `krate`, a crate a source is
+    /// in: what is not public there makes no public item ambiguous ([`merge`]).
+    fn outside(&self, krate: CrateItemKey) -> bool;
+
     fn node(&mut self, source: Def) -> Result<Node<'w>, Self::Stop>;
 }
 
@@ -152,9 +163,17 @@ pub fn through<'w, W: Sources<'w>>(
 
 /// Two bindings of one name reaching one module: one item stays one binding, as visible as
 /// the wider; two items are ambiguous, kept under the smaller key so the order they came in
-/// moves nothing.
-pub fn merge(acc: Option<Passed>, p: Passed, asker: Asker<'_>) -> Passed {
+/// moves nothing. `outside`: the reader is in another crate than the module, so of a public
+/// binding and one that is not, the public one alone is kept, with its own state.
+pub fn merge(acc: Option<Passed>, p: Passed, asker: Asker<'_>, outside: bool) -> Passed {
     let Some(a) = acc else { return p };
+    if outside {
+        match (a.vis == Visibility::Public, p.vis == Visibility::Public) {
+            (true, false) => return a,
+            (false, true) => return p,
+            (true, true) | (false, false) => {}
+        }
+    }
     let state = |x: BindingState, y: BindingState| match (x, y) {
         (BindingState::Ambiguous(k), _) | (_, BindingState::Ambiguous(k)) => BindingState::Ambiguous(k),
         (BindingState::Determined, BindingState::Determined) => BindingState::Determined,

@@ -509,6 +509,9 @@ impl Solved {
         struct Records<'s>(&'s Solved, Namespace, N);
         impl<'s> crate::Sources<'s> for Records<'s> {
             type Stop = ItemKey;
+            fn outside(&self, _: blaze_id::CrateItemKey) -> bool {
+                false
+            }
             fn node(&mut self, source: Def) -> Result<crate::Node<'s>, ItemKey> {
                 let Records(s, ns, name) = *self;
                 let Some(r) = s.by.get(&source.key) else {

@@ -97,7 +97,8 @@ pub fn binds_in<N: Name, W: World<N>>(
     name: N,
     scratch: &mut ThroughScratch<'_>,
 ) -> Result<bool, PathError> {
-    match in_source(world, Def::module(module), ns, name, scratch) {
+    let reader = world.root_of(module).ok_or(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } })?.head().krate;
+    match in_source(world, reader, Def::module(module), ns, name, scratch) {
         Ok(found) => Ok(found.is_some()),
         Err(why) => Err(PathError { module, at: 0, why }),
     }
@@ -297,7 +298,7 @@ fn walk<N: Name, W: World<N>>(
         PathKind::Abs if head.edition == Edition::E2015 => {
             let first = path.segments[0];
             let first_ns = if last == 0 { ns } else { Namespace::Types };
-            let held = in_source(world, Def::module(head.root_module), first_ns, first, scratch).map_err(|why| fail(0, why))?;
+            let held = in_source(world, head.krate, Def::module(head.root_module), first_ns, first, scratch).map_err(|why| fail(0, why))?;
             match root.extern_crate(first) {
                 Some(krate_root) if held.is_none() && last > 0 => (Some(krate_root), 1),
                 Some(krate_root) if held.is_none() => return Ok(Resolved { def: Def::module(krate_root), consumed: 1 }),
@@ -348,7 +349,7 @@ fn walk<N: Name, W: World<N>>(
                 }
                 "self" => Def::module(m),
                 _ => {
-                    let found = in_source(world, Def::module(m), ns_here, name, scratch).map_err(|why| fail(at, why))?;
+                    let found = in_source(world, head.krate, Def::module(m), ns_here, name, scratch).map_err(|why| fail(at, why))?;
                     let p = match found {
                         Some(p) => p,
                         None => return Err(fail(at, refused_in(world, m).unwrap_or(Why::NotFound))),
@@ -582,7 +583,7 @@ fn lexical<'w, N: Name, W: World<N>>(
             };
         }
     }
-    if let Some(p) = in_source(world, Def::module(module), ns, name, scratch)? {
+    if let Some(p) = in_source(world, head.krate, Def::module(module), ns, name, scratch)? {
         return Ok(p.def);
     }
     if ns == Namespace::Macros {
@@ -617,7 +618,7 @@ fn lexical<'w, N: Name, W: World<N>>(
             {
                 return Ok(Def { key, kind: DefKind::Macro(shapes) });
             }
-            let found = in_source(world, Def::module(krate_root), ns, name, scratch).map_err(|why| match why {
+            let found = in_source(world, head.krate, Def::module(krate_root), ns, name, scratch).map_err(|why| match why {
                 // The crate's root, or a module behind its globs, not held is this layer's.
                 Why::NotRead { module, .. } => Why::NotRead { module, layer: Unheld::MacroUse },
                 why => why,
@@ -647,7 +648,7 @@ fn lexical<'w, N: Name, W: World<N>>(
             if world.scope(prelude).is_none() {
                 return Err(Why::NotRead { module: prelude, layer: unheld });
             }
-            let found = in_source(world, Def::module(prelude), ns, name, scratch).map_err(|why| match why {
+            let found = in_source(world, head.krate, Def::module(prelude), ns, name, scratch).map_err(|why| match why {
                 // A glob of the prelude's into a module not held is still the prelude's layer.
                 Why::NotRead { module, .. } => Why::NotRead { module, layer: unheld },
                 why => why,
@@ -666,9 +667,10 @@ fn lexical<'w, N: Name, W: World<N>>(
     Err(refused_in(world, module).unwrap_or(Why::NotFound))
 }
 
-/// `name` in `source` (a module, through its globs, or an enum).
+/// `name` in `source` (a module, through its globs, or an enum), for a path of the crate `reader`.
 fn in_source<N: Name, W: World<N>>(
     world: &W,
+    reader: CrateItemKey,
     source: Def,
     ns: Namespace,
     name: N,
@@ -676,11 +678,15 @@ fn in_source<N: Name, W: World<N>>(
 ) -> Result<Option<Passed>, Why> {
     struct Records<'w, N, W> {
         world: &'w W,
+        reader: CrateItemKey,
         ns: Namespace,
         name: N,
     }
     impl<'w, N: Name + 'w, W: World<N>> Sources<'w> for Records<'w, N, W> {
         type Stop = ItemKey;
+        fn outside(&self, krate: CrateItemKey) -> bool {
+            self.reader != krate
+        }
         fn node(&mut self, source: Def) -> Result<Node<'w>, ItemKey> {
             let world: &'w W = self.world;
             if source.kind == DefKind::Enum {
@@ -697,7 +703,7 @@ fn in_source<N: Name, W: World<N>>(
             Ok(Node::Edges { edges: scope.globs(), krate, chain })
         }
     }
-    let mut sources = Records { world, ns, name };
+    let mut sources = Records { world, reader, ns, name };
     match through_in(&mut sources, source, scratch) {
         Ok(Some(p)) if matches!(p.state, BindingState::Ambiguous(_)) => Err(Why::Ambiguous),
         Ok(found) => Ok(found),

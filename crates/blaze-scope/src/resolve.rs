@@ -1408,6 +1408,10 @@ impl<'r, 'a> Built<'r, 'a> {
         }
         impl<'a> crate::Sources<'a> for Records<'_, '_, 'a> {
             type Stop = ();
+            /// Every built crate here is another than the one being solved.
+            fn outside(&self, _: CrateItemKey) -> bool {
+                true
+            }
             fn node(&mut self, source: Def) -> Result<Node<'a>, ()> {
                 let Some(other) = self.built.of(source.key) else { return Ok(Node::Value(None)) };
                 let Some(scope) = other.scope(source.key) else {

@@ -272,14 +272,16 @@ pub fn through_in<'w, W: Sources<'w>>(
     let reached = &walk.reached;
     let ThroughScratch { edge_slots, vals, .. } = &mut *walk.scratch;
     let n = reached.len();
-    // Every round either settles or raises some value one step in a lattice of height 4 per
-    // source (none, one item, wider, ambiguous), so the bound is never reached by a sound walk.
-    let bound = 4 * n + 2;
+    // Every round either settles or raises some value one step in a lattice of height 7 per
+    // source (none, one item, wider, ambiguous; for a reader outside, then the same three of
+    // public items), so the bound is never reached by a sound walk.
+    let bound = 7 * n + 2;
     for _ in 0..bound {
         let mut changed = false;
         for i in 0..n {
             let Reached { node: Node::Edges { edges, krate, chain }, first_edge } = reached[i] else { continue };
             let asker = Asker { krate, chain };
+            let outside = sources.outside(krate);
             let mut acc = None;
             // Each edge read where the world holds it (a record's row decodes its 48 bytes).
             for (j, e) in edges.iter().enumerate() {
@@ -288,7 +290,7 @@ pub fn through_in<'w, W: Sources<'w>>(
                     continue;
                 }
                 let p = Passed { vis: Visibility::narrower(e.vis, p.vis, asker), ..p };
-                acc = Some(merge(acc, p, asker));
+                acc = Some(merge(acc, p, asker, outside));
             }
             if acc != vals[i] {
                 vals[i] = acc;
