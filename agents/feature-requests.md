@@ -1873,6 +1873,29 @@ crate that showed it.
   writes". The store's manifest holds each running command's lease, so the clean can name the
   holder and refuse, or wait for it.
 
+## blaze builds blaze on x86_64: the vectoriser in whole-program optimisation (2026-12-28)
+
+The self-build checked blaze-cli's graph with no errors, compiled every reached function and
+stopped in export LTO: `slp_vectorize` made a function that is not LIR.
+
+- **Fixed: a value defined in a block laid out later.** `slp_vectorize` and
+  `vectorize_memchr_loops` numbered values as they copied them, in layout order; LIR asks only that
+  a definition dominate its uses. Both now know every number before the copy. Test:
+  `slp_names_a_value_defined_in_a_block_laid_out_later`, which fails with the numbers known only
+  as copied.
+- **Fixed: a load between the stores of a group.** The packed store is made at the group's last
+  store, so a load between them read the old bytes: a miscompile, found by reading. Test:
+  `slp_keeps_stores_apart_from_a_load_between_them`, which fails without the look between them.
+  What ends a run of stores is now every operation not known to leave memory alone
+  (`dce::removable`), where it was a list of the writers thought of.
+- **Open: 31 of the soundness harness's pass configurations change none of its 256 inputs**, so
+  it says nothing about them (`slp_vectorize`, `vectorize_memchr_loops`, the loop vectorisers,
+  `swing_modulo_schedule`, `scalarize_small_memops`, `promote_heap_to_stack`,
+  `tail_duplicate_dispatch` and more). They run with `RUNS`, which asks for no reach and only
+  prints "0 changed". The generator needs their shapes, and then `FIRES`.
+- **Open: `blaze gc` on a nearly full disk fills it.** With 5 GB free its compaction ended on "No
+  space left on device" and left 24 MB free, holding more than before it ran.
+
 ### blaze builds blaze on x86_64: the linear check over blaze's own source (2026-12-28)
 
 - **Built: a pattern takes a value apart.** `let ReadStdinReq { max_bytes } = req;` over a linear

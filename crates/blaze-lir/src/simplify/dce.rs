@@ -712,7 +712,7 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
 /// nothing, traps never, and its only undefined behaviour is a promise (`nsw`, `in_range`, a
 /// lane past the end) whose removal makes the program more defined. Division and remainder
 /// trap, loads may be volatile or fault, `expose` exposes, `assume` states a fact: all stay.
-fn removable(op: Op) -> bool {
+pub(super) fn removable(op: Op) -> bool {
     matches!(
         op,
         Op::Iconst

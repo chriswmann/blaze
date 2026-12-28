@@ -19,7 +19,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
+    dce::{Item, NONE, dead, each, filled, removable},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, View,
@@ -160,6 +160,13 @@ fn slp_elem_info(ty: Ty) -> Option<(Ty, usize, i64)> {
     } else {
         None
     }
+}
+
+/// Whether an `op` neither reads nor writes memory, by [`removable`]'s list: an operation not
+/// on it is taken to.
+#[inline]
+fn touches_no_memory(op: Op) -> bool {
+    op == Op::Assume || removable(op)
 }
 
 #[inline]
@@ -499,31 +506,15 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
 
     for b in 0..blocks {
         let range = view.block(Block(to_u32(b)));
-        // Collect consecutive non-volatile scalar stores within pure segments (no intervening
-        // Call/Atomic/Fence/other Store that could alias).
+        // Collect consecutive non-volatile scalar stores within pure segments: a segment ends at
+        // every instruction that may write memory otherwise, or is not known not to.
         let mut st_list: Vec<usize, A> = Vec::new_in(alloc);
         let mut seg_start = range.start;
         for inst in range.start..(range.end - 1) {
             let op = view.op(inst);
             if op == Op::Store && !Flags(at(view.flags, inst)).contains(Flags::VOLATILE) {
                 st_list.push(inst);
-                continue;
-            }
-            if matches!(
-                op,
-                Op::Call
-                    | Op::CallIndirect
-                    | Op::Invoke
-                    | Op::InvokeIndirect
-                    | Op::AtomicLoad
-                    | Op::AtomicStore
-                    | Op::AtomicRmw
-                    | Op::Cmpxchg
-                    | Op::Fence
-                    | Op::Memcpy
-                    | Op::Memmove
-                    | Op::Memset
-            ) {
+            } else if !(op == Op::Load || touches_no_memory(op)) {
                 st_list.clear();
                 seg_start = inst + 1;
             }
@@ -575,7 +566,10 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 set_at(&mut group, k, sk);
                 set_at(&mut vals, k, vk);
             }
-            if !contiguous {
+            // The group is stored where its last store is, so nothing between the first and the
+            // last may read what the earlier ones wrote.
+            let last = at(&group, lanes - 1);
+            if !contiguous || (s0..last).any(|inst| !group.contains(&inst) && !touches_no_memory(view.op(inst))) {
                 i += 1;
                 continue;
             }
@@ -624,12 +618,25 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
     func.block_starts.clear();
     func.block_kinds.clear();
 
+    // Every value's new number is known before the copy: blocks are in layout order, not
+    // dominance order, so an operand may be defined in a block laid out after its user.
+    let packed = |inst: usize| plans.iter().find(|p| p.store_insts.get(p.lanes.saturating_sub(1)).copied() == Some(inst));
     let mut val_map = filled(len, NONE, &alloc);
+    let mut next = 0usize;
+    for inst in 0..len {
+        if let Some(plan) = packed(inst) {
+            next += plan.nodes.len();
+        } else if at(&skip_store, inst) {
+            continue;
+        }
+        set_at(&mut val_map, inst, to_u32(next));
+        next += 1;
+    }
     for b in 0..blocks {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at(view.block_kinds, b));
         for inst in view.block(Block(to_u32(b))) {
-            if let Some(plan) = plans.iter().find(|p| p.store_insts.get(p.lanes.saturating_sub(1)).copied() == Some(inst)) {
+            if let Some(plan) = packed(inst) {
                 // Emit packed 128-bit SIMD tree + single 128-bit vector store!
                 let mut emitted_nodes: Vec<u32, A> = Vec::with_capacity_in(plan.nodes.len(), alloc);
                 for &node in &plan.nodes {
@@ -653,14 +660,13 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 func.extra.push(at(&emitted_nodes, plan.root));
                 func.extra.push(at(&val_map, to_idx(plan.dst_base)));
                 func.extra.push(plan.dst_off.cast_unsigned());
-                set_at(&mut val_map, inst, push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, plan.dst_attr));
+                push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, plan.dst_attr);
                 continue;
             }
             if at(&skip_store, inst) {
                 continue;
             }
-            let mapped = copy_remapped(&view, inst, &val_map, None, &mut func);
-            set_at(&mut val_map, inst, mapped);
+            copy_remapped(&view, inst, &val_map, None, &mut func);
         }
     }
 
@@ -885,88 +891,92 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     let orig_hdr_new = at(&blk_map, to_idx(plan.header));
 
     let mut func = view.to_func_in(alloc);
-    func.ops.clear();
-    func.flags.clear();
-    func.tys.clear();
-    func.data.clear();
-    func.extra.clear();
-    func.attrs.clear();
-    func.locs.clear();
-    func.block_starts.clear();
-    func.block_kinds.clear();
-
     let mut val_map = filled(len, NONE, &alloc);
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(at(view.block_kinds, b));
-        let range = view.block(Block(b_u32));
-        if b_u32 == plan.preheader {
-            let term = range.end - 1;
-            for inst in range.start..term {
-                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
-                set_at(&mut val_map, inst, mapped);
-            }
-            let iv_init = at(&val_map, to_idx(plan.iv_init));
-            let bound = at(&val_map, to_idx(plan.bound));
-            let base_ptr = at(&val_map, to_idx(plan.base_ptr));
-            let needle = at(&val_map, to_idx(plan.needle));
-
-            let has_rem = push_icmp(&mut func, IntCond::Ult, Ty::I1, iv_init, bound);
-            let rem = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, bound, iv_init);
-            let k64 = push_iconst(&mut func, Ty::I64, 64);
-            let enough = push_icmp(&mut func, IntCond::Uge, Ty::I1, rem, k64);
-            let go_vec = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_rem, enough);
-            push_br(&mut func, go_vec, vpre_blk, &[], orig_hdr_new, &[iv_init]);
-
-            // --- `vpre`: hoist splats & compute `vec_end = iv_init + (rem & !63)` ---
+    // Made twice: the first pass numbers every value, which the second then names. Blocks are in
+    // layout order, not dominance order, so an operand may be defined in a block laid out after
+    // its user; both passes push the same instructions.
+    for _ in 0..2 {
+        func.ops.clear();
+        func.flags.clear();
+        func.tys.clear();
+        func.data.clear();
+        func.extra.clear();
+        func.attrs.clear();
+        func.locs.clear();
+        func.block_starts.clear();
+        func.block_kinds.clear();
+        for b in 0..blocks {
+            let b_u32 = to_u32(b);
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let kmask = push_iconst(&mut func, Ty::I64, !63u64);
-            let vcnt = push_bin(&mut func, Op::And, Flags::NONE, Ty::I64, rem, kmask);
-            let vend = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_init, vcnt);
-            let vneedle = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, needle, 0);
-            let z8 = push_iconst(&mut func, Ty::I8, 0);
-            let ff8 = push_iconst(&mut func, Ty::I8, 0xff);
-            let vzero = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, z8, 0);
-            let vff = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, ff8, 0);
-            push_jump(&mut func, vloop_blk, &[iv_init]);
+            func.block_kinds.push(at(view.block_kinds, b));
+            let range = view.block(Block(b_u32));
+            if b_u32 == plan.preheader {
+                let term = range.end - 1;
+                for inst in range.start..term {
+                    let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
+                    set_at(&mut val_map, inst, mapped);
+                }
+                let iv_init = at(&val_map, to_idx(plan.iv_init));
+                let bound = at(&val_map, to_idx(plan.bound));
+                let base_ptr = at(&val_map, to_idx(plan.base_ptr));
+                let needle = at(&val_map, to_idx(plan.needle));
 
-            // --- `vloop`: scan 64 bytes/iter (4x16B `ldp q, q` x2 + `4x cmeq` + `3x orr` + 1-op `umaxv.16b`!) ---
-            func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let iv = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
-            let p = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_ptr, iv);
-            let mut hits = [0u32; 4];
-            for u in 0..4usize {
-                let lat = to_u32(func.extra.len());
-                func.extra.push(p);
-                func.extra.push(to_u32(u * 16));
-                let chunk = push_inst(&mut func, Op::Load, Flags::NONE, vec_ty, lat, plan.mem_attr);
-                let vmask = push_icmp(&mut func, IntCond::Eq, mask_ty, chunk, vneedle);
-                let sat = to_u32(func.extra.len());
-                func.extra.push(vmask);
-                func.extra.push(vff);
-                func.extra.push(vzero);
-                set_at(&mut hits, u, push_inst(&mut func, Op::Select, Flags::NONE, vec_ty, sat, 0));
-            }
-            let h01 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, hits[0], hits[1]);
-            let h23 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, hits[2], hits[3]);
-            let hall = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, h01, h23);
-            let any = push_inst(&mut func, Op::ReduceUmax, Flags::NONE, Ty::I8, hall, 0);
-            let matched = push_icmp(&mut func, IntCond::Ne, Ty::I1, any, z8);
-            push_br(&mut func, matched, orig_hdr_new, &[iv], vstep_blk, &[]);
+                let has_rem = push_icmp(&mut func, IntCond::Ult, Ty::I1, iv_init, bound);
+                let rem = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, bound, iv_init);
+                let k64 = push_iconst(&mut func, Ty::I64, 64);
+                let enough = push_icmp(&mut func, IntCond::Uge, Ty::I1, rem, k64);
+                let go_vec = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_rem, enough);
+                push_br(&mut func, go_vec, vpre_blk, &[], orig_hdr_new, &[iv_init]);
 
-            // --- `vstep`: advance by 64 bytes ---
-            func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let iv_next = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv, k64);
-            let keep = push_icmp(&mut func, IntCond::Ult, Ty::I1, iv_next, vend);
-            push_br(&mut func, keep, vloop_blk, &[iv_next], orig_hdr_new, &[iv_next]);
-        } else {
-            for inst in range {
-                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
-                set_at(&mut val_map, inst, mapped);
+                // --- `vpre`: hoist splats & compute `vec_end = iv_init + (rem & !63)` ---
+                func.block_starts.push(to_u32(func.ops.len()));
+                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                let kmask = push_iconst(&mut func, Ty::I64, !63u64);
+                let vcnt = push_bin(&mut func, Op::And, Flags::NONE, Ty::I64, rem, kmask);
+                let vend = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_init, vcnt);
+                let vneedle = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, needle, 0);
+                let z8 = push_iconst(&mut func, Ty::I8, 0);
+                let ff8 = push_iconst(&mut func, Ty::I8, 0xff);
+                let vzero = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, z8, 0);
+                let vff = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, ff8, 0);
+                push_jump(&mut func, vloop_blk, &[iv_init]);
+
+                // --- `vloop`: scan 64 bytes/iter (4x16B `ldp q, q` x2 + `4x cmeq` + `3x orr` + 1-op `umaxv.16b`!) ---
+                func.block_starts.push(to_u32(func.ops.len()));
+                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                let iv = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
+                let p = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_ptr, iv);
+                let mut hits = [0u32; 4];
+                for u in 0..4usize {
+                    let lat = to_u32(func.extra.len());
+                    func.extra.push(p);
+                    func.extra.push(to_u32(u * 16));
+                    let chunk = push_inst(&mut func, Op::Load, Flags::NONE, vec_ty, lat, plan.mem_attr);
+                    let vmask = push_icmp(&mut func, IntCond::Eq, mask_ty, chunk, vneedle);
+                    let sat = to_u32(func.extra.len());
+                    func.extra.push(vmask);
+                    func.extra.push(vff);
+                    func.extra.push(vzero);
+                    set_at(&mut hits, u, push_inst(&mut func, Op::Select, Flags::NONE, vec_ty, sat, 0));
+                }
+                let h01 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, hits[0], hits[1]);
+                let h23 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, hits[2], hits[3]);
+                let hall = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, h01, h23);
+                let any = push_inst(&mut func, Op::ReduceUmax, Flags::NONE, Ty::I8, hall, 0);
+                let matched = push_icmp(&mut func, IntCond::Ne, Ty::I1, any, z8);
+                push_br(&mut func, matched, orig_hdr_new, &[iv], vstep_blk, &[]);
+
+                // --- `vstep`: advance by 64 bytes ---
+                func.block_starts.push(to_u32(func.ops.len()));
+                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                let iv_next = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv, k64);
+                let keep = push_icmp(&mut func, IntCond::Ult, Ty::I1, iv_next, vend);
+                push_br(&mut func, keep, vloop_blk, &[iv_next], orig_hdr_new, &[iv_next]);
+            } else {
+                for inst in range {
+                    let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
+                    set_at(&mut val_map, inst, mapped);
+                }
             }
         }
     }
@@ -1021,6 +1031,75 @@ mod tests {
             .filter(|&i| out.func.view().op(i) == Op::Fadd && Ty(out.func.view().tys[i]).is_vector())
             .count();
         assert_eq!(vadds, 1, "expected 1 packed 128-bit vector fadd!");
+    }
+
+    /// `dst[0] = a[0]; dst[1] = a[1]` over `i64`, with `between` made after the first store; it is
+    /// given `dst`. The value returned is what `between` gave.
+    fn pair_with(between: impl FnOnce(&mut Builder<TestHeap, Full>, crate::Value) -> crate::Value) -> u32 {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let e = b.create_block(BlockKind::Normal);
+        b.begin(e);
+        let dst = b.param(Ty::PTR);
+        let a = b.param(Ty::PTR);
+        let v0 = b.load(Ty::I64, Flags::NONE, a, 0, MemAttrs::aligned(8));
+        let v1 = b.load(Ty::I64, Flags::NONE, a, 8, MemAttrs::aligned(8));
+        b.store(Flags::NONE, v0, dst, 0, MemAttrs::aligned(8));
+        let got = between(&mut b, dst);
+        b.store(Flags::NONE, v1, dst, 8, MemAttrs::aligned(8));
+        b.ret(&[got]);
+        let func = b.finish_checked().unwrap();
+        slp_vectorize(func.view(), TestHeap).unwrap().stats.trees_vectorized
+    }
+
+    /// The packed store is made where the last store was, so a load between the two would read
+    /// `dst[0]` before it is written. CONTROL: an add there packs.
+    #[test]
+    fn slp_keeps_stores_apart_from_a_load_between_them() {
+        assert_eq!(pair_with(|b, dst| b.load(Ty::I64, Flags::NONE, dst, 0, MemAttrs::aligned(8))), 0);
+        assert_eq!(
+            pair_with(|b, _| {
+                let one = b.iconst(Ty::I64, 1);
+                b.binary(Op::Add, Flags::NONE, one, one)
+            }),
+            1
+        );
+    }
+
+    /// Blocks are in layout order: a block may use a value of a block laid out after it
+    /// (blaze-cli's own `vec![a, b]` after an unwinding call, 2026-12-28).
+    #[test]
+    fn slp_names_a_value_defined_in_a_block_laid_out_later() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, uses, defines] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let dst = b.param(Ty::PTR);
+        let a = b.param(Ty::PTR);
+        b.jump((defines, &[]));
+        b.begin(uses);
+        // Values number instructions in layout order: 3 to 9 are here, `defines` starts at 10.
+        let later = crate::Value(10);
+        let v0 = b.load(Ty::I64, Flags::NONE, a, 0, MemAttrs::aligned(8));
+        let v1 = b.load(Ty::I64, Flags::NONE, a, 8, MemAttrs::aligned(8));
+        let s0 = b.binary(Op::Add, Flags::NONE, v0, later);
+        let s1 = b.binary(Op::Add, Flags::NONE, v1, later);
+        b.store(Flags::NONE, s0, dst, 0, MemAttrs::aligned(8));
+        b.store(Flags::NONE, s1, dst, 8, MemAttrs::aligned(8));
+        b.ret(&[later]);
+        b.begin(defines);
+        assert_eq!(b.iconst(Ty::I64, 7), later);
+        b.jump((uses, &[]));
+        let func = b.finish_checked().unwrap();
+
+        let out = slp_vectorize(func.view(), TestHeap).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(out.stats.trees_vectorized, 1);
+        let view = out.func.view();
+        let ret = (0..view.len()).find(|&i| view.op(i) == Op::Return).expect("a return");
+        let returned = view.extra[view.data[ret] as usize + 1] as usize;
+        assert_eq!((view.op(returned), view.data[returned]), (Op::Iconst, 7));
     }
 
     #[test]

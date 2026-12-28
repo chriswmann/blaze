@@ -671,6 +671,9 @@ const fn select_build_mode(target: BuildTarget, release: bool, standalone: bool)
 /// it is. The count reached grows as functions are read, so it is not a total until none wait.
 struct CompileStatus<'o> {
     every: core::time::Duration,
+    /// The clock both times below are read on: another's instants do not compare with them.
+    clock: &'o bstd::clock::Clock,
+    began: bstd::clock::Instant,
     said_at: bstd::clock::Instant,
     err: &'o Out,
 }
@@ -689,13 +692,14 @@ struct CompileCounts {
 
 impl CompileStatus<'_> {
     /// Says `counts` when `every` has passed since the last line.
-    fn tick(&mut self, cx: &Cx, now: bstd::clock::Instant, counts: CompileCounts) -> Result<(), CliError> {
+    fn tick(&mut self, cx: &Cx, counts: CompileCounts) -> Result<(), CliError> {
+        let now = self.clock.now();
         if now.since_start().saturating_sub(self.said_at.since_start()) < self.every {
             return Ok(());
         }
         self.said_at = now;
         let CompileCounts { compiled, cached, stubs, making, waiting } = counts;
-        self.err.line(cx, format_args!("status: {}s: {compiled} functions compiled, {cached} from the store, {stubs} unbuilt; {making} being made, {waiting} reached and waiting", now.since_start().as_secs()))?;
+        self.err.line(cx, format_args!("status: compiling for {} s: {compiled} functions compiled, {cached} from the store, {stubs} unbuilt; {making} being made, {waiting} reached and waiting", now.since_start().saturating_sub(self.began.since_start()).as_secs()))?;
         Ok(())
     }
 }
@@ -3333,7 +3337,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             serve_procs(&procs_asked, procs_answers.as_slice())?;
             if let Some(status) = status.as_deref_mut() {
                 let counts = CompileCounts { compiled: *compiled, cached: *cached, stubs: *stubs, making: scheduler.in_flight() + scheduler.queued(), waiting: walk.len() - *next_row };
-                status.tick(cx, clock.now(), counts)?;
+                status.tick(cx, counts)?;
             }
 
             // Drain completions in bounded bursts interleaved with immediate worker refills and
@@ -3992,7 +3996,10 @@ fn export_program<'f>(
     let mut top_stats = stats.then(|| CompileTopStats::new_in(heap.shared()));
     let front_ns = phases.since(started_at);
     let walk_began = phases.now();
-    let mut status = status_every.map(|(every, err)| CompileStatus { every, said_at: walk_began, err });
+    let mut status = status_every.map(|(every, err)| {
+        let began = env.clock.now();
+        CompileStatus { every, clock: &env.clock, began, said_at: began, err }
+    });
     let mut next_row = 0usize;
     {
         let _walk_span = cx.span("export: walk reachable functions");
