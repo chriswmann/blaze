@@ -435,6 +435,12 @@ pub fn native_outputs<'a>(
     let dep_error = |why: LayError| NativeUnitError::DepLinks { package: pkg(), why };
     // D236: a path of the machine is passed as written where the run's host reads are traced.
     let machine = if Hermetic::traces() { MachinePaths::Traced } else { MachinePaths::Refused };
+    let held = dep_mount::held(producers, deps, machine, alloc).map_err(|e| dep_error(LayError::View(e)))?;
+    let mut given: AVec<'a, (&str, &DepProducer)> = Vec::with_capacity_in(held.len(), alloc);
+    for (links, producer) in held.iter() {
+        given.push((links.as_str(), producer));
+    }
+    let producers = &given[..];
     let viewed = dep_mount::view_with_stored(&tree, producers, deps, machine, alloc).map_err(|e| dep_error(LayError::View(e)))?;
     let mut keyed: AVec<'a, DepMetadata<'_>> = Vec::new_in(alloc);
     for (dep, value) in deps.iter().zip(viewed.values.iter()) {

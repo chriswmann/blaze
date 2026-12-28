@@ -366,6 +366,8 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   `Lock` (2026-11-28; naming the arm that left it is a follow-up); `#[blaze::consumes]`
   on the owner leaves its parameters untracked;
   `#[blaze::holds]` types hold every argument.
+- **Built (2026-12-28).** A pattern whose bindings only copy a value's fields takes it apart
+  (rule 2: `let Req { max } = req;`), as one that moves them does.
 - **Not built, stricter.** Rule 6 abandonment: `?` with a live value is an error (bstd `Task`,
   `ReadWrite`, and every guarded type alike). Rule 7: a linear type's own non-consuming methods
   that move out of `self` are checked like any body. `async` closures naming a marked value

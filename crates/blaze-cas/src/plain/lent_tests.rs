@@ -495,7 +495,8 @@ fn a_record_swept_under_a_reader_is_read_still_and_written_again_by_a_put() {
     assert!(!lent.holds(&key(3), &value(3)).unwrap(), "held for this process alone");
     assert!(matches!(lent.put(&key(3), Namespace::LOCAL, TAG, &value(3)).unwrap(), Put::Written));
     assert!(matches!(lent.put(&key(3), Namespace::LOCAL, TAG, &value(3)).unwrap(), Put::Same));
-    assert!(lent.put(&key(4), Namespace::LOCAL, TAG, b"other bytes").is_err(), "two values under one key");
+    let refused = lent.put(&key(4), Namespace::LOCAL, TAG, b"other bytes").expect_err("two values under one key");
+    let super::LentError::TwoValues { .. } = refused else { panic!("not a two-values refusal: {refused}") };
     lent.commit().unwrap();
     assert!(lent.holds(&key(3), &value(3)).unwrap(), "committed again");
 }

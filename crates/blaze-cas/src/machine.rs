@@ -277,7 +277,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             (State::Writing { file, .. }, FsAnswer::Written(Err(buf_err))) => {
                 buf_err.buf.release();
                 if plant.has(CasPublishPlant::SkipCloseOnError) {
-                    drop(file);
+                    file.abandon();
                     Turn::Fail(CasPublishError::Fs(buf_err.error))
                 } else {
                     Turn::Ask {
@@ -312,7 +312,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             }
             (State::Flushing { .. }, FsAnswer::Flushed(Err((file, err)))) => {
                 if plant.has(CasPublishPlant::SkipCloseOnError) {
-                    drop(file);
+                    file.abandon();
                     Turn::Fail(CasPublishError::Fs(err))
                 } else {
                     Turn::Ask {

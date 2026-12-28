@@ -489,6 +489,17 @@ pub struct Remove<'io> {
     pub(crate) path: FileName,
 }
 
+impl<'io> Remove<'io> {
+    /// Ends this request unperformed, for a backend that cannot remove: the path its refusal
+    /// names.
+    #[blaze::consumes]
+    #[inline]
+    pub fn into_path(self) -> FileName {
+        let Self { dir: _dir, path } = self;
+        path
+    }
+}
+
 impl<'io> Request for Remove<'io> {
     type Answer<'s> = Result<(), FsError>;
 }
@@ -703,6 +714,14 @@ impl<'io, Mode> File<'io, Mode> {
     pub fn close(self) -> Close<'io> {
         Close { file: self.into_id() }
     }
+
+    /// Leaves this handle's slot to the driver's task reclaim, closing nothing: what a stopped
+    /// machine with no cleanup does, and what a planted leak does.
+    #[blaze::consumes]
+    #[inline]
+    pub fn abandon(self) {
+        _ = self.into_id();
+    }
 }
 
 impl<'io> File<'io, Unflushed> {
@@ -731,6 +750,14 @@ impl<'io> LockHandle<'io> {
     #[inline]
     pub fn unlock(self) -> Unlock<'io> {
         Unlock { lock: self.into_id() }
+    }
+
+    /// Leaves this lock's slot to the driver's task reclaim, unlocking nothing: what a stopped
+    /// machine with no cleanup does, and what a planted leak does.
+    #[blaze::consumes]
+    #[inline]
+    pub fn abandon(self) {
+        _ = self.into_id();
     }
 }
 

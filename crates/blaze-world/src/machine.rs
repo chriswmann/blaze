@@ -438,12 +438,12 @@ mod tests {
                 StoredFileFetchMachine::new(ro, file.clone(), buf),
                 DriveOpts { max_steps: 8 },
             );
-            assert!(matches!(
-                res,
+            match res {
                 Err(DriveError::Machine(StoredFileFetchError::Cancelled {
                     reason: CancelReason::Cancelled,
-                }))
-            ));
+                })) => {}
+                _ => panic!("the fetch did not end as cancelled"),
+            }
             assert_eq!(direct.finish_checked(), Ok(()));
         });
     }

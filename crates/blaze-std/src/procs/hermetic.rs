@@ -292,13 +292,13 @@ impl RootReader {
     /// worker to the detached background reaper instead of blocking caller drop or leaking.
     fn wait_read_cancellable<'buf>(
         &self,
+        io: &crate::io::Io,
         cx: &Cx,
         read_cx: &Cx,
         deadline: Deadline,
         mut pending: crate::pending::Pending<'buf, crate::fs::ReadInto<'buf>>,
         call: &'static str,
     ) -> Result<usize, Fault> {
-        let io = self.io_ref()?;
         loop {
             match pending.try_wait() {
                 Ok(res) => return res.map_err(|e| fs_err_to_fault(call, e)),
@@ -362,7 +362,7 @@ impl RootReader {
             let Some(dst) = out.get_mut(filled..) else {
                 break;
             };
-            let n = self.wait_read_cancellable(cx, &read_cx, deadline, file.read_into(dst, step_off), call)?;
+            let n = self.wait_read_cancellable(self.io_ref()?, cx, &read_cx, deadline, file.read_into(dst, step_off), call)?;
             if n == 0 {
                 break;
             }
@@ -387,7 +387,7 @@ impl RootReader {
         let mut offset = 0u64;
         loop {
             let (read_cx, deadline) = self.sub_cx(cx)?;
-            let n = self.wait_read_cancellable(cx, &read_cx, deadline, file.read_into(&mut buf, offset), call)?;
+            let n = self.wait_read_cancellable(self.io_ref()?, cx, &read_cx, deadline, file.read_into(&mut buf, offset), call)?;
             if n == 0 {
                 break;
             }

@@ -139,6 +139,46 @@ fn consumes() {
     t.commit();
 }
 
+fn copied_apart() -> u32 {
+    let t = Txn::open();
+    let Txn { id } = t;
+    id
+}
+
+fn copied_apart_in_match() -> u32 {
+    match Txn::open() {
+        Txn { id } => id,
+    }
+}
+
+fn copied_apart_on_one_path(c: bool) -> u32 {
+    let t = Txn::open();
+    if c {
+        let Txn { id } = t;
+        return id;
+    }
+    0
+}
+
+fn copied_apart_behind_ref() -> u32 {
+    let t = Txn::open();
+    let Txn { id } = &t;
+    *id
+}
+
+fn field_read() -> u32 {
+    let t = Txn::open();
+    let id = t.id;
+    id
+}
+
+fn field_matched() -> u32 {
+    let t = Txn::open();
+    match t.id {
+        id => id,
+    }
+}
+
 fn into_struct() {
     let w = Wrap { t: Txn::open() };
 }
@@ -1170,6 +1210,19 @@ fn must_handle_errors_are_matched_or_passed_up() {
     }
     for n in ["let_discard", "ok_discard"] {
         refused_by(&rows, n, "must_handle");
+    }
+}
+
+/// A pattern that binds a `Copy` field by value takes the value apart though nothing moves; a read
+/// of the field, a binding by reference and a pattern on the field alone do not.
+#[test]
+fn a_copied_field_takes_its_value_apart_in_a_pattern_only() {
+    let rows = verdicts(&["copied_apart", "copied_apart_in_match", "copied_apart_on_one_path", "copied_apart_behind_ref", "field_read", "field_matched"]);
+    for n in ["copied_apart", "copied_apart_in_match"] {
+        accepted(&rows, n);
+    }
+    for n in ["copied_apart_on_one_path", "copied_apart_behind_ref", "field_read", "field_matched"] {
+        refused_by(&rows, n, "linear");
     }
 }
 

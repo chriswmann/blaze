@@ -656,7 +656,10 @@ mod tests {
                     }),
                 )
                 .expect("handler perform missing");
-            assert_eq!(missing, Err(ProcsReqError::NotFound));
+            match missing {
+                Err(e) => assert_eq!(e, ProcsReqError::NotFound),
+                Ok(_) => panic!("a program that does not exist was spawned"),
+            }
 
             // 4. Driving SpawnAndWaitMachine over ProcsReq through Cx::drive_machine.
             let machine = SpawnAndWaitMachine::Init {

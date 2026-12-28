@@ -71,6 +71,23 @@ macro_rules! debugged {
 }
 pub(crate) use debugged;
 
+/// Why a build script's compile drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+struct KeptAsWords;
+
+impl bstd::error::Why for KeptAsWords {
+    fn id(self) -> &'static str {
+        "kept-as-words: the compile's refusal holds the error's words, which are returned: the error borrows the compile's frame, and the refusal outlives it"
+    }
+}
+
+/// `words` of `error`, which ends here: they are what the refusal keeps of it.
+pub(crate) fn kept_as_words<E, R>(error: E, words: impl FnOnce(&E) -> R) -> R {
+    let kept = words(&error);
+    bstd::error::ignored(error, KeptAsWords);
+    kept
+}
+
 /// The domain of the digest an outputs record is named by in the native image's key.
 const OUTPUTS_DOMAIN: &str = "blaze-cli native build script outputs 1";
 
@@ -242,7 +259,7 @@ pub(crate) fn emit_native_from_records<'n, G: Grant + Copy>(
             },
             Err(why) if row >= root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                 let msg = text_in(alloc, |o| o.str("blaze build script: called unbuilt function: ").put_display(&why));
-                let stub = make_unbuilt_stub_record(symbol, msg.as_str(), &frame, alloc, heap).map_err(|e| shown!("an unbuilt stub", Some(row), &e))?;
+                let stub = make_unbuilt_stub_record(symbol, msg.as_str(), &frame, alloc, heap).map_err(|e| kept_as_words(e, |e| shown!("an unbuilt stub", Some(row), e)))?;
                 made.push(Made::Stub(stub));
                 counts.stubs += 1;
             }
@@ -295,7 +312,7 @@ pub(crate) fn emit_native_from_records<'n, G: Grant + Copy>(
             RowKind::Instance => {
                 let raw = CodeView::read(rec_bytes).map_err(|why| shown!("a code record", Some(row), &why))?;
                 let view = materialize_positionless(symbol, raw, |item, site| records.source_position(item, site), &frame, bump, heap)
-                    .map_err(|e| shown!("a code record's positions", Some(row), &e))?;
+                    .map_err(|e| kept_as_words(e, |e| shown!("a code record's positions", Some(row), e)))?;
                 functions.push(Function { symbol, record: view, tier: Tier::Fast });
                 None
             }
@@ -303,13 +320,13 @@ pub(crate) fn emit_native_from_records<'n, G: Grant + Copy>(
             RowKind::ThreadLocal => Some(Space::Tls),
         };
         if let Some(space) = space {
-            push_datum(&mut data, &mut seen_data, &mut tls_count, Target { space, symbol }, rec_bytes, &frame, bump, heap).map_err(|e| shown!("a static's datum", Some(row), &e))?;
+            push_datum(&mut data, &mut seen_data, &mut tls_count, Target { space, symbol }, rec_bytes, &frame, bump, heap).map_err(|e| kept_as_words(e, |e| shown!("a static's datum", Some(row), e)))?;
         }
         statics::each_vtable_datum(
             entry_bytes,
             |vtable_sym, datum_bytes| {
                 push_datum(&mut data, &mut seen_data, &mut tls_count, Target { space: Space::Vtable, symbol: vtable_sym }, datum_bytes, &frame, bump, heap)
-                    .map_err(|e| shown!("a vtable's datum", Some(row), &e))
+                    .map_err(|e| kept_as_words(e, |e| shown!("a vtable's datum", Some(row), e)))
             },
             |why| shown!("a vtable entry", Some(row), &why),
         )?;

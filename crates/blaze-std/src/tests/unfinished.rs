@@ -17,6 +17,12 @@ fn capacity() -> NonZero<usize> {
     NonZero::new(8).expect("a capacity of eight")
 }
 
+/// Drops a must-finish value on purpose: what these tests are about.
+#[blaze::consumes]
+fn leave<#[blaze::linear] T>(left: T) {
+    drop(left);
+}
+
 /// An `End` dropped unfinished stops, naming `local::End`, how it is finished, and this file,
 /// where `local::pair` was called (`#[track_caller]` back to the program's call).
 #[test]
@@ -26,7 +32,7 @@ fn an_end_dropped_unfinished_stops_naming_it() {
     let stopped = catch_unwind(AssertUnwindSafe(|| {
         let local::Pair { first, second } = local::pair("dropped", capacity());
         second.finish(&cx);
-        drop(first);
+        leave(first);
     }));
     let payload = stopped.expect_err("an `End` dropped unfinished went unnoticed");
     let said = said(&*payload);
@@ -44,7 +50,7 @@ fn a_task_dropped_unfinished_stops_naming_it() {
     let stopped = catch_unwind(AssertUnwindSafe(|| {
         let scope = cx.scope();
         let task = scope.may_overlap("left", TASK_FRAME, |_| -> Result<u32, String> { Ok(3) });
-        drop(task);
+        leave(task);
         let _ = scope.join(&cx);
     }));
     let payload = stopped.expect_err("a `Task` dropped unfinished went unnoticed");

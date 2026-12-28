@@ -301,11 +301,14 @@ pub(crate) struct Hooks<A: Allocator + Copy> {
     /// The switch an or-pattern that binds makes to bind each alternative (pattern_forms.rs
     /// `or_alternatives`), and the or-pattern: edge `i` is alternative `i`.
     ors: Vec<(Stmt, PatId), A>,
+    /// Each by-value binding of a pattern and the place the pattern matched, in statement order.
+    /// One that copies a field out moves nothing, and takes the value apart all the same.
+    taken: Vec<(Stmt, Place), A>,
 }
 
 impl<A: Allocator + Copy> Hooks<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        Hooks { place_ty: Vec::new_in(alloc), aggs: Vec::new_in(alloc), arms: Vec::new_in(alloc), lets: Vec::new_in(alloc), ors: Vec::new_in(alloc) }
+        Hooks { place_ty: Vec::new_in(alloc), aggs: Vec::new_in(alloc), arms: Vec::new_in(alloc), lets: Vec::new_in(alloc), ors: Vec::new_in(alloc), taken: Vec::new_in(alloc) }
     }
 
     /// Row `p`'s type (`None`: a reference the lowering made).
@@ -334,6 +337,10 @@ impl<A: Allocator + Copy> Hooks<A> {
 
     pub(crate) fn or_branch(&mut self, s: Stmt, pat: PatId) {
         self.ors.push((s, pat));
+    }
+
+    pub(crate) fn taken_out(&mut self, s: Stmt, matched: Place) {
+        self.taken.push((s, matched));
     }
 }
 
@@ -966,6 +973,9 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     aggs: Vec<(Stmt, Option<u32>, Vec<u32, A>), A>,
     /// Per call range: what its callee does.
     calls: Vec<(u32, u32, Callee), A>,
+    /// Per by-value binding of a pattern, the place the pattern matched ([`Hooks::taken_out`]),
+    /// sorted by statement.
+    taken: Vec<(Stmt, Place), A>,
     /// Per `&mut` borrow into a whole local (`l = &mut q`, two-phase included): `(l, q)`,
     /// sorted. A call given `l` may store into `q` anything `q`'s type holds
     /// (`first.get_or_insert(e)`, `v.push(e)` through an autoref), so `q` is filled after it.
@@ -1035,6 +1045,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             edges: Vec::new_in(alloc),
             aggs: Vec::new_in(alloc),
             calls: Vec::new_in(alloc),
+            taken: Vec::new_in(alloc),
             lends: Vec::new_in(alloc),
             refs: Vec::new_in(alloc),
             unique: Vec::new_in(alloc),
@@ -1094,6 +1105,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             p.own.push(o & mask);
             p.rest.push(r & (mask >> REST_SHIFT));
         }
+        p.taken.extend_from_slice(&hooks.taken);
+        p.taken.sort_unstable_by_key(|&(s, _)| s);
         for &(s, e, fmt) in hooks.aggs.iter() {
             p.at_stmt(s);
             p.agg_row(s, e, fmt);
@@ -1979,6 +1992,19 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
+    /// A pattern matched on `matched` copied `src` out of it: the marked values between the two
+    /// were destructured (rule 2), as when a field that is not `Copy` is moved out. What is above
+    /// `matched` is untouched (`match t.id { x => .. }` reads a field of `t`).
+    fn taken_apart(&self, st: &mut [u8], src: Place, matched: Place) {
+        let mut cur = src;
+        while cur != matched {
+            let row = self.flow.places[cur.index()];
+            let Some(up) = row.parent.filter(|_| row.proj != Some(Proj::Deref)) else { return };
+            st[up.index()] &= !OWN;
+            cur = up;
+        }
+    }
+
     fn found(out: &mut Vec<LinearFinding, A>, s: blaze_flow::Span, kind: LinearKind, bits: u8) {
         out.push(LinearFinding { lo: s.lo, hi: s.hi, kind, must_handle: bits & L == 0 });
     }
@@ -2016,6 +2042,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         let snap = self.snapshot(st, src);
                         if matches!(value, Value::Use(Operand::Move(_))) {
                             self.moved(st, src);
+                        } else if let Ok(i) = self.taken.binary_search_by_key(&s, |&(x, _)| x) {
+                            self.taken_apart(st, src, self.taken[i].1);
                         }
                         self.write_dest(st, dest, s, out.as_deref_mut());
                         if !self.untracked(dest) {

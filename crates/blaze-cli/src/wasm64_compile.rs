@@ -1253,7 +1253,7 @@ fn wasm64_builder(id: ToolchainId, producers: &Producers) -> Builder {
 /// profile for build scripts (overflow checks on, `panic = "unwind"`), and the script package's
 /// edition.
 fn host_builder(id: ToolchainId, producers: &Producers, edition: edition::PackageEdition, words: Alloc<'static>) -> Result<Builder, SelfCompileError> {
-    let machine = crate::run_parent::machine().map_err(|why| debugged!("the host's machine", None, &why, words))?;
+    let machine = crate::run_parent::machine().map_err(|why| crate::native_script::kept_as_words(why, |why| debugged!("the host's machine", None, why, words)))?;
     let producer: ProducerId<CodeBuilder> = producers.get::<CodeBuilder>();
     Builder {
         machine,
@@ -4433,7 +4433,7 @@ fn publish_staged_module(
         let path = stage.join(name);
         let path = path.to_str().ok_or(PublishModuleError::Executable { name, why: None })?;
         crate::test_bins::chmod_path(path, 0o555, words)
-            .map_err(|why| PublishModuleError::Executable { name, why: Some(text_in(words, |o| o.put_fmt_debug(&why))) })?;
+            .map_err(|why| crate::native_script::kept_as_words(why, |why| PublishModuleError::Executable { name, why: Some(text_in(words, |o| o.put_fmt_debug(why))) }))?;
     }
     if let Err(source) = std::fs::rename(&stage, &final_dir) {
         let published = final_dir.join(digest).is_file();

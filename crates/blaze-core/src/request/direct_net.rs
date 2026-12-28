@@ -1251,7 +1251,10 @@ mod tests {
                     _ => unreachable!(),
                 })
                 .unwrap();
-            assert!(matches!(stale_accept, Err(NetError::StaleHandle(HandleError::Stale { .. }))));
+            match stale_accept {
+                Err(NetError::StaleHandle(HandleError::Stale { .. })) => {}
+                _ => panic!("accept on a closed listener must fail with StaleHandle"),
+            }
 
             // Deliberately leak `server` without calling `server.close()`:
             // `finish_checked` must fail loudly with `LeakedHandles` AND reclaim the backend conn.

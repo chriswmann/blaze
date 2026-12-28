@@ -37,6 +37,20 @@ use crate::{
 /// Upper bound on poll iterations waiting for one completion tag (rule 18 `bounded-progress`).
 const MAX_POLL_ROUNDS: u32 = 1 << 16;
 
+/// `$run`'s completion. Where the driver itself failed no answer carries the request's `$buf`
+/// back, so the buffer is freed here and the driver's error returned.
+macro_rules! or_release {
+    ($run:expr, $buf:ident) => {
+        match $run {
+            Ok(done) => done,
+            Err(e) => {
+                $buf.release();
+                return Err(e);
+            }
+        }
+    };
+}
+
 /// Driver-level error from [`DriverHandler`] (e.g. a task exited normally with leaked handles,
 /// a handle table hit its explicit bound, or a wait stalled with nothing in flight).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -444,7 +458,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let pre_sized = !buf.is_empty();
         let want = if pre_sized { buf.len() } else { buf.capacity() };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Read { file: path.clone(), at: at.0, len: want, tag })? {
+        match or_release!(self.run_effect(Effect::Read { file: path.clone(), at: at.0, len: want, tag }), buf) {
             Done::Read(bytes) => {
                 let n = bytes.len().min(want);
                 if pre_sized {
@@ -487,7 +501,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         } else {
             Effect::WriteAt { file: path.clone(), at: at.0, bytes: payload, tag }
         };
-        match self.run_effect(effect)? {
+        match or_release!(self.run_effect(effect), buf) {
             Done::Appended | Done::Written => Ok(Ok(buf)),
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(path, e) })),
             other => panic!("unexpected WriteFrom completion: {other:?}"),
@@ -508,7 +522,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Err(e) => return Ok(Err((file, FsError::StaleHandle(e)))),
         };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Sync { file: path.clone(), tag })? {
+        let done = match self.run_effect(Effect::Sync { file: path.clone(), tag }) {
+            Err(e) => {
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+            Ok(done) => done,
+        };
+        match done {
             Done::Synced => {
                 let id = file.into_id();
                 let flushed = File::<Flushed>::from_id(id);
@@ -533,7 +554,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let full_path = Self::resolve_path(&base, &path);
         // Explicitly check existence so absent is NEVER misread as empty!
         let stat_tag = self.alloc_tag();
-        match self.run_effect(Effect::Stat { file: full_path.clone(), tag: stat_tag })? {
+        match or_release!(self.run_effect(Effect::Stat { file: full_path.clone(), tag: stat_tag }), buf) {
             Done::Stat(None) => {
                 return Ok(Err(BufError { buf, error: FsError::NotFound { path: full_path } }));
             }
@@ -550,7 +571,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             other => panic!("unexpected Stat completion: {other:?}"),
         }
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::ReadAll { file: full_path.clone(), tag })? {
+        match or_release!(self.run_effect(Effect::ReadAll { file: full_path.clone(), tag }), buf) {
             Done::Read(bytes) => {
                 if (bytes.len() as u64) > max.0 {
                     return Ok(Err(BufError {
@@ -825,7 +846,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let tag = self.alloc_tag();
         let mut payload = std::vec::Vec::with_capacity(buf.len());
         payload.extend_from_slice(buf.as_slice());
-        match self.run_effect(Effect::Write { file: full_path.clone(), bytes: payload, tag })? {
+        match or_release!(self.run_effect(Effect::Write { file: full_path.clone(), bytes: payload, tag }), buf) {
             Done::Written => Ok(Ok(buf)),
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(full_path, e) })),
             other => panic!("unexpected Write completion: {other:?}"),
@@ -939,7 +960,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let mut payload = core::mem::take(&mut self.net_buf);
         payload.clear();
         payload.extend_from_slice(buf.as_slice());
-        match self.run_effect(Effect::Send { conn: raw_conn, bytes: payload, tag })? {
+        match or_release!(self.run_effect(Effect::Send { conn: raw_conn, bytes: payload, tag }), buf) {
             Done::Sent(returned) => {
                 self.net_buf = returned;
                 Ok(Ok(buf))
@@ -969,7 +990,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let tag = self.alloc_tag();
         let mut into = core::mem::take(&mut self.net_buf);
         into.clear();
-        match self.run_effect(Effect::Recv { conn: raw_conn, most, into, tag })? {
+        match or_release!(self.run_effect(Effect::Recv { conn: raw_conn, most, into, tag }), buf) {
             Done::Read(bytes) => {
                 let n = bytes.len().min(want);
                 if pre_sized {
@@ -1048,7 +1069,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             }));
         }
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Random { len: want, tag })? {
+        match or_release!(self.run_effect(Effect::Random { len: want, tag }), buf) {
             Done::Random(bytes) => {
                 let n = bytes.len().min(want);
                 if pre_sized {
@@ -1078,9 +1099,17 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         DriverHandlerError,
     > {
         let (first, second) = req.split();
-        match self.exec_write_from(first)? {
+        let written = match self.exec_write_from(first) {
+            Ok(written) => written,
+            Err(e) => {
+                let Flush { file } = second;
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+        };
+        match written {
             Ok(buf) => {
-                let flushed = self.exec_flush(second)?;
+                let flushed = or_release!(self.exec_flush(second), buf);
                 Ok(ChainOutcome::Both(Ok(buf), flushed))
             }
             Err(buf_err) => {
@@ -1105,15 +1134,19 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         DriverHandlerError,
     > {
         let (first, second) = req.split();
+        let SyncDir { dir } = second;
         match self.exec_flush(first)? {
-            Ok(flushed) => {
-                let synced = self.exec_sync_dir(second)?;
-                Ok(ChainOutcome::Both(Ok(flushed), synced))
+            Ok((flushed, proof)) => {
+                let synced = match self.exec_sync_dir(SyncDir { dir }) {
+                    Ok(synced) => synced,
+                    Err(e) => {
+                        let _ = self.files.remove(flushed.into_id(), self.task);
+                        return Err(e);
+                    }
+                };
+                Ok(ChainOutcome::Both(Ok((flushed, proof)), synced))
             }
-            Err(err) => {
-                let SyncDir { dir: _ } = second;
-                Ok(ChainOutcome::FirstOnly(Err(err)))
-            }
+            Err(err) => Ok(ChainOutcome::FirstOnly(Err(err))),
         }
     }
 
@@ -1123,15 +1156,13 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         req: Chain<RenameFlushed<'io>, SyncDir<'io>>,
     ) -> Result<ChainOutcome<Result<(), FsError>, Result<(), FsError>>, DriverHandlerError> {
         let (first, second) = req.split();
+        let SyncDir { dir } = second;
         match self.exec_rename_flushed(first)? {
             Ok(()) => {
-                let synced = self.exec_sync_dir(second)?;
+                let synced = self.exec_sync_dir(SyncDir { dir })?;
                 Ok(ChainOutcome::Both(Ok(()), synced))
             }
-            Err(err) => {
-                let SyncDir { dir: _ } = second;
-                Ok(ChainOutcome::FirstOnly(Err(err)))
-            }
+            Err(err) => Ok(ChainOutcome::FirstOnly(Err(err))),
         }
     }
 

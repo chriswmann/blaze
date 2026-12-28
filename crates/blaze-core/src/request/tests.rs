@@ -768,7 +768,10 @@ fn lock_contention_and_unlock_and_fs_ops_over_sim() {
             )
             .unwrap()
             .unwrap();
-        assert!(matches!(lock_res, LockOutcome::Contended));
+        match lock_res {
+            LockOutcome::Contended => {}
+            LockOutcome::Acquired(_) => panic!("a held lock was acquired again"),
+        }
 
         // Release outside lock -> now Lock succeeds!
         handler.sim_mut().release_lock(&lock_file);
@@ -804,7 +807,10 @@ fn lock_contention_and_unlock_and_fs_ops_over_sim() {
             )
             .unwrap()
             .unwrap();
-        assert!(matches!(second, LockOutcome::Contended));
+        match second {
+            LockOutcome::Contended => {}
+            LockOutcome::Acquired(_) => panic!("a held lock was acquired again"),
+        }
 
         // Unlock cleanly.
         let unlocked = handler

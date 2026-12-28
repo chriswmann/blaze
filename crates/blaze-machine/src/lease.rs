@@ -265,17 +265,17 @@ impl<'io, A: Allocator> BufferRing<'io, A> {
         req: ReturnBuf<'io>,
         plant: P,
     ) -> Result<(), LeaseError> {
-        let lease = req.into_lease();
-        if lease.group != self.group || lease.buf_id.0 >= self.count {
-            return Err(LeaseError::InvalidBufId { buf_id: lease.buf_id });
+        let LeasedBuf { group, buf_id, len: _, _brand: _ } = req.into_lease();
+        if group != self.group || buf_id.0 >= self.count {
+            return Err(LeaseError::InvalidBufId { buf_id });
         }
-        let idx = usize::from(lease.buf_id.0);
+        let idx = usize::from(buf_id.0);
         let word = idx / 64;
         let bit = 1u64 << (idx % 64);
         let was_in_flight = (self.in_flight_bits[word] & bit) != 0;
         if !was_in_flight {
             if !plant.has(LeasePlant::SkipDoubleReturnCheck) {
-                return Err(LeaseError::AlreadyReturned { buf_id: lease.buf_id });
+                return Err(LeaseError::AlreadyReturned { buf_id });
             }
             return Ok(());
         }

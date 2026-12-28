@@ -1872,3 +1872,23 @@ crate that showed it.
   beside it then stopped while committing: "generation 4's manifest: a lease row is not one a flip
   writes". The store's manifest holds each running command's lease, so the clean can name the
   holder and refuse, or wait for it.
+
+### blaze builds blaze on x86_64: the linear check over blaze's own source (2026-12-28)
+
+- **Built: a pattern takes a value apart.** `let ReadStdinReq { max_bytes } = req;` over a linear
+  struct of `Copy` fields moves nothing, so the check reported `req` as dropped, where the design
+  (linear.md, rule 2) says it is consumed. The lowering now tells the check which copies are a
+  pattern's bindings (`Hooks::taken_out`). A field read (`req.max_bytes`) still consumes nothing.
+  It took a self check from 124 `borrows` errors to 48. `front2_linear` had 5 failing tests before
+  the change and has the same 5 after it.
+- **The other 48 were true** and are fixed in the source: buffers and handles dropped at a `?`,
+  scripted requests dropped in tests, errors rendered to words and then dropped.
+- **Such an error stops `blaze build`** once the function holding it is reached: the first
+  self-build stopped in `bstd` at `wait_read_cancellable`, after 384,713 of 413,410 functions.
+- **Rule 6 (an error exit abandons) is still not built.** Each `?` with a live buffer needs its own
+  release by hand until it is.
+- **Built: a fetched package's native script reads a workspace member's `links` paths**
+  (`zstd-safe` over the patched `vendor/zstd-sys`). The member's own folder is read once, before
+  the key is made, and the same bytes are laid (`dep_mount::held`).
+- **Measured: a self-build in the default store needs about 25 GB free** beside a store already
+  holding other projects; one begun with 7 GB free filled the disk.

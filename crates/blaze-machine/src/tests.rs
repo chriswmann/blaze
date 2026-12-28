@@ -6,6 +6,7 @@
 //!    planted-bug control (`ResetWhileDmaInFlight`).
 //! 3. `Batch<R, 4>` fan-out request and `Call` / `run_sub` sub-machine composition.
 
+use core::fmt;
 use core::num::NonZeroU32;
 use std::thread;
 
@@ -534,6 +535,19 @@ impl Machine for DurableWriteMachine {
     }
 }
 
+/// Compares a drive's end with the one wanted; both may hold a linear request (a script's
+/// mismatch does), which ends here.
+#[blaze::consumes]
+fn ended<#[blaze::linear] T: PartialEq + fmt::Debug>(got: T, want: T) {
+    assert_eq!(got, want);
+}
+
+/// Every step of `script` was run; its linear requests end here.
+#[blaze::consumes]
+fn used_up<#[blaze::linear] Req: fmt::Debug + PartialEq, Ans>(script: Script<'_, Req, Ans>) {
+    assert_eq!(script.finish(), Ok(()));
+}
+
 #[test]
 fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
     let h = heap();
@@ -556,8 +570,8 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
         DurableWriteMachine::Start { fd: 3, bytes: 128 },
         DriveOpts { max_steps: 4 },
     );
-    assert_eq!(res, Ok(128));
-    assert_eq!(ok_script.finish(), Ok(()));
+    ended(res, Ok(128));
+    used_up(ok_script);
 
     // Short-circuit path: `WriteReq` fails with `NoSpace`, so `FlushReq` is skipped/ECANCELED
     // and the driver delivers `ChainOutcome::FirstOnly`.
@@ -572,8 +586,8 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
         DurableWriteMachine::Start { fd: 3, bytes: 128 },
         DriveOpts { max_steps: 4 },
     );
-    assert_eq!(res, Err(DriveError::Machine(DiskErr::NoSpace)));
-    assert_eq!(fail_script.finish(), Ok(()));
+    ended(res, Err(DriveError::Machine(DiskErr::NoSpace)));
+    used_up(fail_script);
 
     // Second linked op fails after first succeeds.
     let mut flush_err_script = Script::new_in(h.alloc());
@@ -587,8 +601,8 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
         DurableWriteMachine::Start { fd: 3, bytes: 128 },
         DriveOpts { max_steps: 4 },
     );
-    assert_eq!(res, Err(DriveError::Machine(DiskErr::FlushFailed)));
-    assert_eq!(flush_err_script.finish(), Ok(()));
+    ended(res, Err(DriveError::Machine(DiskErr::FlushFailed)));
+    used_up(flush_err_script);
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,8 +1240,8 @@ fn join_request_drives_both_arms_through_script() {
         JoinWorkMachine::Start { stat_id: 7, fd: 2, bytes: 64 },
         DriveOpts { max_steps: 4 },
     );
-    assert_eq!(res, Ok((4096, 64)));
-    assert_eq!(ok_script.finish(), Ok(()));
+    ended(res, Ok((4096, 64)));
+    used_up(ok_script);
 
     // Second arm fails while first succeeded: machine sees both and fails cleanly.
     let mut err_script = Script::new_in(h.alloc());
@@ -1241,8 +1255,8 @@ fn join_request_drives_both_arms_through_script() {
         JoinWorkMachine::Start { stat_id: 7, fd: 2, bytes: 64 },
         DriveOpts { max_steps: 4 },
     );
-    assert_eq!(res, Err(DriveError::Machine(DiskErr::NoSpace)));
-    assert_eq!(err_script.finish(), Ok(()));
+    ended(res, Err(DriveError::Machine(DiskErr::NoSpace)));
+    used_up(err_script);
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,9 +1288,12 @@ impl<'io> Machine for ReturnLeaseMachine<'io> {
         answer: Result<(), LeaseError>,
         _cx: &mut (),
     ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
-        match answer {
-            Ok(()) => Turn::Done(()),
-            Err(err) => Turn::Fail(err),
+        match self {
+            ReturnLeaseMachine::Start(_) => unreachable!("resume called on Start state"),
+            ReturnLeaseMachine::Waiting => match answer {
+                Ok(()) => Turn::Done(()),
+                Err(err) => Turn::Fail(err),
+            },
         }
     }
 }

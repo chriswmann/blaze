@@ -64,8 +64,8 @@ pub struct Laid<'a> {
 pub enum LayError {
     /// A value cannot be resolved (outside both trees, no producer, climbing out).
     View(DepViewError),
-    /// A producer whose served tree is a workspace folder: a native run is laid fetched
-    /// packages' trees only (not built: refused by name, rule 3).
+    /// A producer whose served tree is still its workspace folder: the caller did not read it
+    /// first ([`super::held`]), so what would be laid is in no key.
     MemberTree { links: String },
     /// A `links` value that is not one plain path part, so it cannot name a folder.
     LinksName { links: String },
@@ -85,7 +85,7 @@ impl fmt::Display for LayError {
             LayError::View(error) => write!(f, "{error}"),
             LayError::MemberTree { links } => write!(
                 f,
-                "the `links = \"{links}\"` package is a workspace member whose metadata names its workspace: a native build script is given fetched packages' trees only (D112, brief N8; not built)"
+                "the `links = \"{links}\"` package is a workspace member whose files were not read before the run was keyed (`dep_mount::held`)"
             ),
             LayError::LinksName { links } => {
                 write!(f, "`links = \"{links}\"` is not one plain path part, so its files cannot be laid for a native build script (D112, brief N8)")
@@ -152,8 +152,6 @@ pub fn lay_with_area<'a>(
                     }
                     (files.as_slice(), &[])
                 }
-                // The wasm sight serves a member's workspace as the reader's own tree; a
-                // native run is not given a workspace folder (not built).
                 Tree::Dir(_) => return Err(LayError::MemberTree { links: links.to_owned() }),
             },
         };

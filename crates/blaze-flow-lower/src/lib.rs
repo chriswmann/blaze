@@ -11649,13 +11649,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     fn bind_walk(&mut self, p: PatId, v: Val, from: Option<Span>, pass: BindPass) -> Result<(), Refusal> {
         let whole = p;
         let root = self.body.root;
-        let place = self.as_place(v, root)?;
+        let matched = self.as_place(v, root)?;
         // Each secondary binding inside a `Pat::Or` mapped to its name's first binding in that
         // or-pattern (bindings outside `Pat::Or`, e.g. destructuring assignments, are never aliased).
         let mut alias: Vec<(PatId, PatId), A> = Vec::new_in(self.alloc);
         self.first_binds(p, &mut alias)?;
         let mut stack: Vec<BindItem, A> = Vec::new_in(self.alloc);
-        stack.push(BindItem::Pat(p, place, v.ty, 0));
+        stack.push(BindItem::Pat(p, matched, v.ty, 0));
         let mut steps = 0usize;
         while let Some(item) = stack.pop() {
             steps += 1;
@@ -11681,7 +11681,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         Some(s) if p == whole => s,
                         _ => self.pat_span(p),
                     };
-                    self.b.assign(lp, op, at);
+                    let bound = self.b.assign(lp, op, at);
+                    if let Some(h) = self.lin.as_mut() {
+                        h.taken_out(bound, matched);
+                    }
                     self.relate(place, lp, lt, root)?;
                     continue;
                 }
@@ -11809,7 +11812,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 Some(s) if p == whole => s,
                                 _ => self.pat_span(p),
                             };
-                            self.b.assign(lp, op, at);
+                            let bound = self.b.assign(lp, op, at);
+                            if let Some(h) = self.lin.as_mut() {
+                                h.taken_out(bound, matched);
+                            }
                             self.relate(place, lp, lt, root)?;
                         }
                         Some(m) => {

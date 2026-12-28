@@ -212,7 +212,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> AtomicRefUpdateMachine<'io, 'a, P> {
         err: FsError,
     ) -> Turn<Self, FsRequest<'io, 'a>, RefUpdated, RefUpdateError> {
         if plant.has(RefUpdatePlant::SkipUnlockOnError) {
-            drop(lock);
+            lock.abandon();
             Turn::Fail(RefUpdateError::Fs(err))
         } else {
             Turn::Ask {
@@ -514,10 +514,12 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     plant,
                 },
             }),
-            State::Flushing { .. }
-            | State::Unlocking { .. }
+            State::Flushing { lock, .. } | State::ClosingFileOnCancel { lock, .. } => {
+                lock.abandon();
+                CancelAction::Abandon
+            }
+            State::Unlocking { .. }
             | State::UnlockingOnError { .. }
-            | State::ClosingFileOnCancel { .. }
             | State::UnlockingOnCancel { .. } => CancelAction::Abandon,
         }
     }

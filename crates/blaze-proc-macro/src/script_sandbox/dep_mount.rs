@@ -485,7 +485,7 @@ pub(crate) fn resolve<'p, 'a>(
 /// `dir` (workspace root), refuses any symlink escaping `root/dir`, skips `.git`/`target`,
 /// bounds total files/bytes (Rule 18), and returns paths sorted under `"{dir}/{rel}"` so every
 /// file read is covered by `DepViews::key` (Rule 21, Rule 25).
-fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>) -> Result<Served, DepViewError> {
+fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>) -> Result<Vec<(String, Vec<u8>)>, DepViewError> {
     let other = || DepViewError::OtherWorkspace { links: links.to_owned() };
     if dir.is_empty() {
         return Err(other());
@@ -548,7 +548,44 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Served::Keyed { files: Arc::new(files), submodules: Arc::from([]) })
+    Ok(files)
+}
+
+/// `producers` as a native run is given them: each member producer whose tree a value of `deps`
+/// is under has its own crate folder read here, once ([`snapshot_member_dir`]), in place of the
+/// workspace folder. The run's key ([`view_with_stored`]) and the files laid for it
+/// ([`native::lay_with_area`]) are then made from the same bytes, so an edit between the two
+/// cannot part them.
+pub fn held(producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], machine: MachinePaths, alloc: Alloc<'_>) -> Result<Vec<(String, DepProducer)>, DepViewError> {
+    let resolved = resolve(Sight::Wasm, machine, producers, deps, alloc)?;
+    let mut read: Vec<(&str, Tree)> = Vec::new();
+    for &(mount, producer) in resolved.serve.iter() {
+        let (DepMount::Tree { links }, Tree::Dir(root)) = (mount, &producer.tree) else { continue };
+        if read.iter().any(|(name, _)| *name == links) {
+            continue;
+        }
+        let SeenRoot::Member { dir } = producer.root.seen() else {
+            return Err(DepViewError::OtherWorkspace { links: links.to_owned() });
+        };
+        let files = snapshot_member_dir(root, dir, links, alloc)?;
+        read.push((links, Tree::Mem { files: Arc::new(files), submodules: Arc::from([]), git: None }));
+    }
+    let given = |links: &str, producer: &DepProducer| {
+        let mut producer = producer.clone();
+        if let Some((_, tree)) = read.iter().find(|(name, _)| *name == links) {
+            producer.tree = tree.clone();
+        }
+        producer
+    };
+    let mut out = Vec::with_capacity(producers.len());
+    for &(links, producer) in producers {
+        let mut own = given(links, producer);
+        if own.upstream.iter().any(|(links, _)| read.iter().any(|(name, _)| name == links)) {
+            own.upstream = Arc::new(own.upstream.iter().map(|(links, up)| (links.clone(), given(links, up))).collect());
+        }
+        out.push((links.to_owned(), own));
+    }
+    Ok(out)
 }
 
 /// The mount `mount` of a plan made against `producer`, as `reader`'s sandbox serves it.
@@ -569,7 +606,7 @@ fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_sto
                 (Tree::Mem { files, submodules, .. }, _) => Served::Keyed { files: Arc::clone(files), submodules: Arc::clone(submodules) },
                 (Tree::Dir(theirs), Tree::Dir(ours)) if theirs == ours => Served::ReaderTree,
                 (Tree::Dir(theirs), _) => match producer.root.seen() {
-                    SeenRoot::Member { dir } if !dir.is_empty() => snapshot_member_dir(theirs, dir, links, alloc)?,
+                    SeenRoot::Member { dir } if !dir.is_empty() => Served::Keyed { files: Arc::new(snapshot_member_dir(theirs, dir, links, alloc)?), submodules: Arc::from([]) },
                     _ => return Err(DepViewError::OtherWorkspace { links: links.to_owned() }),
                 },
             };
@@ -925,6 +962,44 @@ mod tests {
             assert_eq!(read.digest, expected);
             assert_eq!(super::super::answer_now(&made.tree, &read.subject).unwrap(), expected);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A native reader of a member producer (registry `zstd-safe` over `[patch]`
+    /// `vendor/zstd-sys`): the producer's folder is read once by [`held`], so an edit after it
+    /// moves neither the key nor the files laid. CONTROL: the producer as it was (its workspace
+    /// folder, not read) is refused by the laying.
+    #[test]
+    fn a_native_reader_is_laid_a_member_producer_s_own_folder_as_it_was_keyed() {
+        let dir = std::env::temp_dir().join(format!("blaze-native-member-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws/producer/lib")).unwrap();
+        std::fs::create_dir(dir.join("work")).unwrap();
+        std::fs::write(dir.join("ws/producer/lib/header.h"), b"header").unwrap();
+        std::fs::write(dir.join("ws/workspace_secret.txt"), b"secret").unwrap();
+        let mut made = producer(b"out");
+        made.tree = Tree::Dir(crate::script_sandbox::RealRoot::resolve(&dir.join("ws")).expect("the fixture's folder resolves"));
+        made.root = ScriptRoot::member("producer").unwrap();
+        let pairs = [DepMetadata { links: "sys", key: "include", value: "/workspace/producer/lib" }];
+        let alloc = blaze_own::testing::heap().alloc();
+        let work = dir.join("work").canonicalize().unwrap();
+        let work = work.to_str().expect("a UTF-8 temp path");
+
+        let given = held(&[("sys", &made)], &pairs, MachinePaths::Refused, alloc).unwrap();
+        let given: Vec<(&str, &DepProducer)> = given.iter().map(|(links, producer)| (links.as_str(), producer)).collect();
+        let reader = reader(DepViews::none(), &[]);
+        let key = || view_with_stored(&reader.tree, &given, &pairs, MachinePaths::Refused, alloc).unwrap().views.key(ContentId::of("test", b"base"));
+        let before = key();
+        std::fs::write(dir.join("ws/producer/lib/header.h"), b"header-v2").unwrap();
+        assert_eq!(before, key(), "keyed by what was read");
+        let laid = native::lay(work, "deps/k", &given, &pairs, alloc).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(std::fs::read(std::path::Path::new(laid.values[0].as_str()).join("header.h")).unwrap(), b"header");
+        assert!(!std::path::Path::new(work).join("deps/k/sys/package/workspace_secret.txt").exists());
+
+        let edited = held(&[("sys", &made)], &pairs, MachinePaths::Refused, alloc).unwrap();
+        let edited = [("sys", &edited[0].1)];
+        assert_ne!(before, view_with_stored(&reader.tree, &edited, &pairs, MachinePaths::Refused, alloc).unwrap().views.key(ContentId::of("test", b"base")), "an edited header");
+        assert!(matches!(native::lay(work, "deps/c", &[("sys", &made)], &pairs, alloc), Err(native::LayError::MemberTree { .. })));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
