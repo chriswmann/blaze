@@ -86,6 +86,9 @@ pub enum Refusal<'a> {
     InvalidTag { bits: u128 },
     /// `transmute` between types of different sizes.
     TransmuteSize { from: u64, to: u64 },
+    /// A block of `const_allocate` misused (`what`): never made global and in the constant's value,
+    /// made global twice, freed at another size.
+    ConstHeap { what: &'static str },
     /// `unreachable_unchecked` or an uninhabited value reached.
     Unreachable,
     /// `ctlz_nonzero(0)` or `cttz_nonzero(0)` (`name`): undefined (the pinned core,
@@ -172,6 +175,7 @@ impl fmt::Display for ConstError<'_> {
             Refusal::InvalidChar { value } => write!(f, "{value:#x} is not a valid `char`"),
             Refusal::InvalidTag { bits } => write!(f, "{bits:#x} is the tag of no variant"),
             Refusal::TransmuteSize { from, to } => write!(f, "`transmute` from {from} bytes to {to} bytes"),
+            Refusal::ConstHeap { what } => f.write_str(what),
             Refusal::Unreachable => write!(f, "entered unreachable code"),
             Refusal::NonzeroOnZero { name } => write!(f, "`{name}` called on 0"),
             Refusal::Panic { parts } => {

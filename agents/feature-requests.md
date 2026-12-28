@@ -1963,3 +1963,22 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   `vectors-in-c-signatures`, which also calls glibc's libmvec.
 - **Fixed on the way: a function that called one returning a vector lost its own vectors.** The
   selector's check took a call's vector result for an operation it had no form for.
+- **Built: the constant evaluator's heap (`const_allocate`, `const_deallocate`,
+  `const_make_global`).** Their run-time bodies (null, nothing, the pointer) ran in constants, so
+  every `{:?}` of a struct with fields through blaze-text was a stub saying "an integer used as a
+  pointer". Harness program: `compile-time-heap`.
+- **Built: intrinsics stable `const fn`s of core reach, refused in constants until now**:
+  `write_via_move` (`ptr::write`), `arith_offset` (`wrapping_add` of a pointer), `unchecked_div` and
+  `unchecked_rem` (`checked_div`, `div_ceil`), `three_way_compare` (`signum`), `size_of_val`,
+  `align_of_val`, `slice_get_unchecked`, `forget`. Harness program: `library-calls-in-constants`.
+  Still refused: `caller_location` (`Location::caller()` in a constant), `size_of_val` of a struct
+  ending in an unsized field, the `f*_algebraic` and atomic ones. A check that every table row whose
+  core fn is `const` has an arm in blaze-consteval would have caught all of them; none exists.
+- **Fixed: a promoted `&[..]` in a constant ended with the statement that made it.** Written into a
+  heap block inside a loop, it was dangling after the loop. The evaluator now reads
+  `Checked::promoted`; an autoref the checker promotes is not covered yet.
+- **Built: `type_name` of a pattern type**, as the pinned nightly spells it
+  (`pattern_type!(u32 is 0..=999999999)`): `{:?}` of a `Duration` or a `NonZero` reads its base from it.
+- **Gap: `pattern_type!(..)` written as a type argument in a body** (`type_name::<pattern_type!(u32
+  is 1..)>()`): the check stops with an unknown type. blaze-text's
+  `debug_form_reads_a_pattern_type_by_its_name` is not run under blaze for it; its other 30 tests pass.

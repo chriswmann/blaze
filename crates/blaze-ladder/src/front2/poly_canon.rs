@@ -1345,6 +1345,9 @@ impl IntrinsicClass {
             | Which::AtomicCxchg
             | Which::AtomicCxchgWeak
             | Which::ConstEvalSelect
+            | Which::ConstAllocate
+            | Which::ConstDeallocate
+            | Which::ConstMakeGlobal
             | Which::CatchUnwind
             | Which::ThreeWayCompare
             | Which::FloatToIntUnchecked

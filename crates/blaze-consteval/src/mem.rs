@@ -52,6 +52,9 @@ pub enum Origin {
     Data,
     /// A local binding of a frame: ends when its frame returns.
     Local,
+    /// A block of `const_allocate`: a constant's value may point to it only once
+    /// `const_make_global` has made it `global`, and immutable.
+    Heap { global: bool },
     /// A static, by item: its bytes are read from its record when first used (`loaded`).
     Static(ItemKey),
     /// A fn instance (a fn pointer's target): no bytes.

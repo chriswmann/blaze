@@ -138,6 +138,7 @@
 // compile-time-only functions, `const_heap` to keep its tables as exact-size slices,
 // `ptr_metadata` to call a field's type through its vtable.
 #![feature(type_info, core_intrinsics, rustc_attrs, const_heap, ptr_metadata)]
+#![cfg_attr(test, feature(pattern_types, pattern_type_macro))]
 #![allow(
     internal_features,
     reason = "`core_intrinsics` and `rustc_attrs` for the reflection the debug form is read by (`debug`)"

@@ -173,3 +173,37 @@ fn arguments_equal_to_their_defaults_are_left_out() {
     let self_ = [Some(param)];
     assert_eq!(printed_args(&self_, from.view(), 1, &[u8_], g.view(), alloc), 1);
 }
+
+/// Pattern types as the pinned nightly's `type_name` gives them (blaze-text tests.rs
+/// `debug_form_reads_a_pattern_type_by_its_name` holds the first three to it); blaze-text reads the
+/// base from the name.
+#[test]
+fn a_pattern_type_is_named_by_its_base_and_ranges() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let mut g = PortableTys::new_in(alloc);
+    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+    let i8_ = g.intern(PNode::Int(IntTy::I8)).unwrap();
+    let char_ = g.intern(PNode::Char).unwrap();
+    let usize_ = g.intern(PNode::Uint(UintTy::Usize)).unwrap();
+    let ptr = g.intern(PNode::Ptr(blaze_typeck::Mutbl::Not, u32_)).unwrap();
+    let nanos = g.pattern(u32_, u32_, 32, &[(0, 999_999_999)]).unwrap();
+    let small = g.pattern(i8_, i8_, 8, &[(0xfb, 5)]).unwrap();
+    let nonzero = g.pattern(u32_, u32_, 32, &[(1, u128::from(u32::MAX))]).unwrap();
+    // Every `i8` but 0 is one range that wraps past the maximum.
+    let nonzero_i8 = g.pattern(i8_, i8_, 8, &[(1, 0xff)]).unwrap();
+    let two = g.pattern(u32_, u32_, 32, &[(1, 2), (5, 9)]).unwrap();
+    let from_a = g.pattern(char_, char_, 32, &[(0x61, 0x10_ffff)]).unwrap();
+    let nonnull = g.pattern(ptr, usize_, 64, &[(1, u128::from(u64::MAX))]).unwrap();
+    for (ty, want) in [
+        (nanos, "pattern_type!(u32 is 0..=999999999)"),
+        (small, "pattern_type!(i8 is -5..=5)"),
+        (nonzero, "pattern_type!(u32 is 1..)"),
+        (nonzero_i8, "pattern_type!(i8 is -128..=-1 | 1..)"),
+        (two, "pattern_type!(u32 is 1..=2 | 5..=9)"),
+        (from_a, "pattern_type!(char is 'a'..)"),
+        (nonnull, "pattern_type!(*const u32 is !null)"),
+    ] {
+        assert_eq!(type_name_text(g.view(), ty, &Paths, alloc).unwrap().as_str(), want);
+    }
+}

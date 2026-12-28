@@ -199,6 +199,8 @@ pub(super) enum Op {
     /// The temporaries live at a statement's start, in `dst`; `Kill` ends those made since.
     Mark { dst: Reg },
     Kill { mark: Reg },
+    /// The temporaries made since `mark` outlive their statement: a promoted borrow's operand.
+    Keep { mark: Reg },
     /// Nothing (a `Mark` whose statement made no temporary).
     Nop,
     /// Jump unless the enum value at `place` (`Code::if_variants[k]` = `(e, variant)`) matches.
@@ -511,6 +513,8 @@ enum C {
     StmtEnd { e: ExprId, mark: Reg, at: u32 },
     Let { e: ExprId, s: StmtId },
     LetElse { e: ExprId, jump: u32 },
+    /// A promoted borrow made: its operand's temporaries, made since `mark`, are kept.
+    Promoted { e: ExprId, mark: Reg },
     LoopBody(ExprId),
     LoopEnd(ExprId),
     Break(ExprId),
@@ -559,6 +563,7 @@ impl C {
             | C::StmtEnd { e, .. }
             | C::Let { e, .. }
             | C::LetElse { e, .. }
+            | C::Promoted { e, .. }
             | C::LoopBody(e)
             | C::LoopEnd(e)
             | C::Break(e)
@@ -668,6 +673,7 @@ impl Refusal<'_> {
             Refusal::InvalidChar { value } => Refusal::InvalidChar { value },
             Refusal::InvalidTag { bits } => Refusal::InvalidTag { bits },
             Refusal::TransmuteSize { from, to } => Refusal::TransmuteSize { from, to },
+            Refusal::ConstHeap { what } => Refusal::ConstHeap { what },
             Refusal::Unreachable => Refusal::Unreachable,
             Refusal::NonzeroOnZero { name } => Refusal::NonzeroOnZero { name },
             Refusal::DiscriminantOverflow { variant } => Refusal::DiscriminantOverflow { variant },
@@ -1933,6 +1939,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 cc.rs.push(dst);
             }
+            C::Promoted { mark, .. } => {
+                self.emit(code, cc, Op::Keep { mark });
+            }
             C::Ref(_) => {
                 let src = self.pop_r(cc)?;
                 let dst = self.reg(cc, Kind::V);
@@ -2609,6 +2618,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
             }
             Expr::Ref { operand, .. } => {
+                // The Reference, "Constant promotion": the operand is given a `'static` slot, so no
+                // statement ends it (`rows` written into a heap block, each holding a fn's `&[]`).
+                if typed.promoted.binary_search_by_key(&e.0, |x| x.0).is_ok() {
+                    let mark = self.reg(cc, Kind::V);
+                    self.emit(code, cc, Op::Mark { dst: mark });
+                    cc.tasks.push(C::Promoted { e, mark });
+                }
                 cc.tasks.push(C::Ref(e));
                 cc.tasks.push(C::Eval(operand, Mode::Place));
             }
@@ -3588,6 +3604,7 @@ fn shape<'a>(task: C, typed: &Typed<'_>) -> R<'a, (u32, bool)> {
         | C::Unary(_)
         | C::Cast(_)
         | C::Ref(_)
+        | C::Promoted { .. }
         | C::RawRef(_)
         | C::Deref(_)
         | C::Field(_)

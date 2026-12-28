@@ -97,6 +97,7 @@ impl Wait {
             | Refusal::InvalidChar { .. }
             | Refusal::InvalidTag { .. }
             | Refusal::TransmuteSize { .. }
+            | Refusal::ConstHeap { .. }
             | Refusal::Unreachable
             | Refusal::NonzeroOnZero { .. }
             | Refusal::Panic { .. }

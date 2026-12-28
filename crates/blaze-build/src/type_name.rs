@@ -123,6 +123,8 @@ enum Piece {
     Path(ItemKey),
     /// The associated type `name` of trait `trait_`.
     Assoc { trait_: ItemKey, name: Name },
+    /// The value of the bits `bits` at type `ty`.
+    Value { ty: PTy, bits: u128 },
 }
 
 /// How many of `args` (types of `ground`) are printed ([`TypeNames::args_printed`]): all but
@@ -186,6 +188,7 @@ pub fn type_name_text<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, names: &dyn T
                     return Err(TypeNameError::NoName { name });
                 }
             }
+            Piece::Value { ty, bits } => value(&mut out, tys, ty, bits)?,
             Piece::Ty(t) => {
                 seq.clear();
                 node(tys, t, names, &mut out, &mut seq)?;
@@ -416,25 +419,58 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, names: &dyn TypeNames, out: &mut St
                 }
             }
         }
-        PNode::ConstValue { ty, bits } => match *tys.get(ty).ok_or(past)? {
-            PNode::Bool => out.push_str(if bits != 0 { "true" } else { "false" }),
-            PNode::Uint(_) => {
-                let _ = write!(out, "{bits}");
+        PNode::ConstValue { ty, bits } => return value(out, tys, ty, bits),
+        // `pattern_type!(u32 is 0..=9)`: the ranges as the canonical node holds them, ascending, one
+        // that wraps past its type's maximum as its two halves; an end at the maximum is not
+        // written, and a pointer's range is `!null`.
+        PNode::Pat(base, ranges) => {
+            let ends = list(ranges)?;
+            text(seq, "pattern_type!(");
+            seq.push(Piece::Ty(base));
+            text(seq, " is ");
+            if matches!(tys.get(base), Some(PNode::Ptr(..))) {
+                text(seq, "!null)");
+                return Ok(());
             }
-            PNode::Int(i) => {
-                let w = int_bits(i);
-                let v = if w == 128 { bits as i128 } else { ((bits << (128 - w)) as i128) >> (128 - w) };
-                let _ = write!(out, "{v}");
-            }
-            PNode::Char => match u32::try_from(bits).ok().and_then(char::from_u32) {
-                Some(c) => {
-                    let _ = write!(out, "'{}'", c.escape_debug());
+            // Each range as distances from the type's minimum, where a range that does not wrap is
+            // in order.
+            let mut spans = [(0u128, 0u128); 2 * blaze_typeck::MAX_PATTERN_RANGES];
+            let (mut n, mut limits) = (0, None);
+            for pair in ends.chunks(2) {
+                let &[start, end] = pair else { return not("a pattern type over a set of constants") };
+                let (Some(&PNode::ConstValue { ty, bits: start }), Some(&PNode::ConstValue { bits: end, .. })) = (tys.get(start), tys.get(end)) else {
+                    return not("a pattern type over a set of constants");
+                };
+                let ones = |bits: u32| u128::MAX >> (128 - bits);
+                let (min, most, mask) = match tys.get(ty) {
+                    Some(&PNode::Int(i)) => (1u128 << (int_bits(i) - 1), ones(int_bits(i)), ones(int_bits(i))),
+                    Some(&PNode::Uint(u)) => (0, ones(uint_bits(u)), ones(uint_bits(u))),
+                    Some(PNode::Char) => (0, 0x10_ffff, u128::from(u32::MAX)),
+                    _ => return not("a pattern type over a base that is no integer, `char` or pointer"),
+                };
+                limits = Some((ty, min, most, mask));
+                let (from, to) = (start.wrapping_sub(min) & mask, end.wrapping_sub(min) & mask);
+                let halves: &[(u128, u128)] = if from <= to { &[(from, to)] } else { &[(0, to), (from, most)] };
+                for &half in halves {
+                    *spans.get_mut(n).ok_or(TypeNameError::NotGround { ty: t, what: "a pattern type of more ranges than a node holds" })? = half;
+                    n += 1;
                 }
-                None => return not("a `char` const argument that is not a char"),
-            },
-            _ => return not("a const argument of an enum type (`adt_const_params`)"),
-        },
-        PNode::Pat(..) => return not("a pattern type (`T is PAT`)"),
+            }
+            let Some((ty, min, most, mask)) = limits else { return not("a pattern type with no range") };
+            spans[..n].sort_unstable();
+            for (k, &(from, to)) in spans[..n].iter().enumerate() {
+                if k > 0 {
+                    text(seq, " | ");
+                }
+                seq.push(Piece::Value { ty, bits: from.wrapping_add(min) & mask });
+                text(seq, "..");
+                if to != most {
+                    text(seq, "=");
+                    seq.push(Piece::Value { ty, bits: to.wrapping_add(min) & mask });
+                }
+            }
+            text(seq, ")");
+        }
         PNode::Param(_) => return not("a generic parameter (the type is not ground)"),
         PNode::ConstParam(_) => return not("a const generic parameter (the type is not ground)"),
         PNode::Alias { .. } => return not("a projection not normalized (the type is not ground)"),
@@ -472,6 +508,40 @@ const fn int_name(i: IntTy) -> &'static str {
         IntTy::I32 => "i32",
         IntTy::I64 => "i64",
         IntTy::I128 => "i128",
+    }
+}
+
+/// The value of the bits `bits` at type `ty`, as a const argument is written.
+fn value<A: Allocator>(out: &mut String<A>, tys: PTys<'_>, ty: PTy, bits: u128) -> Result<(), TypeNameError> {
+    let not = |what| Err(TypeNameError::NotGround { ty, what });
+    match *tys.get(ty).ok_or(TypeNameError::PastTable { ty })? {
+        PNode::Bool => out.push_str(if bits != 0 { "true" } else { "false" }),
+        PNode::Uint(_) => {
+            let _ = write!(out, "{bits}");
+        }
+        PNode::Int(i) => {
+            let w = int_bits(i);
+            let v = if w == 128 { bits as i128 } else { ((bits << (128 - w)) as i128) >> (128 - w) };
+            let _ = write!(out, "{v}");
+        }
+        PNode::Char => match u32::try_from(bits).ok().and_then(char::from_u32) {
+            Some(c) => {
+                let _ = write!(out, "'{}'", c.escape_debug());
+            }
+            None => return not("a `char` const argument that is not a char"),
+        },
+        _ => return not("a const argument of an enum type (`adt_const_params`)"),
+    }
+    Ok(())
+}
+
+const fn uint_bits(u: UintTy) -> u32 {
+    match u {
+        UintTy::U8 => 8,
+        UintTy::U16 => 16,
+        UintTy::U32 => 32,
+        UintTy::Usize | UintTy::U64 => 64,
+        UintTy::U128 => 128,
     }
 }
 

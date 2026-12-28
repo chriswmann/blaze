@@ -1083,3 +1083,15 @@ fn os_str_shows_as_std_lossy() {
         same("OsStr's Show", &format!("{bytes:?}"), got, want)
     });
 }
+
+/// A pattern type is `Other` to reflection, so its form is read from its name (debug.rs
+/// `PATTERN_TYPE_U`): `Duration`'s nanoseconds, a `NonZero`'s own value.
+#[test]
+fn debug_form_reads_a_pattern_type_by_its_name() {
+    use core::pattern_type;
+    use core::intrinsics::type_name;
+    const NAMES: [&str; 3] = [type_name::<pattern_type!(u32 is 0..=999999999)>(), type_name::<pattern_type!(i8 is -5..=5)>(), type_name::<pattern_type!(u32 is 1..)>()];
+    assert_eq!(NAMES, ["pattern_type!(u32 is 0..=999999999)", "pattern_type!(i8 is -5..=5)", "pattern_type!(u32 is 1..)"]);
+    let time = core::time::Duration::new(3, 250);
+    assert_eq!(crate::text_in(heap(), |out| out.debug(&time)).as_str(), "Duration { secs: 3, nanos: Nanoseconds(250) }");
+}

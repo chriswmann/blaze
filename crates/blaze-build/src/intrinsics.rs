@@ -150,6 +150,14 @@ pub enum Which {
     PtrMetadata,
     AggregateRawPtr,
     ConstEvalSelect,
+    /// `const_allocate(size, align)`: a heap block of the constant evaluator (blaze-consteval
+    /// machine.rs `intrinsic`); null at run time.
+    ConstAllocate,
+    /// `const_deallocate(ptr, size, align)`: ends such a block; nothing at run time.
+    ConstDeallocate,
+    /// `const_make_global(ptr)`: such a block made immutable, which a constant's value may point
+    /// to; `ptr` at run time.
+    ConstMakeGlobal,
     /// Built by the walk (walk/unwind.rs): an `invoke` and a `catch` landing block.
     CatchUnwind,
     PtrGuaranteedCmp,
@@ -313,7 +321,10 @@ pub const TABLE: &[Entry] = &[
     e("catch_unwind", Which::CatchUnwind, "Rust's \"try catch\" construct for unwinding.", "an `invoke` of `try_fn` whose `catch` landing block calls `catch_fn` (walk/unwind.rs); under `panic = abort` a call and `false`"),
     e("cold_path", Which::ColdPath, "Hints to the compiler that current code path is cold.", "nothing"),
     e("compare_bytes", Which::CompareBytes, "Lexicographically compare `[left, left + bytes)` and `[right, right + bytes)` as unsigned bytes, returning negative if `left` is less, zero if all the bytes match, or positive if `left` is greater.", "one `memcmp` (`byte_order` the rule)"),
+    e("const_allocate", Which::ConstAllocate, "Allocates a block of memory at compile time.", "a null pointer; the constant evaluator allocates"),
+    e("const_deallocate", Which::ConstDeallocate, "Deallocates a memory which allocated by `intrinsics::const_allocate` at compile time.", "nothing; the constant evaluator ends the block"),
     e("const_eval_select", Which::ConstEvalSelect, "Selects which function to call depending on the context.", "the walk calls the run-time fn with the tuple's fields; the constant evaluator calls the const fn"),
+    e("const_make_global", Which::ConstMakeGlobal, "Convert the allocation this pointer points to into immutable global memory.", "its argument; the constant evaluator makes the block immutable"),
     e("copy", Which::Copy, "Copies `count * size_of::<T>()` bytes from `src` to `dst`. The source and destination may overlap.", "`memmove` of `count * size`"),
     e("copy_nonoverlapping", Which::CopyNonoverlapping, "Copies `count * size_of::<T>()` bytes from `src` to `dst`. The source and destination must *not* overlap.", "`memcpy` of `count * size`"),
     e("ctlz", Which::Ctlz, "Returns the number of leading unset bits (zeroes) in an integer type `T`.", "`clz`, to `u32`"),
@@ -720,7 +731,12 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
             let v = u128::from((s.cx.needs_drop)(t));
             Out::Scalar(s.b.iconst(Ty::I8, v))
         }
-        W::Forget | W::ColdPath | W::AllocShimMarker => Out::None,
+        W::Forget | W::ColdPath | W::AllocShimMarker | W::ConstDeallocate => Out::None,
+        W::ConstAllocate => {
+            let zero = s.usize(0);
+            Out::Scalar(s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, zero))
+        }
+        W::ConstMakeGlobal => Out::Scalar(scalar(0).ok_or_else(shape)?),
         W::Simd(op) => simd::build(&mut s, c, op)?,
         W::Transmute | W::TransmuteUnchecked => {
             let (from, to) = (t0.ok_or_else(need_t)?, ty_arg(c, 1).ok_or_else(need_t)?);

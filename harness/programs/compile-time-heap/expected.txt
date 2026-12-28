@@ -1,0 +1,7 @@
+none []
+one [0]
+two [0, 1]
+three [0, 1, 4]
+42
+true
+5

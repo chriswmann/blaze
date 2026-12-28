@@ -20,6 +20,7 @@ mod fn_item_as_ptr;
 mod dst_tail;
 mod fn_fact;
 mod needs_drop;
+mod const_heap;
 mod read_via_copy;
 mod records_unions;
 mod simd_splat;

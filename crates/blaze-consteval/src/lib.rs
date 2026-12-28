@@ -133,6 +133,8 @@ pub struct Typed<'b> {
     /// Structural union pattern bindings (`UnionPat::Variant` / `UnionPat::Residual`), sorted by
     /// pattern id.
     pub union_pats: (&'b [PatId], &'b [UnionPat]),
+    /// Each `&expr` the checker promoted to `'static` (blaze-typeck `Checked::promoted`), sorted.
+    pub promoted: &'b [ExprId],
 }
 
 impl<'b> Typed<'b> {
@@ -156,6 +158,7 @@ impl<'b> Typed<'b> {
             default_fields: (checked.default_fields.column::<0>(), checked.default_fields.column::<1>(), checked.default_fields.column::<2>()),
             fru_fields: (checked.fru_fields.column::<0>(), checked.fru_fields.column::<1>(), checked.fru_fields.column::<2>()),
             union_pats: (checked.union_pats.column::<0>(), checked.union_pats.column::<1>()),
+            promoted: &checked.promoted,
         }
     }
 }

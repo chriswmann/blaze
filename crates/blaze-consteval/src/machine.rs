@@ -1312,6 +1312,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                 }
             }
+            Op::Keep { mark } => {
+                let Out::Int(n) = self.work.regs[(b + mark) as usize] else {
+                    return self.fail(malformed("a promoted borrow's mark that is not a count"));
+                };
+                self.work.temps.truncate(n as usize);
+            }
             Op::Nop => {}
             Op::IfVariant { place, k, fail } => {
                 let (e, variant) = code.if_variants[k as usize];
@@ -1855,6 +1861,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let own = |a: &crate::mem::Allocation| match a.origin {
                     Origin::Local => a.live,
                     Origin::Static(_) => true,
+                    Origin::Heap { global } => a.live && !global,
                     Origin::Data | Origin::Fn(_) | Origin::Vtable(_) => false,
                 };
                 let inside = p.offset < pa.len() && q.offset < qa.len();
@@ -2037,6 +2044,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let (size, align) = self.size_align(t)?;
                 s(if i == Intrinsic::SizeOf { u128::from(size) } else { 1u128 << align })
             }
+            Intrinsic::SizeOfVal | Intrinsic::AlignOfVal => {
+                let t = t0.ok_or(malformed("`size_of_val` with no type"))?;
+                let v = vals.first().ok_or(malformed("`size_of_val` with no pointer"))?.0;
+                let (size, align) = self.size_align_of_val(t, v)?;
+                s(if i == Intrinsic::SizeOfVal { u128::from(size) } else { 1u128 << align })
+            }
             Intrinsic::VariantCount => {
                 let t = t0.ok_or(malformed("`variant_count` with no type"))?;
                 let n = match self.ground.view().node(t).map_err(|_| malformed("`variant_count` type"))? {
@@ -2087,7 +2100,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let bool_t = self.field_ty(rt, 0, 1)?;
                 self.build_tuple(rt, &[(Val::int(r), t), (Val::Int(u64::from(over)), bool_t)])
             }
-            Intrinsic::UncheckedAdd | Intrinsic::UncheckedSub | Intrinsic::UncheckedMul | Intrinsic::UncheckedShl | Intrinsic::UncheckedShr | Intrinsic::ExactDiv => {
+            Intrinsic::UncheckedAdd | Intrinsic::UncheckedSub | Intrinsic::UncheckedMul | Intrinsic::UncheckedShl | Intrinsic::UncheckedShr | Intrinsic::ExactDiv | Intrinsic::UncheckedDiv | Intrinsic::UncheckedRem => {
                 let t = vals.first().ok_or(malformed("an unchecked intrinsic's arguments"))?.1;
                 let (bits, signed) = info(self, t)?;
                 let rhs = info(self, vals.get(1).ok_or(malformed("an unchecked intrinsic's arguments"))?.1)?;
@@ -2097,6 +2110,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     Intrinsic::UncheckedMul => BinOp::Mul,
                     Intrinsic::UncheckedShl => BinOp::Shl,
                     Intrinsic::UncheckedShr => BinOp::Shr,
+                    Intrinsic::UncheckedRem => BinOp::Rem,
                     _ => BinOp::Div,
                 };
                 let (a, b) = (int(0)?, int(1)?);
@@ -2184,6 +2198,59 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 Ok(Val::Ptr(Pointer { alloc: p.alloc, offset: off as u64 }))
             }
+            // "Calculates the offset from a pointer, potentially wrapping": no bound is checked, here
+            // or in the pinned rustc's evaluator; a use of the pointer checks it.
+            Intrinsic::ArithOffset => {
+                let &(pv, pt) = vals.first().ok_or(malformed("`arith_offset` arguments"))?;
+                let count = int(1)?;
+                let (ctbits, _) = info(self, vals.get(1).ok_or(malformed("`arith_offset` arguments"))?.1)?;
+                let (PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = self.node(pt)? else {
+                    return Err(malformed("`arith_offset` of a value that is not a pointer"));
+                };
+                let (size, _) = self.size_align(pointee)?;
+                let delta = (sext(count, ctbits) as u64).wrapping_mul(size);
+                match pv {
+                    Val::Ptr(p) => Ok(Val::Ptr(p.at(delta))),
+                    Val::Int(addr) => Ok(Val::Int(addr.wrapping_add(delta))),
+                    _ => Err(malformed("`arith_offset` of a value that is not a thin pointer")),
+                }
+            }
+            // "Gets an element from a slice without a bounds check": past the end is undefined, so a
+            // constant refuses it.
+            Intrinsic::SliceGetUnchecked => {
+                let v = vals.first().ok_or(malformed("`slice_get_unchecked` arguments"))?.0;
+                let index = u64::try_from(int(1)?).map_err(|_| malformed("`slice_get_unchecked` index past `u64`"))?;
+                let Val::Pair(pair) = v else { return Err(malformed("`slice_get_unchecked` of a value that is not a slice pointer")) };
+                let Scalar::Int(len) = pair.second() else { return Err(malformed("a slice pointer with no length")) };
+                if u128::from(index) >= len {
+                    return Err(Stop::Refused(Refusal::IndexOutOfBounds { index, len: u64::try_from(len).unwrap_or(u64::MAX) }));
+                }
+                let (PNode::Ptr(_, element) | PNode::Ref(_, element)) = self.node(rt)? else {
+                    return Err(malformed("`slice_get_unchecked` giving a value that is not a pointer"));
+                };
+                let delta = self.size_align(element)?.0.wrapping_mul(index);
+                Ok(match pair.first() {
+                    Scalar::Ptr(p) => Val::Ptr(p.at(delta)),
+                    Scalar::Int(addr) => Val::int(addr.wrapping_add(u128::from(delta))),
+                })
+            }
+            // "Does a three way comparison between the two arguments", an `Ordering`: one byte, -1, 0
+            // or 1. Integers, `bool` and `char`, as core calls it.
+            Intrinsic::ThreeWayCompare => {
+                let t = vals.first().ok_or(malformed("`three_way_compare` arguments"))?.1;
+                let (a, b) = (int(0)?, int(1)?);
+                let order = match self.node(t)? {
+                    PNode::Bool | PNode::Char => a.cmp(&b),
+                    _ => match info(self, t)? {
+                        (bits, true) => sext(a, bits).cmp(&sext(b, bits)),
+                        (_, false) => a.cmp(&b),
+                    },
+                };
+                let out = self.tyinfo(rt)?;
+                let p = self.temp_i(out)?;
+                self.work.mem.write(p, 1, Scalar::Int(mask(order as i8 as i128 as u128, 8)))?;
+                self.load_i(Place::of(p), out)
+            }
             Intrinsic::PtrOffsetFrom | Intrinsic::PtrOffsetFromUnsigned => {
                 let &(av, at) = vals.first().ok_or(malformed("`ptr_offset_from` arguments"))?;
                 let &(bv, _) = vals.get(1).ok_or(malformed("`ptr_offset_from` arguments"))?;
@@ -2234,7 +2301,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 Ok(Val::Zst)
             }
             Intrinsic::BlackBox | Intrinsic::Likely | Intrinsic::Unlikely => Ok(vals.first().ok_or(malformed("`black_box` or `likely` argument"))?.0),
-            Intrinsic::ColdPath => Ok(Val::Zst),
+            Intrinsic::ColdPath | Intrinsic::Forget => Ok(Val::Zst),
             // The pinned core (intrinsics/mod.rs, `ub_checks`): "In consteval, this function
             // currently returns `true`."
             Intrinsic::UbChecks => s(1),
@@ -2276,6 +2343,52 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::NeedsDrop => {
                 let t = t0.ok_or(malformed("`needs_drop` with no type"))?;
                 s(u128::from(crate::drop_ask::needs_drop(self.world, t, self.ground, self.alloc)?))
+            }
+            // The pinned core, library/core/src/intrinsics/mod.rs: "Allocates a block of memory at
+            // compile time"; "The `align` argument must be a power of two. At compile time, a
+            // compile error occurs if this constraint is violated".
+            Intrinsic::ConstAllocate => {
+                let align = heap_align(int(1)?)?;
+                let size = u64::try_from(int(0)?).map_err(|_| malformed("`const_allocate` size past `u64`"))?;
+                let id = self.work.mem.allocate(size, align, true, Origin::Heap { global: false })?;
+                Ok(Val::Ptr(Pointer { alloc: id, offset: 0 }))
+            }
+            // "If the `ptr` is created in an another const, this intrinsic doesn't deallocate it":
+            // that block is this evaluation's `Data`, never written.
+            Intrinsic::ConstDeallocate => {
+                let align = heap_align(int(2)?)?;
+                let size = int(1)?;
+                let Some(&(Val::Ptr(p), _)) = vals.first() else { return Err(Stop::Refused(Refusal::IntAsPointer)) };
+                let a = self.work.mem.get(p.alloc)?;
+                let (len, block_align) = (a.len(), a.align_log2);
+                match a.origin {
+                    _ if !a.live => return Err(Stop::Refused(Refusal::Dangling)),
+                    Origin::Data if !a.mutable => return Ok(Val::Zst),
+                    Origin::Heap { global: false } => {}
+                    Origin::Heap { global: true } => return Err(Stop::Refused(Refusal::ConstHeap { what: "`const_deallocate` of a block already made global" })),
+                    _ => return Err(Stop::Refused(Refusal::ConstHeap { what: "`const_deallocate` of memory `const_allocate` did not make" })),
+                }
+                if p.offset != 0 || u128::from(len) != size || block_align != align {
+                    return Err(Stop::Refused(Refusal::ConstHeap { what: "`const_deallocate` with another start, size or alignment than the block was made with" }));
+                }
+                self.work.mem.kill(p.alloc);
+                Ok(Val::Zst)
+            }
+            // "Convert the allocation this pointer points to into immutable global memory. The
+            // pointer must point to the beginning of a heap allocation."
+            Intrinsic::ConstMakeGlobal => {
+                let Some(&(Val::Ptr(p), _)) = vals.first() else { return Err(Stop::Refused(Refusal::IntAsPointer)) };
+                let a = self.work.mem.get_mut(p.alloc)?;
+                match a.origin {
+                    _ if !a.live => return Err(Stop::Refused(Refusal::Dangling)),
+                    Origin::Heap { global: false } if p.offset == 0 => {}
+                    Origin::Heap { global: false } => return Err(Stop::Refused(Refusal::ConstHeap { what: "`const_make_global` of a pointer past its block's start" })),
+                    Origin::Heap { global: true } => return Err(Stop::Refused(Refusal::ConstHeap { what: "`const_make_global` of a block already made global" })),
+                    _ => return Err(Stop::Refused(Refusal::ConstHeap { what: "`const_make_global` of memory `const_allocate` did not make" })),
+                }
+                a.origin = Origin::Heap { global: true };
+                a.mutable = false;
+                Ok(Val::Ptr(p))
             }
             // Compiled as a call of its const fn.
             Intrinsic::ConstEvalSelect => Err(malformed("`const_eval_select` run as an intrinsic")),
@@ -2665,6 +2778,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 self.load_i(pl, info)
             }
+            // "This is an implementation detail of [`crate::ptr::write`]": the old value is not dropped.
+            Intrinsic::WriteViaMove => {
+                let t = t0.ok_or(malformed("`write_via_move` with no type"))?;
+                let (dst, _) = *vals.first().ok_or(malformed("`write_via_move` with no pointer"))?;
+                let (v, _) = *vals.get(1).ok_or(malformed("`write_via_move` with no value"))?;
+                let pl = self.deref(dst)?;
+                let info = self.tyinfo(t)?;
+                if info.repr == Repr::Zst && pl.alloc == NO_ALLOC {
+                    let align = 1u64 << self.size_align(t)?.1;
+                    if pl.offset == 0 || !pl.offset.is_multiple_of(align) {
+                        return Err(Stop::Refused(Refusal::IntAsPointer));
+                    }
+                    return Ok(Val::Zst);
+                }
+                self.store_i(pl, info, v)?;
+                Ok(Val::Zst)
+            }
             Intrinsic::WriteBytes => {
                 let t = t0.ok_or(malformed("`write_bytes` with no type"))?;
                 let (dst, _) = *vals.first().ok_or(malformed("`write_bytes` arguments"))?;
@@ -2747,6 +2877,31 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             // A row of the table the evaluator does not compute: refused by its name.
             other => Err(unsupported(other.entry().name)),
+        }
+    }
+
+    /// The size and alignment of the value of type `t` that pointer `v` points at: an unsized one's
+    /// are its metadata's.
+    fn size_align_of_val(&mut self, t: PTy, v: Val) -> R<'a, (u64, u8)> {
+        if !layout::is_unsized(self.world, self.ground, t, self.alloc)? {
+            return self.size_align(t);
+        }
+        let Val::Pair(pair) = v else { return Err(malformed("a pointer to an unsized value with no metadata")) };
+        match (self.node(t)?, pair.second()) {
+            (PNode::Str, Scalar::Int(len)) => Ok((u64::try_from(len).map_err(|_| malformed("a length past `u64`"))?, 0)),
+            (PNode::Slice(element), Scalar::Int(len)) => {
+                let (size, align) = self.size_align(element)?;
+                let bytes = u64::try_from(len).ok().and_then(|len| len.checked_mul(size)).ok_or(malformed("a slice past `u64` bytes"))?;
+                Ok((bytes, align))
+            }
+            (PNode::Dynamic(_), Scalar::Ptr(vtable)) => {
+                let Origin::Vtable(key) = self.work.mem.get(vtable.alloc)?.origin else {
+                    return Err(malformed("a trait object whose metadata does not point to a vtable"));
+                };
+                let concrete = self.work.vtables.iter().find(|(v, _)| v.key == key).map(|(v, _)| v.vtable.concrete);
+                self.size_align(concrete.ok_or(malformed("a trait object whose vtable was not registered"))?)
+            }
+            _ => Err(unsupported("`size_of_val` of a struct ending in an unsized field")),
         }
     }
 
@@ -3250,7 +3405,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     Origin::Static(k) => DataTarget::Static(k),
                     Origin::Fn(key) => DataTarget::Fn(key),
                     Origin::Vtable(key) => DataTarget::Vtable(key),
-                    Origin::Data | Origin::Local => {
+                    Origin::Heap { global: false } if t.live => {
+                        return Err(Stop::Refused(Refusal::ConstHeap { what: "the constant's value points to a `const_allocate` block that was not made global" }));
+                    }
+                    Origin::Data | Origin::Local | Origin::Heap { .. } => {
                         if !t.live {
                             return Err(Stop::Refused(Refusal::Dangling));
                         }
@@ -3436,6 +3594,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 enum Held {
     Static,
     Copied,
+}
+
+/// A `const_allocate` alignment as its power of two.
+fn heap_align<'a>(align: u128) -> R<'a, u8> {
+    match align.is_power_of_two() && align <= 1 << 29 {
+        true => Ok(align.trailing_zeros() as u8),
+        false => Err(Stop::Refused(Refusal::ConstHeap { what: "a `const_allocate` alignment that is no power of two up to 2^29" })),
+    }
 }
 
 /// The little-endian word at `at` of `bytes` (a relocation's addend, a slice's length).
