@@ -421,7 +421,7 @@ mod tests {
     use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced};
     use blaze_own::Alloc;
 
-    use super::{BodyHost, BodySources, FilePaths, LazyCell, Placed};
+    use super::{BodyHost, BodySources, CallModule, FilePaths, LazyCell, Placed};
 
     /// One crate (index 0) of package `/package/3/`: `CARGO_PKG_NAME` is `tempo-node`,
     /// `CARGO_PKG_AUTHORS` is cargo's but not known, and one file besides the body's.

@@ -7001,6 +7001,30 @@ fn isel_static_arg_local_bad() -> u32 {
     run(|_b, v| v)
 }
 
+trait Put {}
+impl Put for Bag {}
+
+fn let_pointer_ok(from: fn(&Bag) -> &Bag, sink: fn(&mut dyn Put), bag: &mut Bag) -> u32 {
+    let pick: fn(&Bag) -> &Bag = from;
+    let f: fn(&mut dyn Put) = sink;
+    f(bag);
+    tally(pick(bag))
+}
+
+fn let_pointer_conflict_bad(from: fn(&Bag) -> &Bag) -> u32 {
+    let pick: fn(&Bag) -> &Bag = from;
+    let mut bag = Bag(1);
+    let r = pick(&bag);
+    mutate(&mut bag);
+    tally(r)
+}
+
+fn let_pointer_static_bad(from: fn(&'static Bag) -> u32) -> u32 {
+    let take: fn(&'static Bag) -> u32 = from;
+    let bag = Bag(1);
+    take(&bag)
+}
+
 fn written(write: impl FnOnce(&mut dyn FnMut(&str))) {
     let _ = write;
 }
@@ -7069,13 +7093,13 @@ fn crc_for_loop_ok() -> u32 {
                 .unwrap_or_else(|| panic!("missing fixture fn {fn_name}"))
         };
 
-        for name in ["ambient_pick_ok", "isel_static_arg_ok", "shapes_written_ok", "crc_for_loop_ok"] {
+        for name in ["ambient_pick_ok", "isel_static_arg_ok", "shapes_written_ok", "crc_for_loop_ok", "let_pointer_ok"] {
             let (types, borrows) = world.check_borrows(item(name), alloc);
             assert!(types.is_clean(), "{name} types: {types:?}");
             assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
         }
 
-        for bad in ["ambient_pick_conflict_bad", "isel_static_arg_local_bad"] {
+        for bad in ["ambient_pick_conflict_bad", "isel_static_arg_local_bad", "let_pointer_conflict_bad", "let_pointer_static_bad"] {
             let (types, borrows) = world.check_borrows(item(bad), alloc);
             assert!(types.is_clean(), "{bad} types: {types:?}");
             assert!(borrows.refused.is_none(), "{bad} must not refuse: {borrows:?}");

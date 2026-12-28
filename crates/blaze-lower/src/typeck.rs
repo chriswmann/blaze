@@ -1985,12 +1985,36 @@ impl Conv<'_, '_, '_, '_, '_> {
         })
     }
 
+    /// The regions written in the fn pointer type `ty` of `let f: fn(..) = init;`, for the calls
+    /// of `f` ([`tc::ClosureParamRegion::LET_POINTER`]). Nothing recorded when they were not read.
+    fn record_let_pointer(&mut self, ty: TypeId, init: ExprId) {
+        let param = tc::ClosureParamRegion::LET_POINTER;
+        let before = self.out.closure_param_regions.len();
+        let read = self.types.closure_param_regions(self.v, ty, self.tys, init, param, &mut |r| {
+            self.out.closure_param_regions.push(r);
+        });
+        if read {
+            self.out.closure_param_regions.push(tc::ClosureParamRegion {
+                closure: init,
+                param,
+                path: tc::ClosureParamRegion::ROOT,
+                own: u32::MAX,
+                kind: tc::WrittenRegion::Static,
+            });
+        } else {
+            self.out.closure_param_regions.truncate(before);
+        }
+    }
+
     fn stmt(&mut self, s: StmtId) -> Result<tc::Stmt, Refused> {
         Ok(match self.v.stmt(s)? {
             Stmt::Let { pat, ty, init, else_ } => {
                 let lowered_ty = self.opt_ty(ty)?;
                 if let (Some(tid), Some(init_e)) = (ty, init) {
                     self.record_let_fn_ptr_regions(tid, init_e)?;
+                    if matches!(self.v.ty(tid)?, TypeRef::FnPtr { .. }) {
+                        self.record_let_pointer(tid, init_e);
+                    }
                 }
                 tc::Stmt::Let { pat, ty: lowered_ty, init, else_ }
             }

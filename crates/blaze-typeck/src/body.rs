@@ -501,6 +501,11 @@ pub struct ClosureParamRegion {
 impl ClosureParamRegion {
     /// The root structural path (depth 0).
     pub const ROOT: u64 = 0;
+    /// The `param` under which a `let f: fn(..) -> .. = init;` records its written regions as
+    /// a closure parameter's of that type would be, `closure` naming `init`. One row at
+    /// (`ROOT`, own `u32::MAX`) says that they were all read; without it nothing is known.
+    /// `u32::MAX` is a closure's own signature by the `let` around it.
+    pub const LET_POINTER: u32 = u32::MAX - 1;
 
     /// Appends child index `child` (0..16) to structural path `path` (depth 0..15).
     pub fn push_step(path: u64, child: u32) -> Option<u64> {

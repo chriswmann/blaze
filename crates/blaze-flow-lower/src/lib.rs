@@ -10915,7 +10915,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(None)
     }
 
-    /// Calls a fn-pointer or `dyn Fn*` parameter of an enclosing closure (e.g.
+    /// Calls a fn-pointer or `dyn Fn*` parameter of an enclosing closure, or a local whose `let`
+    /// writes a fn pointer type (e.g.
     /// `|edit: fn(&mut Tx)| edit(&mut tx)`, `|pick: fn(&Pair) -> &Item| pick(it)`,
     /// `|make: fn(&mut Builder<Alloc<'static>, Full>, Value) -> Value| make(b, v)`, or
     /// `|draw: &dyn Fn(&mut Pen<'_, '_>)| draw(pen)`).
@@ -10945,6 +10946,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             found = Some((ExprId(ce_u32), pi_u32));
             break;
+        }
+        // `let f: fn(&mut dyn Put) = ..; f(out)`: the written type's regions, recorded under the
+        // initialiser as a parameter's would be, and only when every one was read.
+        if found.is_none() {
+            let pointer = blaze_typeck::ClosureParamRegion::LET_POINTER;
+            found = self.body.stmts.iter().find_map(|s| match *s {
+                blaze_typeck::Stmt::Let { pat, init: Some(init), .. } if pat == p => Some((init, pointer)),
+                _ => None,
+            });
+            let read = |(init, param)| self.body.closure_param_region(init, param, blaze_typeck::ClosureParamRegion::ROOT, u32::MAX).is_some();
+            if !found.is_some_and(read) {
+                return Ok(false);
+            }
         }
         let Some((ce, pi)) = found else { return Ok(false) };
 
@@ -11072,6 +11086,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     return Ok(false);
                                 };
                                 stack.push((child, next));
+                            }
+                        }
+                        // An object with no region but its bound (`&mut dyn Put`).
+                        PNode::Dynamic(_) if self.npos_d(TyD::of(ty), e)? == 1 => {
+                            if !emit_slot(0) {
+                                return Ok(false);
                             }
                         }
                         PNode::Bool
