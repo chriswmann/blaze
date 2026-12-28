@@ -1955,3 +1955,11 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   runs, `walk_remaining_parallel`, holds the clock; the cause is not traced.
 - **Open: `front2_const_open` cannot run as one process here.** Each of its 12 tests keeps about
   1.8 GB until the process ends; each passes in a process of its own.
+- **Built: 16-byte `repr(simd)` vectors in `extern "C"` signatures on x86-64.** One SSE register
+  each, or the stack, 16-aligned; 8-byte ones as a double (AMD64 psABI 3.2.3). A function whose
+  vectors are made lanes puts each together at a call, a `return` or its own parameter. Still
+  refused by name: a vector past 16 bytes, one beside another field of a struct, the vector result
+  of an unwinding call in a function made lanes, and any on arm64. Harness program:
+  `vectors-in-c-signatures`, which also calls glibc's libmvec.
+- **Fixed on the way: a function that called one returning a vector lost its own vectors.** The
+  selector's check took a call's vector result for an operation it had no form for.

@@ -256,6 +256,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     }
 
     fn read_word(&mut self, reg: Ty, ptr: Value, off: i32, start: u32, size: u32, align: u8) -> Result<Value, BuildError> {
+        // A vector register's: one load.
+        if reg == blaze_build::abi::VECTOR {
+            let delta = i32::try_from(start).map_err(|_| self.malformed("a C register offset past i32"))?;
+            return Ok(self.b.load(reg, Flags::NONE, ptr, off + delta, MemAttrs::aligned(align.min(4))));
+        }
         let mut word = None;
         let mut pos = 0u32;
         while pos < size {
@@ -287,6 +292,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     }
 
     fn write_word(&mut self, word: Value, ptr: Value, off: i32, start: u32, size: u32, align: u8) {
+        if self.b.ty(word) == blaze_build::abi::VECTOR {
+            let delta = i32::try_from(start).unwrap_or(0);
+            self.b.store(Flags::NONE, word, ptr, off + delta, MemAttrs::aligned(align.min(4)));
+            return;
+        }
         let word = if self.b.ty(word) == Ty::I64 { word } else { self.b.convert(Op::Bitcast, Flags::NONE, Ty::I64, word) };
         let mut pos = 0u32;
         while pos < size {
@@ -326,19 +336,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let ptr = next.next().ok_or(self.malformed("an indirect shim parameter missing its pointer"))?;
                 Ok(V::Mem { ptr, off: 0, lay })
             }
-            Pass::Words { size, .. } => {
-                let w0 = next.next().ok_or(self.malformed("a C composite shim parameter missing its first word"))?;
-                let w1 = if size > 8 {
-                    Some(next.next().ok_or(self.malformed("a C composite shim parameter missing its second word"))?)
-                } else {
-                    None
-                };
+            Pass::Words { size, regs } => {
                 let slot = self.new_slot(lay, SlotKind::Temp)?;
                 let ptr = self.b.slot_addr(slot);
                 let align = self.layouts.get(lay).align;
-                self.write_word(w0, ptr, 0, 0, size.min(8), align);
-                if let Some(w1) = w1 {
-                    self.write_word(w1, ptr, 0, 8, size - 8, align);
+                for w in regs.words(size) {
+                    let word = next.next().ok_or(self.malformed("a C composite shim parameter missing one of its words"))?;
+                    self.write_word(word, ptr, 0, w.start, w.size, align);
                 }
                 self.load_at(ptr, 0, lay)
             }
@@ -364,11 +368,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Pass::Words { size, regs } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
-                out.push(w0);
-                if size > 8 {
-                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
-                    out.push(w1);
+                for w in regs.words(size) {
+                    out.push(self.read_word(w.ty, ptr, off, w.start, w.size, align)?);
                 }
             }
         }
@@ -399,13 +400,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Pass::Words { size, regs } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
-                if size > 8 {
-                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
-                    self.b.ret(&[w0, w1]);
-                } else {
-                    self.b.ret(&[w0]);
+                let mut words = Vec::with_capacity_in(2, self.alloc);
+                for w in regs.words(size) {
+                    words.push(self.read_word(w.ty, ptr, off, w.start, w.size, align)?);
                 }
+                self.b.ret(&words);
             }
         }
         Ok(())
@@ -471,17 +470,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let ptr = sret_slot.ok_or(self.malformed("an indirect call without its sret pointer"))?;
                 Ok(V::Mem { ptr, off: 0, lay: ret_lay })
             }
-            Pass::Words { size, .. } => {
+            Pass::Words { size, regs } => {
                 let slot = self.new_slot(ret_lay, SlotKind::Temp)?;
                 let ptr = self.b.slot_addr(slot);
                 let align = self.layouts.get(ret_lay).align;
-                if size > 8 {
-                    let w0 = self.b.project(r, 0);
-                    let w1 = self.b.project(r, 1);
-                    self.write_word(w0, ptr, 0, 0, 8, align);
-                    self.write_word(w1, ptr, 0, 8, size - 8, align);
-                } else {
-                    self.write_word(r, ptr, 0, 0, size, align);
+                let one = regs.words(size).count() == 1;
+                for (k, w) in (0u32..).zip(regs.words(size)) {
+                    let word = if one { r } else { self.b.project(r, k) };
+                    self.write_word(word, ptr, 0, w.start, w.size, align);
                 }
                 self.load_at(ptr, 0, ret_lay)
             }

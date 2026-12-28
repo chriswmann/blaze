@@ -174,3 +174,32 @@ fn masked_accesses_and_intrinsic_vectors() {
     }
     assert_eq!(kinds, [2, 1], "two operands loaded, one result:\n{}", print(view));
 }
+
+/// Vectors crossing a call stay whole at the call and nowhere else: the function's parameter and
+/// the callee's result are each stored once and read as lanes, an argument and the `return`'s
+/// value are each loaded once from their lanes. What it computes is the program
+/// `vectors-in-c-signatures` (harness/programs).
+#[test]
+fn a_vector_crosses_a_call_whole() {
+    let v4 = Ty::vector(Scalar::F32, 4).expect("<4 x f32>");
+    let vector = Param::of(v4);
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[vector, vector], &[vector]);
+    b.set_signature(sig);
+    let callee = b.reference(RefKind::Func, 0);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y) = (b.param(v4), b.param(v4));
+    let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
+    // One value passed twice is made whole once.
+    let got = b.call(Flags::NONE, callee, sig, &[sum, sum]);
+    let last = b.binary(Op::Fmul, Flags::NONE, got, y);
+    b.ret(&[last]);
+    let mut func = b.finish_checked().expect("builds");
+    legalize(&mut func, &NoRoutines, heap().alloc()).expect("a call with vectors legalizes");
+    let view = func.view();
+    crate::verify(view).expect("the output is valid LIR");
+    let count = |op: Op| (0..view.len()).filter(|&i| Ty(view.tys[i]).is_vector() && view.op(i) == op).count();
+    let whole = [Op::Param, Op::Load, Op::Call, Op::Fadd, Op::Fmul].map(count);
+    assert_eq!(whole, [2, 2, 1, 0, 0], "{}", print(view));
+}

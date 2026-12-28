@@ -28,12 +28,12 @@ pub enum Pass {
     /// C: a composite past 16 bytes by the address of a copy (`byval`), a result through
     /// `sret`.
     Memory { size: u32, align: u8 },
-    /// C: a composite of `size` (1 to 16) bytes in `size.div_ceil(8)` registers, the last read
-    /// at a width inside the size.
+    /// C: a composite of `size` (1 to 16) bytes in the registers `regs` says, the last read at a
+    /// width inside the size.
     Words { size: u32, regs: WordRegs },
 }
 
-/// The registers of a [`Pass::Words`].
+/// The registers of a [`Pass::Words`]; [`WordRegs::words`] says what each holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WordRegs {
     /// AAPCS64: `i64`s.
@@ -41,12 +41,37 @@ pub enum WordRegs {
     /// System V: an `f64` where `sse` says so and an `i64` otherwise; two of them are both in
     /// registers or both on the stack ([`ParamKind::Lead`]), aligned to `1 << align` there.
     SysV { sse: [bool; 2], align: u8 },
+    /// System V: a 16-byte `repr(simd)` vector whole in one SSE register (its two eightbytes are
+    /// SSE and SSEUP), or on the stack, 16-aligned.
+    Vector,
 }
 
+/// One register of a [`Pass::Words`]: its type, and the bytes of the value it holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Word {
+    pub ty: Ty,
+    pub start: u32,
+    pub size: u32,
+}
+
+/// The LIR type a 16-byte vector crosses a C call as, whatever its lanes: one register's bytes,
+/// so a caller and a callee that see two types of lanes agree.
+pub const VECTOR: Ty = blaze_lir::x86_target::VECTOR;
+
 impl WordRegs {
+    /// The registers of a value of `size` bytes, in order.
+    pub fn words(self, size: u32) -> impl Iterator<Item = Word> + Clone {
+        let each = match self {
+            WordRegs::Vector => 16,
+            WordRegs::Gprs | WordRegs::SysV { .. } => 8,
+        };
+        (0..size.div_ceil(each)).map(move |k| Word { ty: self.ty(k), start: k * each, size: (size - k * each).min(each) })
+    }
+
     /// The type of word `k`.
-    pub fn ty(self, k: u32) -> Ty {
+    fn ty(self, k: u32) -> Ty {
         match self {
+            WordRegs::Vector => VECTOR,
             WordRegs::SysV { sse, .. } if sse.get(k as usize) == Some(&true) => Ty::F64,
             WordRegs::Gprs | WordRegs::SysV { .. } => Ty::I64,
         }
@@ -98,6 +123,7 @@ pub fn c_pass(abi: CAbi, class: Class, scalar: Option<Ty>, agg: bool, wide: Opti
         // AAPCS64 C.8 starts it at an even register, which a run of `i64`s cannot say.
         Class::Composite { align: 4.., .. } => return Err("a 16-byte-aligned composite (an even register pair)"),
         Class::Composite { size, .. } => wide.unwrap_or(Pass::Words { size: size as u32, regs: WordRegs::Gprs }),
+        Class::Vector => Pass::Words { size: 16, regs: WordRegs::Vector },
         Class::Eightbytes { size, align, sse } => wide.unwrap_or(Pass::Words { size: u32::from(size), regs: WordRegs::SysV { sse, align } }),
     })
 }
@@ -124,8 +150,8 @@ fn fill_sig(
             push_ret(Param::of(metadata));
         }
         Pass::Words { size, regs } => {
-            for k in 0..size.div_ceil(8) {
-                push_ret(Param::of(regs.ty(k)));
+            for word in regs.words(size) {
+                push_ret(Param::of(word.ty));
             }
         }
     }
@@ -157,7 +183,7 @@ fn fill_sig(
                 push_param(Param::of(metadata));
             }
             Pass::Words { size, regs } => {
-                let n = size.div_ceil(8);
+                let n = u32::try_from(regs.words(size).count()).unwrap_or(0);
                 for k in 0..n {
                     push_param(regs.param(k, n));
                 }

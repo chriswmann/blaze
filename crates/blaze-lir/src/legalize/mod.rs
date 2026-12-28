@@ -208,6 +208,12 @@ pub(super) struct Out<'v, 'r, 'a> {
     /// The output's slot vectors pass through memory by (vector.rs `Out::spare`), [`NONE`]
     /// until one does.
     spare: u32,
+    /// The vector operands of the call or `return` being copied, each whole again: the input value
+    /// and its output (vector.rs `Out::join`).
+    wholes: Vec<(u32, u32), Alloc<'a>>,
+    /// The function's own vector parameters, each the input instruction and its output, until the
+    /// first instruction after the parameters splits them.
+    entry: Vec<(usize, u32), Alloc<'a>>,
     /// The `locs` word of the input instruction being rewritten.
     loc: u32,
     stats: Legalized,
@@ -238,6 +244,8 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             pending: Vec::new_in(alloc),
             holes: Vec::new_in(alloc),
             spare: NONE,
+            wholes: Vec::new_in(alloc),
+            entry: Vec::new_in(alloc),
             loc: 0,
             stats: Legalized::default(),
         }
@@ -558,6 +566,11 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                 }
             }
         }
+        if op != Op::Param && !self.entry.is_empty() {
+            for (param, value) in core::mem::replace(&mut self.entry, Vec::new_in(*self.lanes.allocator())) {
+                self.split(param, value, self.ty_of(param as u32))?;
+            }
+        }
         if op == Op::Param {
             if !ty.is_vector() {
                 let value = self.raw(Op::Param, view.flags[inst], ty, 0, 0);
@@ -565,7 +578,10 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                 return Ok(());
             }
             if block == 0 {
-                return Err(self.refuse(inst, "a vector parameter of the function (its signature is its ABI)"));
+                self.crosses_whole(inst, ty)?;
+                let value = self.raw(Op::Param, view.flags[inst], ty, 0, view.attrs[inst]);
+                self.entry.push((inst, value));
+                return Ok(());
             }
             self.begin_lanes(inst);
             for _ in 0..ty.lanes() {
@@ -701,12 +717,30 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             }
             Layout::Data(_) => self.raw(op, flags, ty, view.data[inst], attrs),
             Layout::Extra(fields) => {
+                self.join_operands(inst, fields)?;
                 let start = self.extra_at();
                 self.rewrite(inst, fields)?;
                 self.raw(op, flags, ty, start, attrs)
             }
         };
         self.set(inst, value);
+        Ok(())
+    }
+
+    /// Makes whole each vector among the values `inst` passes across an ABI (a call's arguments, a
+    /// `return`'s results), before its own words are written.
+    fn join_operands(&mut self, inst: usize, fields: &[Field]) -> Result<(), LegalizeError> {
+        self.wholes.clear();
+        // One word a field up to the values: a callee, a signature.
+        let Some(before) = fields.iter().position(|field| matches!(field, Field::Values)) else { return Ok(()) };
+        let at = self.view.data[inst] as usize + before;
+        let words = self.view.extra;
+        for &value in &words[at + 1..at + 1 + words[at] as usize] {
+            if self.ty_of(value).is_vector() && self.wholes.iter().all(|have| have.0 != value) {
+                let whole = self.join(inst, value)?;
+                self.wholes.push((value, whole));
+            }
+        }
         Ok(())
     }
 
@@ -753,10 +787,13 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                     self.push_word(n as u32);
                     for k in 0..n {
                         let value = words[at + 1 + k];
-                        if self.ty_of(value).is_vector() {
-                            return Err(self.refuse(inst, "a vector argument or result of a call, `return` or `asm!` (its ABI)"));
-                        }
-                        let renamed = self.get(value, 0);
+                        let renamed = match self.ty_of(value).is_vector() {
+                            true => match self.wholes.iter().find(|have| have.0 == value) {
+                                Some(&(_, whole)) => whole,
+                                None => return Err(self.refuse(inst, "a vector operand never made whole (a build bug)")),
+                            },
+                            false => self.get(value, 0),
+                        };
                         self.push_value(renamed);
                     }
                     at += 1 + n;

@@ -4233,6 +4233,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// the value is read (12 bytes are an `i64`, then an `i32`); its bits as `reg` (an `i64` or
     /// an `f64`).
     fn read_word(&mut self, reg: Ty, at: (Value, i32), start: u32, size: u32, align: u8) -> Result<Value, BuildError> {
+        // A vector register's: one load.
+        if reg == crate::abi::VECTOR {
+            return Ok(self.b.load(reg, Flags::NONE, at.0, at.1 + start as i32, MemAttrs::aligned(align.min(4))));
+        }
         let mut word = None;
         let mut off = 0u32;
         while off < size {
@@ -4258,6 +4262,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Writes the low `size` (1 to 8) bytes of `word` (an `i64`, or an `f64`'s bits) at `at`, `start` bytes into a value
     /// aligned to `align`, in stores of falling powers of two inside the size.
     fn write_word(&mut self, word: Value, at: (Value, i32), start: u32, size: u32, align: u8) {
+        if self.b.ty(word) == crate::abi::VECTOR {
+            self.b.store(Flags::NONE, word, at.0, at.1 + start as i32, MemAttrs::aligned(align.min(4)));
+            return;
+        }
         let word = if self.b.ty(word) == Ty::I64 { word } else { self.b.convert(Op::Bitcast, Flags::NONE, Ty::I64, word) };
         let mut off = 0u32;
         while off < size {
@@ -4320,8 +4328,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     made = self.whole_slot(at);
                 }
                 let align = self.size_align(repr).1;
-                for k in 0..size.div_ceil(8) {
-                    push(self.read_word(regs.ty(k), at, k * 8, (size - k * 8).min(8), align)?);
+                for w in regs.words(size) {
+                    push(self.read_word(w.ty, at, w.start, w.size, align)?);
                 }
             }
         }
@@ -4355,12 +4363,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.b.store(Flags::NONE, one()?, ptr, off + 8, attrs);
                 V::Place(ptr, off)
             }
-            Pass::Words { size, .. } => {
+            Pass::Words { size, regs } => {
                 let at = self.temp(repr);
                 let align = self.size_align(repr).1;
-                for k in 0..size.div_ceil(8) {
-                    let w = one()?;
-                    self.write_word(w, at, k * 8, (size - k * 8).min(8), align);
+                for w in regs.words(size) {
+                    let x = one()?;
+                    self.write_word(x, at, w.start, w.size, align);
                 }
                 V::Place(at.0, at.1)
             }

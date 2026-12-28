@@ -61,8 +61,8 @@ enum ResultTo {
     /// Already written through the hidden result pointer, at `dest` itself (`temp: None`) or
     /// at a temporary copied to `dest` after the call.
     Memory { dest: Place, lay: LayoutId, temp: Option<Value> },
-    /// C composite result of 1..=16 bytes returned in 1 or 2 `i64` registers.
-    Words { dest: Place, lay: LayoutId, size: u32 },
+    /// C composite result of 1..=16 bytes returned in the registers `regs` says.
+    Words { dest: Place, lay: LayoutId, size: u32, regs: blaze_build::abi::WordRegs },
 }
 
 impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
@@ -156,13 +156,11 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 let lay = *self.lays.first().ok_or(self.malformed("a body without its return local"))?;
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
-                if size > 8 {
-                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
-                    self.b.ret(&[w0, w1]);
-                } else {
-                    self.b.ret(&[w0]);
+                let mut words = Vec::with_capacity_in(2, self.alloc);
+                for w in regs.words(size) {
+                    words.push(self.read_word(w.ty, ptr, off, w.start, w.size, align)?);
                 }
+                self.b.ret(&words);
             }
         }
         Ok(())
@@ -296,11 +294,8 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             Pass::Words { size, regs } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let w0 = self.read_word(regs.ty(0), ptr, off, 0, size.min(8), align)?;
-                out.push(w0);
-                if size > 8 {
-                    let w1 = self.read_word(regs.ty(1), ptr, off, 8, size - 8, align)?;
-                    out.push(w1);
+                for w in regs.words(size) {
+                    out.push(self.read_word(w.ty, ptr, off, w.start, w.size, align)?);
                 }
             }
         }
@@ -692,7 +687,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         values.push(ptr);
                         ResultTo::Memory { dest, lay, temp }
                     }
-                    Pass::Words { size, .. } => ResultTo::Words { dest, lay, size },
+                    Pass::Words { size, regs } => ResultTo::Words { dest, lay, size, regs },
                 };
                 (rpass, result)
             }
@@ -1056,7 +1051,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 let x = self.load_at(ptr, 0, lay)?;
                 self.write(dest, x, lay)?;
             }
-            ResultTo::Words { dest, lay, size } => {
+            ResultTo::Words { dest, lay, size, regs } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, is_temp) = match self.dest_memory(dest)? {
                     Some(ptr) => (ptr, false),
@@ -1065,13 +1060,10 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         (self.b.slot_addr(slot), true)
                     }
                 };
-                if size > 8 {
-                    let w0 = self.b.project(r, 0);
-                    let w1 = self.b.project(r, 1);
-                    self.write_word(w0, ptr, 0, 0, 8, align);
-                    self.write_word(w1, ptr, 0, 8, size - 8, align);
-                } else {
-                    self.write_word(r, ptr, 0, 0, size, align);
+                let one = regs.words(size).count() == 1;
+                for (k, w) in (0u32..).zip(regs.words(size)) {
+                    let word = if one { r } else { self.b.project(r, k) };
+                    self.write_word(word, ptr, 0, w.start, w.size, align);
                 }
                 if is_temp {
                     let x = self.load_at(ptr, 0, lay)?;

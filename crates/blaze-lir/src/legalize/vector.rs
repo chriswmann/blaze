@@ -10,10 +10,13 @@
 //! pass-through value, or writes where nothing reads.
 //!
 //! What is refused by name: volatile vector accesses (one access may not become several),
-//! vectors of `i1` in memory, a lane index past the end, pointer vectors' arithmetic, and a
-//! vector crossing an ABI (a call's argument or result, a `return`, the function's own
-//! parameter). An `asm!` operand is the one ABI rewritten: a vector of 64 or 128 bits passes
-//! as the integer of its width (`Out::asm`).
+//! vectors of `i1` in memory, a lane index past the end, and pointer vectors' arithmetic.
+//!
+//! A vector crossing an ABI (a call's argument or result, a `return`, the function's own
+//! parameter) crosses whole, its lanes put together before and taken apart after through a stack
+//! slot ([`Out::join`], [`Out::split`]): the convention places the vector, not its lanes. Only a
+//! 128-bit one, and not an `invoke`'s result, which is read in another block. An `asm!` operand
+//! of 64 or 128 bits passes as the integer of its width (`Out::asm`).
 
 use super::{LegalizeError, Out};
 use crate::{
@@ -178,6 +181,12 @@ impl Out<'_, '_, '_> {
                 self.masked(inst, op, ty)?;
             }
             Op::Asm => self.asm(inst, ty)?,
+            Op::Call | Op::CallIndirect => {
+                self.crosses_whole(inst, ty)?;
+                self.copy(inst, op, ty)?;
+                let whole = self.map[inst];
+                self.split(inst, whole, ty)?;
+            }
             Op::TargetIntrinsic => self.target_intrinsic(inst, ty)?,
             _ if lane_by_lane(op) => self.lane_by_lane(inst, op, flags, ty)?,
             _ => return Err(self.refuse(inst, "a vector operation legalize does not scalarize")),
@@ -365,6 +374,43 @@ impl Out<'_, '_, '_> {
             self.func.slots.push(SlotRec { size: SPARE_BYTES, align: 4, kind: SlotKind::Temp as u8, pad: [0; 2] });
         }
         self.raw(Op::SlotAddr, 0, Ty::PTR, self.spare, 0)
+    }
+
+    /// Refuses a vector `ty` no convention here passes whole.
+    pub(super) fn crosses_whole(&self, inst: usize, ty: Ty) -> Result<(), LegalizeError> {
+        match ty.bits(self.ptr_bits()) == 128 && ty.elem() != Scalar::I1 {
+            true => Ok(()),
+            false => Err(self.refuse(inst, "a vector of other than 128 bits crossing a call")),
+        }
+    }
+
+    /// Vector input value `value` whole again: its lanes stored in the spare slot and loaded as one.
+    pub(super) fn join(&mut self, inst: usize, value: u32) -> Result<u32, LegalizeError> {
+        let ty = self.ty_of(value);
+        self.crosses_whole(inst, ty)?;
+        let size = self.lane_bytes(inst, ty)?;
+        let spare = self.spare();
+        for k in 0..ty.lanes() {
+            let lane = self.get(value, k);
+            self.store_at(lane, spare, k * size);
+        }
+        Ok(self.load_at(ty, spare, 0))
+    }
+
+    /// Input `inst`'s output, a vector of type `ty` given whole as output value `whole`: its lanes.
+    pub(super) fn split(&mut self, inst: usize, whole: u32, ty: Ty) -> Result<(), LegalizeError> {
+        let size = self.lane_bytes(inst, ty)?;
+        let spare = self.spare();
+        self.store_at(whole, spare, 0);
+        let mut lanes = [0u32; 16];
+        for k in 0..ty.lanes() {
+            lanes[k as usize] = self.load_at(ty.lane(), spare, k * size);
+        }
+        self.begin_lanes(inst);
+        for &lane in &lanes[..ty.lanes() as usize] {
+            self.push_lane(lane);
+        }
+        Ok(())
     }
 
     /// `load ty` at `ptr + offset`, aligned to one byte.

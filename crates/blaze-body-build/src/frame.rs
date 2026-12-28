@@ -229,6 +229,11 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// Reads `size` (1..=8) bytes at `ptr + off + start` (aligned to `align`) into a zero-extended
     /// `i64` using power-of-two loads that never read past the value.
     pub(crate) fn read_word(&mut self, reg: Ty, ptr: Value, off: i32, start: u32, size: u32, align: u8) -> Result<Value, BuildError> {
+        // A vector register's: one load.
+        if reg == blaze_build::abi::VECTOR {
+            let delta = i32::try_from(start).map_err(|_| self.malformed("a C register offset past i32"))?;
+            return Ok(self.b.load(reg, Flags::NONE, ptr, off + delta, MemAttrs::aligned(align.min(4))));
+        }
         let mut word = None;
         let mut pos = 0u32;
         while pos < size {
@@ -257,6 +262,11 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// Writes the low `size` (1..=8) bytes of `i64` `word` at `ptr + off + start` (aligned to
     /// `align`) in power-of-two stores that never write past the value.
     pub(crate) fn write_word(&mut self, word: Value, ptr: Value, off: i32, start: u32, size: u32, align: u8) {
+        if self.b.ty(word) == blaze_build::abi::VECTOR {
+            let delta = i32::try_from(start).unwrap_or(0);
+            self.b.store(Flags::NONE, word, ptr, off + delta, MemAttrs::aligned(align.min(4)));
+            return;
+        }
         let word = if self.b.ty(word) == Ty::I64 { word } else { self.b.convert(Op::Bitcast, Flags::NONE, Ty::I64, word) };
         let mut pos = 0u32;
         while pos < size {
@@ -427,7 +437,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             *decided.get_mut(ret_local.index()).ok_or(self.malformed("a return local past the frame"))? = Some(Held::At(hidden));
         }
         let mut given: Vec<(Local, V), A> = Vec::with_capacity_in(args.len(), self.alloc);
-        let mut given_words: Vec<(Local, u32, [Option<Value>; 2]), A> = Vec::new_in(self.alloc);
+        // Each word of a C composite: its local, the bytes it holds and its register.
+        let mut given_words: Vec<(Local, blaze_build::abi::Word, Value), A> = Vec::new_in(self.alloc);
         for (a, &pass) in args.iter().take(regular_count).zip(passes.iter()) {
             let a = a.ok_or(self.malformed("an argument without its local"))?;
             match pass {
@@ -455,14 +466,11 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     let hi = next.next().ok_or(self.malformed("a wide parameter without its metadata"))?;
                     given.push((a, V::Two(lo, hi)));
                 }
-                Pass::Words { size, .. } => {
-                    let w0 = next.next().ok_or(self.malformed("a C composite parameter without its first word"))?;
-                    let w1 = if size > 8 {
-                        Some(next.next().ok_or(self.malformed("a C composite parameter without its second word"))?)
-                    } else {
-                        None
-                    };
-                    given_words.push((a, size, [Some(w0), w1]));
+                Pass::Words { size, regs } => {
+                    for w in regs.words(size) {
+                        let word = next.next().ok_or(self.malformed("a C composite parameter without one of its words"))?;
+                        given_words.push((a, w, word));
+                    }
                 }
             }
         }
@@ -517,7 +525,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             let lay = *self.lays.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
             self.put(a, value, lay)?;
         }
-        for &(a, size, [w0, w1]) in given_words.iter() {
+        for of_one in given_words.chunk_by(|x, y| x.0 == y.0) {
+            let Some(&(a, ..)) = of_one.first() else { continue };
             let lay = *self.lays.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
             let align = self.layouts.get(lay).align;
             let held = *self.held.get(a.index()).ok_or(self.malformed("an argument local past the frame"))?;
@@ -528,11 +537,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     (self.b.slot_addr(slot), true)
                 }
             };
-            if let Some(w0) = w0 {
-                self.write_word(w0, ptr, 0, 0, size.min(8), align);
-            }
-            if let Some(w1) = w1 {
-                self.write_word(w1, ptr, 0, 8, size - 8, align);
+            for &(_, w, word) in of_one {
+                self.write_word(word, ptr, 0, w.start, w.size, align);
             }
             if is_temp {
                 let v = self.load_at(ptr, 0, lay)?;

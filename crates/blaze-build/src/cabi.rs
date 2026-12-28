@@ -79,6 +79,8 @@ pub enum Class {
     /// System V: an aggregate of 1 to 16 bytes in one register an eightbyte, an SSE one where
     /// `sse` says so and a general one otherwise.
     Eightbytes { size: u8, align: u8, sse: [bool; 2] },
+    /// System V: a 16-byte `repr(simd)` vector, in one SSE register.
+    Vector,
 }
 
 /// Why a value has no place in a C call.
@@ -125,12 +127,15 @@ fn float_size(p: Prim) -> Option<u8> {
 
 /// The class of aggregate `ty` of more than no bytes under System V (AMD64 psABI 3.2.3,
 /// "Classification"; rustc_target callconv/x86_64.rs `classify_arg`):
-/// - more than two eightbytes goes in memory (a vector, the one exception, is refused);
+/// - more than two eightbytes goes in memory;
+/// - a `repr(simd)` vector alone, or in a struct of nothing else, is SSE: 16 bytes in one register
+///   ([`Class::Vector`]), 8 or fewer as a float's. A wider one is refused by name: its register
+///   needs AVX, which both sides would have to say they have;
 /// - an unaligned field (a packed struct's) sends the whole in memory;
 /// - each eightbyte is INTEGER if any scalar in it is an integer or a pointer, else SSE. A
 ///   union's fields share their eightbytes, so one integer field makes it INTEGER.
 ///
-/// Refused by name: an enum with fields, a `repr(simd)` vector or an `f128` inside, and an
+/// Refused by name: an enum with fields, an `f128` or a vector beside a field inside, and an
 /// eightbyte that is only padding (it takes no register, which a run of words cannot say).
 fn sysv_class<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut LayoutCx<'_, '_>, scratch: A) -> Result<Class, CAbiError> {
     let refused = |why| CAbiError::Refused { ty, why };
@@ -154,7 +159,12 @@ fn sysv_class<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layout
         let node = cx.ground.view().get(t).copied();
         if let Some(PNode::Adt(key, _)) = node {
             if cx.facts.repr(key).map_err(|m| LayoutError { ty: t, why: m.head() })?.simd {
-                return Err(refused("a `repr(simd)` vector (System V passes it in one SSE register, which blaze's C calls do not build yet)"));
+                return match (l.size, off == 0 && l.size == whole.size) {
+                    (16, true) => Ok(Class::Vector),
+                    (1..=8, true) => Ok(Class::Eightbytes { size: l.size as u8, align: whole.align, sse: [true, false] }),
+                    (_, true) => Err(refused("a `repr(simd)` vector past 16 bytes (System V passes it by the CPU features of both sides)")),
+                    (_, false) => Err(refused("a `repr(simd)` vector beside another field of an aggregate")),
+                };
             }
             if l.scalar.is_none() && matches!(cx.facts.adt(key).map(|a| a.kind), Some(AdtKind::Enum)) {
                 return Err(refused("an enum with fields"));
@@ -426,7 +436,7 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                 ArgLoc::Indirect { at }
             }
             // No AAPCS64 class.
-            Class::Eightbytes { .. } => return Err(CAbiError::NotAapcs),
+            Class::Eightbytes { .. } | Class::Vector => return Err(CAbiError::NotAapcs),
             Class::Composite { size, align } => {
                 let words = size.div_ceil(8) as u8;
                 let at = match (on_stack, s.gprs(words, align == 4)) {
@@ -450,7 +460,7 @@ pub fn ret(c: Class) -> RetLoc {
         Class::Hfa { count, .. } => RetLoc::Direct(Place::Fpr { first: 0, count }),
         Class::Composite { size, .. } if size > 16 => RetLoc::Indirect,
         // System V takes the result registers in the emitter; no AAPCS64 place.
-        Class::Eightbytes { .. } => RetLoc::Indirect,
+        Class::Eightbytes { .. } | Class::Vector => RetLoc::Indirect,
         Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) as u8 }),
     }
 }

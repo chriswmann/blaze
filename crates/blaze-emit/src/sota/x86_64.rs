@@ -398,8 +398,8 @@ struct Rel32Patch {
 }
 
 /// Where System V puts one argument (psABI 3.2.3), the one home of the rule: an integer or
-/// pointer in the next of six integer registers, an `f32`/`f64` in the next of eight vector
-/// registers, a 128-bit integer in the next two integer registers; past them, on the stack in
+/// pointer in the next of six integer registers, an `f32`/`f64` or a 128-bit vector in the next of
+/// eight vector registers, a 128-bit integer in the next two integer registers; past them, on the stack in
 /// order, a word each, a 128-bit integer whole and 16-aligned (and the register it did not take
 /// still free for a later argument). `Stack` offsets count from the first stacked byte: the
 /// caller's `[rsp]` at the call, the callee's `[rbp + 16]`.
@@ -410,6 +410,8 @@ enum ArgAt {
     Xmm(XReg),
     Stack(i32),
     StackPair(i32),
+    /// A 128-bit vector with no register left, 16-aligned.
+    StackVec(i32),
     /// A `byval` aggregate of `size` bytes, in memory at the offset (AMD64 psABI 3.2.3).
     Memory(i32, u32),
 }
@@ -492,6 +494,17 @@ fn sysv_places<'a>(args: impl Iterator<Item = SysvArg>, alloc: Alloc<'a>) -> (Ve
                 off = (off + 15) & !15;
                 off += 16;
                 ArgAt::StackPair(off - 16)
+            }
+        } else if is_vec128_ty(ty).is_some() {
+            match SYSV_ARG_FP.get(f) {
+                Some(&r) => {
+                    f += 1;
+                    ArgAt::Xmm(r)
+                }
+                None => {
+                    off = align_to(off, 4) + 16;
+                    ArgAt::StackVec(off - 16)
+                }
             }
         } else if is_fp_ty(ty).is_some() {
             match SYSV_ARG_FP.get(f) {
@@ -669,6 +682,10 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, site: X64Sig
             gpr_n += 2;
             continue;
         }
+        if is_vec128_ty(ty).is_some() {
+            fp_n += 1;
+            continue;
+        }
         if !is_supported_x64_scalar(ty) || ty == Ty::NONE {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 param type" });
         }
@@ -690,8 +707,9 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, site: X64Sig
     for r in sig.rets {
         let ty = Ty(r.ty);
         // A 128-bit integer is returned alone, in rax:rdx.
-        let wide_alone = is_wide(ty) && sig.rets.len() == 1;
-        if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !(is_supported_x64_scalar(ty) || wide_alone) || ty == Ty::NONE {
+        // A 128-bit vector too, in xmm0.
+        let alone = (is_wide(ty) || is_vec128_ty(ty).is_some()) && sig.rets.len() == 1;
+        if ParamKind::from_byte(r.kind) != Some(ParamKind::Value) || !(is_supported_x64_scalar(ty) || alone) || ty == Ty::NONE {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 return type" });
         }
     }
@@ -813,6 +831,8 @@ fn vector_refusal(view: &View<'_>, inst: usize, sets: Sets) -> Option<&'static s
                 Op::Neg | Op::Not => !vfp && narrow,
                 Op::Fdiv | Op::Sqrt | Op::Fneg | Op::Fabs => vfp && narrow,
                 Op::Vconst | Op::Insert => narrow,
+                // A result in xmm0 (`check_x64_sig`).
+                Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => narrow,
                 // `cvtdq2ps`: four signed 32-bit integers.
                 Op::SitoFp => vfp && vsize == 2 && narrow && is_vec128_ty(of(at_u32(view.data, inst))) == Some((2, false)),
                 Op::Fadd | Op::Fsub | Op::Fmul => vfp,
@@ -2181,7 +2201,7 @@ pub(crate) fn emit_sota_x64<'a>(
             if retc >= 1 {
                 let rv0 = to_idx(at_u32(view.extra, at + 1));
                 if rv0 < len && at_u8(&hint, rv0) == u8::MAX {
-                    set_at(&mut hint, rv0, if is_fp_ty(ty_at(view.tys, rv0)).is_some() { 0 } else { RAX });
+                    set_at(&mut hint, rv0, if is_fp_ty(ty_at(view.tys, rv0)).is_some() || is_vec128_ty(ty_at(view.tys, rv0)).is_some() { 0 } else { RAX });
                 }
             }
             if retc == 2 {
@@ -2637,7 +2657,7 @@ pub(crate) fn emit_sota_x64<'a>(
                 narrow_x64(&mut code, r, ty_at(view.tys, p).bits(64));
             }
             match (place, dst) {
-                (_, X64Loc::None) | (ArgAt::Stack(_) | ArgAt::StackPair(_) | ArgAt::Memory(..), _) => {}
+                (_, X64Loc::None) | (ArgAt::Stack(_) | ArgAt::StackPair(_) | ArgAt::StackVec(_) | ArgAt::Memory(..), _) => {}
                 (ArgAt::Pair(lo, hi), X64Loc::WideSpill(s)) => {
                     gpr_moves.push((X64Loc::GprSpill(s), X64Loc::Gpr(lo)));
                     gpr_moves.push((X64Loc::GprSpill(s + 1), X64Loc::Gpr(hi)));
@@ -2655,7 +2675,7 @@ pub(crate) fn emit_sota_x64<'a>(
         for (k, &place) in places.iter().enumerate() {
             let p = entry_params.start + k;
             let ty = ty_at(view.tys, p);
-            let (ArgAt::Stack(off) | ArgAt::StackPair(off) | ArgAt::Memory(off, _)) = place else {
+            let (ArgAt::Stack(off) | ArgAt::StackPair(off) | ArgAt::StackVec(off) | ArgAt::Memory(off, _)) = place else {
                 continue;
             };
             let off = 16 + off;
@@ -2672,6 +2692,11 @@ pub(crate) fn emit_sota_x64<'a>(
                         x64::load_disp(&mut code, 8, R10, RBP, off + w);
                         x64::store_disp(&mut code, 8, R10, RSP, spill_off(spill_base, s) + w);
                     }
+                }
+                (ArgAt::StackVec(_), _, X64Loc::Xmm(r)) => x64::movdqu_load(&mut code, r, RBP, off),
+                (ArgAt::StackVec(_), _, X64Loc::VecSpill(s)) => {
+                    x64::movdqu_load(&mut code, XMM14, RBP, off);
+                    x64::movdqu_store(&mut code, XMM14, RSP, spill_off(spill_base, s));
                 }
                 (_, Some(double), X64Loc::Xmm(r)) => x64::load_fp_disp(&mut code, double, r, RBP, off),
                 (_, Some(double), X64Loc::XmmSpill(s)) => {
@@ -3158,7 +3183,9 @@ pub(crate) fn emit_sota_x64<'a>(
             }
 
             // 128-bit SSE2, 256-bit AVX2 (`ymm`), and 512-bit AVX-512 (`zmm`, 256B/iter!) vector fast path!
-            if let Some((vsize, vfp, vw)) = vec_ty {
+            // A call's vector result is placed with the call.
+            let is_call = matches!(op, Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect);
+            if let (Some((vsize, vfp, vw)), false) = (vec_ty, is_call) {
                 let l256 = vw == VecW::W256;
                 let l512 = vw == VecW::W512;
                 match op {
@@ -6686,7 +6713,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     for (k, &place) in places.iter().enumerate() {
                         let av = at_u32(view.extra, args_at + k);
                         let avi = to_idx(av);
-                        let (ArgAt::Stack(off) | ArgAt::StackPair(off) | ArgAt::Memory(off, _)) = place else {
+                        let (ArgAt::Stack(off) | ArgAt::StackPair(off) | ArgAt::StackVec(off) | ArgAt::Memory(off, _)) = place else {
                             continue;
                         };
                         if is_tail {
@@ -6701,6 +6728,14 @@ pub(crate) fn emit_sota_x64<'a>(
                             }
                             (ArgAt::StackPair(_), _, _) => {
                                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 i128 argument without its home" });
+                            }
+                            (ArgAt::StackVec(_), _, X64Loc::Xmm(r)) => x64::movdqu_store(&mut code, r, RSP, off),
+                            (ArgAt::StackVec(_), _, X64Loc::VecSpill(s)) => {
+                                x64::movdqu_load(&mut code, XMM14, RSP, spill_off(spill_base, s));
+                                x64::movdqu_store(&mut code, XMM14, RSP, off);
+                            }
+                            (ArgAt::StackVec(_), _, _) => {
+                                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 vector argument without its home" });
                             }
                             // A `byval` aggregate: its bytes, by falling powers of two, through
                             // xmm14 and r11 (an indirect callee is moved there after).
@@ -6736,7 +6771,7 @@ pub(crate) fn emit_sota_x64<'a>(
                         let avi = to_idx(av);
                         let src = at_loc(&loc_of, avi);
                         match place {
-                            ArgAt::Stack(_) | ArgAt::StackPair(_) | ArgAt::Memory(..) => {}
+                            ArgAt::Stack(_) | ArgAt::StackPair(_) | ArgAt::StackVec(_) | ArgAt::Memory(..) => {}
                             // A 128-bit argument: its home's two words, in the one parallel move.
                             ArgAt::Pair(lo, hi) => {
                                 let X64Loc::WideSpill(s) = src else {
@@ -6744,6 +6779,9 @@ pub(crate) fn emit_sota_x64<'a>(
                                 };
                                 gpr_moves.push((X64Loc::Gpr(lo), X64Loc::GprSpill(s)));
                                 gpr_moves.push((X64Loc::Gpr(hi), X64Loc::GprSpill(s + 1)));
+                            }
+                            ArgAt::Xmm(_) if src == X64Loc::None => {
+                                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 vector-register argument without its home" });
                             }
                             ArgAt::Xmm(reg) => xmm_moves.push((X64Loc::Xmm(reg), src)),
                             ArgAt::Gpr(reg) => {
@@ -6825,6 +6863,13 @@ pub(crate) fn emit_sota_x64<'a>(
                                 X64Loc::Xmm(d) if d != 0 => x64::movfp_rr(&mut code, double, d, 0),
                                 X64Loc::XmmSpill(s) => x64::store_fp_disp(&mut code, double, 0, RSP, spill_off(spill_base, s)),
                                 _ => {}
+                            }
+                        } else if is_vec128_ty(ty).is_some() {
+                            match loc {
+                                X64Loc::Xmm(0) => {}
+                                X64Loc::Xmm(d) => x64::movdqa_rr(&mut code, d, 0),
+                                X64Loc::VecSpill(s) => x64::movdqu_store(&mut code, 0, RSP, spill_off(spill_base, s)),
+                                _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 vector result without its home" }),
                             }
                         } else {
                             match loc {
@@ -7106,6 +7151,13 @@ pub(crate) fn emit_sota_x64<'a>(
                                 X64Loc::Xmm(s) if s != 0 => x64::movfp_rr(&mut code, double, 0, s),
                                 X64Loc::XmmSpill(s) => x64::load_fp_disp(&mut code, double, 0, RSP, spill_off(spill_base, s)),
                                 _ => {}
+                            }
+                        } else if is_vec128_ty(ty_at(view.tys, rvi)).is_some() {
+                            match at_loc(&loc_of, rvi) {
+                                X64Loc::Xmm(0) => {}
+                                X64Loc::Xmm(s) => x64::movdqa_rr(&mut code, 0, s),
+                                X64Loc::VecSpill(s) => x64::movdqu_load(&mut code, 0, RSP, spill_off(spill_base, s)),
+                                _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "an x86-64 vector result without its home" }),
                             }
                         } else {
                             match at_loc(&loc_of, rvi) {
@@ -7739,6 +7791,12 @@ mod tests {
         assert_eq!(at[0], ArgAt::Memory(0, 20));
         assert_eq!(at[1], ArgAt::Gpr(super::RDI));
         assert_eq!(&at[6..], &[ArgAt::Stack(32), ArgAt::Stack(40)]);
+        assert_eq!(bytes, 48);
+        // Eight 128-bit vectors in registers; the ninth on the stack, a double's word after it,
+        // and the tenth at the next multiple of 16.
+        let vector = SysvArg { ty: blaze_lir::Ty::vector(blaze_lir::ty::Scalar::F32, 4).unwrap(), ..int };
+        let (at, bytes) = sysv_places([vector; 9].into_iter().chain([sse, vector, int]), alloc);
+        assert_eq!(&at[7..], &[ArgAt::Xmm(7), ArgAt::StackVec(0), ArgAt::Stack(16), ArgAt::StackVec(32), ArgAt::Gpr(super::RDI)]);
         assert_eq!(bytes, 48);
     }
 }
