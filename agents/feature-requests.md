@@ -1927,3 +1927,31 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
 - **Open: SIGUSR1 kills a release build.** The status signal is held in `check`'s phases
   (`watch_signals`); after them its default action ends the process. One self-build was lost to it
   98 minutes in (exit 138). `build` should answer it with the status line above.
+
+### blaze builds blaze on x86_64: the first self-built blaze (2026-12-28)
+
+- **Measured: blaze built itself** (`blaze build --release -p blaze-cli --bin blaze`, 4 cores, an
+  empty store): 5,896 s, exit 0, 861,324 functions, 10 of them stubs. `--version` and `--help` ran;
+  `check`, `build`, `run` and `test` of a hello-world each stopped at a stub (exit 125).
+- **Fixed: whether a constant already had its value decided whether a function was built.** A
+  constant's `needs its own drop` answer (`make_const_plain`), an inferred output and an opaque's
+  defining body each lower a body, and each turned "constant K is needed first" into a refusal.
+  In a build after a check, `Pre::EMPTY` (whose type holds `[u8; INLINE]`) was refused; from an
+  empty store it was built. All three now hand K on (`const_open::body_needs_first`). Not swept:
+  the `lower_made` callers in `reach.rs` and `project.rs`.
+- **Fixed: `type_name` of a `dyn` type that binds an associated type** was refused; it now prints
+  the type's name from its trait. It also prints as rustc does: arguments left at their defaults
+  are omitted (`Vec<u8>`), and `dyn Fn(u8) -> u16` is written with parentheses.
+  Harness program: `constants-read-after-a-check`.
+- **Open: the name in a validity assertion's message is no keyed read.** `type_name` in a constant
+  is asked again with the constant; the text `walk/validity.rs` builds is not, so an edited
+  parameter default (or path) leaves an old name in that panic message until its function changes.
+- **Fixed: `jmp <register>` in x86-64 `asm!`** (wasmtime's `resume_to_exception_handler`).
+- **A refused constant names the types it was asked at** (`sized::<app::Mode>`, not `sized`).
+- **Open: a compiled script's folder with some of its files missing fails every build script.** With
+  `~/.blaze/v2/build-script/modules/<key>/` present but without `identity`, a build ends "answer
+  holds no `CrateScope` row". It should name the folder, or make the module again.
+- **Open: `--status-every` prints nothing during a whole-program (LTO) compile.** The loop that
+  runs, `walk_remaining_parallel`, holds the clock; the cause is not traced.
+- **Open: `front2_const_open` cannot run as one process here.** Each of its 12 tests keeps about
+  1.8 GB until the process ends; each passes in a process of its own.

@@ -157,7 +157,7 @@ pub(crate) fn item_path<'a, 'n: 'a, S: NamesSource<'n>>(
             }
             Piece::Ty(t) => {
                 seq.clear();
-                if !expand_ty(names, keys, tys, t, &mut buf, &mut seq) {
+                if !expand_ty(names, keys, store, tys, t, &mut buf, &mut seq) {
                     return false;
                 }
                 for &p in seq.iter().rev() {
@@ -370,6 +370,7 @@ fn push_ty_args_seq<'a>(seq: &mut AVec<'_, Piece<'a>>, list: &[PTy]) {
 fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
     names: S,
     keys: &'a Keys,
+    store: &Store<'n>,
     tys: PTys<'_>,
     t: PTy,
     out: &mut OwnString<blaze_own::Alloc<'static>>,
@@ -439,7 +440,13 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
             seq.push(Piece::Ty(e));
             seq.push(Piece::Text("]"));
         }
-        PNode::Adt(item, l) | PNode::FnDef(item, l) => {
+        PNode::Adt(item, l) => {
+            let Ok(parts) = tys.list(l) else { return false };
+            let Some(n) = args_printed(names, keys, store, item, parts, tys) else { return false };
+            seq.push(Piece::Path(item));
+            push_ty_args_seq(seq, parts.get(..n).unwrap_or(parts));
+        }
+        PNode::FnDef(item, l) => {
             let Ok(parts) = tys.list(l) else { return false };
             seq.push(Piece::Path(item));
             push_ty_args_seq(seq, parts);
@@ -584,7 +591,7 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
 }
 
 /// Finds the written name of associated type `name` declared by `trait_`.
-fn assoc_type_name<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: ItemKey, name: Name) -> Option<&'n str> {
+pub(crate) fn assoc_type_name<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: ItemKey, name: Name) -> Option<&'n str> {
     let lib = keys.library_in(names, trait_)?;
     let mut found = None;
     names.each_member(lib, &mut |m| {
@@ -593,10 +600,28 @@ fn assoc_type_name<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: ItemKe
             && let Some(n) = m.name
             && Name::of(n) == name
         {
-            found = Some(n);
+            found = Some(n.strip_prefix("r#").unwrap_or(n));
         }
     });
     found
+}
+
+/// How many of ADT or trait `item`'s arguments `args` (types of `ground`; a trait's without its
+/// `Self`) a name prints (`blaze_build::type_name::printed_args`), by the defaults its head in
+/// `store` holds. `None`: the head is not made.
+pub(crate) fn args_printed<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, item: ItemKey, args: &[PTy], ground: PTys<'_>) -> Option<usize> {
+    let lib = keys.library_in(names, item)?;
+    let (defaults, first) = match (store.maps.generics.get(&lib), store.maps.traits.get(&lib)) {
+        (Some((_, defaults)), _) => (&defaults[..], 0),
+        (None, Some(head)) => (&head.defaults[..], 1),
+        (None, None) => return None,
+    };
+    Some(blaze_build::type_name::printed_args(defaults, store.tys.view(), first, args, ground, store.work_alloc()))
+}
+
+/// Whether `trait_` is one of the three `Fn` traits, by its lang name.
+pub(crate) fn is_fn_trait<'n, S: NamesSource<'n>>(names: S, keys: &Keys, index: &super::index::Index<'n>, trait_: ItemKey) -> bool {
+    keys.library_in(names, trait_).and_then(|lib| index.lang_name_of(lib)).is_some_and(|name| matches!(name, "fn" | "fn_mut" | "fn_once"))
 }
 
 /// Extracts the `impl ...` header before `{` from a body-local `impl`'s text.

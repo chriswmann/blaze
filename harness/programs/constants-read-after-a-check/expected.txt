@@ -1,0 +1,4 @@
+0 5
+dyn core::iter::traits::iterator::Iterator<Item = core::option::Option<u8>>
+alloc::boxed::Box<dyn core::ops::function::Fn(u8) -> u16 + core::marker::Send>
+dyn constants_read_after_a_check::Source<Final = i8>

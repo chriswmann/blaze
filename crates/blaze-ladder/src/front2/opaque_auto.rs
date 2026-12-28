@@ -685,15 +685,12 @@ fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: It
         // bounds: front2 rpitit.rs; one at a place reveals its projection and never comes
         // here): no body defines it, so no check of one can reveal it.
         Err(BodyError::NoBody(_)) => return Err(HiddenFail::TraitFnInBounds { opaque, owner, shown: shown(r, owner) }),
-        Err(BodyError::Const { item, error }) if matches!(&*error, super::consts::ConstFail::Nested { .. }) => {
-            return Err(HiddenFail::NeedConst { key: item });
+        Err(e) => {
+            return match super::const_open::body_needs_first(&e) {
+                Some(key) => Err(HiddenFail::NeedConst { key }),
+                None => Ok(Err(format!("its body was not lowered: {e}").into_boxed_str())),
+            };
         }
-        Err(
-            BodyError::Convert { why: Some(super::types::Why::NeedConst(key, _)), .. }
-            | BodyError::Head { error: super::heads::HeadError::Item(_, super::types::Why::NeedConst(key, _)), .. }
-            | BodyError::Generics { why: super::types::Why::NeedConst(key, _), .. },
-        ) => return Err(HiddenFail::NeedConst { key }),
-        Err(e) => return Ok(Err(format!("its body was not lowered: {e}").into_boxed_str())),
     };
     let view = lowered.lowered.view();
     let spell = match Spelling::of(&view) {

@@ -900,6 +900,7 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                     blaze_build::type_name::TypeNameError::NoPath { item } => {
                         Refusal::Missing { what: "the path of an item `type_name` prints", item }
                     }
+                    blaze_build::type_name::TypeNameError::NoHead { item } => Refusal::Missing { what: "the head of an item `type_name` prints", item },
                     other => unsupported(other.what()),
                 })?;
                 let len = u64::try_from(text.len()).map_err(|_| malformed("type_name length overflow"))?;

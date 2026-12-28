@@ -20,7 +20,8 @@ const DOC: &str = r#"programs: builds and runs each program of harness/programs,
 Prints one line per program and exits 0 only when each builds with no unbuilt function, exits 0 and
 prints its expected.txt; one with a refused.txt instead is checked, and must be refused with exactly
 the errors that file lists (`<code> <file>:<line>`, in order of line). Each command runs with BLAZE_PROGRAM=first; a program with a
-rebuilt.txt is then built again with BLAZE_PROGRAM=second, and must print that file.
+rebuilt.txt is then built again with BLAZE_PROGRAM=second, and must print that file. One with a
+checked.txt (which says why) is checked before it is built, so the build finds its check's answers.
 The home is <work>/home, with the machine's toolchain shelf linked in.
 "#;
 
@@ -134,6 +135,10 @@ fn program(blaze: &Path, work: &Path, home: &Path, source: &Path, name: &str) ->
     }
     let expected = source.join("expected.txt");
     let expected = std::fs::read_to_string(&expected).map_err(at(&expected))?;
+    if source.join("checked.txt").exists() {
+        let argv = [blaze, "check".as_ref(), ".".as_ref()];
+        step(&argv, &dir, home, "first", &work.join(format!("{name}-check")), BUILD_LIMIT).map_err(|why| format!("the check {why}"))?;
+    }
     built(blaze, work, home, &dir, name, "first", &expected)?;
     let rebuilt = source.join("rebuilt.txt");
     if !rebuilt.exists() {

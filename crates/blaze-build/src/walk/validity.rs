@@ -20,7 +20,7 @@ use super::{V, Walk, layout_err, malformed};
 use crate::intrinsics::Which;
 use crate::intrinsics::validity::{Check, permits};
 use crate::layout::LayoutCx;
-use crate::type_name::type_name_text;
+use crate::type_name::{TypeNameError, type_name_text};
 use crate::{BuildError, Instance};
 
 /// The lang fn a failed assertion calls.
@@ -45,7 +45,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         let refuse = |why| BuildError::Intrinsic { expr: e, which, why, unsupported: true };
         let names = adts.type_names().ok_or(refuse("the name of its type: the front end names no items (`Adts::type_names`)"))?;
-        let name = type_name_text(self.ground.view(), t, names, self.alloc).map_err(|error| refuse(error.what()))?;
+        let name = type_name_text(self.ground.view(), t, names, self.alloc).map_err(|error| match error {
+            // Every driver makes the item's rows and asks again.
+            TypeNameError::NoHead { item } => BuildError::NoAdt { adt: item },
+            other => refuse(other.what()),
+        })?;
         let (before, after) = check.message();
         let mut text = String::new_in(self.alloc);
         text.push_str(before);

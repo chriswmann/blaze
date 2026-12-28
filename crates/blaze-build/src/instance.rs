@@ -235,7 +235,7 @@ impl<'s> Digests<'s> {
 
 /// A node's tag, payload and (a closure's or a coroutine's) ordinal, as its digest holds them;
 /// a type with no ground form refused by name.
-fn node_head(node: PNode) -> Result<(u8, u128, Option<u32>), BuildError> {
+pub(crate) fn node_head(node: PNode) -> Result<(u8, u128, Option<u32>), BuildError> {
     let (tag, payload, ordinal): (u8, u128, Option<u32>) = match node {
         PNode::Bool => (0, 0, None),
         PNode::Char => (1, 0, None),

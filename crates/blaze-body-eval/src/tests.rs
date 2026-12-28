@@ -236,6 +236,18 @@ impl Tw {
 }
 
 impl TypeNames for Tw {
+    fn assoc_name(&self, _: ItemKey, _: Name, _: &mut dyn FnMut(&str)) -> bool {
+        false
+    }
+
+    fn args_printed(&self, _: ItemKey, args: &[PTy], _: blaze_typeck::PTys<'_>) -> Option<usize> {
+        Some(args.len())
+    }
+
+    fn is_fn_trait(&self, _: ItemKey) -> bool {
+        false
+    }
+
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
         if item == self.w.key("P") {
             out("crate::P");

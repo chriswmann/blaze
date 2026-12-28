@@ -2881,6 +2881,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let names = world.type_names().ok_or(unsupported("`type_name` in a world that names no items (`ConstWorld::type_names`)"))?;
                 let text = blaze_build::type_name::type_name_text(self.ground.view(), t, names, self.alloc).map_err(|error| match error {
                     blaze_build::type_name::TypeNameError::NoPath { item } => Stop::Refused(Refusal::Missing { what: "the path of an item `type_name` prints", item }),
+                    blaze_build::type_name::TypeNameError::NoHead { item } => Stop::Refused(Refusal::Missing { what: "the head of an item `type_name` prints", item }),
                     other => unsupported(other.what()),
                 })?;
                 let (id, len) = self.static_bytes(text.as_bytes())?;

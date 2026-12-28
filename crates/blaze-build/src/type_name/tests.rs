@@ -1,9 +1,9 @@
 //! The printer of `type_name` (type_name.rs), against the forms the pinned core's any.rs
 //! documents ("Returns the name of a type as a string slice") and the module doc lists.
 
-use blaze_typeck::{FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, PNode, PortableTys, UintTy};
+use blaze_typeck::{FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, PortableTys, UintTy};
 
-use super::{TypeNameError, TypeNames, type_name_text};
+use super::{TypeNameError, TypeNames, printed_args, type_name_text};
 
 const OPTION: ItemKey = ItemKey(0x11);
 const DEBUG: ItemKey = ItemKey(0x22);
@@ -12,16 +12,33 @@ const MAIN: ItemKey = ItemKey(0x44);
 const UNNAMED: ItemKey = ItemKey(0x55);
 const ITERATOR: ItemKey = ItemKey(0x66);
 const ITEM: Name = Name(0x77);
+const FN: ItemKey = ItemKey(0x88);
+const VEC: ItemKey = ItemKey(0x99);
 
 struct Paths;
 
 impl TypeNames for Paths {
+    /// `VEC`'s second argument is left out; its head is not made when it has three.
+    fn args_printed(&self, item: ItemKey, args: &[PTy], _: PTys<'_>) -> Option<usize> {
+        match (item, args.len()) {
+            (VEC, 3) => None,
+            (VEC, _) => Some(1),
+            (_, n) => Some(n),
+        }
+    }
+
+    fn is_fn_trait(&self, trait_: ItemKey) -> bool {
+        trait_ == FN
+    }
+
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
         let p = match item {
             OPTION => "core::option::Option",
             DEBUG => "core::fmt::Debug",
             SEND => "core::marker::Send",
             MAIN => "app::main",
+            FN => "core::ops::function::Fn",
+            VEC => "alloc::vec::Vec",
             ITERATOR => "core::iter::traits::iterator::Iterator",
             _ => return false,
         };
@@ -29,8 +46,8 @@ impl TypeNames for Paths {
         true
     }
 
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        if name == ITEM {
+    fn assoc_name(&self, trait_: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        if (trait_, name) == (ITERATOR, ITEM) {
             out("Item");
             return true;
         }
@@ -105,5 +122,54 @@ fn type_names_print_full_paths_and_arguments() {
         assert_eq!(got.as_str(), want);
     }
     assert_eq!(type_name_text(view, unnamed, &Paths, alloc).unwrap_err(), TypeNameError::NoPath { item: UNNAMED });
-    println!("type names: 13 printed, 1 refused");
+    let vec_l = g.intern_list(&[u8_, u16_]).unwrap();
+    let vec = g.intern(PNode::Adt(VEC, vec_l)).unwrap();
+    let unmade_l = g.intern_list(&[u8_, u16_, u8_]).unwrap();
+    let unmade = g.intern(PNode::Adt(VEC, unmade_l)).unwrap();
+    let inputs = g.intern_list(&[one]).unwrap();
+    let fn_ = g.intern(PNode::ExTrait(FN, inputs)).unwrap();
+    let returns = g.intern(PNode::ExProj { trait_: FN, name: ITEM, args: inputs, term: u16_ }).unwrap();
+    let returns_unit = g.intern(PNode::ExProj { trait_: FN, name: ITEM, args: inputs, term: unit }).unwrap();
+    let dyn_fn = g.dynamic(&[fn_, returns, send]).unwrap();
+    let dyn_fn_unit = g.dynamic(&[fn_, returns_unit]).unwrap();
+    let view = g.view();
+    for (ty, want) in [
+        (vec, "alloc::vec::Vec<u8>"),
+        (dyn_fn, "dyn core::ops::function::Fn(u8) -> u16 + core::marker::Send"),
+        (dyn_fn_unit, "dyn core::ops::function::Fn(u8)"),
+    ] {
+        assert_eq!(type_name_text(view, ty, &Paths, alloc).unwrap().as_str(), want);
+    }
+    assert_eq!(type_name_text(view, unmade, &Paths, alloc).unwrap_err(), TypeNameError::NoHead { item: VEC });
+    println!("type names: 16 printed, 2 refused");
+}
+
+/// `struct S<T, U = Option<T>, V = u8>`: arguments at the end equal to their defaults are left
+/// out, the default read at the arguments before it; one that differs keeps those before it, and
+/// a default naming a trait's `Self` is no argument.
+#[test]
+fn arguments_equal_to_their_defaults_are_left_out() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    // The defaults' table and the ground one number their types differently.
+    let mut from = PortableTys::new_in(alloc);
+    let param = from.intern(PNode::Param(0)).unwrap();
+    let param_l = from.intern_list(&[param]).unwrap();
+    let option_t = from.intern(PNode::Adt(OPTION, param_l)).unwrap();
+    let byte = from.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let defaults = [None, Some(option_t), Some(byte)];
+    let mut g = PortableTys::new_in(alloc);
+    let u8_ = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let i32_ = g.intern(PNode::Int(IntTy::I32)).unwrap();
+    let l = g.intern_list(&[i32_]).unwrap();
+    let option_i32 = g.intern(PNode::Adt(OPTION, l)).unwrap();
+    let l = g.intern_list(&[u8_]).unwrap();
+    let option_u8 = g.intern(PNode::Adt(OPTION, l)).unwrap();
+    let n = |args: &[PTy]| printed_args(&defaults, from.view(), 0, args, g.view(), alloc);
+    assert_eq!(n(&[i32_, option_i32, u8_]), 1);
+    assert_eq!(n(&[i32_, option_u8, u8_]), 2);
+    assert_eq!(n(&[i32_, option_i32, i32_]), 3);
+    assert_eq!(n(&[u8_, option_u8, u8_]), 1);
+    let self_ = [Some(param)];
+    assert_eq!(printed_args(&self_, from.view(), 1, &[u8_], g.view(), alloc), 1);
 }

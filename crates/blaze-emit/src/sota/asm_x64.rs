@@ -346,6 +346,12 @@ fn statement<A: Allocator>(stmt: &[u8], code: &mut Vec<u8, A>) -> Result<(), &'s
         }
         return Ok(());
     }
+    // To an address the block holds: wasmtime's `resume_to_exception_handler`.
+    if is("jmp") {
+        let [Arg::Reg(Gpr { num, bits: 64 })] = *args else { return Err("an x86-64 `asm!` `jmp` to other than a 64-bit register") };
+        x64::jmp_r64(code, num);
+        return Ok(());
+    }
     const SCALAR: [(&str, &str, u8); 7] = [
         ("sqrtss", "sqrtsd", 0x51),
         ("addss", "addsd", 0x58),
@@ -505,6 +511,9 @@ mod tests {
         assert_eq!(bytes("mul r8"), Ok(vec![0x49, 0xf7, 0xe0]));
         assert_eq!(bytes("imul ebx"), Ok(vec![0xf7, 0xeb]));
         assert_eq!(bytes("idiv rsi"), Ok(vec![0x48, 0xf7, 0xfe]));
+        assert_eq!(bytes("mov rsp, rcx\njmp rdi"), Ok(vec![0x48, 0x89, 0xcc, 0xff, 0xe7]));
+        assert_eq!(bytes("jmp r11"), Ok(vec![0x41, 0xff, 0xe3]));
+        assert_eq!(bytes("jmp edi"), Err("an x86-64 `asm!` `jmp` to other than a 64-bit register"));
     }
 
     /// Memory operands, `lock` and `xmm` registers, each row's bytes GNU as's: event-listener's

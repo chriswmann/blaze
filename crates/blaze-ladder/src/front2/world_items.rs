@@ -159,7 +159,7 @@ pub enum Gap {
     InferredOutputFailed { item: ItemKey, why: &'static str },
     /// A constant whose body gave no answer to whether its value needs a drop, asked by a
     /// borrow of it, and why.
-    ConstPlainFailed { item: ItemKey, why: &'static str },
+    ConstPlainFailed { item: ItemKey, why: Box<str> },
 }
 
 impl core::fmt::Display for Gap {

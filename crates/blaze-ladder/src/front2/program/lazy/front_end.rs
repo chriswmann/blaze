@@ -974,6 +974,18 @@ impl<'n, S: NamesSource<'n>> blaze_build::type_name::TypeNames for LazyProgram<'
         crate::front2::type_name::item_path(self.front.names, &self.front.keys, &self.store, item, out)
     }
 
+    fn assoc_name(&self, trait_: ItemKey, name: tc::Name, out: &mut dyn FnMut(&str)) -> bool {
+        crate::front2::type_name::assoc_type_name(self.front.names, &self.front.keys, trait_, name).map(|text| out(text)).is_some()
+    }
+
+    fn args_printed(&self, item: ItemKey, args: &[tc::PTy], ground: tc::PTys<'_>) -> Option<usize> {
+        crate::front2::type_name::args_printed(self.front.names, &self.front.keys, &self.store, item, args, ground)
+    }
+
+    fn is_fn_trait(&self, trait_: ItemKey) -> bool {
+        crate::front2::type_name::is_fn_trait(self.front.names, &self.front.keys, &self.front.index, trait_)
+    }
+
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         crate::front2::type_name::variant_name(self.front.names, &self.front.keys, adt, variant, out)
     }

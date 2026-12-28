@@ -1099,6 +1099,14 @@ impl LayoutFacts for World {
 /// The fixture's names: an item's path is its declared name (the world is one flat module),
 /// a variant's and a named field's text the one [`World::strukt`] or [`World::enum_`] wrote.
 impl blaze_build::type_name::TypeNames for World {
+    fn args_printed(&self, _: ItemKey, args: &[PTy], _: PTys<'_>) -> Option<usize> {
+        Some(args.len())
+    }
+
+    fn is_fn_trait(&self, _: ItemKey) -> bool {
+        false
+    }
+
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
         match self.names.iter().find(|(_, k)| *k == item) {
             Some((name, _)) => {
@@ -1109,7 +1117,7 @@ impl blaze_build::type_name::TypeNames for World {
         }
     }
 
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+    fn assoc_name(&self, _: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
         match self.name_texts.iter().find(|(n, _)| *n == name) {
             Some((_, text)) => {
                 out(text);
@@ -1126,7 +1134,7 @@ impl blaze_build::type_name::TypeNames for World {
         let Some(v) = row.variants.get(variant as usize) else {
             return false;
         };
-        self.name_text(v.name, out)
+        self.assoc_name(adt, v.name, out)
     }
 
     fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
@@ -1145,7 +1153,7 @@ impl blaze_build::type_name::TypeNames for World {
         let Some(f) = row.fields.get((v.fields.start + field) as usize) else {
             return false;
         };
-        self.name_text(f.name, out)
+        self.assoc_name(adt, f.name, out)
     }
 }
 

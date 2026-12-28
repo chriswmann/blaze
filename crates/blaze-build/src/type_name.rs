@@ -33,12 +33,20 @@ pub trait TypeNames {
     /// `true`; `false` when the item has no path this world can give (`out` not called).
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool;
 
-    /// Gives the text of `name` (an associated type's, in `dyn Iterator<Item = u8>`) to `out`
-    /// and says `true`. The default: `false`, and such a `dyn` type is refused naming the name.
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        let _ = (name, out);
-        false
-    }
+    /// Gives the text of `name`, an associated type `trait_` declares (`Item` in
+    /// `dyn Iterator<Item = u8>`), to `out` and says `true`; `false` when it declares none so
+    /// named, and such a `dyn` type is refused naming the name.
+    fn assoc_name(&self, trait_: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool;
+
+    /// How many of ADT or trait `item`'s generic arguments `args` (types of `ground`; a trait's
+    /// without its `Self`) are printed: those at the end that are their parameters' defaults are
+    /// not (`Vec<u8>`, never `Vec<u8, Global>`), as rustc's `own_args_no_defaults` leaves them
+    /// out. [`printed_args`] decides it from the defaults. `None`: `item`'s head is not made.
+    fn args_printed(&self, item: ItemKey, args: &[PTy], ground: PTys<'_>) -> Option<usize>;
+
+    /// Whether `trait_` is `Fn`, `FnMut` or `FnOnce`, which a `dyn` type prints with its inputs
+    /// in parentheses (`dyn core::ops::function::Fn(u8) -> u16`).
+    fn is_fn_trait(&self, trait_: ItemKey) -> bool;
 
     /// Gives the display name of variant `variant` (0-based declaration index, with leading `r#`
     /// stripped for raw identifiers) of enum `adt` to `out` and says `true`; `false` when `adt`
@@ -66,6 +74,9 @@ pub enum TypeNameError {
     NoPath { item: ItemKey },
     /// The names gave no text for this associated type's name.
     NoName { name: Name },
+    /// This item's head, which says its parameters' defaults, is not made
+    /// ([`TypeNames::args_printed`]): made, the name is asked again.
+    NoHead { item: ItemKey },
     /// A node a ground type does not hold (a parameter, an alias, an opaque type, a hole), or a
     /// form not printed (a pattern type, an enum-valued const argument): named.
     NotGround { ty: PTy, what: &'static str },
@@ -81,6 +92,7 @@ impl TypeNameError {
         match self {
             TypeNameError::NoPath { .. } => "a type's name: an item the names give no path for",
             TypeNameError::NoName { .. } => "a type's name: an associated type's name the names give no text for",
+            TypeNameError::NoHead { .. } => "a type's name: an item whose head is not made",
             TypeNameError::NotGround { what, .. } => what,
             TypeNameError::PastTable { .. } => "a type's name: a type past the ground table",
             TypeNameError::TooLong => "a type's name longer than 1 MiB",
@@ -93,6 +105,7 @@ impl fmt::Display for TypeNameError {
         match self {
             TypeNameError::NoPath { item } => write!(f, "the name of a type: item {:#x} has no path to print", item.0),
             TypeNameError::NoName { name } => write!(f, "the name of a type: associated type name {:#x} has no text to print", name.0),
+            TypeNameError::NoHead { item } => write!(f, "the name of a type: the head of item {:#x} is not made, so its parameters' defaults are not known", item.0),
             TypeNameError::NotGround { ty, what } => write!(f, "the name of type {}: {what}", ty.0),
             TypeNameError::PastTable { ty } => write!(f, "the name of a type: type {} is past the ground table", ty.0),
             TypeNameError::TooLong => write!(f, "the name of a type: longer than {MAX_TEXT} bytes"),
@@ -108,7 +121,49 @@ enum Piece {
     Ty(PTy),
     Text(&'static str),
     Path(ItemKey),
-    Name(Name),
+    /// The associated type `name` of trait `trait_`.
+    Assoc { trait_: ItemKey, name: Name },
+}
+
+/// How many of `args` (types of `ground`) are printed ([`TypeNames::args_printed`]): all but
+/// those at the end equal to their parameters' `defaults` (types of `from`, one per argument)
+/// at `args`. Parameter `first` is the first argument's: 1 for a trait, whose `Self` is not in
+/// `args`, so a default naming `Self` is always printed, as is one written as a projection.
+pub fn printed_args(defaults: &[Option<PTy>], from: PTys<'_>, first: u32, args: &[PTy], ground: PTys<'_>, scratch: blaze_own::Alloc<'_>) -> usize {
+    let mut n = args.len();
+    while let Some(k) = n.checked_sub(1)
+        && let (Some(&arg), Some(&Some(default))) = (args.get(k), defaults.get(k))
+        && same_at(from, default, first, args, ground, arg, scratch)
+    {
+        n = k;
+    }
+    n
+}
+
+/// Whether `default` of `from`, its parameters replaced by `args`, is `arg` of `ground`.
+fn same_at(from: PTys<'_>, default: PTy, first: u32, args: &[PTy], ground: PTys<'_>, arg: PTy, scratch: blaze_own::Alloc<'_>) -> bool {
+    let mut pairs: blaze_own::Vec<(PTy, PTy), blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(scratch);
+    let (mut a, mut b) = (blaze_own::Vec::new_in(scratch), blaze_own::Vec::new_in(scratch));
+    pairs.push((default, arg));
+    while let Some((d, g)) = pairs.pop() {
+        let (Some(&dn), Some(&gn)) = (from.get(d), ground.get(g)) else { return false };
+        if let PNode::Param(i) | PNode::ConstParam(i) = dn {
+            let at = i.checked_sub(first).and_then(|i| args.get(i as usize));
+            // One table holds each type once, so its index is its identity.
+            if at != Some(&g) {
+                return false;
+            }
+            continue;
+        }
+        let (Ok(dh), Ok(gh)) = (crate::instance::node_head(dn), crate::instance::node_head(gn)) else { return false };
+        a.clear();
+        b.clear();
+        if dh != gh || crate::instance::each_child(from, dn, &mut a).is_err() || crate::instance::each_child(ground, gn, &mut b).is_err() || a.len() != b.len() {
+            return false;
+        }
+        pairs.extend(a.iter().copied().zip(b.iter().copied()));
+    }
+    true
 }
 
 /// `ty` (of ground table `tys`) printed as `type_name` prints it, in `alloc`.
@@ -126,14 +181,14 @@ pub fn type_name_text<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, names: &dyn T
                     return Err(TypeNameError::NoPath { item });
                 }
             }
-            Piece::Name(name) => {
-                if !names.name_text(name, &mut |p| out.push_str(p)) {
+            Piece::Assoc { trait_, name } => {
+                if !names.assoc_name(trait_, name, &mut |p| out.push_str(p)) {
                     return Err(TypeNameError::NoName { name });
                 }
             }
             Piece::Ty(t) => {
                 seq.clear();
-                node(tys, t, &mut out, &mut seq)?;
+                node(tys, t, names, &mut out, &mut seq)?;
                 for &p in seq.iter().rev() {
                     stack.push(p);
                 }
@@ -146,8 +201,34 @@ pub fn type_name_text<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, names: &dyn T
     Ok(out)
 }
 
+/// The arguments of `item` that are printed ([`TypeNames::args_printed`]).
+fn printed<'t>(names: &dyn TypeNames, tys: PTys<'_>, item: ItemKey, args: &'t [PTy]) -> Result<&'t [PTy], TypeNameError> {
+    if args.is_empty() {
+        return Ok(args);
+    }
+    let n = names.args_printed(item, args, tys).ok_or(TypeNameError::NoHead { item })?;
+    Ok(args.get(..n).unwrap_or(args))
+}
+
+/// `(u8, i32) -> u16` in reading order: the output left out when it is `()`.
+fn signature<A: Allocator>(tys: PTys<'_>, inputs: &[PTy], output: PTy, seq: &mut Vec<Piece, A>) {
+    seq.push(Piece::Text("("));
+    for (k, &p) in inputs.iter().enumerate() {
+        if k > 0 {
+            seq.push(Piece::Text(", "));
+        }
+        seq.push(Piece::Ty(p));
+    }
+    seq.push(Piece::Text(")"));
+    let unit = matches!(tys.get(output), Some(PNode::Tuple(u)) if tys.list(*u).map_or(false, |x| x.is_empty()));
+    if !unit {
+        seq.push(Piece::Text(" -> "));
+        seq.push(Piece::Ty(output));
+    }
+}
+
 /// Writes `t`'s leaves straight into `out`, or puts its pieces in `seq` in reading order.
-fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<Piece, A>) -> Result<(), TypeNameError> {
+fn node<A: Allocator>(tys: PTys<'_>, t: PTy, names: &dyn TypeNames, out: &mut String<A>, seq: &mut Vec<Piece, A>) -> Result<(), TypeNameError> {
     let past = TypeNameError::PastTable { ty: t };
     let list = |l| tys.list(l).map_err(|_| past);
     let not = |what| Err(TypeNameError::NotGround { ty: t, what });
@@ -214,7 +295,12 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
             seq.push(Piece::Ty(e));
             text(seq, "]");
         }
-        PNode::Adt(item, l) | PNode::FnDef(item, l) => {
+        PNode::Adt(item, l) => {
+            seq.push(Piece::Path(item));
+            args(seq, printed(names, tys, item, list(l)?)?);
+        }
+        // A fn's parameters have no defaults.
+        PNode::FnDef(item, l) => {
             seq.push(Piece::Path(item));
             args(seq, list(l)?);
         }
@@ -269,6 +355,24 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
                         seq.push(Piece::Path(item));
                         let a = list(al)?;
                         // Its projections are the predicates right after it.
+                        let mut bound = preds.iter().skip(1).filter_map(|&q| match tys.get(q) {
+                            Some(PNode::ExProj { term, .. }) => Some(*term),
+                            _ => None,
+                        });
+                        let one = match (bound.next(), bound.next()) {
+                            (Some(term), None) => Some(term),
+                            _ => None,
+                        };
+                        // `Fn(u8) -> u16`: the inputs, and the one bound type unless it is `()`.
+                        if let (&[inputs], Some(output)) = (a, one)
+                            && let Some(&PNode::Tuple(inputs)) = tys.get(inputs)
+                            && names.is_fn_trait(item)
+                        {
+                            signature(tys, list(inputs)?, output, seq);
+                            first = false;
+                            continue;
+                        }
+                        let a = printed(names, tys, item, a)?;
                         let binds = preds.iter().skip(1).any(|&q| matches!(tys.get(q), Some(PNode::ExProj { .. })));
                         if !a.is_empty() || binds {
                             text(seq, "<");
@@ -280,11 +384,11 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
                             }
                             let mut k = a.len();
                             for &q in preds.iter().skip(1) {
-                                if let Some(PNode::ExProj { name, term, .. }) = tys.get(q) {
+                                if let Some(PNode::ExProj { trait_, name, term, .. }) = tys.get(q) {
                                     if k > 0 {
                                         text(seq, ", ");
                                     }
-                                    seq.push(Piece::Name(*name));
+                                    seq.push(Piece::Assoc { trait_: *trait_, name: *name });
                                     text(seq, " = ");
                                     seq.push(Piece::Ty(*term));
                                     k += 1;

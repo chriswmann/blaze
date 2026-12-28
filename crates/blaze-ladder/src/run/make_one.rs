@@ -2036,9 +2036,29 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     if let Err(refusal) = pull_res {
         let item = refusal.need.item();
         let path = program.item_named(item);
-        return Err(RunError::ConstAt { function: named, refusal, path });
+        let function = at_args(named, instance.args, work.ground.view(), program.type_names(), fn_alloc);
+        return Err(RunError::ConstAt { function, refusal, path });
     }
     Ok(PullStep::Done)
+}
+
+/// `named` with the types it is made at, `sized::<app::Mode>`: a constant refused at one type
+/// and not another is found by that type. An argument with no name to print is `_`.
+fn at_args(named: Named, args: blaze_typeck::List, ground: blaze_typeck::PTys<'_>, names: Option<&dyn blaze_build::type_name::TypeNames>, alloc: Alloc<'_>) -> Named {
+    let (Ok(args), Some(names)) = (ground.list(args), names) else { return named };
+    if args.is_empty() {
+        return named;
+    }
+    let mut shown = String::from(&*named.path);
+    for (i, &arg) in args.iter().enumerate() {
+        shown.push_str(if i == 0 { "::<" } else { ", " });
+        match blaze_build::type_name::type_name_text(ground, arg, names, alloc) {
+            Ok(text) => shown.push_str(text.as_str()),
+            Err(_) => shown.push('_'),
+        }
+    }
+    shown.push('>');
+    Named { path: shown.into_boxed_str(), ..named }
 }
 
 /// Caching wrapper around [`FrontAdts`] backed by [`Work::query_cache`]. Sits strictly below

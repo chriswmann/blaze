@@ -878,6 +878,32 @@ impl<'n, S: NamesSource<'n>> blaze_build::type_name::TypeNames for ConstsWorld<'
         super::type_name::item_path(self.names, self.keys, self.store, item, out)
     }
 
+    fn assoc_name(&self, trait_: ItemKey, name: tc::Name, out: &mut dyn FnMut(&str)) -> bool {
+        super::type_name::assoc_type_name(self.names, self.keys, trait_, name).map(|text| out(text)).is_some()
+    }
+
+    /// A head not made is noted as a fill: made, the same need is evaluated again
+    /// ([`super::const_project::answer`]).
+    fn args_printed(&self, item: ItemKey, args: &[tc::PTy], ground: tc::PTys<'_>) -> Option<usize> {
+        let printed = super::type_name::args_printed(self.names, self.keys, self.store, item, args, ground);
+        if printed.is_none()
+            && let Some(lib) = self.keys.library_in(self.names, item)
+        {
+            let (mut fills, mut gaps) = (Vec::new_in(Global), Vec::new_in(Global));
+            match super::fill::want_of_item(self.names, lib) {
+                Ok(want) if self.store.made(want) => {}
+                Ok(want) => fills.push(super::world_items::Fill::Store(want)),
+                Err(e) => gaps.push(super::world_items::Gap::Fill(e)),
+            }
+            self.project.note(fills, gaps);
+        }
+        printed
+    }
+
+    fn is_fn_trait(&self, trait_: ItemKey) -> bool {
+        super::type_name::is_fn_trait(self.names, self.keys, self.index, trait_)
+    }
+
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         super::type_name::variant_name(self.names, self.keys, adt, variant, out)
     }

@@ -1,0 +1,2 @@
+A build after a check reads the check's answers, so `INLINE` below has no value yet when
+`Pre::EMPTY` is evaluated; a build from nothing evaluates it on the way.

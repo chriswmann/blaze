@@ -2866,32 +2866,53 @@ fn make_const_plain<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, item: It
     if r.store.const_plain.contains_key(&item) {
         return Ok(());
     }
-    let refused = |why: &'static str| {
+    let refused = |why: Box<str>| {
         let mut gaps = Vec::new_in(Global);
         gaps.push(Gap::ConstPlainFailed { item, why });
         MakeFail::Body(Box::new_in(CheckFail::Gap { owner: item, gaps }, Global))
     };
-    let Some(prepared) = r.prepared() else { return Err(refused("no macros are prepared to lower its body with")) };
-    super::const_open::local_head(r, item).map_err(|_| refused("its head could not be made"))?;
+    let Some(prepared) = r.prepared() else { return Err(refused(Box::from("no macros are prepared to lower its body with"))) };
+    let first = |r: &Records<'_, 'n, S>, key: LibKey| MakeFail::Const(key, ConstFail::Nested { item: checker_of(key), shown: lib_shown(r, key) });
+    if let Err(error) = super::const_open::local_head(r, item) {
+        return Err(match super::const_open::needed_first(&error) {
+            Some(key) => first(r, key),
+            None => refused(format!("its head could not be made: {error}").into_boxed_str()),
+        });
+    }
     let target = match r.keys.library_in(r.names, item) {
         Some(lib) => super::lower_made::LowerTarget::Free(lib),
         None => super::lower_made::LowerTarget::Member(item),
     };
-    let lowered = super::lower_made::lower_made(r, prepared, target).map_err(|_| refused("its body could not be lowered"))?;
+    let lowered = match super::lower_made::lower_made(r, prepared, target) {
+        Ok(lowered) => lowered,
+        Err(error) => {
+            return Err(match super::const_open::body_needs_first(&error) {
+                Some(key) => first(r, key),
+                None => refused(format!("its body could not be lowered: {error}").into_boxed_str()),
+            });
+        }
+    };
     let view = lowered.lowered.view();
-    let spell = Spelling::of_in(&view, r.store.work_alloc()).map_err(|_| refused("its body's names could not be spelled"))?;
+    let spell = Spelling::of_in(&view, r.store.work_alloc()).map_err(|error| refused(format!("its body's names could not be spelled: {error:?}").into_boxed_str()))?;
     let scope = lowered.scope(&spell);
     // A constant defined by itself asks this of itself again: not plain, as its cycle is an
     // error of its own.
     r.store.const_plain.insert(item, false);
     match check_rounds_as(r, &lowered, &scope, None, None, super::stalled_goals::Stalls::Gap, None) {
         Ok(done) => {
-            let plain = done.plain_value.ok_or_else(|| refused("its check was read from a record, which holds no answer"))?;
+            let Some(plain) = done.plain_value else {
+                r.store.const_plain.remove(&item);
+                return Err(refused(Box::from("its check was read from a record, which holds no answer")));
+            };
             r.store.const_plain.insert(item, done.diags.is_empty() && plain);
             Ok(())
         }
         Err(CheckFail::Diags { .. }) => Ok(()),
-        Err(fail) => Err(MakeFail::Body(Box::new_in(fail, Global))),
+        // Not answered: the `false` filed for the cycle is no answer to the next asker.
+        Err(fail) => {
+            r.store.const_plain.remove(&item);
+            Err(MakeFail::Body(Box::new_in(fail, Global)))
+        }
     }
 }
 
@@ -2939,8 +2960,11 @@ fn resolve_inferred_outputs<'n, S: NamesSource<'n>>(
             };
             let mut lowered = match super::lower_made::lower_made(r, prepared, target) {
                 Ok(l) => l,
-                Err(_) => {
-                    return Err(InferredErr::Gap(Gap::InferredOutputFailed { item: cur, why: "body could not be lowered" }));
+                Err(error) => {
+                    return Err(match super::const_open::body_needs_first(&error) {
+                        Some(key) => InferredErr::Fail(const_nested_fail(r, cur, key)),
+                        None => InferredErr::Gap(Gap::InferredOutputFailed { item: cur, why: "body could not be lowered" }),
+                    });
                 }
             };
             if !lowered.typeck.inline_fors.is_empty()

@@ -78,9 +78,20 @@ pub(super) const MOST_FIRSTS: u32 = 1024;
 pub(super) fn needed_first(e: &ConstFail) -> Option<LibKey> {
     match e {
         ConstFail::Check { error: CheckFail::Const { key, error, .. }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*key),
-        ConstFail::Body { error: BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }, .. } => Some(*c),
-        ConstFail::Body { error: BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }, .. } => Some(*c),
-        ConstFail::Body { error: BodyError::Const { item, error }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*item),
+        ConstFail::Body { error, .. } => body_needs_first(error),
+        _ => None,
+    }
+}
+
+/// [`needed_first`] of a body that did not lower: the constant its lowering stopped for. Every
+/// maker that lowers a body for a fact of it hands this on as [`ConstFail::Nested`], never as a
+/// refusal: whether the constant already had its value is the order of the work, not the program.
+pub(super) fn body_needs_first(e: &BodyError) -> Option<LibKey> {
+    match e {
+        BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }
+        | BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }
+        | BodyError::Generics { why: Why::NeedConst(c, _), .. } => Some(*c),
+        BodyError::Const { item, error } if matches!(**error, ConstFail::Nested { .. }) => Some(*item),
         _ => None,
     }
 }
