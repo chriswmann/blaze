@@ -2875,8 +2875,51 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 Ok(Val::Mem(p))
             }
-            // A row of the table the evaluator does not compute: refused by its name.
-            other => Err(unsupported(other.entry().name)),
+            // The rows the evaluator does not compute, refused by name. Each is listed, so a new row
+            // must be given an arm or a place here.
+            Intrinsic::VolatileCopyMemory
+            | Intrinsic::VolatileCopyNonoverlappingMemory
+            | Intrinsic::VolatileSetMemory
+            | Intrinsic::WriteBoxViaMove
+            | Intrinsic::VolatileLoad
+            | Intrinsic::VolatileStore
+            | Intrinsic::UnalignedVolatileLoad
+            | Intrinsic::UnalignedVolatileStore
+            | Intrinsic::FaddAlgebraic
+            | Intrinsic::FaddFast
+            | Intrinsic::FdivAlgebraic
+            | Intrinsic::FdivFast
+            | Intrinsic::FmulAlgebraic
+            | Intrinsic::FmulFast
+            | Intrinsic::FremAlgebraic
+            | Intrinsic::FremFast
+            | Intrinsic::FsubAlgebraic
+            | Intrinsic::FsubFast
+            | Intrinsic::AllocShimMarker
+            | Intrinsic::AbortImmediate
+            | Intrinsic::AtomicLoad
+            | Intrinsic::AtomicStore
+            | Intrinsic::AtomicXchg
+            | Intrinsic::AtomicXadd
+            | Intrinsic::AtomicXsub
+            | Intrinsic::AtomicAnd
+            | Intrinsic::AtomicNand
+            | Intrinsic::AtomicOr
+            | Intrinsic::AtomicXor
+            | Intrinsic::AtomicMax
+            | Intrinsic::AtomicMin
+            | Intrinsic::AtomicUmax
+            | Intrinsic::AtomicUmin
+            | Intrinsic::AtomicCxchg
+            | Intrinsic::AtomicCxchgWeak
+            | Intrinsic::AtomicFence
+            | Intrinsic::AtomicSingleThreadFence
+            | Intrinsic::CallerLocation
+            | Intrinsic::CatchUnwind
+            | Intrinsic::FloatToIntUnchecked
+            | Intrinsic::PtrMask
+            | Intrinsic::VaArg
+            | Intrinsic::Simd(_) => Err(unsupported(i.entry().name)),
         }
     }
 

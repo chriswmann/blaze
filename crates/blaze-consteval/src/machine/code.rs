@@ -1859,6 +1859,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let list = |l: List| body.expr_lists.get(l.range()).ok_or(malformed("a list past `expr_lists`"));
         match task {
             C::Eval(e, mode) => {
+                // The Reference, "Constant promotion": the operand of a promoted `&expr`, or of a
+                // promoted autoref of `e`, is given a `'static` slot, so no statement ends it.
+                if typed.promoted.binary_search_by_key(&e.0, |x| x.0).is_ok() {
+                    let mark = self.reg(cc, Kind::V);
+                    self.emit(code, cc, Op::Mark { dst: mark });
+                    cc.tasks.push(C::Promoted { e, mark });
+                }
                 cc.tasks.push(C::Adjust(e, mode));
                 self.raw(cc, code, e)?;
             }
@@ -2618,13 +2625,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
             }
             Expr::Ref { operand, .. } => {
-                // The Reference, "Constant promotion": the operand is given a `'static` slot, so no
-                // statement ends it (`rows` written into a heap block, each holding a fn's `&[]`).
-                if typed.promoted.binary_search_by_key(&e.0, |x| x.0).is_ok() {
-                    let mark = self.reg(cc, Kind::V);
-                    self.emit(code, cc, Op::Mark { dst: mark });
-                    cc.tasks.push(C::Promoted { e, mark });
-                }
                 cc.tasks.push(C::Ref(e));
                 cc.tasks.push(C::Eval(operand, Mode::Place));
             }

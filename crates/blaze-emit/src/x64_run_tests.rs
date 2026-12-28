@@ -735,6 +735,73 @@ fn bitmask_gives_one_bit_a_lane() {
     }
 }
 
+/// `f(n, w: *mut u128, v: *mut u64)`: `n` rounds of `w = w + w` and `v[k] = v[k] + k` (sixteen of
+/// them, each from `n`), every value a loop parameter and written out at the end.
+/// Each round's new `v`s are made after the old `w` is dead, so they may be kept where it was
+/// when the back edge writes the new `w` there.
+fn wide_loop() -> Func<A> {
+    const K: usize = 16;
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let body = b.create_block(BlockKind::Normal);
+    let done = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (n, pw, pv) = (b.param(Ty::I64), b.param(Ty::PTR), b.param(Ty::PTR));
+    let w = b.load(Ty::I128, Flags::NONE, pw, 0, MemAttrs::default());
+    // One starting value for all: the entry block leaves few homes to reuse before `w`'s.
+    let mut args = [n; K + 2];
+    args[1] = w;
+    b.jump((body, &args));
+    b.begin(body);
+    let left = b.param(Ty::I64);
+    let w = b.param(Ty::I128);
+    let mut v = [left; K];
+    for x in &mut v {
+        *x = b.param(Ty::I64);
+    }
+    let one = b.iconst(Ty::I64, 1);
+    let next_w = b.binary(Op::Add, Flags::NONE, w, w);
+    let next_left = b.binary(Op::Sub, Flags::NONE, left, one);
+    args[0] = next_left;
+    args[1] = next_w;
+    for k in 0..K {
+        let kth = b.iconst(Ty::I64, k as u128);
+        args[k + 2] = b.binary(Op::Add, Flags::NONE, v[k], kth);
+    }
+    let zero = b.iconst(Ty::I64, 0);
+    let more = b.icmp(IntCond::Ne, next_left, zero);
+    b.br(Flags::NONE, more, (body, &args), (done, &[]));
+    b.begin(done);
+    b.store(Flags::NONE, args[1], pw, 0, MemAttrs::default());
+    for k in 0..K {
+        b.store(Flags::NONE, args[k + 2], pv, 8 * k as i32, MemAttrs::default());
+    }
+    b.ret(&[]);
+    b.finish_checked().expect("builds")
+}
+
+/// A loop's back edge that writes a 128-bit parameter's home while another argument is held in
+/// that home (dead since the round's first use) moves both: `pack`'s loop in blaze-columns.
+#[test]
+fn a_back_edge_reads_a_wide_home_before_writing_it() {
+    let exec = placed(&wide_loop());
+    // SAFETY: an emitted System V function of a count and two pointers, no result.
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, *mut u128, *mut u64)>(exec.code_address() as usize) };
+    for rounds in 1..=5u64 {
+        let first: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let mut w = first;
+        let mut v = [0u64; 16];
+        let mut want: [u64; 16] = core::array::from_fn(|_| rounds);
+        for _ in 0..rounds {
+            want = core::array::from_fn(|k| want[k] + k as u64);
+        }
+        f(rounds, &mut w, v.as_mut_ptr());
+        bstd::test::assert_eq!((w, v), (first << rounds, want));
+    }
+}
+
 /// `f(a: i128, b: i128, out)`: `out[k]` the `k`th of `ops` over `a` and `b`, passed in
 /// rdi:rsi and rdx:rcx, the out pointer in r8.
 fn wide_ops(ops: &[Op]) -> Func<A> {

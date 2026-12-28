@@ -243,6 +243,60 @@ enum X64Loc {
     WideSpill(u32),
 }
 
+/// What a spill home holds. A home is given again only to a value of its own kind, whole: any two
+/// homes are the same or share no byte, so a parallel move sees every overlap as an equal
+/// [`X64Loc`], and the general and the vector moves of one edge touch no common byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpillKind {
+    Gpr,
+    Xmm,
+    Wide,
+    Vec128,
+    Vec256,
+    Vec512,
+}
+
+impl SpillKind {
+    /// The 8-byte slots of one home.
+    fn slots(self) -> u32 {
+        match self {
+            SpillKind::Gpr | SpillKind::Xmm => 1,
+            SpillKind::Wide | SpillKind::Vec128 => 2,
+            SpillKind::Vec256 => 4,
+            SpillKind::Vec512 => 8,
+        }
+    }
+}
+
+/// One spill home: its first slot, and the last position of the value now in it.
+struct SpillHome {
+    kind: SpillKind,
+    slot: u32,
+    until: usize,
+}
+
+/// A frame's spill homes.
+struct SpillHomes<'a> {
+    homes: Vec<SpillHome, Alloc<'a>>,
+    /// Slots handed out: the frame's spill area.
+    slots: u32,
+}
+
+impl SpillHomes<'_> {
+    /// The first slot of a home of `kind` for a value living from `start` to `end`: one of that
+    /// kind whose value ended before `start`, else a new one.
+    fn take(&mut self, kind: SpillKind, start: usize, end: usize) -> u32 {
+        if let Some(h) = self.homes.iter_mut().find(|h| h.kind == kind && h.until < start) {
+            h.until = end;
+            return h.slot;
+        }
+        let slot = self.slots;
+        self.slots += kind.slots();
+        self.homes.push(SpillHome { kind, slot, until: end });
+        slot
+    }
+}
+
 /// r10's bits reversed: `bswap`, then nibbles, pairs and bits swapped. Clobbers rcx and r11.
 fn reverse_r10<A: Allocator>(code: &mut Vec<u8, A>) {
     x64::bswap(code, true, R10);
@@ -2229,21 +2283,7 @@ pub(crate) fn emit_sota_x64<'a>(
     let mut gpr_used = [false; 16];
     let mut xmm_used = [false; 16];
     let mut used_callee = [false; 16];
-    let mut spill_busy: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-    let mut num_spills = 0u32;
-
-    let alloc_spill = |busy: &mut Vec<usize, Alloc<'a>>, cnt: &mut u32, start: usize, end: usize| -> u32 {
-        for (idx, until) in busy.iter_mut().enumerate() {
-            if *until < start {
-                *until = end;
-                return u32_of(idx);
-            }
-        }
-        let s = *cnt;
-        *cnt += 1;
-        busy.push(end);
-        s
-    };
+    let mut spills = SpillHomes { homes: Vec::new_in(alloc), slots: 0 };
 
     // Each value with the position its interval starts at: its own, or for a compound's member
     // its compound's, which writes it (1b); a compound itself is not allocated.
@@ -2294,31 +2334,8 @@ pub(crate) fn emit_sota_x64<'a>(
         let weight = at_u32(&use_weight, inst);
 
         if is_wide(inst_ty) {
-            // Two consecutive spill words free from `at` to `end`; a block parameter's are
-            // always fresh, so an edge's copy into them overwrites no other value's home
-            // (emit_edge_x64 copies them first).
-            let busy = &mut spill_busy;
-            let mut found = None;
-            let reuse = view.op(inst) != Op::Param;
-            for idx in (0..busy.len().saturating_sub(1)).filter(|_| reuse) {
-                if at_usize(busy, idx) < at && at_usize(busy, idx + 1) < at {
-                    found = Some(idx);
-                    break;
-                }
-            }
-            let s = match found {
-                Some(idx) => idx,
-                None => {
-                    let idx = busy.len();
-                    busy.push(0);
-                    busy.push(0);
-                    num_spills += 2;
-                    idx
-                }
-            };
-            set_at(busy, s, end);
-            set_at(busy, s + 1, end);
-            set_at(&mut loc_of, inst, X64Loc::WideSpill(u32_of(s)));
+            let s = spills.take(SpillKind::Wide, at, end);
+            set_at(&mut loc_of, inst, X64Loc::WideSpill(s));
             continue;
         }
         let vinfo = is_x64_vec_ty(inst_ty, has_avx2, has_avx512);
@@ -2333,38 +2350,15 @@ pub(crate) fn emit_sota_x64<'a>(
             None => VecW::W128,
         };
         if is_fp_ty(inst_ty).is_some() || is_vec {
-            let alloc_vec_spill = |busy: &mut Vec<usize, Alloc<'a>>, cnt: &mut u32, start: usize, end: usize, slots: usize| -> u32 {
-                if busy.len() >= slots {
-                    for idx in 0..=(busy.len() - slots) {
-                        if (0..slots).all(|k| at_usize(busy, idx + k) < start) {
-                            for k in 0..slots {
-                                set_at(busy, idx + k, end);
-                            }
-                            return u32_of(idx);
-                        }
-                    }
-                }
-                let s = *cnt;
-                *cnt += u32_of(slots);
-                for _ in 0..slots {
-                    busy.push(end);
-                }
-                s
-            };
-            let spill_loc = |busy: &mut Vec<usize, Alloc<'a>>, cnt: &mut u32| -> X64Loc {
-                if is_vec {
-                    match vec_w {
-                        VecW::W512 => X64Loc::Vec512Spill(alloc_vec_spill(busy, cnt, at, end, 8)),
-                        VecW::W256 => X64Loc::Vec256Spill(alloc_vec_spill(busy, cnt, at, end, 4)),
-                        VecW::W128 => X64Loc::VecSpill(alloc_vec_spill(busy, cnt, at, end, 2)),
-                    }
-                } else {
-                    X64Loc::XmmSpill(alloc_spill(busy, cnt, at, end))
-                }
+            let mut spill_loc = || match vec_w {
+                _ if !is_vec => X64Loc::XmmSpill(spills.take(SpillKind::Xmm, at, end)),
+                VecW::W512 => X64Loc::Vec512Spill(spills.take(SpillKind::Vec512, at, end)),
+                VecW::W256 => X64Loc::Vec256Spill(spills.take(SpillKind::Vec256, at, end)),
+                VecW::W128 => X64Loc::VecSpill(spills.take(SpillKind::Vec128, at, end)),
             };
             if crosses_call {
                 // SysV ABI has no callee-saved XMM/YMM/ZMM registers: spill cleanly across calls.
-                set_at(&mut loc_of, inst, spill_loc(&mut spill_busy, &mut num_spills));
+                set_at(&mut loc_of, inst, spill_loc());
             } else {
                 let h = at_u8(&hint, inst);
                 let chosen = if h != u8::MAX && !at_bool(&xmm_used, to_idx(h)) && h < 14 {
@@ -2377,7 +2371,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     set_at(&mut xmm_used, to_idx(r), true);
                     active_xmm.push(ActiveX64 { end, reg: r, inst, at, weight });
                 } else {
-                    set_at(&mut loc_of, inst, spill_loc(&mut spill_busy, &mut num_spills));
+                    set_at(&mut loc_of, inst, spill_loc());
                 }
             }
         } else {
@@ -2422,7 +2416,7 @@ pub(crate) fn emit_sota_x64<'a>(
                 }
                 if let Some((vidx, _, _)) = victim_best {
                     let victim = active_gpr.remove_swap(vidx);
-                    let s = alloc_spill(&mut spill_busy, &mut num_spills, victim.at, victim.end);
+                    let s = spills.take(SpillKind::Gpr, victim.at, victim.end);
                     set_at(&mut loc_of, victim.inst, X64Loc::GprSpill(s));
                     set_at(&mut loc_of, inst, X64Loc::Gpr(victim.reg));
                     if is_cs(victim.reg) {
@@ -2430,7 +2424,7 @@ pub(crate) fn emit_sota_x64<'a>(
                     }
                     active_gpr.push(ActiveX64 { end, reg: victim.reg, inst, at, weight });
                 } else {
-                    let s = alloc_spill(&mut spill_busy, &mut num_spills, at, end);
+                    let s = spills.take(SpillKind::Gpr, at, end);
                     set_at(&mut loc_of, inst, X64Loc::GprSpill(s));
                 }
             }
@@ -2488,7 +2482,7 @@ pub(crate) fn emit_sota_x64<'a>(
             saved_cs.push(r);
         }
     }
-    let raw_frame = u64::try_from(spill_base).unwrap_or(0) + u64::from(num_spills) * 8;
+    let raw_frame = u64::try_from(spill_base).unwrap_or(0) + u64::from(spills.slots) * 8;
     let has_calls = !call_pos.is_empty();
     let stacked_params = entry_stack > 0;
     let needs_frame = has_calls || !saved_cs.is_empty() || raw_frame > 0 || stacked_params;
@@ -2770,20 +2764,6 @@ pub(crate) fn emit_sota_x64<'a>(
         gpr_m.clear();
         xmm_m.clear();
         cw.clear();
-        // 128-bit arguments first, through r10, into their parameters' fresh homes: no other
-        // value's home is written, and no source is yet overwritten by the moves after.
-        for k in 0..alen {
-            if let X64Loc::WideSpill(d) = at_loc(&loc_of, tp.start + k) {
-                let sv = at_u32(view.extra, astart + k);
-                let X64Loc::WideSpill(s) = at_loc(&loc_of, to_idx(sv)) else {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(sv), what: "an x86-64 i128 edge argument without its home" });
-                };
-                for w in [0, 8] {
-                    x64::load_disp(buf, 8, R10, RSP, spill_off(spill_base, s) + w);
-                    x64::store_disp(buf, 8, R10, RSP, spill_off(spill_base, d) + w);
-                }
-            }
-        }
         for k in 0..alen {
             let dst = at_loc(&loc_of, tp.start + k);
             if dst == X64Loc::None {
@@ -2804,8 +2784,21 @@ pub(crate) fn emit_sota_x64<'a>(
                         gpr_m.push((dst, src));
                     }
                 }
-                X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) => xmm_m.push((dst, src)),
-                X64Loc::WideSpill(_) => {}
+                X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) => {
+                    if src == X64Loc::None {
+                        return Err(TierError::Refused { tier: TIER, inst: Some(sv), what: "an x86-64 vector-register edge argument without its home" });
+                    }
+                    xmm_m.push((dst, src));
+                }
+                // The home's two words, in the one parallel move: a word may be the source of
+                // another argument, as any slot may.
+                X64Loc::WideSpill(d) => {
+                    let X64Loc::WideSpill(s) = src else {
+                        return Err(TierError::Refused { tier: TIER, inst: Some(sv), what: "an x86-64 i128 edge argument without its home" });
+                    };
+                    gpr_m.push((X64Loc::GprSpill(d), X64Loc::GprSpill(s)));
+                    gpr_m.push((X64Loc::GprSpill(d + 1), X64Loc::GprSpill(s + 1)));
+                }
                 X64Loc::None => {}
             }
         }

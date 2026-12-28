@@ -1972,13 +1972,23 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   `unchecked_rem` (`checked_div`, `div_ceil`), `three_way_compare` (`signum`), `size_of_val`,
   `align_of_val`, `slice_get_unchecked`, `forget`. Harness program: `library-calls-in-constants`.
   Still refused: `caller_location` (`Location::caller()` in a constant), `size_of_val` of a struct
-  ending in an unsized field, the `f*_algebraic` and atomic ones. A check that every table row whose
-  core fn is `const` has an arm in blaze-consteval would have caught all of them; none exists.
+  ending in an unsized field, the `f*_algebraic` and atomic ones. The evaluator's match now lists
+  every row it does not compute (no `other =>`), so a new row is a compile error there.
 - **Fixed: a promoted `&[..]` in a constant ended with the statement that made it.** Written into a
   heap block inside a loop, it was dangling after the loop. The evaluator now reads
-  `Checked::promoted`; an autoref the checker promotes is not covered yet.
+  `Checked::promoted`, for a written `&` and an autoref.
 - **Built: `type_name` of a pattern type**, as the pinned nightly spells it
   (`pattern_type!(u32 is 0..=999999999)`): `{:?}` of a `Duration` or a `NonZero` reads its base from it.
 - **Gap: `pattern_type!(..)` written as a type argument in a body** (`type_name::<pattern_type!(u32
   is 1..)>()`): the check stops with an unknown type. blaze-text's
   `debug_form_reads_a_pattern_type_by_its_name` is not run under blaze for it; its other 30 tests pass.
+- **A loop's back edge wrote a 128-bit value over a word it had still to read (2026-12-28,
+  fixed).** The x86-64 selector copied an edge's 128-bit arguments first, taking a parameter's
+  home for one no other value could be in. It is given again once the parameter is dead, so
+  another argument of the same edge could be there. blaze-columns' `pack` did this, and the
+  first blaze built by blaze wrote no crate's items record. A 128-bit argument's two words are
+  now in the one parallel move, and a spill home is given again only to its own kind
+  (`SpillKind`), so two homes are the same or share no byte. A vector edge argument without a
+  home, dropped in silence before, is refused by name. A stricter check that would have caught
+  it: a verifier that replays each edge's moves over symbolic slots and compares the answers
+  with the parameters.
