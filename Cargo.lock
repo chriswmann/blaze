@@ -1555,6 +1555,7 @@ dependencies = [
  "blaze-inproc",
  "blaze-launch",
  "blaze-launch-rt",
+ "blaze-lex",
  "blaze-lir",
  "blaze-lower",
  "blaze-manifest",

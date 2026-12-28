@@ -1,0 +1,5 @@
+[package]
+name = "statics-shared-with-block-impls"
+version = "0.1.0"
+edition = "2021"
+[workspace]

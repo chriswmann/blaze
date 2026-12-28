@@ -62,14 +62,72 @@ fn call3(exec: &Executable, a: u64, b: u64, c: u64) -> u64 {
     f(a, b, c)
 }
 
-/// `memcpy` copies exactly `len` bytes for every length 0..=70 (the bytes past them untouched),
+/// The lengths the bulk operations are run at: every one to past 128, where each way of copying
+/// hands over to the next, and those around the string instructions' least.
+fn bulk_lengths() -> impl Iterator<Item = usize> {
+    (0..=150).chain(500..=530).chain([1000, 4096])
+}
+
+/// [`bulk_then_dst`] of the constant `len` bytes (and, for a fill, the constant `byte`).
+fn bulk_const_then_dst(op: Op, byte: Option<u8>, len: usize) -> Func<A> {
+    let mut b = Builder::<A, Full>::new_in(64, heap());
+    let second = if op == Op::Memset { Ty::I8 } else { Ty::PTR };
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(second)], &[Param::of(Ty::PTR)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (dst, given) = (b.param(Ty::PTR), b.param(second));
+    let src = match byte {
+        Some(byte) => b.iconst(Ty::I8, u128::from(byte)),
+        None => given,
+    };
+    let len = b.iconst(Ty::I64, len as u128);
+    b.bulk(op, Flags::NONE, dst, src, len, MemAttrs::default());
+    b.ret(&[dst]);
+    b.finish_checked().expect("builds")
+}
+
+/// `memcpy`, `memmove` and `memset` of each constant length write what those of a run-time length
+/// do, and nothing past it; a `memmove` onto itself shifted by one, both ways.
+#[test]
+fn bulk_operations_of_a_constant_length_write_exactly_their_bytes() {
+    let src: [u8; 160] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+    for len in 0..=150usize {
+        let shown = || show_with(|o| _ = o.str("len ").int(len));
+        for op in [Op::Memcpy, Op::Memmove] {
+            let exec = placed(&bulk_const_then_dst(op, None, len));
+            let (mut got, mut want) = ([0xEEu8; 160], [0xEEu8; 160]);
+            want[..len].copy_from_slice(&src[..len]);
+            let r = call3(&exec, got.as_mut_ptr() as u64, src.as_ptr() as u64, 0);
+            bstd::test::assert_eq!((r, got), (got.as_ptr() as u64, want), shown());
+            if op == Op::Memmove {
+                for (from, to) in [(3, 4), (4, 3)] {
+                    let (mut got, mut want) = (src, src);
+                    want.copy_within(from..from + len, to);
+                    let base = got.as_mut_ptr() as u64;
+                    call3(&exec, base + to as u64, base + from as u64, 0);
+                    bstd::test::assert_eq!(got, want, shown());
+                }
+            }
+        }
+        for byte in [Some(0), Some(0xA5), None] {
+            let exec = placed(&bulk_const_then_dst(Op::Memset, byte, len));
+            let (mut got, mut want) = ([0x11u8; 160], [0x11u8; 160]);
+            want[..len].fill(byte.unwrap_or(0x3C));
+            call3(&exec, got.as_mut_ptr() as u64, 0x3C, 0);
+            bstd::test::assert_eq!(got, want, shown());
+        }
+    }
+}
+
+/// `memcpy` copies exactly `len` bytes for each of [`bulk_lengths`] (the bytes past them untouched),
 /// and `dst`, held across it, is returned unchanged.
 #[test]
 fn memcpy_copies_exactly_its_bytes() {
     let exec = placed(&bulk_then_dst(Op::Memcpy));
-    let src: [u8; 80] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
-    for len in 0..=70usize {
-        let mut dst = [0xEEu8; 80];
+    let src: [u8; 4200] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+    for len in bulk_lengths() {
+        let mut dst = [0xEEu8; 4200];
         let got = call3(&exec, dst.as_mut_ptr() as u64, src.as_ptr() as u64, len as u64);
         bstd::test::assert_eq!(got, dst.as_ptr() as u64, show_with(|o| _ = o.str("dst survives the copy (len ").int(len).str(")")));
         bstd::test::assert_eq!(&dst[..len], &src[..len], show_with(|o| _ = o.str("the copied bytes (len ").int(len).str(")")));
@@ -78,14 +136,14 @@ fn memcpy_copies_exactly_its_bytes() {
 }
 
 /// `memmove` of a run-time length matches `copy_within` for overlap in both directions and none,
-/// every length 0..=70 and shift 1..=9, the bytes outside untouched; `dst` survives.
+/// each of [`bulk_lengths`] and shift 1..=20, the bytes outside untouched; `dst` survives.
 #[test]
 fn memmove_matches_copy_within_both_ways() {
     let exec = placed(&bulk_then_dst(Op::Memmove));
-    for len in 0..=70usize {
-        for shift in 1..=9usize {
+    for len in bulk_lengths() {
+        for shift in 1..=20usize {
             for forward in [true, false] {
-                let fresh: [u8; 100] = core::array::from_fn(|i| i as u8);
+                let fresh: [u8; 4200] = core::array::from_fn(|i| i as u8);
                 let (src_at, dst_at) = if forward { (20, 20 + shift) } else { (20 + shift, 20) };
                 let mut want = fresh;
                 want.copy_within(src_at..src_at + len, dst_at);
@@ -1186,12 +1244,12 @@ fn signed_saturation_matches_rust() {
     }
 }
 
-/// `memset` fills exactly `len` bytes with the byte for every length 0..=70, and `dst` survives.
+/// `memset` fills exactly `len` bytes with the byte for each of [`bulk_lengths`], and `dst` survives.
 #[test]
 fn memset_fills_exactly_its_bytes() {
     let exec = placed(&bulk_then_dst(Op::Memset));
-    for len in 0..=70usize {
-        let mut dst = [0x11u8; 80];
+    for len in bulk_lengths() {
+        let mut dst = [0x11u8; 4200];
         let got = call3(&exec, dst.as_mut_ptr() as u64, 0xA5, len as u64);
         bstd::test::assert_eq!(got, dst.as_ptr() as u64, show_with(|o| _ = o.str("dst survives the fill (len ").int(len).str(")")));
         assert!(dst[..len].iter().all(|&b| b == 0xA5), "the filled bytes (len {len})");

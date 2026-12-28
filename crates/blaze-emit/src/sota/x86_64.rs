@@ -33,7 +33,7 @@ use super::enc_x64::{
 use super::isel::{place_data_row, resolve_c_routine, resolve_outside};
 use super::layout::compute_block_layout;
 use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
-use super::x64_float;
+use super::{x64_copy, x64_float};
 use super::release_opts::{ArgRegs, MagicUdiv64, compute_magic_udiv64, detect_tail_calls};
 
 const TIER: TierName = TierName::Sota;
@@ -2111,6 +2111,18 @@ pub(crate) fn emit_sota_x64<'a>(
                         let len_v = to_idx(at_u32(view.extra, at + 2));
                         if at_opt(&const_u64, len_v).is_some_and(|n| n <= SOTA_X64_MEMMOVE_INLINE_MOST) {
                             inc_u32(&mut imm_uses, len_v);
+                        }
+                    }
+                    Op::Memcpy | Op::Memset => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let (second, len_v) = (to_idx(at_u32(view.extra, at + 1)), to_idx(at_u32(view.extra, at + 2)));
+                        if at_opt(&const_u64, len_v).is_some_and(|n| n <= x64_copy::INLINE_MOST) {
+                            if op == Op::Memcpy {
+                                inc_u32(&mut imm_uses, len_v);
+                            } else if at_opt(&const_u64, second).is_some() {
+                                inc_u32(&mut imm_uses, len_v);
+                                inc_u32(&mut imm_uses, second);
+                            }
                         }
                     }
                     _ => {}
@@ -4771,42 +4783,32 @@ pub(crate) fn emit_sota_x64<'a>(
                         }
                     }
                 }
-                Op::Memcpy | Op::Memset => {
-                    // `rep movsb` / `rep stosb` for any length. Every operand is read first, while
-                    // `rsp` still addresses the spill slots: the length into `xmm14`, the source
-                    // (or the fill byte) into `r11`, the destination into `r10`. Then `rdi`, `rsi`
-                    // (`rax` for a fill) and `rcx` are saved below `rsp` (free: a function with
-                    // spills has a frame, a frameless leaf has no spills), loaded from the
-                    // scratches, the string instruction runs, and they are restored.
+                Op::Memset => {
                     let at = to_idx(at_u32(view.data, inst));
-                    let dst_v = at_u32(view.extra, at);
-                    let src_v = at_u32(view.extra, at + 1);
-                    let len_v = at_u32(view.extra, at + 2);
-                    let rlen = load_gpr(&mut code, len_v, R11)?;
-                    x64::mov_gpr_to_xmm(&mut code, true, XMM14, rlen);
-                    let rsrc = load_gpr(&mut code, src_v, R11)?;
-                    if rsrc != R11 {
-                        x64::mov_rr(&mut code, true, R11, rsrc);
-                    }
-                    let rdst = load_gpr(&mut code, dst_v, R10)?;
-                    if rdst != R10 {
-                        x64::mov_rr(&mut code, true, R10, rdst);
-                    }
-                    let second = if op == Op::Memcpy { RSI } else { RAX };
-                    x64::push_r64(&mut code, RDI);
-                    x64::push_r64(&mut code, second);
-                    x64::push_r64(&mut code, RCX);
-                    x64::mov_rr(&mut code, true, RDI, R10);
-                    x64::mov_rr(&mut code, true, second, R11);
-                    x64::mov_xmm_to_gpr(&mut code, true, RCX, XMM14);
-                    if op == Op::Memcpy {
-                        x64::rep_movsb(&mut code);
+                    let (dst_v, byte_v, len_v) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
+                    let constant = at_opt(&const_u64, to_idx(len_v)).filter(|&n| n <= x64_copy::INLINE_MOST).zip(at_opt(&const_u64, to_idx(byte_v)));
+                    if let Some((len, byte)) = constant {
+                        let rdst = load_gpr(&mut code, dst_v, R10)?;
+                        // The byte is the value's low eight bits.
+                        x64_copy::fill_const(&mut code, rdst, byte.to_le_bytes()[0], i32_of(len));
                     } else {
-                        x64::rep_stosb(&mut code);
+                        // Operands first, while `rsp` still addresses the spill slots: the length
+                        // into `xmm15`. Then `rcx` is saved below `rsp` (free: a function with
+                        // spills has a frame, a frameless leaf has no spills).
+                        let rlen = load_gpr(&mut code, len_v, R11)?;
+                        x64::mov_gpr_to_xmm(&mut code, true, XMM15, rlen);
+                        let rbyte = load_gpr(&mut code, byte_v, R11)?;
+                        if rbyte != R11 {
+                            x64::mov_rr(&mut code, true, R11, rbyte);
+                        }
+                        let rdst = load_gpr(&mut code, dst_v, R10)?;
+                        if rdst != R10 {
+                            x64::mov_rr(&mut code, true, R10, rdst);
+                        }
+                        x64::push_r64(&mut code, RCX);
+                        x64_copy::fill(&mut code, |code| x64::mov_xmm_to_gpr(code, true, RCX, XMM15));
+                        x64::pop_r64(&mut code, RCX);
                     }
-                    x64::pop_r64(&mut code, RCX);
-                    x64::pop_r64(&mut code, second);
-                    x64::pop_r64(&mut code, RDI);
                 }
                 Op::UaddSat | Op::UsubSat => {
                     // The operation, then `sbb r11, r11` turns its carry into a mask: all ones
@@ -5130,58 +5132,38 @@ pub(crate) fn emit_sota_x64<'a>(
                     x64::pop_r64(&mut code, RDI);
                     put_gpr(&mut code, u32_of(inst), R10)?;
                 }
-                Op::Memmove
+                Op::Memcpy | Op::Memmove
                     if !at_opt(&const_u64, to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 2)))
                         .is_some_and(|n| n <= SOTA_X64_MEMMOVE_INLINE_MOST) =>
                 {
-                    // `memmove` of any other length: `rep movsb` forward when `dst - src` (as an
-                    // unsigned number) is at least `len` (no byte is read after it is written),
-                    // else backward from the last byte (`std`, then `cld`: the flag is clear again
-                    // before any call, System V). Operands read first, as for `memcpy`.
                     let at = to_idx(at_u32(view.data, inst));
-                    let dst_v = at_u32(view.extra, at);
-                    let src_v = at_u32(view.extra, at + 1);
-                    let len_v = at_u32(view.extra, at + 2);
-                    let rlen = load_gpr(&mut code, len_v, R11)?;
-                    x64::mov_gpr_to_xmm(&mut code, true, XMM14, rlen);
-                    let rsrc = load_gpr(&mut code, src_v, R11)?;
-                    if rsrc != R11 {
-                        x64::mov_rr(&mut code, true, R11, rsrc);
+                    let (dst_v, src_v, len_v) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
+                    let constant = at_opt(&const_u64, to_idx(len_v)).filter(|&n| op == Op::Memcpy && n <= x64_copy::INLINE_MOST);
+                    if let Some(len) = constant {
+                        let rdst = load_gpr(&mut code, dst_v, R10)?;
+                        let rsrc = load_gpr(&mut code, src_v, R11)?;
+                        x64_copy::copy_const(&mut code, rdst, rsrc, i32_of(len));
+                    } else {
+                        // Operands first, while `rsp` still addresses the spill slots; then `rcx`
+                        // is saved below `rsp`, as for `memset`.
+                        let rlen = load_gpr(&mut code, len_v, R11)?;
+                        x64::mov_gpr_to_xmm(&mut code, true, XMM14, rlen);
+                        let rsrc = load_gpr(&mut code, src_v, R11)?;
+                        if rsrc != R11 {
+                            x64::mov_rr(&mut code, true, R11, rsrc);
+                        }
+                        let rdst = load_gpr(&mut code, dst_v, R10)?;
+                        if rdst != R10 {
+                            x64::mov_rr(&mut code, true, R10, rdst);
+                        }
+                        x64::push_r64(&mut code, RCX);
+                        x64::mov_xmm_to_gpr(&mut code, true, RCX, XMM14);
+                        x64_copy::copy(&mut code, op == Op::Memmove);
+                        x64::pop_r64(&mut code, RCX);
                     }
-                    let rdst = load_gpr(&mut code, dst_v, R10)?;
-                    if rdst != R10 {
-                        x64::mov_rr(&mut code, true, R10, rdst);
-                    }
-                    x64::push_r64(&mut code, RDI);
-                    x64::push_r64(&mut code, RSI);
-                    x64::push_r64(&mut code, RCX);
-                    x64::mov_rr(&mut code, true, RDI, R10);
-                    x64::mov_rr(&mut code, true, RSI, R11);
-                    x64::mov_xmm_to_gpr(&mut code, true, RCX, XMM14);
-                    // r10 = dst - src; forward when r10 >= len (unsigned).
-                    x64::alu_rr(&mut code, true, 0x29, R10, RSI);
-                    x64::alu_rr(&mut code, true, 0x39, R10, RCX);
-                    let forward = x64::jcc_rel32(&mut code, Cc::Ae);
-                    // Backward: rsi, rdi to the last byte of each.
-                    x64::alu_rr(&mut code, true, 0x01, RSI, RCX);
-                    x64::alu_ri(&mut code, true, 5, RSI, 1);
-                    x64::alu_rr(&mut code, true, 0x01, RDI, RCX);
-                    x64::alu_ri(&mut code, true, 5, RDI, 1);
-                    x64::std_flag(&mut code);
-                    x64::rep_movsb(&mut code);
-                    x64::cld(&mut code);
-                    let done = x64::jmp_rel32(&mut code);
-                    let here = code.len();
-                    patch_rel32(&mut code, forward, here);
-                    x64::rep_movsb(&mut code);
-                    let here = code.len();
-                    patch_rel32(&mut code, done, here);
-                    x64::pop_r64(&mut code, RCX);
-                    x64::pop_r64(&mut code, RSI);
-                    x64::pop_r64(&mut code, RDI);
                 }
-                Op::Memmove => {
-                    // Overlap-safe inline `memmove` for constant `len <= 32 B`: load ALL source bytes
+                Op::Memcpy | Op::Memmove => {
+                    // Overlap-safe inline `memmove` (and `memcpy`) for constant `len <= 32 B`: load ALL source bytes
                     // first (into `XMM14`/`XMM15` or `R11`), then store ALL bytes to `dst` second!
                     let at = to_idx(at_u32(view.data, inst));
                     let dst_v = at_u32(view.extra, at);

@@ -49,6 +49,7 @@ pub mod module;
 mod regalloc;
 mod release_opts;
 pub mod sme2;
+mod x64_copy;
 mod x64_float;
 mod x86_64;
 

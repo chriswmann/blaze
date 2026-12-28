@@ -1,0 +1,6 @@
+drops 4
+declared after 6 true true
+two of one name true true true 2 1
+in a nested function 1 3 5
+by a macro 1 1
+thread local 2 4

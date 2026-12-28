@@ -161,6 +161,13 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
                     }
                     None => return self.gap(Gap::Local(LocalGap { item: row.key, form: row.kind.unplaced(), range: row.range })),
                 },
+                // A `fn`, `const` or `static` its block's module declares is that item: the one key
+                // a method of an impl in the block names it by too ([`Locals::keep`]).
+                LocalKind::Fn | LocalKind::Const | LocalKind::Static if let Some(m) = row.module => {
+                    at_module = m;
+                    local_type = Some(row);
+                    None
+                }
                 LocalKind::Fn | LocalKind::Const if self.store.fns.contains_key(&k) => Some(if row.kind == LocalKind::Fn { Def::Fn(k) } else { Def::Const(k) }),
                 LocalKind::Fn | LocalKind::Const | LocalKind::Static if !self.store.fns.contains_key(&k) => return self.fill(Fill::Store(Want::Fn(row.key))),
                 LocalKind::Static => match self.store.statics.get(&k) {

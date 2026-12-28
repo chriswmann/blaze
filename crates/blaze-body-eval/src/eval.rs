@@ -2391,7 +2391,10 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                     Origin::Static(s) => DataTarget::Static(s),
                     Origin::Fn(i) => DataTarget::Fn(i),
                     Origin::Vtable(v) => DataTarget::Vtable(v),
-                    Origin::Data | Origin::Local => {
+                    Origin::Heap { global: false } => {
+                        return Err(Refusal::ConstHeap { what: "the constant's value points to a `const_allocate` block that was not made global" }.into());
+                    }
+                    Origin::Data | Origin::Local | Origin::Heap { global: true } => {
                         let _ = self.mem.bytes(to)?;
                         let n = match order.iter().position(|&x| x == to) {
                             Some(n) => n,

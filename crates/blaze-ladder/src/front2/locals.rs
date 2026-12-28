@@ -27,6 +27,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey as LibKey;
+use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_lower::{Range, RowIdx, ScopeId, View};
 use blaze_mem::Frame;
 use blaze_own::Alloc;
@@ -217,7 +218,8 @@ pub struct Row<'n> {
     /// the body's own text: its block's module in the names library, which binds its name
     /// (checked when kept). A path that names the item is resolved AT this module by the one
     /// name solver, whose answer carries the item's one key (the library's). `None`: the
-    /// library made no such module ([`LocalKind::unplaced`]); for every other kind, unused.
+    /// library made no such module ([`LocalKind::unplaced`]). For a `fn`, `const` or
+    /// `static` that module declares too, the module, for the same reason; else unused.
     pub module: Option<LibKey>,
 }
 
@@ -855,6 +857,15 @@ impl<'n> Locals<'n> {
                         }
                         b = nested.blocks[here as usize].parent;
                     }
+                } else if matches!(kind, LocalKind::Fn | LocalKind::Const | LocalKind::Static)
+                    && let Some(m) = table.at(s as u32).and_then(|a| a.own())
+                    && Self::twin_in(names, m, name, text).is_some()
+                {
+                    // One item, one key: a method of an impl in the block reads it as the
+                    // module's item, so the body does too. A `static` is one place in memory,
+                    // whoever names it, and so is one in a block's `fn` or `const`
+                    // (`thread_local!` writes a `const` holding one).
+                    in_module = Some(m);
                 }
                 rows.push(Row { scope: s as u32, kind, name, key: parent, range, path: &[], abs: false, first_mark: None, module: in_module });
                 // The key: derived from the body's, by kind, name and ordinal among the rows
@@ -1127,14 +1138,19 @@ impl<'n> Locals<'n> {
             return None;
         }
         let name = self.bodies.get(&h.enclosing)?.rows.iter().find(|r| r.key == h.lib)?.name;
+        Self::twin_in(names, h.names_at, name, text)
+    }
+
+    /// The value item `name` that the block module `module` declares itself with the text `text`.
+    fn twin_in<S: NamesSource<'n>>(names: S, module: LibKey, name: &str, text: &str) -> Option<LibKey> {
         let segments = [name];
         let written = blaze_scope::names::Written { kind: blaze_surface::PathKind::Plain, segments: &segments };
-        let found = names.walk(h.names_at, blaze_surface::Namespace::Values, written).ok()?.whole(1)?;
+        let found = names.walk(module, blaze_surface::Namespace::Values, written).ok()?.whole(1)?;
         let it = names.text_of(found.key)?;
         // `blaze-file-items::nested::scan` skips leading comments (`///`, `/**`, `//`, `/*`) when
         // slicing `NestedItem::range`, whereas `blaze-lower`'s parser `FN`/`CONST`/`STATIC` node
         // includes leading doc comments (e.g. `std::sys::process::unix::<impl Command>::posix_spawn::get_posix_spawn_addchdir`).
-        (it.module == h.names_at && same_item_text(strip_leading_trivia(it.text), strip_leading_trivia(text))).then_some(found.key)
+        (it.module == module && same_item_text(strip_leading_trivia(it.text), strip_leading_trivia(text))).then_some(found.key)
     }
 
     /// The `(body, scope)` at which an AST node of `owner` with lowered block scope `scope` stands:
@@ -1314,21 +1330,39 @@ fn strip_leading_trivia(mut s: &str) -> &str {
     }
 }
 
-/// Whether the names library's text of an item and the body lowering's are of one item. In an
-/// expansion's text the lowering keeps `$crate` as written (blaze-expand body.rs `body_words`)
-/// and the library writes `crate` with a mark (blaze-scope resolve.rs `render_with`); every other
-/// word is the same. bitvec's `bits!`: `static DATA: .. = $crate::bitarr!(const ..);`.
+/// The words of `text`, without its whitespace and comments.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut at = 0;
+    tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE).filter_map(move |token| {
+        let word = text.get(at..at + token.len as usize)?;
+        at += token.len as usize;
+        (!matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. })).then_some(word)
+    })
+}
+
+/// Whether the names library's text of an item and the body lowering's are of one item: the same
+/// words. In an expansion's text the lowering puts a space between any two words and keeps
+/// `$crate` as written (blaze-expand body.rs `body_words`); the library keeps a macro argument's
+/// own spacing and writes `crate` with a mark (blaze-scope resolve.rs `render_with`). bitvec's
+/// `bits!`: `static DATA: .. = $crate::bitarr!(const ..);`; std's `thread_local!`:
+/// `const SEEN: $crate::thread::LocalKey<Cell<u32>> = ..`.
 fn same_item_text(library: &str, lowered: &str) -> bool {
-    let (mut library, mut lowered) = (library.as_bytes(), lowered.as_bytes());
-    loop {
-        let same = library.iter().zip(lowered).take_while(|(a, b)| a == b).count();
-        library = &library[same..];
-        lowered = &lowered[same..];
-        match lowered.strip_prefix(b"$") {
-            Some(rest) if rest.starts_with(b"crate") && library.starts_with(b"crate") => lowered = rest,
-            _ => return library.is_empty() && lowered.is_empty(),
+    if library == lowered {
+        return true;
+    }
+    // By their bytes, not word by word: `x.0.1` and `x . 0 . 1` are cut into other words.
+    let mut library = words(library).flat_map(str::bytes);
+    let mut lowered = words(lowered).peekable();
+    while let Some(word) = lowered.next() {
+        // A library `$` is only a `$` the lowering has too: its `$crate` is `crate`.
+        if word == "$" && lowered.peek() == Some(&"crate") {
+            continue;
+        }
+        if !word.bytes().all(|b| library.next() == Some(b)) {
+            return false;
         }
     }
+    library.next().is_none()
 }
 
 #[cfg(test)]
@@ -1336,11 +1370,13 @@ fn same_item_text(library: &str, lowered: &str) -> bool {
 fn an_item_is_its_twin_when_only_its_dollar_crates_differ() {
     assert!(same_item_text("static D: crate :: A = crate :: m ! (1);", "static D: $crate :: A = $crate :: m ! (1);"));
     assert!(same_item_text("static D: &str = \"$crate\";", "static D: &str = \"$crate\";"));
+    assert!(same_item_text("const S : crate :: K <Cell<u32> > = f(x.0.1) ;", "const S : $crate :: K < Cell < u32 > > = f ( x . 0 . 1 ) ;"));
     for (library, lowered) in [
         ("static D: A = 1;", "static D: A = 2;"),
         ("static D: A = crate :: m;", "static D: A = $crate :: n;"),
         ("static D: $crate :: A;", "static D: crate :: A;"),
         ("static D: crate :: A", "static D: $crate :: A;"),
+        ("static D: &str = \"a b\";", "static D: &str = \"ab\";"),
     ] {
         assert!(!same_item_text(library, lowered), "{library} / {lowered}");
     }

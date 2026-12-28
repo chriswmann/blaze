@@ -1992,3 +1992,29 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   home, dropped in silence before, is refused by name. A stricter check that would have caught
   it: a verifier that replays each edge's moves over symbolic slots and compares the answers
   with the parameters.
+
+- **Fixed (2026-12-28): a block's `static` had two keys, so two copies.** A body reached it by its
+  own row and a method of an `impl` in the block by the block's module, so a counter written by one
+  was read as 0 by the other; `thread_local!` in a block likewise. A block's `fn`, `const` or
+  `static` that its module also declares is now resolved at the module by both
+  (`front2/locals.rs` `twin_in`). Proof: `harness/programs/statics-shared-with-block-impls` (five of
+  six lines wrong before); `blaze test crates/blaze-own` 219 of 223 before, 223 after.
+  `crates/blaze-ladder/tests/local_statics.rs` holds the same cases but can run them only on
+  AArch64 (the runner's trap context).
+- **Fixed (2026-12-28): every x86-64 `memcpy` and `memset` was `rep movsb`/`rep stosb`,** 16-byte
+  struct copies included, each costing tens of cycles to start. `sota/x64_copy.rs` writes constant
+  lengths to 128 in line and starts a string instruction only from 512 bytes; `memmove` goes by
+  16-byte steps both ways. `blaze test crates/blaze-columns`: 26 of 30 before (four killed at 60 s),
+  29 after. **Open (P0 by rule 16):** `enc::tests::integer_columns_decode_to_their_values` still
+  passes 60 s where cargo's dev build takes under 1.5 s. 25 samples fall in many small functions'
+  prologues and in 24-byte copies between their frames: nothing is inlined and values go through
+  memory. Not traced further.
+- **Open: `blaze test crates/blaze-int` ends as a hang in type checking** (rule 18's deadline): a
+  constant's `check_body` over a very large macro-written body, in `Machine::normalize_aliases` and
+  `Responses::apply`, called from `expected_inputs` for each call.
+- **Open: one blaze-hash test that starts its own executable** finds no output line from it under
+  `blaze test` (71 of 72 pass).
+- **Mistake (2026-12-28): a variant added to `blaze_consteval::mem::Origin` left
+  `blaze-body-eval` uncompiled for some commits.** Only blaze-ladder's tests depend on it, and the
+  check run before each commit was `-p blaze-cli`. The check before a commit must name every
+  dependent of the crate changed, dev-dependencies included (the `changed` script does).

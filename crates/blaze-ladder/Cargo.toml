@@ -34,6 +34,7 @@ blaze-std.workspace = true
 blaze-manifest = { workspace = true, default-features = false }
 # `outline`: each file's items, and the parser's events for bodies and signatures.
 blaze-file-items.workspace = true
+blaze-lex.workspace = true
 blaze-surface.workspace = true
 # The impl tables' lookups (front2/buckets/records.rs, end-state.md D157): `candidates_in` over the
 # records blaze-surface writes.

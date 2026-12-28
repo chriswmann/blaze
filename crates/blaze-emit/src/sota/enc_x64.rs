@@ -895,16 +895,6 @@ pub(crate) fn mov_fs0<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg) {
     buf.extend_from_slice(&0i32.to_le_bytes());
 }
 
-/// `std` (`FD`): string instructions move downward until `cld`.
-pub(crate) fn std_flag<A: Allocator>(buf: &mut Vec<u8, A>) {
-    buf.push(0xfd);
-}
-
-/// `cld` (`FC`): string instructions move upward again, as System V requires across calls.
-pub(crate) fn cld<A: Allocator>(buf: &mut Vec<u8, A>) {
-    buf.push(0xfc);
-}
-
 /// `cvtsi2sd` / `cvtsi2ss xmm, r64` (`F2`/`F3 REX.W 0F 2A /r`): the signed 64-bit integer in
 /// `src` converted to a double / single in `dst`'s low lane, rounded by MXCSR (to nearest).
 pub(crate) fn cvtsi2s<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst: XReg, src: XReg) {
