@@ -2030,3 +2030,18 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   go by `expansion_records::stored_parts`. It was missed because the harness had no program with a
   `build.rs` and compiled scripts were kept from earlier builds: a change to the front end must be
   tried with an empty `~/.blaze/v2/build-script/modules`.
+- **Proven (2026-12-28): blaze builds blaze on x86-64, and the result works.** `blaze build --release
+  -p blaze-cli --bin blaze` of this tree from an empty store: rc 0, 7,292 s, no unbuilt function; a
+  765 MB executable (cargo's: 122 MB). It checks, builds, runs and tests hello-world as the cargo-built
+  one does, about 5 times slower (a cold check 24.6 s against 4.0 s, a release build 88 s against
+  17 s, 4 cores). `blaze-launcher` and `blaze-fact-shim` are built by blaze too.
+- **Fixed (2026-12-28): a small program's stored answer outgrown by a large one was killed for memory
+  in the save.** `blaze-fact-shim` built after `blaze-launcher`: 13.85 GB anonymous. `try_repage` made
+  every page of the new answer before running one; it now makes 1024 at a time, as the ordinary
+  save does. The same build peaks at 4.7 GB and takes 366 s. Oracle: the re-page equals a whole
+  encode byte for byte, with ranges of two pages under test.
+- **Fixed (2026-12-28, not yet measured on blaze): the export placed each call site again in every function
+  it is in line in,** outlining the item's file each time. Two of four stack samples in the last half
+  hour of the self-build were there, on one thread. One map now holds a place per site.
+- **Open (P0 by rule 16): the export's assembly of a large program is one thread's work.** About 35
+  of the self-build's 121 minutes passed there: records decoded, positions placed, symbols named.

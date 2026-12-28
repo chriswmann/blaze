@@ -677,24 +677,48 @@ fn collect_old_entries<'a, 'p>(
     out
 }
 
-fn write_flat_at<'p, 'a>(bufs: &mut [PageBuf<'p, 'a>], page_idx: u32, section: usize, write: impl FnOnce(&mut SVec<'a, u8>)) {
-    let idx = usize::try_from(page_idx).unwrap_or(0);
-    if let Some(buf) = bufs.get_mut(idx) {
-        buf.push_flat(section, write);
+/// The buffers of one range of a re-page's pages, from page `first`: an entry of a page outside it
+/// is neither written nor kept here ([`Changed`] is the same for a save that keeps its bits).
+struct RangeBufs<'p, 'a> {
+    first: u32,
+    bufs: SVec<'a, PageBuf<'p, 'a>>,
+}
+
+impl<'p, 'a> RangeBufs<'p, 'a> {
+    fn new_in(range: core::ops::Range<u32>, alloc: SharedAlloc<'a>) -> RangeBufs<'p, 'a> {
+        let mut bufs = SVec::with_capacity_in(range.len(), alloc);
+        bufs.extend(range.clone().map(|_| PageBuf::new_in(alloc)));
+        RangeBufs { first: range.start, bufs }
+    }
+
+    /// Page `page`'s buffer, when it is one of this range.
+    fn of(&mut self, page: u32) -> Option<&mut PageBuf<'p, 'a>> {
+        self.bufs.get_mut(usize::try_from(page.checked_sub(self.first)?).ok()?)
+    }
+
+    fn flat(&mut self, page: u32, section: usize, write: impl FnOnce(&mut SVec<'a, u8>)) {
+        if let Some(buf) = self.of(page) {
+            buf.push_flat(section, write);
+        }
+    }
+
+    fn dict(&mut self, page_at: u32, section: usize, page: &'p VerifiedPage<'p>, bytes: &'p [u8]) {
+        if let Some(buf) = self.of(page_at) {
+            buf.push_dict(section, page, bytes);
+        }
     }
 }
 
-fn write_dict_at<'p, 'a>(bufs: &mut [PageBuf<'p, 'a>], page_idx: u32, section: usize, page: &'p VerifiedPage<'p>, bytes: &'p [u8]) {
-    let idx = usize::try_from(page_idx).unwrap_or(0);
-    if let Some(buf) = bufs.get_mut(idx) {
-        buf.push_dict(section, page, bytes);
-    }
-}
+/// How many pages [`try_repage`] makes at once: [`DELTA_RANGE_PAGES`]; two under test, so the
+/// oracle that compares a re-page with a whole encode crosses ranges.
+const REPAGE_RANGE_PAGES: u32 = if cfg!(test) { 2 } else { DELTA_RANGE_PAGES };
 
 /// Re-pages `(last, work)` into `new_bits > last.bits` when the answer has outgrown `last.bits`
 /// (for example, a cold workspace starting from a tiny `tool-base` with `bits = 0..2`). Writes
-/// directly into `1 << new_bits` [`PageBuf`]s via sorted 2-way merges without allocating
-/// per-entry intermediate `SVec`s. Returns `Ok(None)` if exact merged sizing still fits `last.bits`.
+/// directly into [`PageBuf`]s via sorted 2-way merges without allocating per-entry intermediate
+/// `SVec`s, [`REPAGE_RANGE_PAGES`] pages at a time, each range's pages run before the next is made:
+/// all at once, a small binary's answer outgrown by blaze-cli's was killed for memory at 13.8 GB
+/// (2026-12-28). Returns `Ok(None)` if exact merged sizing still fits `last.bits`.
 fn try_repage<'a, 'g, F>(
     kept: &Kept<'_>,
     last: &Root<'_>,
@@ -705,7 +729,7 @@ fn try_repage<'a, 'g, F>(
     alloc: SharedAlloc<'a>,
 ) -> Result<Option<Encoded<'a>>, PagesError>
 where
-    F: FnOnce(&[PageJob<'_, '_>]) -> SVec<'a, PageBuilt<'a>>,
+    F: FnMut(&[PageJob<'_, '_>]) -> SVec<'a, PageBuilt<'a>>,
 {
     let mut old_pages: SVec<'a, &VerifiedPage<'_>> = SVec::with_capacity_in(usize::try_from(last.live_pages).unwrap_or(0), alloc);
     if !last.is_radix() {
@@ -932,258 +956,262 @@ where
         return Ok(None);
     }
 
-    let count = 1usize << new_bits;
-    let mut bufs: SVec<'_, PageBuf<'_, 'a>> = SVec::with_capacity_in(count, alloc);
-    for _ in 0..count {
-        bufs.push(PageBuf::new_in(alloc));
-    }
-
-    // 1. ROWS
-    {
-        let mut updates = work.rows.iter().peekable();
-        for &(k, page, old_bytes) in old_rows.iter() {
-            while let Some(&(&name, val)) = updates.peek() && named(name) < k {
-                updates.next();
-                if let Some(row) = val {
-                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
-                }
-            }
-            if let Some(&(&name, val)) = updates.peek() && named(name) == k {
-                updates.next();
-                if let Some(row) = val {
-                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
-                }
-            } else {
-                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), ROWS, page, old_bytes);
-            }
-        }
-        for (&name, val) in updates {
-            if let Some(row) = val {
-                write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
-            }
-        }
-    }
-
-    // 2. CELLS
-    {
-        let mut updates = work.cells.iter().peekable();
-        for &(k, page, old_bytes) in old_cells.iter() {
-            while let Some(&(&id, val)) = updates.peek() && id < k {
-                updates.next();
-                if let Some((digest, moved)) = val {
-                    write_flat_at(&mut bufs, content_page_of(id.of, new_bits), CELLS, |out| {
-                        put_cell_id(out, &id);
-                        put_id(out, digest);
-                        out.extend_from_slice(&moved.0.to_le_bytes());
-                    });
-                }
-            }
-            if let Some(&(&id, val)) = updates.peek() && id == k {
-                updates.next();
-                if let Some((digest, moved)) = val {
-                    write_flat_at(&mut bufs, content_page_of(id.of, new_bits), CELLS, |out| {
-                        put_cell_id(out, &id);
-                        put_id(out, digest);
-                        out.extend_from_slice(&moved.0.to_le_bytes());
-                    });
-                }
-            } else {
-                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), CELLS, page, old_bytes);
-            }
-        }
-        for (&id, val) in updates {
-            if let Some((digest, moved)) = val {
-                write_flat_at(&mut bufs, content_page_of(id.of, new_bits), CELLS, |out| {
-                    put_cell_id(out, &id);
-                    put_id(out, digest);
-                    out.extend_from_slice(&moved.0.to_le_bytes());
-                });
-            }
-        }
-    }
-
-    // 3. OWED_CELLS & 4. OWED_TASKS (complete sets live in `root`)
-    for (id, moved) in root.owed_cells.iter() {
-        write_flat_at(&mut bufs, content_page_of(id.of, new_bits), OWED_CELLS, |out| {
-            put_cell_id(out, id);
-            out.extend_from_slice(&moved.0.to_le_bytes());
-        });
-    }
-    for (&name, plan) in root.owed_tasks.iter() {
-        write_flat_at(&mut bufs, content_page_of(name, new_bits), OWED_TASKS, |out| put_plan(out, plan));
-    }
-
-    // 5. FILES
-    {
-        let mut updates = file_updates.iter().peekable();
-        for &(k, page, old_bytes) in old_files.iter() {
-            while let Some(&(&uk, val)) = updates.peek() && uk < k {
-                updates.next();
-                if let Some(rec) = val {
-                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
-                }
-            }
-            if let Some(&(&uk, val)) = updates.peek() && uk == k {
-                updates.next();
-                if let Some(rec) = val {
-                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
-                }
-            } else {
-                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), FILES, page, old_bytes);
-            }
-        }
-        for (&uk, val) in updates {
-            if let Some(rec) = val {
-                write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
-            }
-        }
-    }
-
-    // 6. CAUSES
-    {
-        let mut updates = cause_updates.iter().peekable();
-        for &(k, page, old_bytes) in old_causes.iter() {
-            while let Some(&(&uk, val)) = updates.peek() && uk < k {
-                updates.next();
-                if let Some((serial, cause)) = val {
-                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
-                }
-            }
-            if let Some(&(&uk, val)) = updates.peek() && uk == k {
-                updates.next();
-                if let Some((serial, cause)) = val {
-                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
-                }
-            } else {
-                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), CAUSES, page, old_bytes);
-            }
-        }
-        for (&uk, val) in updates {
-            if let Some((serial, cause)) = val {
-                write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
-            }
-        }
-    }
-
-    // 7. RECORDS
-    {
-        let mut updates = record_updates.iter().peekable();
-        for &(k, page, old_bytes) in old_records.iter() {
-            while let Some(&(&uk, val)) = updates.peek() && uk < k {
-                updates.next();
-                if let Some(key) = val {
-                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), RECORDS, |out| {
-                        put_name(out, uk.of);
-                        put_id(out, &key.0);
-                    });
-                }
-            }
-            if let Some(&(&uk, val)) = updates.peek() && uk == k {
-                updates.next();
-                if let Some(key) = val {
-                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), RECORDS, |out| {
-                        put_name(out, uk.of);
-                        put_id(out, &key.0);
-                    });
-                }
-            } else {
-                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), RECORDS, page, old_bytes);
-            }
-        }
-        for (&uk, val) in updates {
-            if let Some(key) = val {
-                write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), RECORDS, |out| {
-                    put_name(out, uk.of);
-                    put_id(out, &key.0);
-                });
-            }
-        }
-    }
-
-    // 8. READERS (using one reusable scratch buffer across all changed cells)
-    {
-        let mut scratch: SVec<'a, u8> = SVec::new_in(alloc);
-        let write_merged = |bufs: &mut [PageBuf<'_, 'a>], scratch: &mut SVec<'a, u8>, id: CellId, old: Option<(&VerifiedPage<'_>, &[u8])>, changes: crate::readers::Edits<'_>| {
-            scratch.clear();
-            put_cell_id(scratch, &id);
-            put_u32(scratch, 0);
-            let mut ch = changes.iter().peekable();
-            if let Some((old_page, old_bytes)) = old
-                && let Some(tail) = old_bytes.get(8..)
-            {
-                let old_dicts = old_page.dicts();
-                for chunk in tail.chunks_exact(bep6::IDX) {
-                    let reader = old_dicts.name(view::word(chunk));
-                    while ch.peek().is_some_and(|item| item.0 < reader) {
-                        if let Some((name, true)) = ch.next() { put_name(scratch, name); }
-                    }
-                    if ch.peek().is_some_and(|item| item.0 == reader) {
-                        if let Some((name, true)) = ch.next() { put_name(scratch, name); }
-                    } else {
-                        put_name(scratch, reader);
-                    }
-                }
-            }
-            for (name, add) in ch {
-                if add { put_name(scratch, name); }
-            }
-            let count = (scratch.len() - CELL_ID - 4) / NAME;
-            if count > 0 {
-                let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
-                if let Some(slot) = scratch.get_mut(CELL_ID..CELL_ID + 4) {
-                    slot.copy_from_slice(&count_u32.to_le_bytes());
-                }
-                write_flat_at(bufs, readers_page_of(&id, new_bits), READERS, |out| out.extend_from_slice(scratch));
-            }
-        };
-        let mut updates = work.readers.iter().peekable();
-        for &(k, page, old_bytes) in old_readers.iter() {
-            while let Some(&(id, changes)) = updates.peek() && id < k {
-                updates.next();
-                write_merged(&mut bufs, &mut scratch, id, None, changes);
-            }
-            if let Some(&(id, changes)) = updates.peek() && id == k {
-                updates.next();
-                write_merged(&mut bufs, &mut scratch, id, Some((page, old_bytes)), changes);
-            } else {
-                write_dict_at(&mut bufs, readers_page_of(&k, new_bits), READERS, page, old_bytes);
-            }
-        }
-        for (id, changes) in updates {
-            write_merged(&mut bufs, &mut scratch, id, None, changes);
-        }
-    }
-
     root.bits = new_bits;
     root.bytes = 0;
-    let mut jobs: SVec<'_, PageJob<'_, '_>> = SVec::with_capacity_in(count, alloc);
-    for (index, buf) in bufs.iter().enumerate() {
-        let idx_u32 = u32::try_from(index).unwrap_or(u32::MAX);
-        jobs.push(PageJob { index: idx_u32, bits: new_bits, kind: PageJobKind::Repage { buf } });
-    }
-    let built = match run_pages.take() {
-        Some(run) => run(&jobs),
-        None => SVec::new_in(alloc),
-    };
-    let mut flat_pages = SVec::with_capacity_in(count, alloc);
-    flat_pages.resize(count, Key::default());
-    let mut puts = SVec::with_capacity_in(built.len(), alloc);
-    let mut records = SVec::with_capacity_in(built.len(), alloc);
+    let all_pages = 1u32 << new_bits;
+    let mut flat_pages = SVec::with_capacity_in(usize::try_from(all_pages).unwrap_or(0), alloc);
+    flat_pages.resize(usize::try_from(all_pages).unwrap_or(0), Key::default());
+    let mut puts = SVec::new_in(alloc);
+    let mut records = SVec::new_in(alloc);
     let mut live_pages = 0u32;
     // New pages whose records the caller took as they were built (`PageBuilt::take_put`).
     let mut taken = 0u32;
-    for one in built {
-        if one.changed {
-            root.bytes = root.bytes.checked_add(one.new_len).ok_or(PagesError::Total { page: one.index, field: "page byte count" })?;
-            live_pages = live_pages.saturating_add(1);
-            if let Some(slot) = flat_pages.get_mut(usize::try_from(one.index).unwrap_or(usize::MAX)) {
-                *slot = one.key;
+    let mut start = 0u32;
+    while start < all_pages {
+        let range = start..start.saturating_add(REPAGE_RANGE_PAGES).min(all_pages);
+        start = range.end;
+        let mut bufs = RangeBufs::new_in(range.clone(), alloc);
+
+        // 1. ROWS
+        {
+            let mut updates = work.rows.iter().peekable();
+            for &(k, page, old_bytes) in old_rows.iter() {
+                while let Some(&(&name, val)) = updates.peek() && named(name) < k {
+                    updates.next();
+                    if let Some(row) = val {
+                        bufs.flat(content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
+                    }
+                }
+                if let Some(&(&name, val)) = updates.peek() && named(name) == k {
+                    updates.next();
+                    if let Some(row) = val {
+                        bufs.flat(content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
+                    }
+                } else {
+                    bufs.dict(content_page_of(k.of, new_bits), ROWS, page, old_bytes);
+                }
             }
-            match one.taken {
-                true => taken = taken.saturating_add(1),
-                false => puts.push((one.key, one.bytes)),
+            for (&name, val) in updates {
+                if let Some(row) = val {
+                    bufs.flat(content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row, &work.pool));
+                }
             }
-            records.push((one.key, one.records));
+        }
+
+        // 2. CELLS
+        {
+            let mut updates = work.cells.iter().peekable();
+            for &(k, page, old_bytes) in old_cells.iter() {
+                while let Some(&(&id, val)) = updates.peek() && id < k {
+                    updates.next();
+                    if let Some((digest, moved)) = val {
+                        bufs.flat(content_page_of(id.of, new_bits), CELLS, |out| {
+                            put_cell_id(out, &id);
+                            put_id(out, digest);
+                            out.extend_from_slice(&moved.0.to_le_bytes());
+                        });
+                    }
+                }
+                if let Some(&(&id, val)) = updates.peek() && id == k {
+                    updates.next();
+                    if let Some((digest, moved)) = val {
+                        bufs.flat(content_page_of(id.of, new_bits), CELLS, |out| {
+                            put_cell_id(out, &id);
+                            put_id(out, digest);
+                            out.extend_from_slice(&moved.0.to_le_bytes());
+                        });
+                    }
+                } else {
+                    bufs.dict(content_page_of(k.of, new_bits), CELLS, page, old_bytes);
+                }
+            }
+            for (&id, val) in updates {
+                if let Some((digest, moved)) = val {
+                    bufs.flat(content_page_of(id.of, new_bits), CELLS, |out| {
+                        put_cell_id(out, &id);
+                        put_id(out, digest);
+                        out.extend_from_slice(&moved.0.to_le_bytes());
+                    });
+                }
+            }
+        }
+
+        // 3. OWED_CELLS & 4. OWED_TASKS (complete sets live in `root`)
+        for (id, moved) in root.owed_cells.iter() {
+            bufs.flat(content_page_of(id.of, new_bits), OWED_CELLS, |out| {
+                put_cell_id(out, id);
+                out.extend_from_slice(&moved.0.to_le_bytes());
+            });
+        }
+        for (&name, plan) in root.owed_tasks.iter() {
+            bufs.flat(content_page_of(name, new_bits), OWED_TASKS, |out| put_plan(out, plan));
+        }
+
+        // 5. FILES
+        {
+            let mut updates = file_updates.iter().peekable();
+            for &(k, page, old_bytes) in old_files.iter() {
+                while let Some(&(&uk, val)) = updates.peek() && uk < k {
+                    updates.next();
+                    if let Some(rec) = val {
+                        bufs.flat(content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
+                    }
+                }
+                if let Some(&(&uk, val)) = updates.peek() && uk == k {
+                    updates.next();
+                    if let Some(rec) = val {
+                        bufs.flat(content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
+                    }
+                } else {
+                    bufs.dict(content_page_of(k.of, new_bits), FILES, page, old_bytes);
+                }
+            }
+            for (&uk, val) in updates {
+                if let Some(rec) = val {
+                    bufs.flat(content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
+                }
+            }
+        }
+
+        // 6. CAUSES
+        {
+            let mut updates = cause_updates.iter().peekable();
+            for &(k, page, old_bytes) in old_causes.iter() {
+                while let Some(&(&uk, val)) = updates.peek() && uk < k {
+                    updates.next();
+                    if let Some((serial, cause)) = val {
+                        bufs.flat(content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
+                    }
+                }
+                if let Some(&(&uk, val)) = updates.peek() && uk == k {
+                    updates.next();
+                    if let Some((serial, cause)) = val {
+                        bufs.flat(content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
+                    }
+                } else {
+                    bufs.dict(content_page_of(k.of, new_bits), CAUSES, page, old_bytes);
+                }
+            }
+            for (&uk, val) in updates {
+                if let Some((serial, cause)) = val {
+                    bufs.flat(content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
+                }
+            }
+        }
+
+        // 7. RECORDS
+        {
+            let mut updates = record_updates.iter().peekable();
+            for &(k, page, old_bytes) in old_records.iter() {
+                while let Some(&(&uk, val)) = updates.peek() && uk < k {
+                    updates.next();
+                    if let Some(key) = val {
+                        bufs.flat(content_page_of(uk.of, new_bits), RECORDS, |out| {
+                            put_name(out, uk.of);
+                            put_id(out, &key.0);
+                        });
+                    }
+                }
+                if let Some(&(&uk, val)) = updates.peek() && uk == k {
+                    updates.next();
+                    if let Some(key) = val {
+                        bufs.flat(content_page_of(uk.of, new_bits), RECORDS, |out| {
+                            put_name(out, uk.of);
+                            put_id(out, &key.0);
+                        });
+                    }
+                } else {
+                    bufs.dict(content_page_of(k.of, new_bits), RECORDS, page, old_bytes);
+                }
+            }
+            for (&uk, val) in updates {
+                if let Some(key) = val {
+                    bufs.flat(content_page_of(uk.of, new_bits), RECORDS, |out| {
+                        put_name(out, uk.of);
+                        put_id(out, &key.0);
+                    });
+                }
+            }
+        }
+
+        // 8. READERS (using one reusable scratch buffer across all changed cells)
+        {
+            let mut scratch: SVec<'a, u8> = SVec::new_in(alloc);
+            let write_merged = |bufs: &mut RangeBufs<'_, 'a>, scratch: &mut SVec<'a, u8>, id: CellId, old: Option<(&VerifiedPage<'_>, &[u8])>, changes: crate::readers::Edits<'_>| {
+                if bufs.of(readers_page_of(&id, new_bits)).is_none() {
+                    return;
+                }
+                scratch.clear();
+                put_cell_id(scratch, &id);
+                put_u32(scratch, 0);
+                let mut ch = changes.iter().peekable();
+                if let Some((old_page, old_bytes)) = old
+                    && let Some(tail) = old_bytes.get(8..)
+                {
+                    let old_dicts = old_page.dicts();
+                    for chunk in tail.chunks_exact(bep6::IDX) {
+                        let reader = old_dicts.name(view::word(chunk));
+                        while ch.peek().is_some_and(|item| item.0 < reader) {
+                            if let Some((name, true)) = ch.next() { put_name(scratch, name); }
+                        }
+                        if ch.peek().is_some_and(|item| item.0 == reader) {
+                            if let Some((name, true)) = ch.next() { put_name(scratch, name); }
+                        } else {
+                            put_name(scratch, reader);
+                        }
+                    }
+                }
+                for (name, add) in ch {
+                    if add { put_name(scratch, name); }
+                }
+                let count = (scratch.len() - CELL_ID - 4) / NAME;
+                if count > 0 {
+                    let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+                    if let Some(slot) = scratch.get_mut(CELL_ID..CELL_ID + 4) {
+                        slot.copy_from_slice(&count_u32.to_le_bytes());
+                    }
+                    bufs.flat(readers_page_of(&id, new_bits), READERS, |out| out.extend_from_slice(scratch));
+                }
+            };
+            let mut updates = work.readers.iter().peekable();
+            for &(k, page, old_bytes) in old_readers.iter() {
+                while let Some(&(id, changes)) = updates.peek() && id < k {
+                    updates.next();
+                    write_merged(&mut bufs, &mut scratch, id, None, changes);
+                }
+                if let Some(&(id, changes)) = updates.peek() && id == k {
+                    updates.next();
+                    write_merged(&mut bufs, &mut scratch, id, Some((page, old_bytes)), changes);
+                } else {
+                    bufs.dict(readers_page_of(&k, new_bits), READERS, page, old_bytes);
+                }
+            }
+            for (id, changes) in updates {
+                write_merged(&mut bufs, &mut scratch, id, None, changes);
+            }
+        }
+
+        let mut jobs: SVec<'_, PageJob<'_, '_>> = SVec::with_capacity_in(bufs.bufs.len(), alloc);
+        for (index, buf) in range.zip(bufs.bufs.iter()) {
+            jobs.push(PageJob { index, bits: new_bits, kind: PageJobKind::Repage { buf } });
+        }
+        let built = match run_pages.as_mut() {
+            Some(run) => run(&jobs),
+            None => SVec::new_in(alloc),
+        };
+        for one in built {
+            if one.changed {
+                root.bytes = root.bytes.checked_add(one.new_len).ok_or(PagesError::Total { page: one.index, field: "page byte count" })?;
+                live_pages = live_pages.saturating_add(1);
+                if let Some(slot) = flat_pages.get_mut(usize::try_from(one.index).unwrap_or(usize::MAX)) {
+                    *slot = one.key;
+                }
+                match one.taken {
+                    true => taken = taken.saturating_add(1),
+                    false => puts.push((one.key, one.bytes)),
+                }
+                records.push((one.key, one.records));
+            }
         }
     }
     root.live_pages = live_pages;

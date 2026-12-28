@@ -4525,6 +4525,18 @@ fn export_program<'f>(
     let mut seen_data: Set<Target, FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(outcomes.len() / 4) });
     let mut tls_count = 0usize;
+    // One place per call site of the program: a library function in line in a hundred thousand
+    // others has its sites in each of their records, and each lookup may outline the item's file.
+    let mut placed: Map<(ItemKey, u32), (u32, u32), FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(outcomes.len() / 4) });
+    let mut place_of = |item: ItemKey, site: u32| {
+        if let Some(&answer) = placed.get(&(item, site)) {
+            return Ok(answer);
+        }
+        let answer = names.records.source_position(item, site)?;
+        placed.insert((item, site), answer);
+        Ok(answer)
+    };
 
     for (row, outcome) in outcomes.iter().enumerate() {
         let symbol = walk.symbol(row);
@@ -4557,7 +4569,7 @@ fn export_program<'f>(
             let view = materialize_positionless(
                 symbol,
                 raw_view,
-                |item, site| names.records.source_position(item, site),
+                &mut place_of,
                 frame,
                 export_bump,
                 heap,
@@ -4584,7 +4596,7 @@ fn export_program<'f>(
             let view = materialize_positionless(
                 symbol,
                 raw_view,
-                |item, site| names.records.source_position(item, site),
+                &mut place_of,
                 frame,
                 export_bump,
                 heap,
@@ -4627,7 +4639,7 @@ fn export_program<'f>(
                 let view = materialize_positionless(
                     symbol,
                     raw_view,
-                    |item, site| names.records.source_position(item, site),
+                    &mut place_of,
                     frame,
                     export_bump,
                     heap,
