@@ -624,7 +624,7 @@ fn lib_path<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<String> {
 /// enclosing body instead (`a::f::<impl ..>`); the module does not say which body it is, so
 /// the block is left out and the key, shown beside the path, tells two such items apart.
 fn shown_segments(path: &str) -> impl Iterator<Item = &str> {
-    path.split("::").filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
+    blaze_scope::blocks::written_segments(path)
 }
 
 /// An impl as a path segment shows it (here and in row_path.rs, a row's path): `<` its header

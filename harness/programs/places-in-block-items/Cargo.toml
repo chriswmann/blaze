@@ -1,0 +1,4 @@
+[package]
+name = "places-in-block-items"
+version = "0.1.0"
+edition = "2024"

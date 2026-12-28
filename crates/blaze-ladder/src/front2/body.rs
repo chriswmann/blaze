@@ -2080,7 +2080,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         // asked only at the first include read (body_left.rs `file_body_left_includes`: over
         // records it reads the crate's items section whole). A body with no file had every
         // include refused by its host (`HostAsk::Include`): no read.
-        let calling = || sources.folder(krate).and_then(|package| super::body_host::body_file(names, krate, item)?.package.in_package(package, alloc));
+        let calling = || sources.folder(krate).and_then(|package| super::body_host::body_file(names, krate, item, alloc)?.package.in_package(package, alloc));
         super::body_left::file_body_left_includes(sources, krate, place, calling, expand.call_reads(), expand.reads(), alloc);
     }
     match values.failed {

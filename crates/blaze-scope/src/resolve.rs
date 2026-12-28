@@ -2006,7 +2006,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             call_at: site.loc.offset,
             call_name: site.attr,
             call_shape: CallShape::FnLike,
-            module_path: names.path_of(site.module),
+            module_path: crate::blocks::CallModule::new(names.path_of(site.module)),
             in_body,
             sources,
             alloc,
@@ -3466,7 +3466,7 @@ struct ParHost<'r, 's, 'a, S> {
     krate: usize,
     text: &'a str,
     call_at: u32,
-    module_path: Option<&'r str>,
+    module_path: crate::blocks::CallModule<'r, 'a>,
     sources: &'r S,
     alloc: Alloc<'a>,
     needs_serial: &'s core::cell::Cell<bool>,
@@ -3523,7 +3523,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
                 });
                 shown.as_ref().map(|text| HostPlace::Text(text.as_str())).ok_or(refused)
             }
-            PlaceOf::ModulePath => self.module_path.map(HostPlace::Text).ok_or(refused),
+            PlaceOf::ModulePath => self.module_path.named(self.alloc).map(HostPlace::Text).ok_or(refused),
             PlaceOf::Line | PlaceOf::Column => {
                 let unreadable = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
                 let at = usize::try_from(self.call_at).map_err(|_| unreadable)?;
@@ -4022,7 +4022,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         krate: base.index,
         text: in_call.file_text,
         call_at: src.loc.offset,
-        module_path: in_call.module_path,
+        module_path: crate::blocks::CallModule::new(in_call.module_path),
         sources: base.sources,
         alloc: par_alloc,
         needs_serial: &needs_serial,
@@ -4395,7 +4395,7 @@ struct Host<'r, 'a, S> {
     call_shape: CallShape,
     /// The calling module's path (`krate::a::b`): what `module_path!()` answers; `None` for a
     /// module with no place (refused by name).
-    module_path: Option<&'r str>,
+    module_path: crate::blocks::CallModule<'r, 'a>,
     /// Whether the call is written in a body: its module is a block's or under one
     /// ([`crate::blocks::is_block_module`] on its chain). An `include!` there reads its file
     /// as DATA ([`ExpandCx::include`] below).
@@ -4502,7 +4502,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
                 });
                 shown.as_ref().map(|text| HostPlace::Text(text.as_str())).ok_or(refused)
             }
-            PlaceOf::ModulePath => self.module_path.map(HostPlace::Text).ok_or(refused),
+            PlaceOf::ModulePath => self.module_path.named(self.alloc).map(HostPlace::Text).ok_or(refused),
             PlaceOf::Line | PlaceOf::Column => {
                 let unreadable = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
                 let before = self.text.get(..self.call_at as usize).ok_or(unreadable)?;
@@ -5038,7 +5038,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         call_at: src.loc.offset,
         call_name: src.name,
         call_shape: src.kind,
-        module_path,
+        module_path: crate::blocks::CallModule::new(module_path),
         in_body,
         sources: base.sources,
         // A host's answers (`file!()`'s text, a D111 finding) are kept with the crate.

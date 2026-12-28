@@ -40,6 +40,7 @@ pub mod shared;
 pub mod typed;
 /// The per-fn seam rules both programs answer by (rule 30), `Front2Program`'s calls included.
 pub(in crate::front2::program) mod seam_rules;
+pub(in crate::front2) use seam_rules::body_file_index;
 pub use seam_rules::{PositionSource, body_place};
 pub use shared::{SharedLazyFront, SharedLazyFrontStats};
 

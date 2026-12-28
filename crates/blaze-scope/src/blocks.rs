@@ -76,6 +76,56 @@ pub fn is_block_module(name: &str) -> bool {
     name.starts_with(BLOCK_MODULE)
 }
 
+/// The segments of module path `path` that name a module of the text: every one but a block's.
+pub fn written_segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split("::").filter(|s| !s.is_empty() && !is_block_module(s))
+}
+
+/// The module a call is in, as `module_path!()` names it: a block is a scope of the module
+/// around its body, never one of its own (the Reference, "Block expressions"), so a call in an
+/// item a block declares is in that module. Kept with a host, made on its first ask.
+#[derive(Debug)]
+pub struct CallModule<'r, 'a> {
+    path: Option<&'r str>,
+    joined: core::cell::OnceCell<AString<'a>>,
+}
+
+impl<'r, 'a> CallModule<'r, 'a> {
+    /// `path`: the module's in the names library, its blocks' modules included.
+    pub fn new(path: Option<&'r str>) -> Self {
+        CallModule { path, joined: core::cell::OnceCell::new() }
+    }
+
+    /// The path `module_path!()` gives; `None` when the call's module has none.
+    pub fn named(&self, alloc: Alloc<'a>) -> Option<&str> {
+        let path = self.path?;
+        if !path.contains(BLOCK_MODULE) {
+            return Some(path);
+        }
+        Some(self.joined.get_or_init(|| {
+            let mut out = AString::new_in(alloc);
+            for segment in written_segments(path) {
+                if !out.is_empty() {
+                    out.push_str("::");
+                }
+                out.push_str(segment);
+            }
+            out
+        }))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_block_is_no_module_of_a_call_in_it() {
+    let heap = blaze_own::testing::heap();
+    for (path, named) in [("a::b", "a::b"), ("a::__blaze_block_0", "a"), ("a::__blaze_block_x49b4_0::m::__blaze_block_1", "a::m")] {
+        let module = CallModule::new(Some(path));
+        assert_eq!(module.named(heap.alloc()), Some(named));
+    }
+    assert_eq!(CallModule::new(None).named(heap.alloc()), None);
+}
+
 /// Which blocks of `nested` are written as modules: one that holds an item that makes a
 /// module ([`blaze_file_items::nested::NestedKind::makes_module`]) or a macro call in
 /// statement position, and every block around it ([`crate::expanded_blocks::written`]).

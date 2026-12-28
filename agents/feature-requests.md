@@ -2018,3 +2018,15 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   `blaze-body-eval` uncompiled for some commits.** Only blaze-ladder's tests depend on it, and the
   check run before each commit was `-p blaze-cli`. The check before a commit must name every
   dependent of the crate changed, dev-dependencies included (the `changed` script does).
+- **Fixed (2026-12-28): `file!()` in a method of an `impl` in a block was `""`, `module_path!()`
+  there ended in `__blaze_block_0`, and `include_str!` was refused.** A block's module text in a file
+  is no macro call's, so it keeps no calling text, and `body_file` had no other way to the file; it
+  now asks the rule `line!()` goes by. `blocks::CallModule` names the module around the block. The
+  expander left its placeholder (`""`, `0`) standing when the host refused a position, a silent
+  wrong value (rule 3): it is now the call's error. Harness program: `places-in-block-items`.
+- **Fixed (2026-12-28, made by the two-keys fix above): a build script using `cc` failed to compile
+  from an empty store.** The script compile's loader served a text that keeps no origins by its
+  kind as "not served", which voids what asked; the store's reader serves two empty parts. Both now
+  go by `expansion_records::stored_parts`. It was missed because the harness had no program with a
+  `build.rs` and compiled scripts were kept from earlier builds: a change to the front end must be
+  tried with an empty `~/.blaze/v2/build-script/modules`.

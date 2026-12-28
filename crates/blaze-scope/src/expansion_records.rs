@@ -585,7 +585,7 @@ pub fn compress_chunk<A: core::alloc::Allocator + Copy>(
 }
 
 /// The call part and column call `call`'s directory row and record keep of its `origins`.
-pub(crate) fn stored_parts<'s>(call: ItemKey, origins: Result<&'s [u8], OriginsError>) -> Result<(&'s [u8], &'s [u8]), ExpansionRecordsError> {
+pub fn stored_parts<'s>(call: ItemKey, origins: Result<&'s [u8], OriginsError>) -> Result<(&'s [u8], &'s [u8]), ExpansionRecordsError> {
     match origins {
         Ok(origins) => split(origins).map_err(|error| ExpansionRecordsError::Origins { call, error }),
         // A text that keeps no origins by its kind (a call's statements read as items, a

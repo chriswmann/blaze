@@ -38,6 +38,7 @@ use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{AString, Alloc};
+use blaze_scope::blocks::CallModule;
 use blaze_scope::resolve::{At, SourceTexts};
 
 use super::heads::CrateCfg;
@@ -149,7 +150,11 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
 
 /// The file the body of `item` is written in (the outermost call's file for a body a macro
 /// wrote): where its includes are placed from (here, and super::body_left's D111 filing).
-pub(super) fn body_file<'h, S: NamesSource<'h>>(names: S, krate: usize, item: LibKey) -> Option<FilePaths<'h>> {
+///
+/// A block's module text (blaze-scope resolve.rs `make_blocks`) that a file's body holds is no
+/// macro call's, so it keeps no calling text: `body_place`, which `line!()` and a caller's
+/// `Location` go by, knows the block's file.
+pub(super) fn body_file<'h, S: NamesSource<'h>>(names: S, krate: usize, item: LibKey, alloc: Alloc<'_>) -> Option<FilePaths<'h>> {
     let place = match names.place_of(item) {
         Some(place) => place,
         // A MEMBER (body.rs `body_at` places a method's body at its member row) is no item
@@ -175,9 +180,13 @@ pub(super) fn body_file<'h, S: NamesSource<'h>>(names: S, krate: usize, item: Li
     // expansion's origins (`NamesSource::call_text`), which solved names and records both
     // serve. An expansion's call is no item row, so its `place_of` answers nothing over records.
     for _ in 0..super::expansion_origin::MOST_LEVELS {
-        match names.call_text(krate, call)? {
-            At::File(file) => return names.file_paths(krate, file),
-            At::Expansion(parent) => call = parent,
+        match names.call_text(krate, call) {
+            Some(At::File(file)) => return names.file_paths(krate, file),
+            Some(At::Expansion(parent)) => call = parent,
+            None => {
+                let (in_krate, file) = crate::front2::program::lazy::body_file_index(names, item, alloc).ok()?;
+                return (in_krate == krate).then(|| names.file_paths(krate, file)).flatten();
+            }
         }
     }
     None
@@ -254,7 +263,7 @@ pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Pl
     placed: LazyCell<Option<Placed<'h>>, G>,
     /// `file!()`'s answer, made on the first ask; `None` inside: refused.
     shown_file: core::cell::OnceCell<Option<AString<'h>>>,
-    module_path: Option<&'h str>,
+    module_path: CallModule<'h, 'h>,
     atoms: &'h [(&'h str, Option<&'h str>)],
     cfg_version: bool,
     alloc: Alloc<'h>,
@@ -274,7 +283,7 @@ impl<'h> BodyHost<'h> {
     /// rendering): `file!()` is `item`'s, `line!()` refused by name.
     pub(super) fn of_body<S: NamesSource<'h>>(names: S, sources: Option<&'h dyn BodySources>, krate: usize, item: LibKey, at: Option<BodyAt<'h>>, module: LibKey, alloc: Alloc<'h>) -> impl ExpandCx {
         let file_of = at.map_or(item, |at| at.lib);
-        Self::from_file_lookup(names, sources, krate, module, alloc, move || body_file(names, krate, file_of), move || at.and_then(|at| Placed::of(names, krate, at, alloc)))
+        Self::from_file_lookup(names, sources, krate, module, alloc, move || body_file(names, krate, file_of, alloc), move || at.and_then(|at| Placed::of(names, krate, at, alloc)))
     }
 
     /// The host of a body whose item was written by a macro. The body stage supplies the
@@ -287,7 +296,7 @@ impl<'h> BodyHost<'h> {
             krate,
             module,
             alloc,
-            move || body_file(names, krate, item).or_else(|| names.place_of(item).and_then(|place| matches!(place.at, At::Expansion(_)).then_some(file))),
+            move || body_file(names, krate, item, alloc).or_else(|| names.place_of(item).and_then(|place| matches!(place.at, At::Expansion(_)).then_some(file))),
             move || Placed::of(names, krate, BodyAt { lib: item, off: 0, sub: 0, fixed: false, edits: &[] }, alloc),
         )
     }
@@ -301,7 +310,7 @@ impl<'h> BodyHost<'h> {
             file: LazyCell::new(file),
             placed: LazyCell::new(placed),
             shown_file: core::cell::OnceCell::new(),
-            module_path: names.module_path(module),
+            module_path: CallModule::new(names.module_path(module)),
             atoms: names.cfg_atoms(krate).unwrap_or(&[]),
             cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false),
             alloc,
@@ -310,7 +319,7 @@ impl<'h> BodyHost<'h> {
 
     #[cfg(test)]
     pub(super) fn planted_solved_file<S: NamesSource<'h>>(names: S, sources: &'h dyn BodySources, krate: usize, item: LibKey, module: LibKey, alloc: Alloc<'h>) -> impl ExpandCx {
-        Self::from_file_lookup(names, Some(sources), krate, module, alloc, move || body_file(names.solved()?, krate, item), move || Placed::of(names, krate, BodyAt { lib: item, off: 0, sub: 0, fixed: false, edits: &[] }, alloc))
+        Self::from_file_lookup(names, Some(sources), krate, module, alloc, move || body_file(names.solved()?, krate, item, alloc), move || Placed::of(names, krate, BodyAt { lib: item, off: 0, sub: 0, fixed: false, edits: &[] }, alloc))
     }
 }
 
@@ -368,7 +377,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
                 let shown = self.shown_file.get_or_init(|| self.sources.and_then(|s| s.shown_file(self.krate, file.shown, self.alloc)));
                 shown.as_ref().map(|text| Place::Text(text.as_str())).ok_or(refused(HostAsk::Place))
             }
-            PlaceOf::ModulePath => self.module_path.map(Place::Text).ok_or(refused(HostAsk::Place)),
+            PlaceOf::ModulePath => self.module_path.named(self.alloc).map(Place::Text).ok_or(refused(HostAsk::Place)),
             // Not told which call asks: no item-relative position to answer (module doc); the
             // caller that knows asks `place_of_call`.
             PlaceOf::Line | PlaceOf::Column => Err(refused(HostAsk::Place)),
@@ -474,7 +483,7 @@ mod tests {
             file: LazyCell::new(|| Some(FilePaths { package: blaze_scope::package_path::PackagePath::new("src/lib.rs").unwrap(), shown: "src/lib.rs" })),
             placed: LazyCell::new(placed),
             shown_file: core::cell::OnceCell::new(),
-            module_path: Some("tempo_node::rpc"),
+            module_path: CallModule::new(Some("tempo_node::rpc")),
             atoms: &[("unix", None)],
             cfg_version: false,
             alloc: blaze_own::testing::heap().alloc(),

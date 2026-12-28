@@ -868,8 +868,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
 
     /// Replaces placeholder tokens recorded in `holes` (`line!()`, `column!()`, `file!()`,
     /// `module_path!()` outside eager input) with the host's answer at `written`, recording each
-    /// answered read. When the host refuses a position (e.g. a stub host with no place), the
-    /// placeholder token stands.
+    /// answered read. A position the host refuses fails the call by name: the placeholder left
+    /// standing was a program that ran with `""` for `file!()` (2026-12-28).
     fn fill_holes(&mut self, from: &TokenStream<'a>, holes: &[Hole], written: Option<u32>) -> Result<TokenStream<'a>, Refused<'a>> {
         let mut out = TokenStream::new_in(self.alloc);
         let mut next_hole = 0usize;
@@ -890,10 +890,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 Some(call) => self.cx.place_of_call(ask, call),
                 None => self.cx.place(ask),
             };
-            let Ok(place) = got else {
-                out.push_from(from, at).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
-                continue;
-            };
+            let place = got.map_err(|e| Refused::Failed(Failure::Expand(blaze_expand::ExpandError::Host(e))))?;
             if usize::try_from(self.read_cap).is_ok_and(|cap| self.reads.list().len() >= cap) {
                 return Err(Refused::ReadList(ReadLimit::Cap(self.read_cap)));
             }

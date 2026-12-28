@@ -623,7 +623,7 @@ pub(super) fn head_site_of<'n, S: super::source::NamesSource<'n>>(
         let at = usize::try_from(at).ok()?;
         let line = blaze_expand::PlaceOf::Line.counted(file_text, at)?;
         let col = blaze_expand::PlaceOf::Column.counted(file_text, at)?;
-        let file = super::body_host::body_file(names, krate, item).map(|f| f.shown);
+        let file = super::body_host::body_file(names, krate, item, scratch.handle()).map(|f| f.shown);
         Some(HeadSite { line, col, file })
     })
 }

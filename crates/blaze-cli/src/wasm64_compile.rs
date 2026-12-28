@@ -1196,15 +1196,15 @@ impl<'a> Load<'a> for KeptRecords<'a> {
         self.unread.table(found_text(self.arena, at, found_entry(self.arena, pack, at)))
     }
 
-    /// An expansion's text and origins. Origins kept empty are an expansion that has none
-    /// (its `ExpansionText::origins` was `Err`: no column places the text), served as `None`, so
-    /// a finding in it is filed as unmapped by name; kept bytes that do not split are damage,
+    /// An expansion's text and origins. Origins kept empty are a text that has none by its kind,
+    /// served as two empty parts, as the store's reader serves it (`LoadedExpansion::origins`:
+    /// `None` is a loader's fault, and voids what asked); kept bytes that do not split are damage,
     /// kept in `unread` and the compile fails on them, never served as no origins.
     fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'a>> {
         let text = self.expansions.get(krate)?.get(&call).copied()?;
         let origins = match self.origins.get(krate).and_then(|m| m.get(&call)).copied() {
             None => None,
-            Some([]) => None,
+            Some([]) => Some((&[][..], &[][..])),
             Some(bytes) => match blaze_scope::expansion_origins::split(bytes) {
                 Ok(parts) => Some(parts),
                 Err(why) => {
@@ -4015,13 +4015,15 @@ fn compile_unit_in<'a>(
                 for (call, e) in c.expansions.iter() {
                     if let Some(m) = e.made.as_ref() {
                         e_map.insert(*call, m.text);
-                        // `Err`: the expansion has no origins (blaze-scope resolve.rs
-                        // `ExpansionText::origins`; its finding says why where it is filed).
-                        // Kept as no bytes, which `KeptRecords::expansion` serves as `None`
-                        // (not served, filed by name), never as an empty column.
-                        let bytes: &'a [u8] = match &m.origins {
-                            Ok(b) => bump.alloc_slice_copy(b),
-                            Err(_) => &[],
+                        // A text that keeps no origins by its kind (a block's module text, a
+                        // call's statements read as items) is kept as no bytes, which
+                        // `KeptRecords::expansion` serves as two empty parts, as the store's
+                        // reader does; any other error is a column that should exist
+                        // (blaze-scope expansion_records.rs `stored_parts`, the one rule).
+                        let bytes: &'a [u8] = match blaze_scope::expansion_records::stored_parts(*call, m.origins) {
+                            Ok(([], _)) => &[],
+                            Ok(_) => bump.alloc_slice_copy(m.origins.unwrap_or(&[])),
+                            Err(e) => return Err(NativeEmitError { words: text_in(heap.alloc(), |o| head(o, "an expansion's origins", None).put_display(&c.name).str(": ").put_display(&e)) }.into()),
                         };
                         o_map.insert(*call, bytes);
                     }

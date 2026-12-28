@@ -1,0 +1,4 @@
+included text 13 ("src/main.rs", 14, 54) 16
+(18, "places_in_block_items") 21
+("src/main.rs", 25, "included text", 16) ("src/main.rs", 30)
+42

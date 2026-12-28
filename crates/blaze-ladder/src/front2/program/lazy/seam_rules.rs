@@ -1220,6 +1220,12 @@ pub fn body_place<'n, S: PositionSource<'n>>(names: S, lib: LibKey, alloc: Alloc
     Ok((krate, text, at, start.is_invocation()))
 }
 
+/// The crate and file of [`body_place`]'s answer, with no byte of it counted.
+pub(in crate::front2) fn body_file_index<'n, S: PositionSource<'n>>(names: S, lib: LibKey, alloc: Alloc<'_>) -> Result<(usize, u32), PositionGap> {
+    let (krate, file, _) = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?.placement(names, alloc)?;
+    Ok((krate, file))
+}
+
 fn position_in_file<'n, S: PositionSource<'n>>(names: S, anchor: Anchor<'n>, site: u32, alloc: Alloc<'_>) -> Result<(u32, u32), PositionGap> {
     position_in_file_cached(names, anchor, site, alloc, None)
 }
