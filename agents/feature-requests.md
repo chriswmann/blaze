@@ -1865,3 +1865,10 @@ crate that showed it.
   all three. The large program builds: 1.81 GB when every function was made, 2.66 GB assembled.
 - **Open: the walk keeps 2.2 KB a function in that frame** (1.81 GB over 819,000), not traced. At
   that rate a program of about 1.3 million functions fills it.
+
+### `blaze clean --store` under a running command (2026-12-27)
+
+- **Open: `blaze clean --store` deletes the store a running command has open.** A build running
+  beside it then stopped while committing: "generation 4's manifest: a lease row is not one a flip
+  writes". The store's manifest holds each running command's lease, so the clean can name the
+  holder and refuse, or wait for it.
