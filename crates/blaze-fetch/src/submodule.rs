@@ -128,6 +128,119 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
     Ok(out)
 }
 
+/// The deepest a submodule may be in another's (rule 18).
+pub const MOST_DEPTH: u32 = 8;
+/// The most submodules of one commit at every depth together (rule 18).
+pub const MOST_WALKED: usize = 4 * MOST_SUBMODULES;
+
+/// A submodule whose record is held: its path in the top commit's tree, and the record.
+#[derive(Clone)]
+pub struct Filled<'b, 'a> {
+    pub path: String<Alloc<'a>>,
+    pub view: PackView<'b>,
+}
+
+/// A submodule whose record is not held: its path in the top commit's tree, and what to fetch.
+#[derive(Clone, Debug)]
+pub struct Lacking<'a> {
+    pub path: String<Alloc<'a>>,
+    pub commit: Oid,
+    pub url: String<Alloc<'a>>,
+}
+
+impl<'a> Lacking<'a> {
+    /// The unit that fetches it, as [`Submodule::unit`].
+    pub fn unit(&self) -> Unit<'_, 'a> {
+        Unit::Git { repo: self.url.as_str(), commit: self.commit, packages: 0 }
+    }
+}
+
+/// What [`walk`] found.
+#[derive(Clone)]
+pub struct Walked<'b, 'a> {
+    pub held: Vec<Filled<'b, 'a>, Alloc<'a>>,
+    /// Not held; what is inside one is not known until it is.
+    pub lacking: Vec<Lacking<'a>, Alloc<'a>>,
+}
+
+/// Why [`walk`] stopped, `path` the commit's place in the top one's tree (`""`: the top).
+#[derive(Clone, Debug)]
+pub enum WalkRefused<'b, 'a> {
+    Submodules { path: String<Alloc<'a>>, why: SubmoduleRefused<'b> },
+    /// The record found for the submodule is not its commit's.
+    Record { path: String<Alloc<'a>>, why: PackRefused },
+    /// Past [`MOST_DEPTH`] or [`MOST_WALKED`].
+    Bound { path: String<Alloc<'a>> },
+}
+
+impl Show for WalkRefused<'_, '_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let at = |out: &mut P, path: &str| {
+            if !path.is_empty() {
+                out.str("the submodule `").str(path).str("`: ");
+            }
+        };
+        match self {
+            WalkRefused::Submodules { path, why } => {
+                at(out, path);
+                out.show(why);
+            }
+            WalkRefused::Record { path, why } => {
+                at(out, path);
+                out.str("its record is refused: ").show(why);
+            }
+            WalkRefused::Bound { path } => {
+                at(out, path);
+                out.str("submodules past the depth of ").int(u64::from(MOST_DEPTH)).str(" or the count of ").int(MOST_WALKED as u64);
+            }
+        }
+    }
+}
+
+/// The submodules of `top`, a commit's record fetched from `url`, at every depth: each whose
+/// record `record` gives is opened and its own are walked; each it lacks is listed.
+pub fn walk<'b, 'a>(
+    top: &PackView<'b>,
+    url: &str,
+    record: &mut dyn FnMut(&crate::SourceId<'_>) -> Option<&'b [u8]>,
+    alloc: Alloc<'a>,
+) -> Result<Walked<'b, 'a>, WalkRefused<'b, 'a>> {
+    let mut walked = Walked { held: Vec::new_in(alloc), lacking: Vec::new_in(alloc) };
+    let mut stack: Vec<(String<Alloc<'a>>, String<Alloc<'a>>, PackView<'b>, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut from = String::new_in(alloc);
+    from.push_str(url);
+    stack.push((String::new_in(alloc), from, *top, 0));
+    while let Some((prefix, parent, view, depth)) = stack.pop() {
+        let subs = match submodules(&view, parent.as_str(), alloc) {
+            Ok(subs) => subs,
+            Err(why) => return Err(WalkRefused::Submodules { path: prefix, why }),
+        };
+        for sub in subs {
+            let mut path = String::new_in(alloc);
+            if !prefix.is_empty() {
+                path.push_str(prefix.as_str());
+                path.push_str("/");
+            }
+            path.push_str(sub.path);
+            if depth == MOST_DEPTH || walked.held.len() + walked.lacking.len() == MOST_WALKED {
+                return Err(WalkRefused::Bound { path });
+            }
+            let source = crate::SourceId::Git { commit: sub.commit };
+            let Some(bytes) = record(&source) else {
+                walked.lacking.push(Lacking { path, commit: sub.commit, url: sub.url });
+                continue;
+            };
+            let view = match PackView::open_source_put(&source, bytes) {
+                Ok(view) => view,
+                Err(why) => return Err(WalkRefused::Record { path, why }),
+            };
+            walked.held.push(Filled { path: path.clone(), view });
+            stack.push((path, sub.url, view, depth + 1));
+        }
+    }
+    Ok(walked)
+}
+
 /// `.gitmodules`'s `(path, url)` pairs, one a `[submodule "<name>"]` section that gives both
 /// (git-config's form, the subset `.gitmodules` uses: sections, `key = value`, `#`/`;`
 /// comments, a value in double quotes); a key of another section, or another key, is not read.

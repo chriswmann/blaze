@@ -2045,3 +2045,17 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   hour of the self-build were there, on one thread. One map now holds a place per site.
 - **Open (P0 by rule 16): the export's assembly of a large program is one thread's work.** About 35
   of the self-build's 121 minutes passed there: records decoded, positions placed, symbols named.
+- **Measured (2026-12-28): `blaze check .` of blaze finishes from an empty store:** 1,303 s on 4 cores,
+  12.4 GB anonymous at its peak (the kernel kills at about 13.8), 1 error (mine, fixed), 362
+  warnings, 243 items not checked. The run of 2026-12-15 gave 120 errors.
+- **Fixed (2026-12-28): a git dependency's submodules were never fetched** (D230, pieces C2 and C3).
+  `flecs-c` compiles C from its `vendor/flecs` submodule; its script failed, and 240 bodies of the
+  site's renderer went unchecked behind it. A commit's `Fetch` now holds its submodules, at every
+  depth, and scripts are given them. A project that depends on `flecs-c` builds, links and runs.
+- **Fixed (2026-12-28): a call of a local with a written fn pointer type left its body's borrows
+  unchecked** (`let f: fn(&mut dyn Put) = ..; f(out)`, refused as `CalleeValueUnknown`).
+- **Open: a git dependency with no lock file.** "blaze does not resolve yet": a project with one must
+  bring its `Cargo.lock`.
+- **Open: borrows unchecked, each named by the check:** a trait method on an opaque type whose own
+  bounds prove it (`names.clone()` where `N::IntoIter: Clone`, `OneRule` ... `GenericSelf(Opaque)`),
+  and a call through `&mut Box<dyn FnMut(&T<'_>)>` cast from a raw pointer (`CalleeValueUnknown`).

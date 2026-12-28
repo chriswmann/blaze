@@ -637,6 +637,9 @@ fn held_stands<'f>(
     sources.statted = sources.statted.saturating_add(1);
     match lockfile.try_map_source(cx, env, &name.subject)? {
         Some(mapping) => {
+            if !lockfile.submodules_held(cx, env, name, mapping.bytes())? {
+                return Ok(Err(UnitsCause::SourceGone { name }));
+            }
             graph.record_mapped(name.subject, mapping, env.heap.alloc());
             Ok(Ok(name.subject))
         }

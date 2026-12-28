@@ -2557,7 +2557,12 @@ fn script_files(
         _ => None,
     };
     // The one mount plan of a fetched package (D230, script_sandbox.rs `fetched_tree`).
-    Ok(fetched_tree(&view, dir.as_str(), git, &[], frame)
+    let walked = sources.submodules(unit.package).map_err(|e| std::format!("{e}"))?;
+    if let Some(lacking) = walked.lacking.first() {
+        return Err(std::format!("the submodule `{}` ({}) of the commit of {} has no fetched sources", lacking.path.as_str(), lacking.url.as_str(), unit.name.as_str()).into());
+    }
+    let submodules: std::vec::Vec<_> = walked.held.iter().map(|sub| blaze_proc_macro::script_sandbox::Populated { path: sub.path.as_str(), view: sub.view }).collect();
+    Ok(fetched_tree(&view, dir.as_str(), git, &submodules, frame)
         .map_err(|e| std::format!("the fetched tree of {}: {e}", unit.name.as_str()))?)
 }
 

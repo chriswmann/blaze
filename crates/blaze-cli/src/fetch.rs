@@ -29,6 +29,7 @@ use blaze_drive::{Name, TaskFailure, Why};
 use blaze_fetch::local::{self, Miss, Try};
 use blaze_fetch::pack::PackView;
 use blaze_fetch::plan::{self, Unit};
+use blaze_fetch::submodule;
 use blaze_ids::ContentId;
 use blaze_manifest::lock::Lock;
 use blaze_own::Alloc;
@@ -173,6 +174,19 @@ impl<'f> Lockfile<'f> {
             Err(error) if matches!(error.kind, FsKind::NotFound | FsKind::IsADirectory) => Ok(None),
             Err(error) => Err(CliError::Fs(error)),
         }
+    }
+
+    /// Whether the sources store holds every submodule of the fetch `name`'s record `bytes`:
+    /// all of them for a crate, which has none.
+    pub(crate) fn submodules_held(&mut self, cx: &Cx, env: &FetchEnv<'_>, name: Name, bytes: &[u8]) -> Result<bool, CliError> {
+        let unit = fetch_task::unit_of(&self.index, name).and_then(|at| self.units.get(usize::try_from(at).ok()?));
+        let Some(unit @ Unit::Git { repo, .. }) = unit else { return Ok(true) };
+        let Ok(top) = PackView::open_source_put(&unit.source(), bytes) else { return Ok(false) };
+        let dir = match &mut self.sources {
+            Some(dir) => dir,
+            slot => slot.insert(sources_dir(cx, env)?),
+        };
+        Ok(walk_submodules(cx, dir, env, &top, repo)?.is_ok_and(|walked| walked.lacking.is_empty()))
     }
 
     /// The lock's text planned. A refusal is `Err` with its words, which the caller makes a
@@ -434,6 +448,10 @@ pub(crate) fn run<'b>(
             }
         }
     };
+    let made = match (made, unit) {
+        (held @ fetch_task::Made::Held { .. }, Unit::Git { repo, .. }) => fetch_submodules(&cx, root, &mut lockfile.cargo, env, unit, repo)?.unwrap_or(held),
+        (made, _) => made,
+    };
     let mut record = Made::new_in(name, held);
     match made {
         fetch_task::Made::Held { out, .. } => record.out = out,
@@ -456,6 +474,119 @@ pub(crate) fn run<'b>(
         }
     }
     Ok(Did::Done(record))
+}
+
+/// The submodules of `top`, a commit's record fetched from `repo`, over the sources store
+/// `root`. A record found stays mapped for the command, as [`hold_mapping`]'s others do.
+fn walk_submodules<'b>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    env: &FetchEnv<'_>,
+    top: &PackView<'b>,
+    repo: &str,
+) -> Result<Result<submodule::Walked<'b, 'static>, submodule::WalkRefused<'b, 'static>>, CliError> {
+    let mut failed = None;
+    let walked = submodule::walk(
+        top,
+        repo,
+        &mut |source| {
+            let path = match record_path(&source.key()) {
+                Ok(path) => path,
+                Err(error) => {
+                    failed = Some(error);
+                    return None;
+                }
+            };
+            match root.map_read(cx, &path) {
+                Ok(mapping) => Some(hold_mapping(mapping, env.heap.alloc())),
+                Err(error) if matches!(error.kind, FsKind::NotFound | FsKind::IsADirectory) => None,
+                Err(error) => {
+                    failed = Some(CliError::Fs(error));
+                    None
+                }
+            }
+        },
+        env.heap.alloc(),
+    );
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(walked),
+    }
+}
+
+/// The submodules of git commit `unit`, whose record the store holds, fetched into it: those it
+/// lacks at one depth together, then theirs (D230). `Some`: why they are not all held, for the
+/// commit's own finding, since a package of it may read any of them.
+fn fetch_submodules(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    cargo: &mut CargoCache,
+    env: &FetchEnv<'_>,
+    unit: &Unit<'_, '_>,
+    repo: &str,
+) -> Result<Option<fetch_task::Made<'static>>, CliError> {
+    let heap = env.heap.alloc();
+    let failed = |path: &str, why: &dyn core::fmt::Display, lasting: bool| {
+        let mut message = blaze_own::String::new_in(heap);
+        message.show(unit);
+        _ = core::fmt::Write::write_fmt(&mut message, format_args!(": its submodule `{path}`: {why}"));
+        Some(fetch_task::Made::Failed { message, lasting })
+    };
+    let bytes = hold_mapping(root.map_read(cx, &record_path(&unit.key())?)?, heap);
+    let top = match PackView::open_source_put(&unit.source(), bytes) {
+        Ok(top) => top,
+        Err(why) => return Ok(failed("", &blaze_text::Shown(why), false)),
+    };
+    // Each round holds one depth more, and the walk refuses past its bound.
+    for _ in 0..=submodule::MOST_DEPTH {
+        let walked = match walk_submodules(cx, root, env, &top, repo)? {
+            Ok(walked) => walked,
+            Err(why) => {
+                let mut message = blaze_own::String::new_in(heap);
+                message.show(unit).str(": ").show(&why);
+                return Ok(Some(fetch_task::Made::Failed { message, lasting: true }));
+            }
+        };
+        if walked.lacking.is_empty() {
+            return Ok(None);
+        }
+        // One commit at two paths is one unit.
+        let mut units = blaze_own::Vec::new_in(heap);
+        let mut paths = blaze_own::Vec::new_in(heap);
+        for sub in walked.lacking.iter() {
+            if !units.iter().any(|it: &Unit<'_, 'static>| it.key() == sub.unit().key()) {
+                units.push(sub.unit());
+                paths.push(sub.path.as_str());
+            }
+        }
+        #[cfg(feature = "fetch")]
+        {
+            let index = fetch_task::index(&units, heap);
+            let mut net = net::Net::new(&units, env);
+            for at in 0..units.len() {
+                net.want(u32::try_from(at).unwrap_or(u32::MAX));
+            }
+            for (at, path) in paths.iter().enumerate() {
+                let outcome = match net.outcome(cx, root, cargo, env, &units, &index, u32::try_from(at).unwrap_or(u32::MAX))? {
+                    Ok(outcome) => outcome,
+                    Err(untrusted) => return Ok(failed(path, &untrusted, false)),
+                };
+                match fetch_task::made(&units[at], &outcome, heap) {
+                    Some(fetch_task::Made::Held { .. }) => {}
+                    Some(fetch_task::Made::Failed { message, lasting }) => return Ok(failed(path, &message.as_str(), lasting)),
+                    None => return Err(CliError::Text { what: "the fetch machine stopped with a submodule pending" }),
+                }
+            }
+        }
+        #[cfg(not(feature = "fetch"))]
+        for (at, path) in paths.iter().enumerate() {
+            let mut tries = blaze_own::Vec::new_in(heap);
+            if !adopt_local(cx, root, cargo, env, &units[at], &mut tries)? {
+                return Ok(failed(path, &"on no place of this machine, and this build cannot fetch (built without `fetch`)", false));
+            }
+        }
+    }
+    Ok(failed("", &"not all held within the depth read", false))
 }
 
 /// Holds a mapped fetched source record alive on the process heap for the duration of the command
@@ -1181,7 +1312,7 @@ mod net {
     use blaze_fetch::fetch::{Ask, Outcome};
     use blaze_fetch::peer::{HAVE_MAX_BYTES, MULTICAST_GROUP, decode_has, encode_have};
     use blaze_fetch::plan::Unit;
-    use blaze_fetch::{FetchIo, Limits, Machine, Method, NetFailure, Reply, Reserved, StoreFailure, Woke};
+    use blaze_fetch::{submodule, FetchIo, Limits, Machine, Method, NetFailure, Reply, Reserved, StoreFailure, Woke};
     use blaze_http::driver::{FetchEvent, Fetched, Handle, PeerDriver, ProbeStopped, SpawnError, UdpBindWhy};
     use blaze_http::{ConfigOpts, Kind, Proxies, Request, Step, mailbox};
     use blaze_ids::ContentId;

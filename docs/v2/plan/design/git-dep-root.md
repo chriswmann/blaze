@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "A git dependency sees its repository (D230): its build script is served the fetched commit's whole tree at /repo, its package at /repo/<dir>, each submodule filled from the record of the commit its gitlink pins; built: SeenRoot::Git, ScriptRoot::git, script_sandbox::fetched_tree (the one mount plan, both callers), blaze-fetch's submodule reader; planned: the fetch rounds for submodules, handing their records to fetched_tree, the crate side (list.rs, crate_list's row), the native runner's package folder."
+summary: "A git dependency sees its repository (D230): its build script is served the fetched commit's whole tree at /repo, its package at /repo/<dir>, each submodule filled from the record of the commit its gitlink pins; built: SeenRoot::Git, ScriptRoot::git, script_sandbox::fetched_tree (the one mount plan, both callers), the submodules read, fetched and handed to it, the native runner's package folder; planned: the crate side (list.rs, crate_list's row)."
 date: 2026-11-27
 ---
 # A git dependency's root is its repository
@@ -59,26 +59,18 @@ renderer's 240 bodies unchecked. Rule 4: what cargo builds, blaze builds.
 | A2 `ScriptRoot::git`, path-rule tests (accepted and refused) | built, uncompiled | `crates/blaze-proc-macro/src/script_sandbox.rs`, `script_sandbox/repo_root_tests.rs` |
 | B1 `fetched_tree`, both callers ported | built, uncompiled | same; `crates/blaze-cli/src/scripts.rs` `tree_of`, `wasm64_compile.rs` |
 | C1 `.gitmodules` reader, URL resolution, units | built, uncompiled | `crates/blaze-fetch/src/submodule.rs`, `tests/submodule.rs` |
-| C2 fetch rounds for submodules | planned | below |
-| C3 hand the submodule records to `fetched_tree` | planned | below |
+| C2 fetch rounds for submodules | built 2026-12-28 | `blaze_fetch::submodule::walk`; `crates/blaze-cli/src/fetch.rs` `fetch_submodules` |
+| C3 hand the submodule records to `fetched_tree` | built 2026-12-28 | `StoreSources::submodules`; `scripts.rs` `files_of`, `wasm64_compile.rs` `script_files` |
 | D1 the exhaustive matches the new variant reaches | needed | below |
 | D2 the crate side sees `/repo/<dir>` too | planned | below |
-| D3 the native runner's package folder | needed | below |
+| D3 the native runner's package folder | built | `crates/blaze-proc-macro/src/native_unit.rs` |
 
-C2. `crates/blaze-cli/src/fetch.rs` (the units phase around `Machine::wanting(units, ..)`,
-line 1226) and `crates/blaze-drive/src/fetch_task.rs`: after the lock's units are held, for
-each `Unit::Git`'s record call `submodules(&view, repo, alloc)`; collect the units of commits
-not yet held (dedup by `SourceId::Git { commit }`), run one more `Machine::wanting` over them,
-and repeat on the new records with each submodule's own URL as `parent`, at most
-`MOST_DEPTH = 8` rounds and `MOST_SUBMODULES` a record. A failed submodule unit fails the
-command's fetch for that package with its path and URL (`Outcome::Failed` named by
-`Submodule::path`); nothing is served partial.
-
-C3. `scripts.rs` `files_of`/`tree_of` (and `wasm64_compile.rs`): open each submodule's record
-by `PackView::open_source_put(&SourceId::Git { commit }, ..)` from the store, walking the
-gitlinks recursively and joining paths (`vendor/flecs`, `vendor/flecs/deps/x`), and pass them as
-`&[Populated { path, view }]`. A submodule `.gitmodules` maps whose record the store lacks is
-the job's `Prepared::Said` naming the path and URL (hole: true, so the next command asks).
+C2 and C3 are one walk (`submodule::walk`): from a commit's record through each submodule's,
+giving those held and those lacking, at most `MOST_DEPTH` deep. A commit's `Fetch` task holds
+its submodules too: it fetches what the walk lacks, one depth a round, and one that fails is
+the commit's own finding, naming the path. A stored fetch whose submodule is gone is run again
+where its record is looked at (`held_stands`). A script's job walks the store once more and
+hands what it finds to `fetched_tree`; one lacking there stops the job by its path and URL.
 
 D1. Arms for `SeenRoot::Git` where a `match` is exhaustive (none of these is reached until D2):
 `blaze-scope/src/crate_env.rs:408,464` (`Git { dir } => Git { dir: alloc.alloc_str(dir) }`),
@@ -94,10 +86,6 @@ D2. `crates/blaze-world/src/list.rs:518-561`: a `Place::Pack` of a git source ge
 crate's `env!("CARGO_MANIFEST_DIR")` equals its script's; `include!` of a path above the
 package then reads the repository (include_place). Until then a git crate sees `/package` and
 its script `/repo/<dir>`: a script value naming its manifest dir is not under the crate's root.
-
-D3. `crates/blaze-proc-macro/src/native_unit.rs:507-516`: a `Tree::Mem` is written out whole;
-the package folder (`CARGO_MANIFEST_DIR`, cwd) must be `<written>/<root.seen().folder()>`,
-not the written root. Needed before a git dependency's script is placed native.
 
 ## Open
 

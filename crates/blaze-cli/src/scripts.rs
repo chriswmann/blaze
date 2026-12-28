@@ -58,7 +58,7 @@ use blaze_own::{AVec, Alloc, Erased};
 use blaze_proc_macro::machine_tool::MachineTool;
 use blaze_proc_macro::native_unit::{NativeSetting, placed};
 use blaze_proc_macro::script::ScriptRuntime;
-use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
+use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree, Populated};
 use blaze_proc_macro::script_slots;
 use blaze_proc_macro::script_unit::{self, Setting, links_closure};
 use blaze_proc_macro::spawn_route::SpawnSetting;
@@ -1338,8 +1338,8 @@ enum Files<'j> {
     /// workspace).
     External { dir: &'j str },
     /// A fetched package's record: its files under `dir`; a git source answers `git` from the
-    /// lock's commit (D54).
-    Pack { view: blaze_fetch::pack::PackView<'j>, dir: &'j str, git: Option<blaze_build_script::git::Oid> },
+    /// lock's commit (D54), and has its submodules' records.
+    Pack { view: blaze_fetch::pack::PackView<'j>, dir: &'j str, git: Option<blaze_build_script::git::Oid>, submodules: &'j [Populated<'j>] },
 }
 
 /// One `Script` task's job: all of it `Sync`, so it runs on any worker.
@@ -1434,7 +1434,16 @@ fn files_of<'f: 'j, 'j>(
                 },
                 LockSource::Path | LockSource::Registry { .. } => None,
             };
-            let files: Files<'f> = Files::Pack { view, dir: crate::work::held_str(dir.as_str(), frame), git };
+            let mut submodules = std::vec::Vec::new();
+            if git.is_some() {
+                let refused = |words: core::fmt::Arguments<'_>| Prepared::Said { what: "a git package's submodules", words: said(jobs, format_args!("the build script of {} {}: {words}", unit.name.as_str(), unit.version.as_str())), hole: true };
+                let walked = sources.submodules(unit.package).map_err(|error| refused(format_args!("{error}")))?;
+                if let Some(lacking) = walked.lacking.first() {
+                    return Err(refused(format_args!("the submodule `{}` of its commit ({}) has no fetched sources", lacking.path.as_str(), lacking.url.as_str())));
+                }
+                submodules.extend(walked.held.iter().map(|sub| Populated { path: crate::work::held_str(sub.path.as_str(), frame), view: sub.view }));
+            }
+            let files: Files<'f> = Files::Pack { view, dir: crate::work::held_str(dir.as_str(), frame), git, submodules: frame.alloc_slice_copy(&submodules) };
             found.insert(at, (unit.package, files));
             Ok(files)
         }
@@ -1460,14 +1469,13 @@ fn tree_of(files: &Files<'_>, checkout: crate::engine_script_reads::Served<'_>, 
             (Err(error), _) => Err(failed("a member folder a script cannot see", format_args!("the build script of {package}: its folder '{dir}': {error}"), false)),
         },
         // The one mount plan of a fetched package (D230): a git dependency's repository whole
-        // at `/repo`, its package at `/repo/<dir>`; a registry crate at `/package`. Submodule
-        // records are not handed yet (git-dep-root.md, piece C2): a gitlink stays unpopulated
-        // and a read in it is refused by name.
-        Files::Pack { view, dir, git } => {
+        // at `/repo`, its package at `/repo/<dir>`; a registry crate at `/package`. A
+        // gitlink `.gitmodules` does not name stays unpopulated, refused by name when read.
+        Files::Pack { view, dir, git, submodules } => {
             let Ok(frame) = bstd::mem::Frame::new(bstd::mem::Tag::Other) else {
                 return Err(failed("a build script's decode frame failed", format_args!("the build script of {package}: out of memory"), false));
             };
-            fetched_tree(view, dir, *git, &[], &frame)
+            fetched_tree(view, dir, *git, submodules, &frame)
                 .map_err(|why| failed("a build script's fetched tree was refused", format_args!("the build script of {package}: {why}"), false))
         }
     }

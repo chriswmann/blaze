@@ -32,7 +32,7 @@
 
 use core::fmt;
 
-use blaze_fetch::{PackRefused, PackView, Skip, SourceId, plan};
+use blaze_fetch::{PackRefused, PackView, Skip, SourceId, plan, submodule};
 use blaze_git_fetch::Oid;
 use blaze_manifest::layout::{Entry, Layout, LayoutError, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
@@ -131,6 +131,8 @@ pub enum SourceError<'a> {
     NotUtf8 { package: Text<'a>, path: Text<'a> },
     /// The layout refused the package's manifests.
     Layout { package: Text<'a>, version: Text<'a>, error: LayoutError<'a> },
+    /// The submodules of the package's commit cannot be read.
+    Submodules { package: Text<'a>, version: Text<'a>, why: Text<'a> },
     /// The layout did not end within [`LAYOUT_PASSES`] passes.
     LayoutPasses { package: Text<'a>, version: Text<'a> },
 }
@@ -157,6 +159,7 @@ impl fmt::Display for SourceError<'_> {
             }
             SourceError::NotUtf8 { package, path } => write!(f, "{package}: `{path}` in its record is not UTF-8"),
             SourceError::Layout { package, version, error } => write!(f, "{package} {version}: {error}"),
+            SourceError::Submodules { package, version, why } => write!(f, "{package} {version}: its commit's submodules: {why}"),
             SourceError::LayoutPasses { package, version } => write!(f, "{package} {version}: no layout after {LAYOUT_PASSES} passes"),
         }
     }
@@ -261,6 +264,20 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             return Err(SourceError::NoManifest { package: own(p.name.as_str(), *alloc), version: version_text(lock, id, *alloc) });
         }
         locate_inner(lock, plan, place, records, *open, views, dirs, commits, *alloc, id).map(|(view, _, dir)| (view, dir))
+    }
+}
+
+impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
+    /// The submodules, at every depth, of the git commit that holds locked package `id`: those
+    /// the store holds, and those it lacks. None for a package that is no git one.
+    pub fn submodules(&mut self, id: LockId) -> Result<submodule::Walked<'b, 'a>, SourceError<'a>> {
+        let StoreSources { lock, plan, place, records, open, views, alloc, .. } = self;
+        let (at, view) = open_view_inner(lock, plan, place, records, *open, views, *alloc, id)?;
+        let Some(plan::Unit::Git { repo, .. }) = plan.units.get(at) else {
+            return Ok(submodule::Walked { held: Vec::new_in(*alloc), lacking: Vec::new_in(*alloc) });
+        };
+        submodule::walk(&view, repo, &mut |source| records.record(source), *alloc)
+            .map_err(|why| SourceError::Submodules { package: own(lock.package(id).name.as_str(), *alloc), version: version_text(lock, id, *alloc), why: shown(&why, *alloc) })
     }
 }
 
