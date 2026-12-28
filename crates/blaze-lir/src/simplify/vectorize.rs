@@ -3263,6 +3263,15 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
     vec_bytes: u32,
     alloc: A,
 ) -> Result<VectorizeOutput<A>, SimplifyError> {
+    super::coldsplit::in_dominance_order(view, alloc, |view| auto_vectorize_loops_with_width_ordered(view, vec_bytes, alloc))
+}
+
+/// [`auto_vectorize_loops_with_width`], every block laid out after the blocks that dominate it.
+fn auto_vectorize_loops_with_width_ordered<A: Allocator + Copy>(
+    view: View<'_>,
+    vec_bytes: u32,
+    alloc: A,
+) -> Result<VectorizeOutput<A>, SimplifyError> {
     if !has_vectorizable_loop_candidate(&view) {
         return Ok(VectorizeOutput {
             func: view.to_func_in(alloc),
@@ -4364,6 +4373,14 @@ fn match_narrow_div_params(magic64: u64, sh64: u32) -> Option<(u64, u32, u32)> {
 /// Guards dynamically on `bound <= u32::MAX && rem >= 8` (falling back to the untouched 64-bit
 /// loop for huge bounds > 4B), turning 1-wide scalar `umulh` bottlenecks into 4-wide NEON `umull.2d`!
 pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<VectorizeOutput<A>, SimplifyError> {
+    super::coldsplit::in_dominance_order(view, alloc, |view| vectorize_iv_div_loops_ordered(view, alloc))
+}
+
+/// [`vectorize_iv_div_loops`], every block laid out after the blocks that dominate it.
+fn vectorize_iv_div_loops_ordered<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<VectorizeOutput<A>, SimplifyError> {

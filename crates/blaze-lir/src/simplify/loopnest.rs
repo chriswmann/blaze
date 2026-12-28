@@ -1174,6 +1174,14 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<LoopNestOutput<A>, SimplifyError> {
+    super::coldsplit::in_dominance_order(view, alloc, |view| fuse_adjacent_loops_ordered(view, alloc))
+}
+
+/// [`fuse_adjacent_loops`], every block laid out after the blocks that dominate it.
+fn fuse_adjacent_loops_ordered<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<LoopNestOutput<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     let mut fused_count = 0u32;
 
@@ -2026,6 +2034,15 @@ fn find_interchange_candidate<A: Allocator + Copy>(
 /// }
 /// ```
 pub fn interchange_and_tile_loops<A: Allocator + Copy>(
+    view: View<'_>,
+    tile_size: u64,
+    alloc: A,
+) -> Result<LoopNestOutput<A>, SimplifyError> {
+    super::coldsplit::in_dominance_order(view, alloc, |view| interchange_and_tile_loops_ordered(view, tile_size, alloc))
+}
+
+/// [`interchange_and_tile_loops`], every block laid out after the blocks that dominate it.
+fn interchange_and_tile_loops_ordered<A: Allocator + Copy>(
     view: View<'_>,
     tile_size: u64,
     alloc: A,

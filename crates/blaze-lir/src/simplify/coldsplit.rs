@@ -627,6 +627,19 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     laid_out(view, &order, alloc).map(Some)
 }
 
+/// `pass` over `view` with every block laid out after the blocks that dominate it: for a pass
+/// that numbers values as it copies them, which would otherwise meet an operand not numbered yet.
+pub(super) fn in_dominance_order<A: Allocator + Copy, T>(
+    view: View<'_>,
+    alloc: A,
+    pass: impl FnOnce(View<'_>) -> Result<T, SimplifyError>,
+) -> Result<T, SimplifyError> {
+    match reorder_blocks_rpo(view, alloc)? {
+        Some(ordered) => pass(ordered.func.view()),
+        None => pass(view),
+    }
+}
+
 /// `view` with its blocks laid out in `order` (every block once, the entry first), verified.
 pub(super) fn laid_out<A: Allocator + Copy>(view: View<'_>, order: &[usize], alloc: A) -> Result<RpoOrderOutput<A>, SimplifyError> {
     let (blocks, len) = (view.blocks(), view.len());

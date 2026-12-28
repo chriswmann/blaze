@@ -97,7 +97,13 @@ pub fn speculative_devirt<A: Allocator + Copy>(
     min_hit_percent: u8,
     alloc: A,
 ) -> Result<DevirtOutput<A>, SimplifyError> {
-    let mut cur = view.to_func_in(alloc);
+    if targets.is_empty() {
+        return Ok(DevirtOutput { func: view.to_func_in(alloc), stats: DevirtStats::default() });
+    }
+    // Values are numbered as they are copied, so each block has to come after those that
+    // dominate it; a target names its call by where it was.
+    let ordered = super::coldsplit::reorder_blocks_rpo(view, alloc)?;
+    let mut cur = ordered.as_ref().map_or_else(|| view.to_func_in(alloc), |o| o.func.view().to_func_in(alloc));
     let mut total = 0u32;
 
     // Sort targets descending by `call_inst` so splitting blocks at higher instruction indices
@@ -105,7 +111,14 @@ pub fn speculative_devirt<A: Allocator + Copy>(
     let mut sorted: Vec<IndirectTarget, A> = Vec::with_capacity_in(targets.len(), alloc);
     for &t in targets {
         if t.total_hit_percent() >= min_hit_percent {
-            sorted.push(t);
+            let call_inst = match &ordered {
+                None => t.call_inst,
+                Some(o) => match o.old_inst_of_new.iter().position(|&old| u32::try_from(old) == Ok(t.call_inst)) {
+                    Some(new) => u32::try_from(new).unwrap_or(NONE),
+                    None => return Err(SimplifyError::Refused { inst: to_idx(t.call_inst), what: "a devirtualisation target past the last instruction" }),
+                },
+            };
+            sorted.push(IndirectTarget { call_inst, ..t });
         }
     }
     sorted.sort_unstable_by(|a, b| b.call_inst.cmp(&a.call_inst));

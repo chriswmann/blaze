@@ -438,6 +438,14 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<TailDupOutput<A>, SimplifyError> {
+    super::coldsplit::in_dominance_order(view, alloc, |view| tail_duplicate_dispatch_ordered(view, alloc))
+}
+
+/// [`tail_duplicate_dispatch`], every block laid out after the blocks that dominate it.
+fn tail_duplicate_dispatch_ordered<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<TailDupOutput<A>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 5 {

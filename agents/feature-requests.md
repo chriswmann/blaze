@@ -1883,6 +1883,13 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   a definition dominate its uses. Both now know every number before the copy. Test:
   `slp_names_a_value_defined_in_a_block_laid_out_later`, which fails with the numbers known only
   as copied.
+- **Fixed: the same in seven more passes**: `unroll_scalar_loops`, `tail_duplicate_dispatch`,
+  `fuse_adjacent_loops`, `interchange_and_tile_loops`, `auto_vectorize_loops_with_width`,
+  `vectorize_iv_div_loops` and `speculative_devirt`. Each now takes its blocks laid out after
+  those that dominate them (`coldsplit::in_dominance_order`), as `superopt_a64` did. Test:
+  `scalar_unroll_takes_a_loop_laid_out_before_what_it_reads`; its control calls the pass without
+  the reordering. The other six have no test of their own here. `rewrite_aos_to_soa`, which no
+  build calls, still numbers in layout order.
 - **Fixed: a load between the stores of a group.** The packed store is made at the group's last
   store, so a load between them read the old bytes: a miscompile, found by reading. Test:
   `slp_keeps_stores_apart_from_a_load_between_them`, which fails without the look between them.

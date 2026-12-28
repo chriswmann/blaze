@@ -936,6 +936,14 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<UnrollOutput<A>, SimplifyError> {
+    super::coldsplit::in_dominance_order(view, alloc, |view| unroll_scalar_loops_ordered(view, alloc))
+}
+
+/// [`unroll_scalar_loops`], every block laid out after the blocks that dominate it.
+fn unroll_scalar_loops_ordered<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<UnrollOutput<A>, SimplifyError> {
     let Some(plan) = find_unrollable_loop(&view, alloc) else {
         return Ok(UnrollOutput { func: view.to_func_in(alloc), stats: UnrollStats::default() });
     };
@@ -2447,6 +2455,49 @@ mod tests {
                 panic!("rotated eval");
             };
             assert_eq!(a, b, "rotate_loops mismatch at n={nv}");
+        }
+    }
+
+    /// The loop is laid out before the block that makes the value it adds, which LIR allows
+    /// (the block dominates it). CONTROL: the pass without the reordering refuses the function.
+    #[test]
+    fn scalar_unroll_takes_a_loop_laid_out_before_what_it_reads() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, makes, pre, loop_b, exit_b] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        b.jump((makes, &[]));
+        b.begin(makes);
+        let step = b.binary(Op::Add, Flags::NONE, n, n);
+        b.jump((pre, &[]));
+        b.begin(pre);
+        let z = b.iconst(Ty::I64, 0);
+        b.jump((loop_b, &[z, z]));
+        b.begin(loop_b);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let c10 = b.iconst(Ty::I64, 10);
+        let c1 = b.iconst(Ty::I64, 1);
+        let q = b.binary(Op::Udiv, Flags::NONE, i, c10);
+        let t = b.binary(Op::Add, Flags::NONE, q, step);
+        let acc2 = b.binary(Op::Add, Flags::NONE, acc, t);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+        let keep = b.icmp(IntCond::Ult, i2, n);
+        b.br(Flags::NONE, keep, (loop_b, &[i2, acc2]), (exit_b, &[acc2]));
+        b.begin(exit_b);
+        let res = b.param(Ty::I64);
+        b.ret(&[res]);
+        let func = b.finish_checked().unwrap();
+        let func = crate::simplify::coldsplit::laid_out(func.view(), &[0, 2, 3, 4, 1], TestHeap).unwrap().func;
+
+        assert!(unroll_scalar_loops_ordered(func.view(), TestHeap).is_err());
+        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        assert_eq!(out.stats.loops_unrolled, 1);
+        for nv in [1u128, 2, 4, 5, 9, 33] {
+            let run = |view: View<'_>| eval::run_in(view, &[Val::Int(nv)], 10_000, TestHeap).unwrap();
+            assert_eq!(run(func.view()), run(out.func.view()), "at n={nv}");
         }
     }
 
