@@ -476,6 +476,21 @@ pub(crate) fn run<'b>(
     Ok(Did::Done(record))
 }
 
+/// Why the walk of submodules drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later record that could not be mapped, after the first was kept.
+    AfterFirstUnmapped,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstUnmapped => "after-first-unmapped-submodule: the first submodule record the store could not map is the walk's error, returned once it ends; a later one comes after the walk has already failed",
+        }
+    }
+}
+
 /// The submodules of `top`, a commit's record fetched from `repo`, over the sources store
 /// `root`. A record found stays mapped for the command, as [`hold_mapping`]'s others do.
 fn walk_submodules<'b>(
@@ -485,25 +500,26 @@ fn walk_submodules<'b>(
     top: &PackView<'b>,
     repo: &str,
 ) -> Result<Result<submodule::Walked<'b, 'static>, submodule::WalkRefused<'b, 'static>>, CliError> {
-    let mut failed = None;
+    let mapped = |source: &blaze_fetch::SourceId<'_>| -> Result<Option<&'static [u8]>, CliError> {
+        match root.map_read(cx, &record_path(&source.key())?) {
+            Ok(mapping) => Ok(Some(hold_mapping(mapping, env.heap.alloc()))),
+            Err(error) if matches!(error.kind, FsKind::NotFound | FsKind::IsADirectory) => Ok(None),
+            Err(error) => Err(CliError::Fs(error)),
+        }
+    };
+    // The first record that could not be looked at is the walk's error; a later one ends by name.
+    let mut failed: Option<CliError> = None;
     let walked = submodule::walk(
         top,
         repo,
-        &mut |source| {
-            let path = match record_path(&source.key()) {
-                Ok(path) => path,
-                Err(error) => {
-                    failed = Some(error);
-                    return None;
+        &mut |source| match mapped(source) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                match failed {
+                    None => failed = Some(error),
+                    Some(_) => bstd::error::ignored(error, Ignore::AfterFirstUnmapped),
                 }
-            };
-            match root.map_read(cx, &path) {
-                Ok(mapping) => Some(hold_mapping(mapping, env.heap.alloc())),
-                Err(error) if matches!(error.kind, FsKind::NotFound | FsKind::IsADirectory) => None,
-                Err(error) => {
-                    failed = Some(CliError::Fs(error));
-                    None
-                }
+                None
             }
         },
         env.heap.alloc(),
