@@ -95,6 +95,7 @@ const BUILD_FLAGS: &[ArgSpec] = &[
     flag_value("target", "target", None, "<triple>", "Build target (native or wasm64)", false),
     flag_value("output", "output", Some('o'), "<path>", "Destination executable path", false),
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
+    flag_value("status-every", "status-every", None, "<secs>", "Print how many functions are compiled, this often (with --release)", false),
     flag_bool("stats", "stats", None, "Print telemetry summary at exit", false),
     flag_bool("verbose", "verbose", Some('v'), "Print verbose diagnostic notes (including cfg-excluded files)", true),
     flag_value("color", "color", None, "auto|always|never", "Colorize diagnostics", true),

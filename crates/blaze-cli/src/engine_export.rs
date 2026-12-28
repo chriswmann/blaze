@@ -623,8 +623,8 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
     if !flags.grants.is_empty() || !flags.program.is_empty() {
         return Err(CliError::Usage("--grant and the words after `--` are `blaze run`'s"));
     }
-    if flags.status_every.is_some() {
-        return Err(CliError::Usage("--status-every is `blaze check`'s"));
+    if flags.status_every.is_some() && !(flags.release || flags.standalone) {
+        return Err(CliError::Usage("--status-every is `blaze check`'s, and `blaze build`'s with --release: a build that compiles on the first call compiles nothing here"));
     }
     if flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));
@@ -667,6 +667,39 @@ const fn select_build_mode(target: BuildTarget, release: bool, standalone: bool)
     }
 }
 
+/// `--status-every`: one line on stderr each `every`, while a release build compiles, of how far
+/// it is. The count reached grows as functions are read, so it is not a total until none wait.
+struct CompileStatus<'o> {
+    every: core::time::Duration,
+    said_at: bstd::clock::Instant,
+    err: &'o Out,
+}
+
+/// The counts one [`CompileStatus`] line says.
+#[derive(Clone, Copy)]
+struct CompileCounts {
+    compiled: usize,
+    cached: usize,
+    stubs: usize,
+    /// Functions being made, or handed to a worker.
+    making: usize,
+    /// Functions reached and not yet looked at.
+    waiting: usize,
+}
+
+impl CompileStatus<'_> {
+    /// Says `counts` when `every` has passed since the last line.
+    fn tick(&mut self, cx: &Cx, now: bstd::clock::Instant, counts: CompileCounts) -> Result<(), CliError> {
+        if now.since_start().saturating_sub(self.said_at.since_start()) < self.every {
+            return Ok(());
+        }
+        self.said_at = now;
+        let CompileCounts { compiled, cached, stubs, making, waiting } = counts;
+        self.err.line(cx, format_args!("status: {}s: {compiled} functions compiled, {cached} from the store, {stubs} unbuilt; {making} being made, {waiting} reached and waiting", now.since_start().as_secs()))?;
+        Ok(())
+    }
+}
+
 /// Top-level `blaze build` command entry point, dispatched from `main.rs`.
 #[expect(clippy::too_many_arguments, reason = "top-level command entry: each argument one capability extracted at main")]
 pub(crate) fn command(
@@ -692,6 +725,7 @@ pub(crate) fn command(
     let started_ns = phases.now();
     let stats = flags.stats;
     let output_flag = flags.output;
+    let status_every = flags.status_every.map(|seconds| core::time::Duration::from_secs(u64::from(seconds.get())));
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Run, view, false)?;
     let line = crate::run_line::LineOpts { live: false, ..line };
@@ -717,7 +751,7 @@ pub(crate) fn command(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot | BuildMode::Wasm64 => {
-                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, started_ns, stats, phases, watch)?;
+                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, started_ns, stats, status_every.map(|every| (every, err)), phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
                     let wall_ns = phases.since(started_ns);
                     print_summary(cx, &summary, wall_ns, stats, out, err, frame)?;
@@ -3014,6 +3048,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     unkeyed: &mut usize,
     stubs: &mut usize,
     mut top_stats: Option<&mut CompileTopStats>,
+    mut status: Option<&mut CompileStatus<'_>>,
     lto_lir_capture: Option<(ExportLtoMachine, [u8; 32])>,
     frame: &'f Frame,
     alloc: Alloc<'a>,
@@ -3296,6 +3331,10 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
 
         while *next_row < walk.len() || scheduler.in_flight() > 0 || scheduler.queued() > 0 {
             serve_procs(&procs_asked, procs_answers.as_slice())?;
+            if let Some(status) = status.as_deref_mut() {
+                let counts = CompileCounts { compiled: *compiled, cached: *cached, stubs: *stubs, making: scheduler.in_flight() + scheduler.queued(), waiting: walk.len() - *next_row };
+                status.tick(cx, clock.now(), counts)?;
+            }
 
             // Drain completions in bounded bursts interleaved with immediate worker refills and
             // newly discovered frontier dispatches so idle workers never wait behind a long drain.
@@ -3755,6 +3794,7 @@ fn export_program<'f>(
     target: BuildTarget,
     started_at: bstd::clock::Instant,
     stats: bool,
+    status_every: Option<(core::time::Duration, &Out)>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
 ) -> Result<ExportSummary<'f>, CliError> {
@@ -3952,6 +3992,7 @@ fn export_program<'f>(
     let mut top_stats = stats.then(|| CompileTopStats::new_in(heap.shared()));
     let front_ns = phases.since(started_at);
     let walk_began = phases.now();
+    let mut status = status_every.map(|(every, err)| CompileStatus { every, said_at: walk_began, err });
     let mut next_row = 0usize;
     {
         let _walk_span = cx.span("export: walk reachable functions");
@@ -3988,6 +4029,7 @@ fn export_program<'f>(
                     &mut unkeyed,
                     &mut stubs,
                     top_stats.as_mut(),
+                    status.as_mut(),
                     walk_lto_capture,
                     frame,
                     alloc,

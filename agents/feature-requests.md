@@ -1892,3 +1892,8 @@ crate that showed it.
   the key is made, and the same bytes are laid (`dep_mount::held`).
 - **Measured: a self-build in the default store needs about 25 GB free** beside a store already
   holding other projects; one begun with 7 GB free filled the disk.
+- **Built: `blaze build --release --status-every <secs>`** says how many functions are compiled,
+  read from the store and waiting. Before it a release build said nothing until it ended.
+- **Open: SIGUSR1 kills a release build.** The status signal is held in `check`'s phases
+  (`watch_signals`); after them its default action ends the process. One self-build was lost to it
+  98 minutes in (exit 138). `build` should answer it with the status line above.
