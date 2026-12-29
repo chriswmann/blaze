@@ -101,6 +101,7 @@ pub fn c_pass(abi: CAbi, class: Class, scalar: Option<Ty>, agg: bool, wide: Opti
     let scalar = scalar.ok_or("a C scalar class of a type with no scalar (a build bug)");
     Ok(match class {
         Class::Ignore => Pass::Ignore,
+        Class::Indirect => Pass::Ref,
         // System V: two general registers, or the stack whole, 16-aligned (the emitter's
         // `sysv_places`), and back in rax:rdx.
         Class::Int { size: 16, .. } if abi == CAbi::SysV64 => Pass::Scalar { ty: scalar?, ext: Ext::None, agg },

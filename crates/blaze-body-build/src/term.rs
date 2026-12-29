@@ -258,6 +258,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         needs_drop: &needs_drop,
                         ub_checks: adts.ub_checks(),
                         overflow_checks: adts.overflow_checks(),
+                        va_list: None,
                     };
                     blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
                 }
@@ -343,6 +344,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             out
         };
         let mut cargs: Vec<Arg, A> = Vec::with_capacity_in(ops.len(), self.alloc);
+        let mut va_list = None;
         for (i, &o) in ops.iter().enumerate() {
             let (x, g) = self.operand(o)?;
             if which == Which::VaArg && i == 0 {
@@ -356,16 +358,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     });
                 };
                 let va_lay = self.layout(va_ty)?;
-                let va_l = *self.layouts.get(va_lay);
-                if va_l.size != 8 || va_l.scalar.map(|s| s.prim) != Some(Prim::Ptr) {
-                    return Err(BuildError::Intrinsic {
-                        stmt,
-                        error: IntrinsicError::Unsupported {
-                            which,
-                            why: "a non-pointer `VaList` layout (Linux AAPCS64 register save area)",
-                        },
-                    });
-                }
+                va_list = blaze_build::va_list::Form::of(self.layouts.get(va_lay));
             }
             let lay = self.layout(g)?;
             let l = *self.layouts.get(lay);
@@ -403,6 +396,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 needs_drop: &needs_drop,
                 ub_checks: adts.ub_checks(),
                 overflow_checks: adts.overflow_checks(),
+                va_list,
             };
             blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
         }
@@ -564,7 +558,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
     }
 
     /// Pass of one unnamed (`...`) C-variadic argument: register-sized promoted scalar (`i32`,
-    /// `i64`, `f64`, or pointer), matching `blaze-build`'s `walk/c_variadic.rs::vararg_pass`.
+    /// `i64`, `i128`, `f64`, or pointer), matching `blaze-build`'s `walk/c_variadic.rs::vararg_pass`.
     fn vararg_pass(&mut self, g: PTy) -> Result<Pass, BuildError> {
         let lay = self.layout(g)?;
         let l = *self.layouts.get(lay);
@@ -576,7 +570,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         }
         let ty = lir(s.prim).0;
         match ty {
-            Ty::I32 | Ty::I64 | Ty::F64 | Ty::PTR => Ok(Pass::Scalar { ty, ext: Ext::None, agg: false }),
+            Ty::I32 | Ty::I64 | Ty::I128 | Ty::F64 | Ty::PTR => Ok(Pass::Scalar { ty, ext: Ext::None, agg: false }),
             _ => Err(self.unsupported("a variable argument narrower than `c_int`, a `bool` or an `f32`")),
         }
     }

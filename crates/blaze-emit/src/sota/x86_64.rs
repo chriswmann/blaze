@@ -689,8 +689,9 @@ fn extract_const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     }
 }
 
-/// Where a signature [`check_x64_sig`] checks is used: a C-variadic one is taken only by a
-/// call (System V passes `...` as further arguments, `al` the vector registers used).
+/// Where a signature [`check_x64_sig`] checks is used: a C-variadic one is taken by a call
+/// (System V passes `...` as further arguments, `al` the vector registers used) and by a
+/// definition, which saves its argument registers ([`VA_SAVE_BYTES`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum X64SigSite {
     Definition,
@@ -707,12 +708,15 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, site: X64Sig
         return Err(TierError::Refused { tier: TIER, inst, what: "a non-C x86-64 calling convention" });
     }
     if rec.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
-        let X64SigSite::Call { args_at, argc } = site else {
-            return Err(TierError::Refused { tier: TIER, inst, what: "a variadic x86-64 definition or tail call" });
+        let (args_at, argc) = match site {
+            X64SigSite::Call { args_at, argc } => (args_at, argc),
+            // Its unnamed arguments are read through its `VaList` alone.
+            X64SigSite::Definition => (0, 0),
+            X64SigSite::TailCall => return Err(TierError::Refused { tier: TIER, inst, what: "a variadic x86-64 tail call" }),
         };
         for k in 0..argc {
             let ty = ty_at(view.tys, to_idx(at_u32(view.extra, args_at + k)));
-            if !is_supported_x64_scalar(ty) || ty == Ty::NONE {
+            if !(is_supported_x64_scalar(ty) || is_wide(ty)) || ty == Ty::NONE {
                 return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 variadic argument type" });
             }
         }
@@ -1180,6 +1184,11 @@ fn check_x64_subset(view: &View<'_>, feats: Sets) -> Result<(), TierError> {
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
             } else if name == b"llvm.x86.sse2.pause" {
                 argc == 0 && ty == Ty::NONE
+            } else if is_va_intrinsic(name) {
+                let own = view.sigs.get(SigId(view.head.sig).index());
+                argc == 0
+                    && ty == if name == b"blaze.va_offsets" { Ty::I64 } else { Ty::PTR }
+                    && own.is_some_and(|r| r.bits & blaze_lir::func::SigRec::VARIADIC != 0)
             } else if name == b"llvm.x86.xgetbv" && argc == 1 {
                 ty == Ty::I64 && ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I32
             } else if has_avx2 && name == b"blaze.neon.tbl16" && argc == 2 {
@@ -1323,8 +1332,9 @@ fn check_x64_compound(view: &View<'_>, inst: usize) -> Result<(), TierError> {
 /// block is a call to the allocator (`call_pos`), so no value lives in any of them across it.
 const ASM_CLASS_POOL: [XReg; 9] = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11];
 
-/// The most operands of one x86-64 `asm!` block (each takes its own register).
-const ASM_OPERANDS_MOST: usize = ASM_CLASS_POOL.len();
+/// The most operands of one x86-64 `asm!` block: a register each, but for `sym` ones, and there
+/// are nine general and sixteen vector ones to have. Two decimal digits (`render_x64_asm`).
+const ASM_OPERANDS_MOST: usize = 32;
 
 /// The `xmm` registers an `xmm_reg` class operand takes, in order: every one is caller-saved.
 const ASM_XMM_COUNT: XReg = 16;
@@ -1341,13 +1351,15 @@ struct AsmPlaced {
     input: Option<u32>,
     /// Its member of the result (`out`, `lateout`, `inout`, `inlateout`).
     member: Option<u32>,
+    /// A `sym` operand: the row of `refs` it names, and no register (`reg` means nothing).
+    sym: Option<u32>,
 }
 
 /// The operands of `asm` instruction `inst`, each in its own caller-saved general register:
 /// explicit ones as named, then each class operand the first free register of
 /// [`ASM_CLASS_POOL`]. One home for the rule the subset check asks (`check_x64_asm`) and the
-/// emitter follows. Refused by name: `options(att_syntax)`, a naked block, a `sym` or `label`
-/// operand, a class other than `reg`/`reg_abcd`, an explicit register the block cannot own
+/// emitter follows. A `sym` operand has no register, only its row of `refs`: all the operands a
+/// `naked_asm!` block may have. Refused by name: `options(att_syntax)`, a `label` operand, a class other than `reg`/`reg_abcd`, an explicit register the block cannot own
 /// (rsp, rbp, rbx, r12..r15: the stack, the frame, and callee-saved registers this selector
 /// saves only for its own values), two operands in one register, and an operand that is not
 /// one general register's word.
@@ -1359,12 +1371,9 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
     if rec.options & AsmRec::ATT_SYNTAX != 0 {
         return Err("an x86-64 `asm!` in AT&T syntax (`options(att_syntax)`): the assembler reads Intel syntax");
     }
-    if rec.options & AsmRec::NAKED != 0 {
-        return Err("an x86-64 `naked_asm!` block");
-    }
     let operands = view.asm_operands_of(id);
     if operands.len() > ASM_OPERANDS_MOST {
-        return Err("an x86-64 `asm!` block of more operands than its nine caller-saved general registers");
+        return Err("an x86-64 `asm!` block of more than 32 operands");
     }
     let word = |t: Ty| t.is_ptr() || (t.is_scalar() && t.is_int() && matches!(t.bits(64), 8 | 16 | 32 | 64));
     let result = ty_at(view.tys, inst);
@@ -1375,12 +1384,20 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
     let (mut next_input, mut next_member) = (0usize, 0u32);
     for (i, op) in operands.iter().enumerate() {
         let kind = AsmOperandKind::from_byte(op.kind).ok_or("an x86-64 `asm!` operand of no known kind")?;
-        if matches!(kind, AsmOperandKind::Sym | AsmOperandKind::Label) {
-            return Err("a `sym` or `label` operand of an x86-64 `asm!` block");
+        if kind == AsmOperandKind::Label {
+            return Err("a `label` operand of an x86-64 `asm!` block");
+        }
+        if kind == AsmOperandKind::Sym {
+            let sym = AsmPlaced { reg: u8::MAX, fp: None, class: false, input: None, member: None, sym: Some(op.aux) };
+            *placed.get_mut(i).ok_or("an x86-64 `asm!` operand past its table")? = Some(sym);
+            continue;
+        }
+        if rec.options & AsmRec::NAKED != 0 {
+            return Err("an operand of an x86-64 `naked_asm!` block other than a `sym` or a `const`");
         }
         let name = view.asm_str(op.reg_first, op.reg_len);
         let xmm = match op.class {
-            0 => super::asm_x64::xmm_named(name),
+            0 => super::asm_x64::vector_named(name),
             _ => (name == b"xmm_reg").then_some(XReg::MAX),
         };
         // The operand's scalar type, of its input and of its output (which are one type).
@@ -1425,7 +1442,7 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
                     return Err("two x86-64 `asm!` operands in one explicit register");
                 }
                 used_xmm |= 1 << x;
-                AsmPlaced { reg: x, fp, class: false, input, member }
+                AsmPlaced { reg: x, fp, class: false, input, member, sym: None }
             }
             0 => {
                 let r = super::asm_x64::gpr_named(name).ok_or("an x86-64 `asm!` explicit register that is not a general register")?;
@@ -1436,14 +1453,14 @@ fn x64_asm_plan(view: &View<'_>, inst: usize) -> Result<([Option<AsmPlaced>; ASM
                     return Err("two x86-64 `asm!` operands in one explicit register");
                 }
                 used |= 1 << r.num;
-                AsmPlaced { reg: r.num, fp, class: false, input, member }
+                AsmPlaced { reg: r.num, fp, class: false, input, member, sym: None }
             }
             _ => {
                 if xmm.is_none() && name != b"reg" && name != b"reg_abcd" {
                     return Err("an x86-64 `asm!` register class other than `reg`, `reg_abcd` and `xmm_reg`");
                 }
                 // Placed below, once every explicit register is known.
-                AsmPlaced { reg: u8::MAX, fp, class: true, input, member }
+                AsmPlaced { reg: u8::MAX, fp, class: true, input, member, sym: None }
             }
         };
         *placed.get_mut(i).ok_or("an x86-64 `asm!` operand past its table")? = Some(placed_reg);
@@ -1480,22 +1497,67 @@ fn check_x64_asm(view: &View<'_>, inst: usize) -> Result<(), TierError> {
 }
 
 /// Renders `asm` instruction `inst`'s template with its placed registers and assembles it
-/// onto `code` (asm_x64.rs).
-fn assemble_x64_asm<A: Allocator>(
+/// onto `code` (asm_x64.rs), each displacement to a `sym` operand a relocation of `out`.
+#[expect(clippy::too_many_arguments)]
+fn assemble_x64_asm<'a, A: Allocator>(
     view: &View<'_>,
     inst: usize,
     placed: &[Option<AsmPlaced>],
+    names: &dyn Names,
+    call_mode: CallMode,
+    out: &mut Emitted<'a>,
     code: &mut Vec<u8, A>,
     alloc: Alloc<'_>,
-) -> Result<(), &'static str> {
+) -> Result<(), TierError> {
+    let refuse = |what| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what };
+    let mut sites: Vec<super::asm_x64::SymSite, Alloc<'_>> = Vec::new_in(alloc);
+    let text = render_x64_asm(view, inst, placed, alloc).map_err(refuse)?;
+    super::asm_x64::assemble(&text, call_mode == CallMode::GotSlot, &mut sites, code).map_err(refuse)?;
+    for site in sites.iter() {
+        let row = placed.get(site.operand as usize).copied().flatten().and_then(|p| p.sym);
+        let rec = view.reference(RefId(row.ok_or(refuse("an x86-64 `asm!` symbol past its operands"))?));
+        let target = match RefKind::from_word(rec.kind) {
+            Some(RefKind::Func) => resolve_outside(names, Outside::Func(rec.place), Space::Func, true, out, inst)?,
+            Some(RefKind::Static) if site.via == super::asm_x64::SymVia::Got => {
+                resolve_outside(names, Outside::Static(rec.place), Space::Static, true, out, inst)?
+            }
+            _ => return Err(refuse("a `sym` operand of an x86-64 `asm!` block that is no fn, nor a static whose address is taken")),
+        };
+        let kind = match site.via {
+            super::asm_x64::SymVia::Branch => RelocKind::Pc32,
+            super::asm_x64::SymVia::Got => RelocKind::GotPc32,
+        };
+        out.relocs.push(Reloc { at: u32_of(site.at), in_relro: false, kind, target, addend: -4 });
+    }
+    Ok(())
+}
+
+/// `asm` instruction `inst`'s template with each placeholder written as its register's name, or
+/// a `sym` operand's mark and number.
+fn render_x64_asm<'a>(view: &View<'_>, inst: usize, placed: &[Option<AsmPlaced>], alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, &'static str> {
     let mut o = view.operands(inst);
     let id = o.asm();
-    let mut text: Vec<u8, Alloc<'_>> = Vec::new_in(alloc);
+    let mut text: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     for piece in view.asm_pieces_of(id) {
         match piece.kind {
-            AsmPieceRec::TEXT => text.extend_from_slice(view.asm_str(piece.a, piece.b)),
+            AsmPieceRec::TEXT => {
+                let written = view.asm_str(piece.a, piece.b);
+                if written.contains(&super::asm_x64::SYM_MARK) {
+                    return Err("a control character in an x86-64 `asm!` template");
+                }
+                text.extend_from_slice(written);
+            }
             AsmPieceRec::OPERAND => {
                 let p = placed.get(piece.a as usize).copied().flatten().ok_or("an x86-64 `asm!` placeholder past its operands")?;
+                if p.sym.is_some() {
+                    if piece.b != 0 {
+                        return Err("a modifier on a `sym` operand of an x86-64 `asm!` template");
+                    }
+                    text.push(super::asm_x64::SYM_MARK);
+                    // Two digits: under ASM_OPERANDS_MOST.
+                    text.extend_from_slice(&[b'0' + u8_of(to_idx(piece.a) / 10), b'0' + u8_of(to_idx(piece.a) % 10)]);
+                    continue;
+                }
                 if !p.class {
                     return Err("an x86-64 `asm!` placeholder naming an explicit register operand");
                 }
@@ -1511,7 +1573,67 @@ fn assemble_x64_asm<A: Allocator>(
             return Err("an x86-64 `asm!` template of more than 4096 bytes");
         }
     }
-    super::asm_x64::assemble(&text, code)
+    Ok(text)
+}
+
+/// A `#[unsafe(naked)]` function: its `naked_asm!` block's instructions and nothing else, no
+/// prologue, no unwind row, no trap after them (the Reference, "The `naked` attribute").
+fn emit_naked_x64<'a>(view: &View<'_>, names: &dyn Names, call_mode: CallMode, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
+    let mut out = Emitted::new_in(alloc);
+    let mut code: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    for inst in view.block(Block(0)).skip(view.params(Block(0)).len()) {
+        let refuse = |what| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what };
+        match view.op(inst) {
+            Op::Asm => {
+                let (placed, count) = x64_asm_plan(view, inst).map_err(refuse)?;
+                let placed = placed.get(..count).ok_or(refuse("an x86-64 `asm!` plan past its operands"))?;
+                assemble_x64_asm(view, inst, placed, names, call_mode, &mut out, &mut code, alloc)?;
+            }
+            Op::Unreachable => break,
+            _ => return Err(refuse("an instruction other than `naked_asm!` in an x86-64 `#[unsafe(naked)]` function")),
+        }
+    }
+    out.code = code;
+    Ok(out)
+}
+
+/// The register save area of a C-variadic definition (AMD64 psABI 3.5.7, figure 3.33): the six
+/// general argument registers, then the eight vector ones, 16 bytes each.
+const VA_SAVE_BYTES: u64 = 176;
+/// Where its vector registers start.
+const VA_SAVE_XMM: i32 = 48;
+
+/// Where a C-variadic definition's unnamed arguments start, after the named ones at `places`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VaStart {
+    /// `gp_offset`: the save area's next general register.
+    gp: i32,
+    /// `fp_offset`: its next vector register.
+    fp: i32,
+    /// The first stacked unnamed argument, from the caller's outgoing area.
+    stack: i32,
+}
+
+/// [`VaStart`] of a definition whose named parameters are at `places`.
+fn sysv_va_start(places: &[ArgAt]) -> VaStart {
+    let mut at = VaStart { gp: 0, fp: VA_SAVE_XMM, stack: 0 };
+    for &place in places {
+        match place {
+            ArgAt::Gpr(_) => at.gp += 8,
+            ArgAt::Pair(..) => at.gp += 16,
+            ArgAt::Xmm(_) => at.fp += 16,
+            ArgAt::Stack(off) => at.stack = off + 8,
+            ArgAt::StackPair(off) | ArgAt::StackVec(off) => at.stack = off + 16,
+            ArgAt::Memory(off, size) => at.stack = off + i32::try_from(size.next_multiple_of(8)).unwrap_or(i32::MAX - off),
+        }
+    }
+    at
+}
+
+/// The LIR intrinsics a C-variadic definition's `VaList` is made of (blaze-build va_list.rs):
+/// the first stacked unnamed argument, the register save area, and `gp_offset | fp_offset << 32`.
+fn is_va_intrinsic(name: &[u8]) -> bool {
+    matches!(name, b"blaze.va_start" | b"blaze.va_save" | b"blaze.va_offsets")
 }
 
 
@@ -1684,6 +1806,9 @@ pub(crate) fn emit_sota_x64<'a>(
     features: u64,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
+    if view.head.attrs & blaze_lir::func::FnAttrs::NAKED != 0 {
+        return emit_naked_x64(&view, names, call_mode, alloc);
+    }
     let has_bmi2 = features & blaze_tier::Machine::BMI2 != 0;
     let sets = Sets::of(&view, features);
     let Sets { fma: has_fma, avx2: has_avx2, avx512: has_avx512, sse41: has_sse41, .. } = sets;
@@ -1707,7 +1832,13 @@ pub(crate) fn emit_sota_x64<'a>(
         || (has_avx512 && (0..len).any(|i| is_vec512_ty(ty_at(view.tys, i)).is_some()))
         || uses_sdot_ymm;
     let blocks = view.blocks();
-    let tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, ArgRegs::X86_64SysV, alloc);
+    let mut tail_calls = detect_tail_calls(&view, call_mode == CallMode::DirectBl, ArgRegs::X86_64SysV, alloc);
+    // A C-variadic definition's `VaList` points into its own frame, which no slot's address
+    // says: every call it makes returns to it.
+    let variadic = view.sigs.get(SigId(view.head.sig).index()).is_some_and(|r| r.bits & blaze_lir::func::SigRec::VARIADIC != 0);
+    if variadic {
+        tail_calls.iter_mut().for_each(|t| *t = false);
+    }
     let block_order = compute_block_layout(&view, alloc).order;
 
     // 0. The outgoing area at `[rsp + 0..]`, for the most stacked arguments of any call
@@ -1752,6 +1883,18 @@ pub(crate) fn emit_sota_x64<'a>(
             Some(at)
         }
         _ => None,
+    };
+    // A C-variadic definition's register save area.
+    let va_save = match variadic {
+        true => {
+            slot_cursor = slot_cursor.next_multiple_of(16);
+            let Ok(at) = i32::try_from(slot_cursor) else {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            };
+            slot_cursor += VA_SAVE_BYTES;
+            Some(at)
+        }
+        false => None,
     };
     let Ok(spill_base) = i32::try_from(slot_cursor.next_multiple_of(8)) else {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
@@ -2644,6 +2787,17 @@ pub(crate) fn emit_sota_x64<'a>(
 
     if let Some(at) = sret_home {
         x64::store_disp(&mut code, 8, RDI, RSP, at);
+    }
+
+    // Every argument register, before a parameter's move writes one: which hold unnamed
+    // arguments is the caller's (`al` bounds the vector ones; saving them all needs no branch).
+    if let Some(at) = va_save {
+        for (k, reg) in (0i32..).zip(SYSV_ARG_GPR) {
+            x64::store_disp(&mut code, 8, reg, RSP, at + 8 * k);
+        }
+        for (k, reg) in (0i32..).zip(SYSV_ARG_FP) {
+            x64::movdqu_store(&mut code, reg, RSP, at + VA_SAVE_XMM + 16 * k);
+        }
     }
 
     // Marshal SysV entry arguments into allocated regs/spills.
@@ -7201,7 +7355,7 @@ pub(crate) fn emit_sota_x64<'a>(
                             }
                         }
                     }
-                    assemble_x64_asm(&view, inst, placed, &mut code, alloc).map_err(refuse)?;
+                    assemble_x64_asm(&view, inst, placed, names, call_mode, &mut out, &mut code, alloc)?;
                     // Outputs: (the operand, destination value, width).
                     let result = ty_at(view.tys, inst);
                     let compound = matches!(result.form(), blaze_lir::ty::Form::Compound);
@@ -7254,6 +7408,19 @@ pub(crate) fn emit_sota_x64<'a>(
                         let ptr_v = at_u32(view.extra, at + 2);
                         let rptr = load_gpr(&mut code, ptr_v, R10)?;
                         x64::prefetcht0(&mut code, rptr, 0);
+                    } else if is_va_intrinsic(name) {
+                        let (rd, sp) = dst_gpr(inst)?;
+                        let start = sysv_va_start(&entry_places);
+                        let save = va_save.ok_or(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "a `VaList` made outside a C-variadic x86-64 definition" })?;
+                        match name {
+                            // Above the saved `rbp` and the return address.
+                            b"blaze.va_start" => x64::lea_base_disp(&mut code, true, rd, RBP, 16 + start.stack),
+                            b"blaze.va_save" => x64::lea_base_disp(&mut code, true, rd, RSP, save),
+                            _ => x64::mov_imm64(&mut code, rd, u64::from(start.gp.cast_unsigned()) | u64::from(start.fp.cast_unsigned()) << 32),
+                        }
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
                     } else if name == b"llvm.x86.sse2.pause" {
                         x64::pause(&mut code);
                     } else if name == b"llvm.x86.xgetbv" {

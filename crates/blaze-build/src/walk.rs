@@ -4035,23 +4035,23 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             let g = self.ground_ty(pt).map_err(sig_err)?;
             let repr = self.repr(g).map_err(sig_err)?;
             let va_id = self.ls_of(g).map_err(sig_err)?;
-            let l = *self.ls.get(va_id);
-            if l.size != 8 || l.scalar.map(|s| s.prim) != Some(crate::layout::Prim::Ptr) {
-                return Err(BuildError::UnsupportedSig {
-                    what: "a C-variadic definition on a target whose `VaList` is not a single pointer (Linux AAPCS64 register save area)",
-                });
-            }
-            let va_sig = self.b.sig(Conv::C, Variadic::No, &[], &[blaze_lir::builder::Param::of(Ty::PTR)]);
-            let va_intr = self.b.intrinsic("blaze.va_start", va_sig);
-            let va_ptr = self.b.target_intrinsic(va_intr, &[]);
-            let v = match repr {
-                Repr::Ptr => V::Scalar(va_ptr),
-                Repr::Agg(_) => {
+            let form = crate::va_list::Form::of(self.ls.get(va_id)).ok_or(BuildError::UnsupportedSig {
+                what: "a C-variadic definition for a target whose `VaList` is not built (Linux AAPCS64 register save area)",
+            })?;
+            let v = match (form, repr) {
+                (crate::va_list::Form::Pointer, Repr::Ptr) => V::Scalar(crate::va_list::start_pointer(&mut self.b)),
+                (crate::va_list::Form::Pointer, Repr::Agg(_)) => {
                     let at = self.temp(repr);
-                    self.b.store(Flags::NONE, va_ptr, at.0, at.1, MemAttrs::aligned(3));
+                    let first = crate::va_list::start_pointer(&mut self.b);
+                    self.b.store(Flags::NONE, first, at.0, at.1, MemAttrs::aligned(3));
                     V::Place(at.0, at.1)
                 }
-                _ => return Err(malformed("a pointer-sized `VaList` with a non-pointer representation")),
+                (crate::va_list::Form::SysV64, Repr::Agg(_)) => {
+                    let at = self.temp(repr);
+                    crate::va_list::start_sysv64(&mut self.b, at.0, at.1);
+                    V::Place(at.0, at.1)
+                }
+                _ => return Err(malformed("a `VaList` held in a representation its layout does not have")),
             };
             match v {
                 V::Place(at, off) if matches!(self.pat(p)?, Pat::Bind { sub: None, .. }) => {
@@ -6260,6 +6260,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let base = self.vals.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
         let mut cargs = Vec::with_capacity_in(n, self.alloc);
         let mut arg_temps: blaze_own::Vec<SlotId, A> = blaze_own::Vec::new_in(self.alloc);
+        let mut va_list = None;
         for (i, &a) in list.iter().enumerate() {
             let v = self.vals[base + i];
             if let V::Place(p, off) = v
@@ -6274,10 +6275,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     return Err(BuildError::Intrinsic { expr: e, which, why: "`va_arg` whose argument is not `&mut VaList`", unsupported: false });
                 };
                 let va_id = self.ls_of(va_ty).map_err(|error| Self::ty_err(a, error))?;
-                let va_l = *self.ls.get(va_id);
-                if va_l.size != 8 || va_l.scalar.map(|s| s.prim) != Some(crate::layout::Prim::Ptr) {
-                    return Err(BuildError::Intrinsic { expr: e, which, why: "a non-pointer `VaList` layout (Linux AAPCS64 register save area)", unsupported: true });
-                }
+                va_list = crate::va_list::Form::of(self.ls.get(va_id));
             }
             let repr = self.repr_at(a, at)?;
             // `simd_shuffle`'s indices ("`U` must be a **const** vector of `u32`s", stdarch's
@@ -6326,7 +6324,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let adts = self.adts;
         let built = {
             let mut lcx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
-            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks() };
+            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks(), va_list };
             intrinsics::build(&mut self.b, &call, &mut icx)
         };
         let out = built.map_err(|error| match error {

@@ -219,7 +219,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// byte after `sans_io` (docs/v2/plan/design/linear.md).
 /// 49: `AdtRow` carries `handle` (`#[blaze::handle]`, two-tier sans-IO firewall) after
 /// `capability` (main's form 46, renumbered past the branch's 47 and 48 in the merge).
-pub const VERSION: u32 = 49;
+/// 50: an ADT's repr flags carry `rustc_pass_indirectly_in_non_rustic_abis` (bit 4).
+pub const VERSION: u32 = 50;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -2191,7 +2192,7 @@ impl Out<'_, '_, '_, '_> {
         }
     }
     fn repr(&mut self, r: ReprAttrs) {
-        let bits = u8::from(r.c) | u8::from(r.transparent) << 1 | u8::from(r.simd) << 2 | u8::from(r.hide_niche) << 3;
+        let bits = u8::from(r.c) | u8::from(r.transparent) << 1 | u8::from(r.simd) << 2 | u8::from(r.hide_niche) << 3 | u8::from(r.indirect) << 4;
         self.byte(bits);
         match r.int {
             None => self.byte(0),
@@ -3738,7 +3739,7 @@ impl<'r> In<'r, '_, '_, '_> {
 
     fn repr(&mut self) -> Result<ReprAttrs, E> {
         let bits = self.u8("an ADT's repr flags")?;
-        if bits & !0x0f != 0 {
+        if bits & !0x1f != 0 {
             return Err(E::Byte { what: "an ADT's repr flags", byte: bits });
         }
         let int = match self.u8("an ADT's integer repr")? {
@@ -3757,6 +3758,7 @@ impl<'r> In<'r, '_, '_, '_> {
             align,
             simd: bits & 4 != 0,
             hide_niche: bits & 8 != 0,
+            indirect: bits & 16 != 0,
         })
     }
 

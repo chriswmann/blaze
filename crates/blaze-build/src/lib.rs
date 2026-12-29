@@ -223,6 +223,7 @@ pub mod read_back;
 pub mod start;
 pub mod tls;
 pub mod type_name;
+pub mod va_list;
 pub mod vtable;
 mod walk;
 

@@ -597,17 +597,24 @@ fn asm_str<'b>(body: &BodyView<'b>, first: u32, len: u32) -> Result<&'b str, Bui
 /// register, so all of it counts as written. AArch64 (the Reference, "Register operands" and
 /// "Register names"): `reg` and `x`/`w` registers (and `lr`) are 64 bits, `vreg`,
 /// `vreg_low16` and `v`/`q`/`d`/`s`/`h`/`b` registers 128. x86-64: `reg`, `reg_abcd` and a
-/// general register by any of its names (`rcx`, `ecx`, `r11`, `r11d`, ..) are 64 bits. Any
-/// other class or name is refused by name.
+/// general register by any of its names (`rcx`, `ecx`, `r11`, `r11d`, ..) are 64 bits; a vector
+/// register (`xmm3`, `ymm3`, and `xmm_reg`) is an `f64`, the least it holds, for the emitter
+/// keeps no value in any vector register across a block. Any other class or name is refused by
+/// name.
 fn discarded(e: ExprId, arch: AsmArch, reg: &str, kind: RegKind) -> Result<Held, BuildError> {
     if arch == AsmArch::X86_64 {
         let general = match kind {
             RegKind::Class => matches!(reg, "reg" | "reg_abcd"),
             RegKind::Reg => x86_64_general(reg),
         };
-        return match general {
-            true => Ok(Held::Scalar(Ty::I64)),
-            false => Err(unsupported(e, "a discarded x86-64 output (`out(..) _`) of other than a general register or the `reg`/`reg_abcd` class")),
+        let vector = match kind {
+            RegKind::Class => reg == "xmm_reg",
+            RegKind::Reg => x86_64_vector(reg),
+        };
+        return match (general, vector) {
+            (true, _) => Ok(Held::Scalar(Ty::I64)),
+            (_, true) => Ok(Held::Scalar(Ty::F64)),
+            _ => Err(unsupported(e, "a discarded x86-64 output (`out(..) _`) of other than a general or vector register, or the `reg`, `reg_abcd` or `xmm_reg` class")),
         };
     }
     let v128 = Ty::vector(Scalar::I64, 2).ok_or(malformed("LIR has no `<2 x i64>`"))?;
@@ -628,6 +635,13 @@ fn discarded(e: ExprId, arch: AsmArch, reg: &str, kind: RegKind) -> Result<Held,
         true => Held::Vector(v128, 4),
         false => Held::Scalar(Ty::I64),
     })
+}
+
+/// Whether `name` names one of the sixteen vector registers every x86-64 has, `xmm0` to `xmm15`
+/// or its `ymm` name.
+fn x86_64_vector(name: &str) -> bool {
+    let number = name.strip_prefix("xmm").or_else(|| name.strip_prefix("ymm"));
+    number.is_some_and(|n| !n.starts_with(['0', '+']) || n == "0") && number.and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n < 16)
 }
 
 /// Whether `name` names an x86-64 general register at any width (the Reference, "Register

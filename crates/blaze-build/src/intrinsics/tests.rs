@@ -29,7 +29,7 @@ impl Env {
     fn call(&mut self, b: &mut Builder<Global, Full>, c: &Call<'_>) -> Result<Out, IntrinsicError> {
         let mut cx = LayoutCx { ground: &mut self.g.t, facts: &self.w, scratch: Alloc::global() };
         let needs_drop = |t: PTy| t.0 % 2 == 1;
-        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off };
+        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: None };
         build(b, c, &mut icx)
     }
 }
@@ -817,6 +817,7 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
                 needs_drop: &needs_drop,
                 ub_checks: crate::UbChecks::Off,
                 overflow_checks: crate::OverflowChecks::Off,
+                va_list: None,
             };
             scalar(build(&mut b, call, &mut icx).expect("intrinsic builds"))
         };
@@ -858,6 +859,7 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
             needs_drop: &needs_drop,
             ub_checks: crate::UbChecks::Off,
             overflow_checks: crate::OverflowChecks::Off,
+            va_list: None,
         };
         let c = Call { which: Which::BlazeFieldCount, generics: &[GenericArg::Ty(t_missing_adt)], args: &[], ret: usize_, site: None };
         assert!(matches!(

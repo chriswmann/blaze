@@ -552,16 +552,22 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         }
         if let Some(va_local) = va_local {
             let va_lay = *self.lays.get(va_local.index()).ok_or(self.malformed("a C-variadic local past the frame"))?;
-            let va_l = *self.layouts.get(va_lay);
-            if va_l.size != 8 || va_l.scalar.map(|s| s.prim) != Some(Prim::Ptr) {
-                return Err(self.unsupported(
-                    "a C-variadic definition on a target whose `VaList` is not a single pointer (Linux AAPCS64 register save area)",
-                ));
+            let unbuilt = self.unsupported("a C-variadic definition for a target whose `VaList` is not built (Linux AAPCS64 register save area)");
+            match blaze_build::va_list::Form::of(self.layouts.get(va_lay)) {
+                None => return Err(unbuilt),
+                Some(blaze_build::va_list::Form::Pointer) => {
+                    let first = blaze_build::va_list::start_pointer(&mut self.b);
+                    self.put(va_local, V::One(first), va_lay)?;
+                }
+                // Three words: a value local never holds it, and one no code reads is not made.
+                Some(blaze_build::va_list::Form::SysV64) => {
+                    let held = *self.held.get(va_local.index()).ok_or(self.malformed("a C-variadic local past the frame"))?;
+                    if !matches!(held, Held::None) {
+                        let (at, off) = self.base_at(va_local)?;
+                        blaze_build::va_list::start_sysv64(&mut self.b, at, off);
+                    }
+                }
             }
-            let va_sig = self.b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
-            let va_intr = self.b.intrinsic("blaze.va_start", va_sig);
-            let va_ptr = self.b.target_intrinsic(va_intr, &[]);
-            self.put(va_local, V::One(va_ptr), va_lay)?;
         }
         // The body's blocks; a cleanup block only when panics unwind.
         for bi in 0..self.v.blocks() {

@@ -1,0 +1,5 @@
+trampoline 7654322.5 calls 5
+sums 39 3 0
+thread pointers: aligned true, their own true, distinct true
+exchanges 40 42 77
+called 18 calls 14

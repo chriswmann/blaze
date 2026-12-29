@@ -137,12 +137,16 @@ pub struct ReprAttrs {
     /// The type hides its fields' niches: `UnsafeCell` (the `unsafe_cell` lang item) and
     /// `UnsafePinned`.
     pub hide_niche: bool,
+    /// `#[rustc_pass_indirectly_in_non_rustic_abis]`: an argument of any ABI but Rust's is the
+    /// address of a copy, whatever the C convention makes of its layout (System V's `va_list`,
+    /// an array of one struct in C, which a parameter turns into a pointer).
+    pub indirect: bool,
 }
 
 impl ReprAttrs {
     /// No attribute: `repr(Rust)`.
     pub const RUST: ReprAttrs =
-        ReprAttrs { c: false, int: None, transparent: false, packed: None, align: None, simd: false, hide_niche: false };
+        ReprAttrs { c: false, int: None, transparent: false, packed: None, align: None, simd: false, hide_niche: false, indirect: false };
 }
 
 /// An integer `repr`.

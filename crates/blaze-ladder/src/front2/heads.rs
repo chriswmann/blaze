@@ -6795,6 +6795,7 @@ impl<'n> Store<'n> {
             if path == "lang" && matches!(crate::front_words::unquote(v.text_at(a.args)?), "unsafe_cell" | "unsafe_pinned") {
                 repr.hide_niche = true;
             }
+            repr.indirect |= path == "rustc_pass_indirectly_in_non_rustic_abis";
             if path.starts_with("rustc_layout_scalar_valid_range") {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
                 valid_range_of(path, v.text_at(a.args)?, kind, &mut valid).map_err(|what| Why::Unsupported(what, r))?;

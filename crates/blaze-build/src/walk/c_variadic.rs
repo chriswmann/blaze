@@ -56,12 +56,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
     }
 
-    /// How one variable argument held as `repr` is passed: one register-sized scalar, never
-    /// widened here (C's promotions were the checker's).
+    /// How one variable argument held as `repr` is passed: one register-sized scalar, or a
+    /// 128-bit integer (which an emitter places, or refuses by name), never widened here (C's promotions were the checker's).
     pub(super) fn vararg_pass(e: ExprId, repr: Repr) -> Result<Pass, BuildError> {
         let scalar = |ty: Ty| Pass::Scalar { ty, ext: Ext::None, agg: false };
         match repr {
-            Repr::Int { ty, .. } if ty == Ty::I32 || ty == Ty::I64 => Ok(scalar(ty)),
+            Repr::Int { ty, .. } if ty == Ty::I32 || ty == Ty::I64 || ty == Ty::I128 => Ok(scalar(ty)),
             Repr::Float(ty) if ty == Ty::F64 => Ok(scalar(ty)),
             Repr::Ptr => Ok(scalar(Ty::PTR)),
             Repr::Int { .. } | Repr::Float(_) | Repr::Bool => Err(unsupported(e, UNPROMOTED)),

@@ -298,31 +298,45 @@ pub(crate) fn imul_rr<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, 
     buf.push(modrm(3, dst, src));
 }
 
-/// The operation of a one-operand instruction or an immediate form on `[base]`: `opcode /ext`,
-/// 4 or 8 bytes wide.
-pub(crate) fn unary_mem<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, opcode: u8, ext: u8, base: XReg) {
-    emit_rex(buf, w64, 0, 0, base);
-    buf.push(opcode);
-    emit_mem_base_disp(buf, ext, base, 0);
+/// A memory operand as `asm!` writes it: `seg:[base + index*(1<<scale_log2) + disp]`, any part
+/// but the displacement absent. `index` is never `RSP`, which no SIB byte can name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Mem {
+    /// The segment's prefix byte (`fs` `64`, `gs` `65`).
+    pub(crate) seg: Option<u8>,
+    pub(crate) base: Option<XReg>,
+    /// The index register and its scale's log2 (0 to 3).
+    pub(crate) index: Option<(XReg, u8)>,
+    pub(crate) disp: i32,
 }
 
-/// `add`-family immediate form on `[base]`: `83 /ext ib` or `81 /ext id`.
-pub(crate) fn alu_mem_imm<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, base: XReg, imm: i32) {
-    if let Ok(d8) = i8::try_from(imm) {
-        unary_mem(buf, w64, 0x83, ext, base);
-        buf.push(d8.cast_unsigned());
-    } else {
-        unary_mem(buf, w64, 0x81, ext, base);
-        buf.extend_from_slice(&imm.to_le_bytes());
+/// `[seg] [prefix] [REX] opcode /reg` on memory operand `mem`: `reg` a register or the opcode's
+/// extension, `prefix` a mandatory one (`66`, `F2`, `F3`).
+pub(crate) fn op_mem<A: Allocator>(buf: &mut Vec<u8, A>, prefix: Option<u8>, w64: bool, opcode: &[u8], reg: XReg, mem: Mem) {
+    buf.extend(mem.seg);
+    buf.extend(prefix);
+    emit_rex(buf, w64, reg, mem.index.map_or(0, |(i, _)| i), mem.base.unwrap_or(0));
+    buf.extend_from_slice(opcode);
+    match (mem.base, mem.index) {
+        (Some(base), None) => emit_mem_base_disp(buf, reg, base, mem.disp),
+        (Some(base), Some((index, scale))) => emit_mem_sib(buf, reg, base, index, scale, mem.disp),
+        // No base: SIB base 5 under mod 0 is a 32-bit displacement (and index 4 is none). ModRM's
+        // own form without SIB would be relative to `rip`.
+        (None, index) => {
+            let (index, scale) = index.unwrap_or((RSP, 0));
+            buf.push(modrm(0, reg, 4));
+            buf.push(sib(scale, index, 5));
+            buf.extend_from_slice(&mem.disp.to_le_bytes());
+        }
     }
 }
 
-/// `opcode` between register `reg` and `[base]`, 4 or 8 bytes wide: which is the destination is
-/// the opcode's (`01 /r` adds the register to memory, `03 /r` memory to the register).
-pub(crate) fn reg_mem<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, opcode: u8, reg: XReg, base: XReg) {
-    emit_rex(buf, w64, reg, 0, base);
-    buf.push(opcode);
-    emit_mem_base_disp(buf, reg, base, 0);
+/// `[prefix] [REX] opcode /r` on two registers, `rm` the one a memory operand could be.
+pub(crate) fn op_reg<A: Allocator>(buf: &mut Vec<u8, A>, prefix: Option<u8>, w64: bool, opcode: &[u8], reg: XReg, rm: XReg) {
+    buf.extend(prefix);
+    emit_rex(buf, w64, reg, 0, rm);
+    buf.extend_from_slice(opcode);
+    buf.push(modrm(3, reg, rm));
 }
 
 /// 3-operand `imul dst, src, imm32`!

@@ -1,0 +1,5 @@
+[package]
+name = "naked-functions-and-assembler-forms"
+version = "0.1.0"
+edition = "2024"
+[workspace]

@@ -81,6 +81,8 @@ pub enum Class {
     Eightbytes { size: u8, align: u8, sse: [bool; 2] },
     /// System V: a 16-byte `repr(simd)` vector, in one SSE register.
     Vector,
+    /// The address of a copy, as one integer argument ([`crate::layout::ReprAttrs::indirect`]).
+    Indirect,
 }
 
 /// Why a value has no place in a C call.
@@ -230,6 +232,11 @@ pub fn class_of<A: Allocator + Copy>(abi: CAbi, ls: &mut Layouts<A>, ty: PTy, cx
     }
     if l.is_zst() {
         return Ok(Class::Ignore);
+    }
+    if let Some(PNode::Adt(key, _)) = cx.ground.view().get(l.call_ty).copied()
+        && cx.facts.repr(key).map_err(|m| LayoutError { ty, why: m.head() })?.indirect
+    {
+        return Ok(Class::Indirect);
     }
     // A scalar layout is the scalar's class under either convention (a one-member struct's
     // eightbyte is its member's), after the walk below refused what it refuses.
@@ -428,7 +435,7 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                 };
                 ArgLoc::Direct { at, ext }
             }
-            Class::Composite { size, .. } if size > 16 => {
+            Class::Composite { size: 17.., .. } | Class::Indirect => {
                 let at = match (on_stack, s.gprs(1, false)) {
                     (false, Some(at)) => at,
                     _ => s.stack(8, 3, platform, variadic)?,
@@ -458,7 +465,7 @@ pub fn ret(c: Class) -> RetLoc {
         Class::Int { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) }),
         Class::Float { .. } => RetLoc::Direct(Place::Fpr { first: 0, count: 1 }),
         Class::Hfa { count, .. } => RetLoc::Direct(Place::Fpr { first: 0, count }),
-        Class::Composite { size, .. } if size > 16 => RetLoc::Indirect,
+        Class::Composite { size: 17.., .. } | Class::Indirect => RetLoc::Indirect,
         // System V takes the result registers in the emitter; no AAPCS64 place.
         Class::Eightbytes { .. } | Class::Vector => RetLoc::Indirect,
         Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) as u8 }),
