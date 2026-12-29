@@ -193,7 +193,9 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
 /// Linux's root: this launcher's own thread-local, at one offset from the thread pointer
 /// (`tpidr_el0`, or `%fs:0` on x86-64) on every thread (the launcher is the executable, so its
 /// thread-locals are in the static TLS block). The getter stores a thread's table pointer here
-/// (the descriptor's `root` has `ROOT_OWN`).
+/// (the descriptor's `root` has `ROOT_OWN`). In a launcher blaze compiled it is no such
+/// thread-local (blaze keeps each in a thread's table), and x86-64's `root_word` takes the word
+/// its executable has instead.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[thread_local]
 static ROOT: core::cell::Cell<*mut u8> = core::cell::Cell::new(core::ptr::null_mut());
@@ -226,13 +228,45 @@ fn root_word(_key: u64) -> Result<u64, RunModeError> {
 
 /// The descriptor's `root` word on x86-64 Linux: `&ROOT - %fs:0`, negative (TLS variant II: the
 /// static block is below the thread pointer), as blaze-code tls.rs `root_word` says it.
+///
+/// That offset is every thread's only where `ROOT` is in the executable's static block. Where it
+/// is not, blaze compiled this code, and the word is the one blaze's executables keep for a
+/// program they host ([`blaze_code::tls::HOSTED_ROOT_X64`]). This code also runs inside another
+/// launcher (a test of it), whose own words are not to be taken: refused by name unless the
+/// executable's block is blaze's and the word is free.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn root_word(_key: u64) -> Result<u64, RunModeError> {
+    use blaze_code::tls::{BLOCK_BYTES_X64, HOSTED_ROOT_X64};
     let tp: u64;
     // SAFETY: reading `%fs:0` has no effect: the TCB's first word is the thread pointer itself
     // (glibc `tcbhead_t.tcb`), the address the static TLS block is addressed from.
     unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
-    let offset = ROOT.as_ptr().addr().widen_to::<u64>().wrapping_sub(tp).cast_signed();
+    // SAFETY: `getauxval` reads the process's own vector; the kernel's `AT_PHDR` and `AT_PHNUM`
+    // give the executable's program headers, mapped read-only for the process's life.
+    let headers = unsafe {
+        let (at, count) = (libc::getauxval(libc::AT_PHDR), libc::getauxval(libc::AT_PHNUM));
+        if at == 0 {
+            return Err(RunModeError::NotBuilt { what: "a process whose executable's program headers the kernel does not name" });
+        }
+        core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<libc::Elf64_Phdr>(at as usize), count as usize)
+    };
+    let block = headers.iter().find(|h| h.p_type == libc::PT_TLS);
+    let below = block.map_or(0, |b| b.p_memsz.next_multiple_of(b.p_align.max(1)));
+    let own = ROOT.as_ptr().addr().widen_to::<u64>();
+    let offset = if (tp.wrapping_sub(below)..tp).contains(&own) {
+        own.wrapping_sub(tp).cast_signed()
+    } else if block.is_some_and(|b| (b.p_filesz, b.p_memsz, b.p_align) == (0, BLOCK_BYTES_X64, BLOCK_BYTES_X64)) {
+        let at = tp.wrapping_add_signed(HOSTED_ROOT_X64);
+        // SAFETY: the block just found is `BLOCK_BYTES_X64` below the thread pointer on every
+        // thread, and this is its second word.
+        let held = unsafe { core::ptr::with_exposed_provenance::<u64>(at as usize).read() };
+        if held != 0 {
+            return Err(RunModeError::NotBuilt { what: "a program run inside a program this executable hosts already" });
+        }
+        HOSTED_ROOT_X64
+    } else {
+        return Err(RunModeError::NotBuilt { what: "a program run by a launcher that is itself run inside another compiler's executable" });
+    };
     blaze_code::tls::root_word(offset).ok_or(RunModeError::TlsRoot { offset: offset.cast_unsigned() })
 }
 

@@ -20,6 +20,7 @@
 //! with every chain empty is a valid table for an executable that exports nothing.
 
 use blaze_code::record::Symbol;
+use blaze_code::tls::BLOCK_BYTES_X64;
 use blaze_ids::Hasher;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Image, Region};
@@ -217,8 +218,8 @@ pub(crate) fn tls_root_offset(natives: Option<&Image<'_>>) -> Result<u64, MergeE
 
 /// x86-64's descriptor `root` word (TLS variant II, System V AMD64 psABI and Drepper's "ELF
 /// Handling For Thread-Local Storage" 3.4.6): the executable's `PT_TLS` block ends at `%fs:0`, at
-/// `-up(p_memsz, p_align)`. With only Rust's 8-byte `ROOT` (`p_align` [`TLS_ROOT_ALIGN`]), `ROOT`
-/// is at `%fs:0 - 16`. C thread-locals in the native image are refused by name: their templates'
+/// `-up(p_memsz, p_align)`. The block is Rust's 8-byte `ROOT` at `%fs:0 - 16`, then the word of a
+/// hosted program ([`blaze_code::tls::HOSTED_ROOT_X64`]). C thread-locals in the native image are refused by name: their templates'
 /// offsets in a variant II block are not laid yet.
 pub(crate) fn tls_root_word_x64(natives: Option<&Image<'_>>) -> Result<u64, ExportError> {
     if let Some(image) = natives {
@@ -227,7 +228,8 @@ pub(crate) fn tls_root_word_x64(natives: Option<&Image<'_>>) -> Result<u64, Expo
             return Err(ExportError::X86_64NotBuilt { what: "C thread-locals in the native image (TLS variant II)", step: 4 });
         }
     }
-    let offset = -i64::try_from(up(TLS_ROOT_MEMSZ, TLS_ROOT_ALIGN)).map_err(|_| ExportError::TooLarge { what: "the TLS block", len: TLS_ROOT_MEMSZ })?;
+    const { assert!(BLOCK_BYTES_X64 == TLS_ROOT_ALIGN, "the block ends at the thread pointer with no padding") };
+    let offset = -i64::try_from(BLOCK_BYTES_X64).map_err(|_| ExportError::TooLarge { what: "the TLS block", len: BLOCK_BYTES_X64 })?;
     blaze_code::tls::root_word(offset).ok_or(ExportError::TooLarge { what: "the TLS root offset", len: TLS_ROOT_MEMSZ })
 }
 
@@ -583,7 +585,10 @@ pub fn write_native_par<'a, R: ExportRunner>(
             offset: laid.data_at,
             vaddr: laid.data_at,
             filesz: 0,
-            memsz: TLS_ROOT_MEMSZ,
+            memsz: match arch.native {
+                NativePlatform::LinuxX86_64 => BLOCK_BYTES_X64,
+                _ => TLS_ROOT_MEMSZ,
+            },
             align: TLS_ROOT_ALIGN,
         }),
         (has_rust_tls, Some((m, c_tls))) => {

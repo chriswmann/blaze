@@ -45,6 +45,16 @@ pub const fn root_offset(word: u64) -> i64 {
     (word << 1).cast_signed() >> 1
 }
 
+/// The thread-local block of an x86-64 Linux executable blaze writes (`PT_TLS`, all zero at a
+/// thread's start, aligned to its size): the program's own root, then [`HOSTED_ROOT_X64`]'s word.
+pub const BLOCK_BYTES_X64: u64 = 16;
+
+/// Where, from `%fs:0`, such an executable keeps the root of a program it HOSTS: the launcher's
+/// run mode places another program in its own process, whose threads need a word at one offset
+/// too. A `#[thread_local]` of the launcher's cannot be it: blaze keeps each in a thread's table,
+/// at an address of its own.
+pub const HOSTED_ROOT_X64: i64 = -8;
+
 /// A `VarRow`'s fields: byte offsets, and its size.
 pub const ROW_SIZE: i32 = 0;
 pub const ROW_ALIGN: i32 = 8;
