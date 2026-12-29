@@ -99,8 +99,8 @@ but several times slower than cargo's build of it, and `blaze test .` has not pa
   paragraph then.
 
 **Blaze builds blaze (2026-12-29).** `blaze build --release -p blaze-cli --bin blaze` from an empty
-store: 6,477 s on 4 cores, a store of about 40 GB, a 767 MB executable with no unbuilt function.
-`blaze-launcher` (159 s) and `blaze-fact-shim` (280 s) build after it. With those three alone,
+store: 5,655 s on 4 cores, a store of about 40 GB, a 767 MB executable with no unbuilt function.
+`blaze-launcher` (168 s) and `blaze-fact-shim` (291 s) build after it. With those three alone,
 hello-world checks, builds, runs and tests, `blaze test crates/blaze-hex` passes its 10 tests, and
 all 50 programs of `harness/programs/` pass, built and by `blaze run` (raise its time limits: 55
 minutes). Until 2026-12-29 a launcher built by blaze could not run or test a program.

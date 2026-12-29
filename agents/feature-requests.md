@@ -2059,7 +2059,9 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   `println!` holds one, so `main` of `early-exit-drops` (60 of them, 88 lines) took 17 s of "make
   lower", and 180 s in a blaze built by blaze. The evaluator now keeps one checked body for each
   owner (consts.rs `CheckedBody`), and each constant only its root and the adjustments that differ.
-  A cold build of it on 4 cores: 55 s before, 21 s after.
+  A cold build of it on 4 cores: 55 s before, 21 s after; blaze's build of itself: 6,477 s and 5,655 s.
+- **Open: a self-build needs about 40 GB of store and more while it writes the executable.** It got
+  within 0.9 GB of a full disk (2026-12-29); nothing says beforehand that the room is short.
 - **Open: `cfg(blaze)` is still not set,** so code that differs between the two builders must tell
   them apart at run time.
 - **Open: misel's tests (the arm64 selector), found red 2026-12-29, not traced:**
