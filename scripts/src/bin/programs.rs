@@ -18,7 +18,8 @@ const DOC: &str = r#"programs: builds and runs each program of harness/programs,
     work      a directory the run may fill: absent or empty, required
 
 Prints one line per program and exits 0 only when each builds with no unbuilt function, exits 0 and
-prints its expected.txt; one with a refused.txt instead is checked, and must be refused with exactly
+prints its expected.txt, and prints the same by `blaze run`, unless it has a release-only.txt (which
+says why); one with a refused.txt instead is checked, and must be refused with exactly
 the errors that file lists (`<code> <file>:<line>`, in order of line). Each command runs with BLAZE_PROGRAM=first; a program with a
 rebuilt.txt is then built again with BLAZE_PROGRAM=second, and must print that file. One with a
 checked.txt (which says why) is checked before it is built, so the build finds its check's answers.
@@ -159,6 +160,18 @@ fn built(blaze: &Path, work: &Path, home: &Path, dir: &Path, name: &str, given: 
         return Err(format!("{} holds an unbuilt function (`strings` names it)", exe.display()));
     }
     let printed = step(&[&exe], dir, home, given, &work.join(format!("{name}-run")), RUN_LIMIT).map_err(|why| format!("the program {why}"))?;
+    compared(&printed, expected)?;
+    if dir.join("release-only.txt").exists() {
+        return Ok(());
+    }
+    // The dev path: each function compiled on its first call, in the launcher's process.
+    let argv = [blaze, "run".as_ref()];
+    let printed = step(&argv, dir, home, given, &work.join(format!("{name}-dev")), BUILD_LIMIT).map_err(|why| format!("`blaze run` {why}"))?;
+    compared(&printed, expected).map_err(|why| format!("`blaze run` {why}"))
+}
+
+/// Whether `printed` is `expected`; if not, the first line that differs.
+fn compared(printed: &str, expected: &str) -> Result<(), String> {
     if printed == expected {
         return Ok(());
     }

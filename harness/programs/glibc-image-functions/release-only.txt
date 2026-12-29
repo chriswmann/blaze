@@ -1,0 +1,2 @@
+A function first called in a forked child: the launcher does not serve a fork yet, so the child stops
+with exit 127 (agents/feature-requests.md).

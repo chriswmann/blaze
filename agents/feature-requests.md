@@ -2035,6 +2035,31 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   765 MB executable (cargo's: 122 MB). It checks, builds, runs and tests hello-world as the cargo-built
   one does, about 5 times slower (a cold check 24.6 s against 4.0 s, a release build 88 s against
   17 s, 4 cores). `blaze-launcher` and `blaze-fact-shim` are built by blaze too.
+  **Correction (2026-12-29):** the `run` and `test` part was seen with cargo's launcher beside it.
+  Blaze's own launcher ended every program with exit 125: next entry.
+- **Fixed (2026-12-29): a launcher blaze built could not run a program.** Nine functions of it were
+  unbuilt stubs: x86-64 `naked_asm!`, an `fs:[0]` operand and C-variadic definitions. Those built,
+  `run` ended in SIGSEGV: the run mode took its root from the distance of its own `#[thread_local]`
+  from `%fs:0`, and blaze keeps a thread-local in a thread's table. Blaze's executables now keep a
+  word for a hosted program. Programs: `naked-functions-and-assembler-forms`,
+  `c-variadic-definitions`. arm64 Linux has the same fault and is not changed.
+- **Mistake (2026-12-28), and the check that would have caught it:** "it builds" was taken for "it
+  works" while the launcher held stubs. `strings <exe> | grep 'called unbuilt function'` belongs in the
+  smoke, and the harness should also run each program with `blaze run`: 46 of 50 pass it (two
+  hold refused programs, one needs the harness's variable, one is the fork limit above).
+- **Fixed (2026-12-29): the self-build stopped when one function filled the 4 GiB codegen arena.**
+  `emit_sota_x64` had grown to 67,289 blocks and 211,326 instructions, and the mid-end's 20 to 50
+  passes each left their tables and output in the function's one arena. Each pass now has its own,
+  freed when the next output is taken (sota/mod.rs `Staged`): one pass's arena is 1.78 GB at its peak
+  on that function, and its code is as long as before. Most of that is inside
+  `sota_optimize_fixpoint`, whose rounds still share an arena.
+- **Open: two cold release builds of one program differ.** A program reaching blaze-emit's selector,
+  built twice from an empty store by one blaze: 53,414 and 53,442 functions. The blaze before the
+  arena change varied too (53,610). Not traced.
+- **Open: `cfg(blaze)` is still not set,** so code that differs between the two builders must tell
+  them apart at run time.
+- **Open: misel's tests (the arm64 selector), found red 2026-12-29, not traced:**
+  `spills_past_a_17_mib_local_reach_their_slots`, `every_function_misel_accepts_is_made_in_both_modes`.
 - **Fixed (2026-12-28): a small program's stored answer outgrown by a large one was killed for memory
   in the save.** `blaze-fact-shim` built after `blaze-launcher`: 13.85 GB anonymous. `try_repage` made
   every page of the new answer before running one; it now makes 1024 at a time, as the ordinary

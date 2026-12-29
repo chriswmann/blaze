@@ -1067,6 +1067,7 @@ dependencies = [
  "blaze-inproc",
  "blaze-int",
  "blaze-lir",
+ "blaze-mem",
  "blaze-own",
  "blaze-sim",
  "blaze-std",
