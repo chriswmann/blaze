@@ -2045,8 +2045,7 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   `c-variadic-definitions`. arm64 Linux has the same fault and is not changed.
 - **Mistake (2026-12-28), and the check that would have caught it:** "it builds" was taken for "it
   works" while the launcher held stubs. `strings <exe> | grep 'called unbuilt function'` belongs in the
-  smoke, and the harness should also run each program with `blaze run`: 46 of 50 pass it (two
-  hold refused programs, one needs the harness's variable, one is the fork limit above).
+  smoke. The harness now also runs each program with `blaze run` (programs.rs `compared`).
 - **Fixed (2026-12-29): the self-build stopped when one function filled the 4 GiB codegen arena.**
   `emit_sota_x64` had grown to 67,289 blocks and 211,326 instructions, and the mid-end's 20 to 50
   passes each left their tables and output in the function's one arena. Each pass now has its own,
@@ -2056,6 +2055,11 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
 - **Open: two cold release builds of one program differ.** A program reaching blaze-emit's selector,
   built twice from an empty store by one blaze: 53,414 and 53,442 functions. The blaze before the
   arena change varied too (53,610). Not traced.
+- **Fixed (2026-12-29): a constant inside a body had its whole owner checked again for it.** Each
+  `println!` holds one, so `main` of `early-exit-drops` (60 of them, 88 lines) took 17 s of "make
+  lower", and 180 s in a blaze built by blaze. The evaluator now keeps one checked body for each
+  owner (consts.rs `CheckedBody`), and each constant only its root and the adjustments that differ.
+  A cold build of it on 4 cores: 55 s before, 21 s after.
 - **Open: `cfg(blaze)` is still not set,** so code that differs between the two builders must tell
   them apart at run time.
 - **Open: misel's tests (the arm64 selector), found red 2026-12-29, not traced:**

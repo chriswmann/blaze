@@ -34,7 +34,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_lower::scoped::Prepares;
 use blaze_lower::typeck::TypeckBody;
 use blaze_lower::View;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Rc};
 use super::source::NamesSource;
 use blaze_typeck as tc;
 use blaze_typeck::{Checked, ExprId, Fetch, ItemKey, List, Missing, PatId, PortableTys, Range};
@@ -413,9 +413,32 @@ impl LitTable {
     }
 }
 
-/// One checked body the evaluator reads: its types in its own table (`Body::tys`).
+/// A body the evaluator reads: an item's own, or one read from a constant inside it.
 struct ConstBody<'n> {
     key: ItemKey,
+    of: Rc<CheckedBody<'n>, Alloc<'static>>,
+    /// Where it is read from, when that is a constant inside `of`.
+    root: Option<InsideRoot>,
+}
+
+/// A constant read from inside its owner's body ([`BodyRoot`], front2/const_at.rs): the owner's
+/// body read from expression `at` as its root, with no parameters (a const block, or a promoted
+/// borrow's operand).
+struct InsideRoot {
+    at: ExprId,
+    /// The owner's adjustments less the root's own, when it had any: those belong to the
+    /// expression around the constant, which the builder makes.
+    adjusts: Option<AdjustRows>,
+}
+
+/// `Checked::adjusts`: expression, step, the type it gives.
+type AdjustRows = blaze_own::Soa<(ExprId, tc::AdjustKind, tc::PTy), Alloc<'static>>;
+
+/// One item's body, lowered and checked once however many constants inside it are read: its types
+/// in its own table (`Body::tys`). Each `println!` holds a constant, so a check for each was a
+/// check of the whole body for each line it prints (17 s for a `main` of 60; 2026-12-29).
+struct CheckedBody<'n> {
+    item: ItemKey,
     inputs: Option<super::heads::ConstInputs>,
     text: &'n str,
     hash: ContentId,
@@ -423,10 +446,6 @@ struct ConstBody<'n> {
     tys: tc::OwnTys<'static>,
     checked: Checked<'static>,
     lits: LitTable,
-    /// `Some(at)`: a constant read from inside its owner's body ([`BodyRoot`], front2/const_at.rs):
-    /// the owner's body read from expression `at` as its root, with no parameters (a const
-    /// block, or a promoted borrow's operand); `key` is that constant's own key.
-    root: Option<ExprId>,
 }
 
 /// Where in its owner's body a constant read from inside a body starts (front2/const_at.rs).
@@ -690,12 +709,12 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, 'n, S> {
             return Err(blaze_build::BuildError::OpaqueOwnerUnchecked { opaque, owner: definer });
         };
         if self.store.maps.const_proofs.is_some() {
-            self.store.maps.read_inputs(body.inputs.as_ref());
+            self.store.maps.read_inputs(body.of.inputs.as_ref());
         }
-        let Some(&(_, hidden)) = body.checked.hidden.iter().find(|h| h.0 == filed) else {
+        let Some(&(_, hidden)) = body.of.checked.hidden.iter().find(|h| h.0 == filed) else {
             return Err(refused("an `impl Trait` type its defining body gave no hidden type (a body that never returns)"));
         };
-        let from = body.checked.types.view();
+        let from = body.of.checked.types.view();
         match from.node(hidden) {
             Ok(tc::PNode::Future(..)) => Err(blaze_build::BuildError::Malformed {
                 what: "a hidden type naming an async block by its expression (the checker writes it by identity, `PNode::Coroutine`, since async P3)",
@@ -711,22 +730,27 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, 'n, S> {
         if self.store.maps.const_proofs.is_some()
             && let Some(body) = self.bodies.iter().find(|body| body.key == item)
         {
-            self.store.maps.read_inputs(body.inputs.as_ref());
+            self.store.maps.read_inputs(body.of.inputs.as_ref());
         }
     }
 
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
-        let b = self.bodies.iter().find(|b| b.key == item).ok_or(Missing)?;
+        let body = self.bodies.iter().find(|b| b.key == item).ok_or(Missing)?;
+        let b = &*body.of;
         // `store.tys` is a table of its own and only grows, so the body's base is in it whole
         // (`OwnTys::view` refuses only a shorter base or an overlay): an invariant, not a gap.
         let tys = b.tys.view(&self.store.tys).expect("a body's types over the records' table it was lowered over");
         let mut view = b.typeck.view(tys);
         // A const block's body: its owner's, evaluated from the block (const_at.rs).
-        if let Some(root) = b.root {
-            view.root = root;
+        if let Some(root) = &body.root {
+            view.root = root.at;
             view.params = &[];
         }
-        Ok(Some(Typed::new(view, &b.checked, b.text, b.lits.lend(), b.hash)))
+        let mut typed = Typed::new(view, &b.checked, b.text, b.lits.lend(), b.hash);
+        if let Some(rows) = body.root.as_ref().and_then(|root| root.adjusts.as_ref()) {
+            typed.adjusts = (rows.column::<0>(), rows.column::<1>(), rows.column::<2>());
+        }
+        Ok(Some(typed))
     }
 
     /// What a call of `item` does (front2/const_fn_fact.rs `fn_fact`). A fact it needs and
@@ -1207,7 +1231,8 @@ impl<'n> Consts<'n> {
     /// constant body `item`, when known.
     pub fn body_prim_ty(&self, item: ItemKey) -> Option<tc::PNode> {
         let body = self.bodies.iter().find(|b| b.key == item)?;
-        let root = body.root.unwrap_or(body.typeck.root);
+        let root = body.root.as_ref().map_or(body.of.typeck.root, |root| root.at);
+        let body = &*body.of;
         let ty = *body.checked.expr_ty.get(usize::try_from(root.0).ok()?)?;
         let node = *body.checked.types.view().get(ty)?;
         matches!(node, tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(_) | tc::PNode::Uint(_)).then_some(node)
@@ -1489,16 +1514,30 @@ impl<'n> Consts<'n> {
     /// `block_key` / `promoted_key`). A `root` that is not a const block, or not a borrow the
     /// check here lists as promoted, of the body as lowered here is refused by name.
     fn check_as<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, key: ItemKey, root: Option<BodyRoot>) -> Result<(), ConstFail> {
-        let capture = r.store.maps.capture_const(r.store.work_alloc());
-        let result = self.checked_body(r, prepared, item, key, root);
-        let inputs = r.store.maps.finish_capture(capture);
-        let mut body = result?;
-        body.inputs = inputs;
-        self.bodies.push(body);
+        let of = match self.bodies.iter().find(|b| b.of.item == item) {
+            Some(known) => {
+                r.store.maps.read_inputs(known.of.inputs.as_ref());
+                known.of.clone()
+            }
+            None => {
+                let capture = r.store.maps.capture_const(r.store.work_alloc());
+                let result = self.checked_body(r, prepared, item);
+                let inputs = r.store.maps.finish_capture(capture);
+                let mut body = result?;
+                body.inputs = inputs;
+                Rc::new_in(body, r.store.tys.alloc())
+            }
+        };
+        let root = match root {
+            Some(root) => Some(inside_root(&of, root, r.store.work_alloc())?),
+            None => None,
+        };
+        self.bodies.push(ConstBody { key, of, root });
         Ok(())
     }
 
-    fn checked_body<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, key: ItemKey, root: Option<BodyRoot>) -> Result<ConstBody<'n>, ConstFail> {
+    /// Lowers and checks `item`'s whole body.
+    fn checked_body<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey) -> Result<CheckedBody<'n>, ConstFail> {
         // A constant declared in a body has its head made first (const_open.rs `local_head`).
         super::const_open::local_head(r, item)?;
         let lowered = match r.keys.library_in(r.names, item) {
@@ -1510,7 +1549,7 @@ impl<'n> Consts<'n> {
         let source = r.store.read_const_body(r.names, r.keys, item);
         let lowered = lowered.map_err(|error| ConstFail::Body { item, error })?;
         source.map_err(|error| ConstFail::Body { item, error })?;
-        let (mut checked, lits) = {
+        let (checked, lits) = {
             let view = lowered.lowered.view();
             let spell = Spelling::of(&view).map_err(|why| ConstFail::Spelling { item, why })?;
             let scope = lowered.scope(&spell);
@@ -1520,84 +1559,6 @@ impl<'n> Consts<'n> {
             }
             let lits = LitTable::of(&view, &lowered.typeck, item, r.store.tys.alloc())?;
             (checked, lits)
-        };
-        let strip_expr_adjusts = |checked: &mut Checked<'static>, expr: tc::ExprId| {
-            let adj_e = checked.adjusts.column::<0>();
-            let start = adj_e.partition_point(|e| e.0 < expr.0);
-            let end = adj_e.partition_point(|e| e.0 <= expr.0);
-            if start == end {
-                return;
-            }
-            let mut stripped = blaze_own::Soa::new_in(r.store.work_alloc());
-            for (i, ((&e, &k), &t)) in checked
-                .adjusts
-                .column::<0>()
-                .iter()
-                .zip(checked.adjusts.column::<1>().iter())
-                .zip(checked.adjusts.column::<2>().iter())
-                .enumerate()
-            {
-                if i < start || i >= end {
-                    stripped.push((e, k, t));
-                }
-            }
-            checked.adjusts = stripped;
-        };
-        let root = match root {
-            None => None,
-            Some(BodyRoot::Block(block)) => match lowered.typeck.exprs.get(block.0 as usize) {
-                Some(tc::Expr::ConstBlock { .. }) => {
-                    // Adjustments on `block` itself belong to the enclosing expression (e.g.
-                    // `bytes!("...").to_vec()` puts `Bytes::deref` + autoref on the `const { .. }`
-                    // receiver); the const block's own record is its unadjusted value, and the
-                    // builder applies `block`'s adjustments after loading it (blaze-build walk.rs).
-                    strip_expr_adjusts(&mut checked, block);
-                    Some(block)
-                }
-                _ => return Err(ConstFail::NotConstBlock { owner: item, block }),
-            },
-            // The operand is evaluated; the builder borrows its row. Only a borrow THIS check
-            // promoted: one it did not is a runtime temporary, never a constant.
-            Some(BodyRoot::Promoted(borrow)) => {
-                if checked.promoted.binary_search_by_key(&borrow.0, |x| x.0).is_err() {
-                    return Err(ConstFail::NotPromoted { owner: item, borrow });
-                }
-                match lowered.typeck.exprs.get(borrow.0 as usize) {
-                    Some(&tc::Expr::Ref { operand, .. }) => Some(operand),
-                    Some(&tc::Expr::Index { base, .. }) => {
-                        // A promoted shared index base (`&[("/b", B)][..]`, `Checked::promoted`
-                        // names the `Expr::Index`): the promoted value is `base` before its
-                        // array-to-slice/deref adjustments.
-                        strip_expr_adjusts(&mut checked, base);
-                        Some(base)
-                    }
-                    Some(_) => {
-                        // A promoted autoref (`AdjustKind::Borrow { raw: false }` at index 0 —
-                        // shared autorefs or mutable empty arrays) or shared overloaded `Deref`
-                        // (`AdjustKind::Deref { overloaded: Some(Not) }` at index 0): the promoted
-                        // value is `borrow`'s unadjusted value before its leading adjustment. Strip
-                        // `borrow`'s own adjustment rows from this `ConstBody`'s `checked` so the
-                        // evaluator produces `borrow`'s value directly.
-                        let adj_e = checked.adjusts.column::<0>();
-                        let start = adj_e.partition_point(|e| e.0 < borrow.0);
-                        let end = adj_e.partition_point(|e| e.0 <= borrow.0);
-                        if start == end
-                            || !matches!(
-                                checked.adjusts.column::<1>().get(start),
-                                Some(
-                                    tc::AdjustKind::Borrow { raw: false, .. }
-                                        | tc::AdjustKind::Deref { overloaded: Some(tc::Mutbl::Not) }
-                                )
-                            )
-                        {
-                            return Err(ConstFail::NotPromoted { owner: item, borrow });
-                        }
-                        strip_expr_adjusts(&mut checked, borrow);
-                        Some(borrow)
-                    }
-                    None => return Err(ConstFail::NotPromoted { owner: item, borrow }),
-                }
-            }
         };
         let text = match (r.store.locals.head(item), r.keys.library_in(r.names, item)) {
             // An item declared in a body: its kept text (the names library holds none for
@@ -1617,8 +1578,80 @@ impl<'n> Consts<'n> {
             let view = lowered.typeck.view(tys);
             self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&view, &checked, generics, alloc);
         }
-        Ok(ConstBody { key, inputs: None, text, hash: hash_text(text), typeck: lowered.typeck, tys: lowered.tys, checked, lits, root })
+        Ok(CheckedBody { item, inputs: None, text, hash: hash_text(text), typeck: lowered.typeck, tys: lowered.tys, checked, lits })
     }
+}
+
+/// Where a constant inside `of` is read from: refused by name when `root` is not a const block of
+/// it, or not a borrow its check promoted.
+fn inside_root(of: &CheckedBody<'_>, root: BodyRoot, alloc: Alloc<'static>) -> Result<InsideRoot, ConstFail> {
+    match root {
+        BodyRoot::Block(block) => match of.typeck.exprs.get(block.0 as usize) {
+            Some(tc::Expr::ConstBlock { .. }) => {
+                // Adjustments on `block` itself belong to the enclosing expression (e.g.
+                // `bytes!("...").to_vec()` puts `Bytes::deref` + autoref on the `const { .. }`
+                // receiver); the const block's own record is its unadjusted value, and the
+                // builder applies `block`'s adjustments after loading it (blaze-build walk.rs).
+                Ok(without_own_adjusts(of, block, alloc))
+            }
+            _ => Err(ConstFail::NotConstBlock { owner: of.item, block }),
+        },
+        // The operand is evaluated; the builder borrows its row. Only a borrow THIS check
+        // promoted: one it did not is a runtime temporary, never a constant.
+        BodyRoot::Promoted(borrow) => {
+            if of.checked.promoted.binary_search_by_key(&borrow.0, |x| x.0).is_err() {
+                return Err(ConstFail::NotPromoted { owner: of.item, borrow });
+            }
+            match of.typeck.exprs.get(borrow.0 as usize) {
+                Some(&tc::Expr::Ref { operand, .. }) => Ok(InsideRoot { at: operand, adjusts: None }),
+                Some(&tc::Expr::Index { base, .. }) => {
+                    // A promoted shared index base (`&[("/b", B)][..]`, `Checked::promoted`
+                    // names the `Expr::Index`): the promoted value is `base` before its
+                    // array-to-slice/deref adjustments.
+                    Ok(without_own_adjusts(of, base, alloc))
+                }
+                Some(_) => {
+                    // A promoted autoref (`AdjustKind::Borrow { raw: false }` at index 0 —
+                    // shared autorefs or mutable empty arrays) or shared overloaded `Deref`
+                    // (`AdjustKind::Deref { overloaded: Some(Not) }` at index 0): the promoted
+                    // value is `borrow`'s unadjusted value before its leading adjustment. Without
+                    // `borrow`'s own adjustment rows the evaluator produces `borrow`'s value directly.
+                    let adj_e = of.checked.adjusts.column::<0>();
+                    let start = adj_e.partition_point(|e| e.0 < borrow.0);
+                    let end = adj_e.partition_point(|e| e.0 <= borrow.0);
+                    if start == end
+                        || !matches!(
+                            of.checked.adjusts.column::<1>().get(start),
+                            Some(
+                                tc::AdjustKind::Borrow { raw: false, .. }
+                                    | tc::AdjustKind::Deref { overloaded: Some(tc::Mutbl::Not) }
+                            )
+                        )
+                    {
+                        return Err(ConstFail::NotPromoted { owner: of.item, borrow });
+                    }
+                    Ok(without_own_adjusts(of, borrow, alloc))
+                }
+                None => Err(ConstFail::NotPromoted { owner: of.item, borrow }),
+            }
+        }
+    }
+}
+
+/// `at` as a root, less its own adjustments.
+fn without_own_adjusts(of: &CheckedBody<'_>, at: ExprId, alloc: Alloc<'static>) -> InsideRoot {
+    let rows = &of.checked.adjusts;
+    let (exprs, kinds, tys) = (rows.column::<0>(), rows.column::<1>(), rows.column::<2>());
+    if exprs.binary_search_by_key(&at.0, |e| e.0).is_err() {
+        return InsideRoot { at, adjusts: None };
+    }
+    let mut left: AdjustRows = blaze_own::Soa::new_in(alloc);
+    for ((&e, &k), &t) in exprs.iter().zip(kinds).zip(tys) {
+        if e != at {
+            left.push((e, k, t));
+        }
+    }
+    InsideRoot { at, adjusts: Some(left) }
 }
 
 /// Target pointer width in bytes (`4` for `target_pointer_width = "32"`, else `8`) for the crate

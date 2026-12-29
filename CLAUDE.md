@@ -84,16 +84,29 @@ that calls it; a script run as a module may start `python3`. Stubs in a release 
 `harness/programs/` holds small programs, each with the output it must print, for shapes that
 once built wrongly on x86-64. Run them with a release blaze:
 `target/debug/programs '{"blaze": "<blaze>", "work": "<empty folder>"}'`
-(`scripts/src/bin/programs.rs`; CI runs it). Add one for each miscompile or stub fixed.
+(`scripts/src/bin/programs.rs`; CI runs it). It builds each, then runs it again by `blaze run`; a
+`release-only.txt` beside a program skips the second and says why. Add one for each miscompile or
+stub fixed.
 
 **Interim exception to rules 1 and 2 (2026-11-29, owner's decision):** on x86_64, blaze and its
 scripts are built and tested with cargo and the pinned nightly (`cargo +"$(cat pins/toolchain)"`).
-No blaze can build blaze on x86_64 yet: the Fast tier and the ELF writer emit only arm64.
+A cargo-built blaze builds blaze here, and the result works (2026-12-29, "Blaze builds blaze" below),
+but several times slower than cargo's build of it, and `blaze test .` has not passed.
 
 - The exception covers building and testing blaze's own crates on x86_64, and nothing else.
 - No code in blaze may run rustc or cargo because of it.
 - It ends when a blaze built this way builds, checks and tests blaze on x86_64. Delete this
   paragraph then.
+
+**Blaze builds blaze (2026-12-29).** `blaze build --release -p blaze-cli --bin blaze` from an empty
+store: 6,477 s on 4 cores, a store of about 40 GB, a 767 MB executable with no unbuilt function.
+`blaze-launcher` (159 s) and `blaze-fact-shim` (280 s) build after it. With those three alone,
+hello-world checks, builds, runs and tests, `blaze test crates/blaze-hex` passes its 10 tests, and
+all 50 programs of `harness/programs/` pass, built and by `blaze run` (raise its time limits: 55
+minutes). Until 2026-12-29 a launcher built by blaze could not run or test a program.
+`blaze check .` of blaze from an empty store (2026-12-28): 970–1,251 s, 12.3 GB anonymous at its
+peak (the kernel kills at about 13.8), no errors, one item not checked (`pattern_type!(..)` as a
+type argument, in a test of blaze-text). The 2026-12-15 and later figures below are history.
 
 Known gaps, as found in the tree:
 
@@ -165,10 +178,7 @@ Known gaps, as found in the tree:
   90 s after each. Since 2026-12-24 every waiting result's reads are pool ids, fresh arena
   blocks from 1 MiB up are resident by touch, and the heap is trimmed at each phase's end:
   Bodies peaks at 6.88–7.23 GB and the save, now the highest, at 7.59–7.75 GB (runs `ids1`–
-  `ids3`). Still
-  unchecked: cranelift's,
-  zstd-safe's and the flecs crates' scopes (wasmtime's script needs `#[export_name = ..]` from
-  a macro; zstd-safe is a `links` workspace member; `vendor/flecs` is an empty submodule).
+  `ids3`).
   GitHub Actions must be enabled on the
   repository (Settings, Actions) for any of it to run. `release.yaml` builds
   `x86_64-unknown-linux-gnu` only and publishes to this repository's GitHub Releases (upstream's
