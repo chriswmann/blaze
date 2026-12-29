@@ -1191,7 +1191,9 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
         }
     }
     let path_dir = |id: LockId| paths.iter().find(|p| p.id == id).map(|p| root.join(p.dir));
-    let made = blaze_world::procs::register_macro_crates(&mut procs, store, lock, graph, macro_units, path_dir, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let own_bytes = std::fs::read(std::env::current_exe().expect("the example's path")).expect("the example's own bytes");
+    let made_by = &blaze_proc_macro::module::MadeBy::new(blaze_ids::producer::Producers::of_build(&own_bytes).get::<blaze_ids::producer::CodeBuilder>().id(), blaze_toolchain::PINNED.hex().as_str());
+    let made = blaze_world::procs::register_macro_crates(&mut procs, store, lock, graph, macro_units, path_dir, made_by, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
     for (i, why) in &made.unregistered {
         println!("procs         {} {}: not registered: {why:?}", world.crates[*i].package, world.crates[*i].version);
     }

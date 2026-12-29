@@ -45,6 +45,8 @@ pub(crate) struct MacroSide<'s, 'p, 'r> {
     /// Shared lazy command-level probe/pin handle so proc-macro module lookup matches
     /// `macros::list` and `wasm64_compile` when a proc-macro has dependency build scripts.
     pub probes: crate::scripts::CommandProbes<'s>,
+    /// This command's code builder: a module another one compiled is not looked up.
+    pub made: blaze_proc_macro::module::MadeBy,
     /// The process's heap, handed from `main` (`FetchEnv::heap`): the runtime's.
     pub heap: &'static blaze_own::Heap,
 }
@@ -450,7 +452,7 @@ mod with_sandbox {
             }
             let unit_id = unit;
             let unit = &graph.units[unit.0 as usize];
-            let identity = identify(side.lock.lock, &locked, &folders, graph, unit, |id| Ok(side.place.member_files(id)), side.heap.alloc()).map_err(|e| MakeError::Store(e.to_string()))?;
+            let identity = identify(side.lock.lock, &locked, &folders, graph, unit, |id| Ok(side.place.member_files(id)), &side.made, side.heap.alloc()).map_err(|e| MakeError::Store(e.to_string()))?;
             // No identity: the `MacroModule` task's failure names the crate; it gets no key.
             let Ok(identity) = identity else { continue };
             let identity = match names.wasm_graph() {

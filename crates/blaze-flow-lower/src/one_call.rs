@@ -141,12 +141,10 @@ pub(crate) struct CallOneScratch<'b, A: Allocator> {
     seen: Vec<u32, A>,
     types: Vec<Arg, A>,
     args: Vec<Arg, A>,
-    body_rows: Vec<(PTy, u32, u32), A>,
-    held: Vec<u32, A>,
+    held: HeldByBodies<A>,
     closure_rows: Vec<(u32, PTy, u32, u32, u32, u32), A>,
     closure_regs: Vec<Region, A>,
     sslots: Vec<crate::closure::SigSlot, A>,
-    one: Vec<u32, A>,
     inputs: Vec<Typed<'b>, A>,
     clauses: Vec<ClauseIn<'b>, A>,
     subjects: Vec<u32, A>,
@@ -162,12 +160,10 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
             seen: Vec::new_in(alloc),
             types: Vec::new_in(alloc),
             args: Vec::new_in(alloc),
-            body_rows: Vec::new_in(alloc),
-            held: Vec::new_in(alloc),
+            held: HeldByBodies::new_in(alloc),
             closure_rows: Vec::new_in(alloc),
             closure_regs: Vec::new_in(alloc),
             sslots: Vec::new_in(alloc),
-            one: Vec::new_in(alloc),
             inputs: Vec::new_in(alloc),
             clauses: Vec::new_in(alloc),
             subjects: Vec::new_in(alloc),
@@ -182,12 +178,10 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
         self.seen.clear();
         self.types.clear();
         self.args.clear();
-        self.body_rows.clear();
         self.held.clear();
         self.closure_rows.clear();
         self.closure_regs.clear();
         self.sslots.clear();
-        self.one.clear();
         self.inputs.clear();
         self.clauses.clear();
         self.subjects.clear();
@@ -714,6 +708,9 @@ impl<F: Facts> Selected for CallSel<'_, F> {
         let Some(assoc_item) = self.facts.assoc_item(trait_, name) else { return Ok(Answer::absent()) };
         self.item_clauses(assoc_item)
     }
+    fn adt_clauses(&self, adt: ItemKey) -> blaze_borrow::Clauses<'_> {
+        self.item_clauses(adt)
+    }
     fn opaque_clauses(&self, opaque: ItemKey) -> blaze_borrow::Clauses<'_> {
         self.item_clauses(opaque)
     }
@@ -929,18 +926,18 @@ impl<'s> ClosureSigs<'s> {
 
 /// The caller: its universal origins, its type parameters' `ρ_P`, its own `P: Tr<..>` bounds
 /// (subject-first clause columns, `ExTrait(Tr, [P, ..])`).
-struct CallOwner<'s> {
+struct CallOwner<'s, A: Allocator> {
     item: ItemKey,
     uni: &'s [(Region, Origin)],
     params: &'s [ParamOrigin],
     bounds: &'s [ClauseView<'s>],
     sig: Option<Typed<'s>>,
     heads: &'s dyn RegionTypes,
-    bodies: BodyParams<'s>,
+    bodies: &'s HeldByBodies<A>,
     closures: ClosureSigs<'s>,
 }
 
-impl Owner for CallOwner<'_> {
+impl<A: Allocator> Owner for CallOwner<'_, A> {
     fn item(&self) -> ItemKey {
         self.item
     }
@@ -966,7 +963,10 @@ impl Owner for CallOwner<'_> {
         self.closures.of(ordinal)
     }
     fn body_params(&self, body: PTy) -> Option<&[u32]> {
-        self.bodies.of(body)
+        self.bodies.params(body)
+    }
+    fn body_components(&self, body: PTy) -> Option<blaze_borrow::BodyComponents<'_>> {
+        self.bodies.components(body)
     }
 }
 
@@ -1334,18 +1334,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // (`Owner::body_params`, read by the components rule), their `ρ_P` made with the rest;
         // and for each closure of this body, its laid signature column for `Owner::closure_sig`.
         for &(t, total_slots) in sc.bodies.iter() {
-            sc.one.clear();
-            if closures_related {
-                self.captured_params(t, e, &mut sc.one)?;
+            if !self.note_captured(t, closures_related, e, &mut sc.held, &mut sc.seen)? {
+                return self.refuse(Form::Bound, e);
             }
-            let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else { return self.refuse(Form::Bound, e) };
-            for &p in sc.one.iter() {
-                if !sc.seen.contains(&p) {
-                    sc.seen.push(p);
-                }
-                sc.held.push(p);
-            }
-            sc.body_rows.push((t, start, len));
             if closures_related
                 && let PNode::Closure { owner, ordinal, .. } = self.node(t, e)?
                 && owner == self.body.owner
@@ -1478,7 +1469,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Typed { ty: c.ty(), col: c.as_slice() }
                 }),
                 heads: &heads,
-                bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                bodies: &sc.held,
                 closures: ClosureSigs { rows: &sc.closure_rows, regs: &sc.closure_regs },
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: drop_first };
@@ -1576,16 +1567,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 return Ok(false);
             };
             for &(t, _) in sc.bodies.iter() {
-                sc.one.clear();
-                self.captured_params(t, e, &mut sc.one)?;
-                let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else { return Ok(false) };
-                for &p in sc.one.iter() {
-                    if sc.seen.scan_for(&p).is_none() {
-                        sc.seen.push(p);
-                    }
-                    sc.held.push(p);
+                if !self.note_captured(t, true, e, &mut sc.held, &mut sc.seen)? {
+                    return Ok(false);
                 }
-                sc.body_rows.push((t, start, len));
             }
             // The value's own slots, as its opaque type lays them: the captured lifetimes, then
             // each type argument's ([`Numbering::Opaque`]).
@@ -1653,7 +1637,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Typed { ty: c.ty(), col: c.as_slice() }
                 }),
                 heads: &heads,
-                bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                bodies: &sc.held,
                 closures: ClosureSigs { rows: &[], regs: &[] },
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: false };
@@ -1762,18 +1746,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             self.note_params(obj, e, &mut sc.seen)?;
             let mut all_closures_laid = true;
             for &(t, total_slots) in sc.bodies.iter() {
-                sc.one.clear();
-                self.captured_params(t, e, &mut sc.one)?;
-                let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else {
+                if !self.note_captured(t, true, e, &mut sc.held, &mut sc.seen)? {
                     return Ok(UnsizeBorrow::Unresolved);
-                };
-                for &p in sc.one.iter() {
-                    if sc.seen.scan_for(&p).is_none() {
-                        sc.seen.push(p);
-                    }
-                    sc.held.push(p);
                 }
-                sc.body_rows.push((t, start, len));
                 if let PNode::Closure { owner, ordinal, .. } = self.node(t, e)?
                     && owner == self.body.owner
                     && !sc.closure_rows.iter().any(|r| r.0 == ordinal)
@@ -1951,7 +1926,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         Typed { ty: c.ty(), col: c.as_slice() }
                     }),
                     heads: &heads,
-                    bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                    bodies: &sc.held,
                     closures: ClosureSigs { rows: &sc.closure_rows, regs: &sc.closure_regs },
                 };
                 let mut sink = BufferedSink {
@@ -2065,18 +2040,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             self.note_params(field_ty.ty, e, &mut sc.seen)?;
             for &(t, _) in sc.bodies.iter() {
-                sc.one.clear();
-                self.captured_params(t, e, &mut sc.one)?;
-                let (Ok(bstart), Ok(blen)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else {
+                if !self.note_captured(t, true, e, &mut sc.held, &mut sc.seen)? {
                     return Ok(None);
-                };
-                for &p in sc.one.iter() {
-                    if sc.seen.scan_for(&p).is_none() {
-                        sc.seen.push(p);
-                    }
-                    sc.held.push(p);
                 }
-                sc.body_rows.push((t, bstart, blen));
             }
             let Ok(start) = u32::try_from(self.origs.len()) else { return Ok(None) };
             let Ok(field_col_start) = u32::try_from(sc.col.len()) else { return Ok(None) };
@@ -2131,7 +2097,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         Typed { ty: c.ty(), col: c.as_slice() }
                     }),
                     heads: &heads,
-                    bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                    bodies: &sc.held,
                     closures: ClosureSigs { rows: &[], regs: &[] },
                 };
                 let mut sink = BufferedSink {
@@ -2469,36 +2435,60 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         }
     }
 
-    /// Each type parameter of the caller that body type `t` holds BY ITS CAPTURES, at any
-    /// depth (a captured value's type, a captured closure's own captures), into `out`, no
-    /// repeats. The Reference, "Closure types": a closure is `'static` only where its captured
-    /// values' types are (rustc's outlives components of a closure are its upvars' types,
-    /// `compute_components`), so `F: 'static` of a closure holding a `P` asks `P: 'static`.
-    fn captured_params(&self, t: PTy, e: ExprId, out: &mut Vec<u32, A>) -> Result<(), Refusal> {
+    /// What body type `t` holds BY ITS CAPTURES, at any depth (a captured value's type, a
+    /// captured closure's own captures), noted as one row of `held`, its parameters into `seen`
+    /// too (their `ρ_P` are made before the call). The Reference, "Closure types": a closure is
+    /// `'static` only where its captured values' types are (rustc's outlives components of a
+    /// closure are its upvars' types, `compute_components`), so `F: 'static` of a closure
+    /// holding a `P` asks `P: 'static`, and of one holding an `S::Part` asks `S::Part:
+    /// 'static`, which the body may assume without `S: 'static`. `related: false` notes an
+    /// empty row. `false`: the row cannot be numbered.
+    fn note_captured(&self, t: PTy, related: bool, e: ExprId, held: &mut HeldByBodies<A>, seen: &mut Vec<u32, A>) -> Result<bool, Refusal> {
         let ck = self.ck;
+        let from = [held.params.len(), held.bare.len(), held.projections.len()];
         let mut stack = crate::TyStack::new(t, self.alloc);
+        // The arguments of the projections met: their parameters are held, and are no
+        // component by themselves.
+        let mut within: Vec<PTy, A> = Vec::new_in(self.alloc);
         let mut steps = 0u32;
-        while let Some(t) = stack.pop() {
+        while related {
+            let (t, bare) = if let Some(t) = stack.pop() {
+                (t, true)
+            } else if let Some(t) = within.pop() {
+                (t, false)
+            } else {
+                break;
+            };
             steps += 1;
             if steps > MOST_POSITIONS {
                 return self.refuse(Form::Bound, e);
             }
+            let node = self.node(t, e)?;
+            // One that names a region has slots of the body type's own, and is asked by its
+            // arguments.
+            let projection = bare && matches!(node, PNode::Alias { .. }) && self.npos(t, e)? == 0;
+            if projection {
+                push_new(&mut held.projections, from[2], t);
+            }
+            let bare = bare && !projection;
+            let mut push = |c: PTy| if bare { stack.push(c) } else { within.push(c) };
             if let Some(expr) = self.body_expr(t, e)? {
                 for f in ck.env_fields_by::<blaze_typeck::Places>(expr) {
                     let Some(c) = f.place_ty(ck) else { return self.refuse(Form::Malformed, e) };
-                    stack.push(c);
+                    push(c);
                 }
                 continue;
             }
-            let list = match self.node(t, e)? {
+            let list = match node {
                 PNode::Param(p) => {
-                    if !out.contains(&p) {
-                        out.push(p);
+                    push_new(&mut held.params, from[0], p);
+                    if bare {
+                        push_new(&mut held.bare, from[1], p);
                     }
                     None
                 }
                 PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
-                    stack.push(c);
+                    push(c);
                     None
                 }
                 PNode::Tuple(l)
@@ -2512,32 +2502,100 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 | PNode::ExTrait(_, l)
                 | PNode::Alias { args: l, .. } => Some(l),
                 PNode::ExProj { args, term, .. } => {
-                    stack.push(term);
+                    push(term);
                     Some(args)
                 }
                 _ => None,
             };
             if let Some(l) = list {
                 for &c in self.list(l, e)? {
-                    stack.push(c);
+                    push(c);
                 }
             }
         }
-        Ok(())
+        for &p in held.params.get(from[0]..).unwrap_or(&[]) {
+            if seen.scan_for(&p).is_none() {
+                seen.push(p);
+            }
+        }
+        let (Some(params), Some(bare), Some(projections)) =
+            (Row::from(from[0], held.params.len()), Row::from(from[1], held.bare.len()), Row::from(from[2], held.projections.len()))
+        else {
+            return Ok(false);
+        };
+        held.rows.push(BodyRow { body: t, params, bare, projections });
+        Ok(true)
     }
 }
 
-/// The caller's type parameters each body type among a call's types holds by its captures
-/// ([`Lower::captured_params`]): `(body type, start, len)` into `held`.
-struct BodyParams<'s> {
-    rows: &'s [(PTy, u32, u32)],
-    held: &'s [u32],
+/// `x` pushed on the row that starts at `from`, unless the row holds it.
+fn push_new<T: PartialEq + Copy, A: Allocator>(row: &mut Vec<T, A>, from: usize, x: T) {
+    if !row.get(from..).is_some_and(|r| r.contains(&x)) {
+        row.push(x);
+    }
 }
 
-impl<'s> BodyParams<'s> {
-    fn of(&self, t: PTy) -> Option<&'s [u32]> {
-        let &(_, start, len) = self.rows.iter().find(|r| r.0 == t)?;
-        self.held.get(start as usize..start.checked_add(len)? as usize)
+/// One body type's part of a column of [`HeldByBodies`].
+#[derive(Clone, Copy)]
+struct Row {
+    start: u32,
+    len: u32,
+}
+
+impl Row {
+    fn from(start: usize, end: usize) -> Option<Row> {
+        Some(Row { start: u32::try_from(start).ok()?, len: u32::try_from(end.checked_sub(start)?).ok()? })
+    }
+
+    fn of<T>(self, col: &[T]) -> Option<&[T]> {
+        col.get(self.start as usize..self.start.checked_add(self.len)? as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BodyRow {
+    body: PTy,
+    params: Row,
+    bare: Row,
+    projections: Row,
+}
+
+/// What each body type among a call's types holds by its captures ([`Lower::note_captured`]).
+struct HeldByBodies<A: Allocator> {
+    rows: Vec<BodyRow, A>,
+    /// Every type parameter of the caller held, at any depth.
+    params: Vec<u32, A>,
+    /// Those held outside a projection: components of the body type by themselves.
+    bare: Vec<u32, A>,
+    /// The projections held that name no region (`S::Part`), each one component.
+    projections: Vec<PTy, A>,
+}
+
+impl<A: Allocator + Copy> HeldByBodies<A> {
+    fn new_in(alloc: A) -> Self {
+        HeldByBodies { rows: Vec::new_in(alloc), params: Vec::new_in(alloc), bare: Vec::new_in(alloc), projections: Vec::new_in(alloc) }
+    }
+}
+
+impl<A: Allocator> HeldByBodies<A> {
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.params.clear();
+        self.bare.clear();
+        self.projections.clear();
+    }
+
+    fn row(&self, body: PTy) -> Option<BodyRow> {
+        self.rows.iter().find(|r| r.body == body).copied()
+    }
+
+    fn params(&self, body: PTy) -> Option<&[u32]> {
+        self.row(body)?.params.of(&self.params)
+    }
+
+    fn components(&self, body: PTy) -> Option<blaze_borrow::BodyComponents<'_>> {
+        let row = self.row(body)?;
+        Some(blaze_borrow::BodyComponents { params: row.bare.of(&self.bare)?, projections: row.projections.of(&self.projections)? })
     }
 }
 

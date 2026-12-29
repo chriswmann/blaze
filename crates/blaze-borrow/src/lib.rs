@@ -49,7 +49,7 @@ pub use inst::{
     NotSelected, Rpitit, RpititTarget, Selected, Selection, SelfShape, Side, Sig, Slots, Typed, ValueKind, head_read, instantiate,
     instantiate_into, split_fn_col, split_fn_col_into,
 };
-pub use relate::{ClosureSig, Constraints, Cx, Kind, Owner, clauses, head_eq, relate, relate_sides, well_formed};
+pub use relate::{BodyComponents, ClosureSig, Constraints, Cx, Kind, Owner, clauses, head_eq, relate, relate_sides, well_formed};
 pub use sink::FlowConstraints;
 pub use types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 

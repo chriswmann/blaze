@@ -202,10 +202,10 @@ fn show(stream: &TokenStream<'_>) -> String {
             TokenKind::Literal { kind: LitKind::Char, .. } => format!("'{text}'"),
             TokenKind::Literal { kind: LitKind::ByteStr, .. } => format!("b\"{text}\""),
             TokenKind::Literal { .. } => text.to_owned(),
-            TokenKind::Open(Delim::Paren) => "(".to_owned(),
+            TokenKind::Open(Delim::Paren | Delim::Operand) => "(".to_owned(),
             TokenKind::Open(Delim::Brace) => "{".to_owned(),
             TokenKind::Open(Delim::Bracket) => "[".to_owned(),
-            TokenKind::Close(Delim::Paren) => ")".to_owned(),
+            TokenKind::Close(Delim::Paren | Delim::Operand) => ")".to_owned(),
             TokenKind::Close(Delim::Brace) => "}".to_owned(),
             TokenKind::Close(Delim::Bracket) => "]".to_owned(),
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => continue,
@@ -2158,12 +2158,12 @@ fn non_transparent_mark_skips_transparent_and_preserves_semi_opaque_and_opaque()
     // Nested E2021 Transparent over E2024 SemiOpaque keeps SemiOpaque hygiene + E2021 edition.
     assert_eq!(
         stream.text_mark_of(transparent_over_semi, this),
-        Some(TextMark { site: semi_b.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: semi_h })
+        Some(TextMark { site: semi_b.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: semi_h, operand: false })
     );
     // Reverse nesting: E2024 Transparent over E2021 SemiOpaque keeps SemiOpaque hygiene + E2024 edition.
     assert_eq!(
         stream.text_mark_of(transparent_2024_over_semi_2021, this),
-        Some(TextMark { site: semi_b_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false, hygiene: semi_2021_h })
+        Some(TextMark { site: semi_b_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false, hygiene: semi_2021_h, operand: false })
     );
     // `TextMark::local_hygiene()` depends only on `(site, transparency, hygiene)`, not `edition`.
     assert_eq!(
@@ -2175,7 +2175,7 @@ fn non_transparent_mark_skips_transparent_and_preserves_semi_opaque_and_opaque()
     assert_eq!(stream.non_transparent_mark(transparent_over_opaque), Some(opaque_c));
     assert_eq!(
         stream.text_mark_of(transparent_over_opaque, this),
-        Some(TextMark { site: opaque_c.site, transparency: Transparency::Opaque, edition: Edition::E2021, local_inner: false, hygiene: opaque_h })
+        Some(TextMark { site: opaque_c.site, transparency: Transparency::Opaque, edition: Edition::E2021, local_inner: false, hygiene: opaque_h, operand: false })
     );
 
     // `body_words` uses `text_mark`: preserves innermost `Transparent` edition while keeping
@@ -2325,8 +2325,8 @@ fn lex_marked_preserves_transparent_edition_without_folding_dollar_crate() {
     use blaze_expand::{Transparency, origin_column::TextMark};
     let alloc = blaze_own::testing::heap().alloc();
     let site = DefSite { krate: CrateItemKey(ContentId([41; 32])), module: None };
-    let transparent_2021 = TextMark { site, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false, hygiene: 0 };
-    let semi_2021 = TextMark { site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: 0 };
+    let transparent_2021 = TextMark { site, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false, hygiene: 0, operand: false };
+    let semi_2021 = TextMark { site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: 0, operand: false };
 
     let text = "$crate::Foo";
     // Transparent mark: `$` and `crate` remain two tokens (same as unmarked), while preserving
@@ -2410,7 +2410,7 @@ fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_
     assert!(exp_1.diagnostics.is_empty(), "{:?}", exp_1.diagnostics);
     let key_1 = ContentId([0x61; 32]);
     let h_1 = blaze_expand::local_hygiene(&exp_1.tokens, exp_1.tokens.tokens()[0].ctx, key_1);
-    let want_1 = TextMark { site: semi_2024.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: h_1 };
+    let want_1 = TextMark { site: semi_2024.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: h_1, operand: false };
     for i in 0..exp_1.tokens.len() {
         assert_eq!(exp_1.text_mark_of(i, key_1), Some(want_1));
         assert_eq!(exp_1.non_transparent_mark(i), Some(semi_2024));
@@ -2444,7 +2444,7 @@ fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_
     assert!(exp_2.diagnostics.is_empty(), "{:?}", exp_2.diagnostics);
     let key_2 = ContentId([0x62; 32]);
     let h_2 = blaze_expand::local_hygiene(&exp_2.tokens, exp_2.tokens.tokens()[0].ctx, key_2);
-    let want_2 = TextMark { site: semi_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false, hygiene: h_2 };
+    let want_2 = TextMark { site: semi_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false, hygiene: h_2, operand: false };
     for i in 0..exp_2.tokens.len() {
         assert_eq!(exp_2.text_mark_of(i, key_2), Some(want_2));
         assert_eq!(exp_2.non_transparent_mark(i), Some(semi_2021));

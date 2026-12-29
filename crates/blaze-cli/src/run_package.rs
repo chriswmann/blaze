@@ -217,7 +217,7 @@ impl core::fmt::Display for PickError {
                 write!(f, " ({rule})")
             }
             PickError::BinInSeveral { asked, packages } => {
-                write!(f, "`blaze run --bin {asked}`: more than one package has a binary `{asked}`, say which: `blaze run -p <name> --bin {asked}`; the packages: ")?;
+                write!(f, "more than one package has a binary `{asked}`, say which with `-p <name> --bin {asked}`; the packages: ")?;
                 listed(f, packages)?;
                 write!(f, " ({rule})")
             }
@@ -372,6 +372,44 @@ fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, fra
         },
     };
     Ok((member, bin))
+}
+
+/// Every program `blaze build` with no `--bin` writes, in the workspace's order: each binary of
+/// each package chosen, by `cargo build`'s rule: the ones `-p` names, else the package the command
+/// was given, else the root's own, else the root's `default-members`, else every member. Empty
+/// where they are all libraries.
+fn choose_all<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, frame: &Frame) -> Result<std::vec::Vec<(&'u Member<'a>, &'u Target<'a>)>, PickError> {
+    let members = units.members.as_slice();
+    let mut chosen: Vec<&'u Member<'a>, &Frame> = Vec::new_in(frame);
+    let mut choose = |member: &'u Member<'a>| {
+        if !chosen.iter().any(|seen| core::ptr::eq(*seen, member)) {
+            chosen.push(member);
+        }
+    };
+    if !select.test_packages.is_empty() || select.package.is_some() {
+        for asked in select.test_packages.iter().copied().chain(select.package) {
+            choose(named(members, asked)?);
+        }
+    } else if let Some(member) = at_dir(members, select.member)? {
+        choose(member);
+    } else if let Some(root) = members.iter().find(|member| member.dir.as_str().is_empty()) {
+        choose(root);
+    } else if for_defaults(root_text, members, frame, &mut choose)? != DefaultPaths::Listed {
+        members.iter().for_each(&mut choose);
+    }
+    Ok(chosen.iter().flat_map(|member| member.bins.iter().map(move |bin| (*member, bin))).collect())
+}
+
+/// [`choose_all`] in the checkout at `root`: each program's package and binary.
+pub(crate) fn programs<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<Vec<(&'f str, &'f str), &'f Frame>, CliError> {
+    let cx = cx.span("blaze build: which programs");
+    with_layout(&cx, root, "", frame, |units, root_text| {
+        let mut programs = Vec::new_in(frame);
+        for (member, bin) in choose_all(units, root_text, select, frame).map_err(CliError::RunPackage)? {
+            programs.push((kept(member.name.as_str(), frame)?, kept(bin.name.as_str(), frame)?));
+        }
+        Ok(programs)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1242,6 +1280,31 @@ mod tests {
             ("lib/src/lib.rs", ""),
         ];
         assert_eq!(picked(&one, Select::NONE), Ok(triple("app", "app/Cargo.toml", "app/src/main.rs")));
+    }
+
+    /// `blaze build` with no `--bin` writes each binary of the packages `cargo build` builds: all
+    /// members at a virtual root, its `default-members` where it writes them, a named package, the
+    /// member's folder; a library has none.
+    #[test]
+    fn build_writes_every_program_of_the_packages_chosen() {
+        let all = |files: &[(&str, &str)], select: Select<'_>| -> std::string::String {
+            checkout(files, |cx, root| match programs(cx, root, select, cx.frame()) {
+                Ok(found) => found.iter().map(|(package, bin)| std::format!("{package}/{bin} ")).collect(),
+                Err(why) => why.to_string(),
+            })
+        };
+        virtual_three(THREE, |files| {
+            assert_eq!(all(files, Select::NONE), "app/app tool/tool ");
+            assert_eq!(all(files, Select { member: "tool", ..Select::NONE }), "tool/tool ");
+            assert_eq!(all(files, Select { test_packages: &["lib"], ..Select::NONE }), "");
+            assert_eq!(all(files, Select { test_packages: &["tool", "app"], ..Select::NONE }), "tool/tool app/app ");
+        });
+        virtual_three("[workspace]\nmembers = [\"app\", \"tool\", \"lib\"]\ndefault-members = [\"lib\"]\n", |files| {
+            assert_eq!(all(files, Select::NONE), "", "a default member that is a library is no reason to build the others");
+        });
+        let two = std::format!("{}\n[[bin]]\nname = \"extra\"\npath = \"src/extra.rs\"\n", package("two"));
+        let files = [("Cargo.toml", two.as_str()), ("src/main.rs", "fn main() {}"), ("src/extra.rs", "fn main() {}")];
+        assert_eq!(all(&files, Select::NONE).split_whitespace().count(), 2);
     }
 
     /// `--bin` picks among a package's binaries; with none named, several are refused by name;

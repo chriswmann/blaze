@@ -2253,11 +2253,11 @@ version = \"0.29.0\"
                 meta: blaze_own::Vec::new_in(heap.alloc()),
                 left_out: blaze_own::Vec::new_in(heap.alloc()),
             };
-            let sqlx_key = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &sqlx_unit, |id| Ok(place.member_files(id)), heap.alloc())
+            let sqlx_key = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &sqlx_unit, |id| Ok(place.member_files(id)), &crate::script_modules::made_by(&blaze_ids::producer::Producers::for_tests(b"units-test")), heap.alloc())
                 .expect("identify sqlx io")
                 .expect("sqlx-macros must identify cleanly instead of ClosureError::Unpinned")
                 .with_id(blaze_proc_macro::module::module_key);
-            let rasn_key = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &rasn_unit, |id| Ok(place.member_files(id)), heap.alloc())
+            let rasn_key = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &rasn_unit, |id| Ok(place.member_files(id)), &crate::script_modules::made_by(&blaze_ids::producer::Producers::for_tests(b"units-test")), heap.alloc())
                 .expect("identify rasn io")
                 .expect("rasn-derive must identify cleanly instead of ClosureError::Unpinned")
                 .with_id(blaze_proc_macro::module::module_key);
@@ -2468,7 +2468,7 @@ unibind-test-support = { path = \"../unibind-test-support\" }
                 meta: blaze_own::Vec::new_in(heap.alloc()),
                 left_out: blaze_own::Vec::new_in(heap.alloc()),
             };
-            let identity = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &unit, |id| Ok(place.member_files(id)), heap.alloc())
+            let identity = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &unit, |id| Ok(place.member_files(id)), &crate::script_modules::made_by(&blaze_ids::producer::Producers::for_tests(b"units-test")), heap.alloc())
                 .expect("identify io")
                 .expect("unibind must identify cleanly across dev-dep lock closure");
             let key = identity.with_id(blaze_proc_macro::module::module_key);

@@ -17,7 +17,7 @@ use blaze_id::CrateItemKey;
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 #[cfg(feature = "procs-run")]
 use blaze_proc_macro::hook::{AddError, ProcMacros};
-use blaze_proc_macro::module::{ClosureError, CrateId, LockedPackages, ModuleError, Source};
+use blaze_proc_macro::module::{ClosureError, CrateId, LockedPackages, MadeBy, ModuleError, Source};
 use blaze_unit_graph::Unit;
 
 /// Why a macro crate's module identity could not be made: its module is not looked up, one
@@ -141,6 +141,8 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
 /// package's files as the caller read them (blaze-cli: its `MacroFiles` leaf row, whose id the
 /// module lookup's key holds; [`register_macro_crates`]: the folder read here), or `None` for a
 /// path package it has no files of (then `PathWithoutFolder`, by name). Called at most once.
+/// `made`: the code builder that compiles a missing module, so a module another one compiled (with
+/// an unbuilt function it could not compile, say) is not this identity's (rule 21).
 pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     lock: &Lock<'_>,
     locked: &LockedPackages<'_, '_>,
@@ -148,6 +150,7 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     graph: &blaze_unit_graph::UnitGraph<'_>,
     unit: &Unit<'_>,
     mut path_files: impl FnMut(LockId) -> Result<Option<D>, ProcsError>,
+    made: &MadeBy,
     alloc: A,
 ) -> Result<Result<MacroIdentity, Unidentified>, ProcsError> {
     let (package, version) = (unit.name.as_str(), unit.version.as_str());
@@ -191,6 +194,8 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
             Err(error) => return Ok(Err(Unidentified::Closure(error))),
         }
     };
+    let [code_builder, toolchain] = made.lines();
+    let deps = blaze_proc_macro::module::sha256_hex(std::format!("{deps}\n{code_builder}\n{toolchain}").as_bytes());
     let features = unit.features.iter().map(|f| f.as_str().to_string()).collect();
     Ok(Ok(MacroIdentity { package: package.to_string(), version: version.to_string(), source, deps, features }))
 }
@@ -294,6 +299,7 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
     graph: &blaze_unit_graph::UnitGraph<'_>,
     crates: impl IntoIterator<Item = (usize, &'u Unit<'u>)>,
     path_dir: impl Fn(LockId) -> Option<PathBuf>,
+    made_by: &MadeBy,
     alloc: A,
 ) -> Result<Registered, ProcsError> {
     let git_folders = git_folders(modules)?;
@@ -309,7 +315,7 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
                 Ok(Some(hex))
             }
         };
-        let identity = match identify(lock, &locked, &git_folders, graph, unit, path_files, alloc)? {
+        let identity = match identify(lock, &locked, &git_folders, graph, unit, path_files, made_by, alloc)? {
             Ok(identity) => identity,
             Err(why) => {
                 made.unregistered.push((index, Unregistered::Unidentified(why)));

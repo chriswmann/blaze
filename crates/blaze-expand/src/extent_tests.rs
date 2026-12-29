@@ -36,8 +36,8 @@ fn text(stream: &TokenStream<'_>, range: Range<usize>) -> std::string::String {
         }
         match stream.tokens()[at].kind {
             TokenKind::Punct { char, .. } => out.push(char),
-            TokenKind::Open(Delim::Paren) => out.push('('),
-            TokenKind::Close(Delim::Paren) => out.push(')'),
+            TokenKind::Open(Delim::Paren | Delim::Operand) => out.push('('),
+            TokenKind::Close(Delim::Paren | Delim::Operand) => out.push(')'),
             TokenKind::Open(Delim::Brace) => out.push('{'),
             TokenKind::Close(Delim::Brace) => out.push('}'),
             TokenKind::Open(Delim::Bracket) => out.push('['),

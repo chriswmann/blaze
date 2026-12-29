@@ -579,6 +579,8 @@ impl World {
         let t = self.ty(ty);
         let k = self.fx.func(&format_in!(heap(), "const {name}"), 0, &[], t, no_clauses());
         self.fx.use_path(name, Def::Const(k));
+        // As a pattern: names are not resolved here, so a pattern of one segment is a binding.
+        self.fx.use_path(&format_in!(heap(), "k::{name}"), Def::Const(k));
         self.declare(name, k);
         self.kinds.push((k, FnKind::NotConst));
         self.texts.push((k, format_in!(heap(), "const {name}: {ty} = {body};")));

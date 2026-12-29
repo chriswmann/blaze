@@ -575,9 +575,9 @@ impl Fx {
         (key, keys)
     }
 
-    /// `use path::name;`: `name` alone resolves to `def`.
+    /// `use path::name;`: the path `name` (its segments parted by `::`) resolves to `def`.
     pub fn use_path(&mut self, name: &str, def: Def) {
-        self.paths.push((std::vec![Name::of(name)], def));
+        self.paths.push((name.split("::").map(Name::of).collect(), def));
     }
 
     /// Makes `def` the definition a desugaring's path to `l` names.

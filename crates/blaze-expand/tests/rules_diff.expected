@@ -70,13 +70,13 @@ Open(Paren) `` Input(11) ([], Some(E2021)) ctx2
 Ident { raw: No, spacing: JointHidden } `_` Input(12) ([], Some(E2021)) ctx2
 Close(Paren) `` Input(13) ([], Some(E2021)) ctx2
 Open(Invisible) `` Def(76) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
-Open(Paren) `` Def(76) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Open(Operand) `` Def(76) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: Alone } `a` Input(15) ([], Some(E2021)) ctx2
 Punct { char: '+', spacing: Alone } `` Input(16) ([], Some(E2021)) ctx2
 Ident { raw: No, spacing: Alone } `b` Input(17) ([], Some(E2021)) ctx2
 Punct { char: '*', spacing: Alone } `` Input(18) ([], Some(E2021)) ctx2
 Ident { raw: No, spacing: Alone } `c` Input(19) ([], Some(E2021)) ctx2
-Close(Paren) `` Def(76) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Close(Operand) `` Def(76) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Invisible) `` Def(76) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Open(Invisible) `` Def(78) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: Alone } `let` Input(21) ([], Some(E2021)) ctx2
@@ -127,11 +127,11 @@ Punct { char: '=', spacing: Alone } `` Def(12) ([Mark { of: This, transparency: 
 Literal { kind: Integer, suffix_len: 0, spacing: Alone } `1` Def(13) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: ';', spacing: Alone } `` Def(14) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Open(Invisible) `` Def(16) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
-Open(Paren) `` Def(16) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Open(Operand) `` Def(16) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: Alone } `x` Input(0) ([], Some(E2021)) ctx2
 Punct { char: '*', spacing: Alone } `` Input(1) ([], Some(E2021)) ctx2
 Literal { kind: Integer, suffix_len: 0, spacing: Alone } `2` Input(2) ([], Some(E2021)) ctx2
-Close(Paren) `` Def(16) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Close(Operand) `` Def(16) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Invisible) `` Def(16) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: '+', spacing: Alone } `` Def(17) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: Alone } `x` Def(18) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
@@ -155,11 +155,11 @@ Ident { raw: No, spacing: Alone } `let` Def(34) ([Mark { of: This, transparency:
 Ident { raw: No, spacing: Alone } `_` Def(35) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: '=', spacing: Alone } `` Def(36) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Open(Invisible) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
-Open(Paren) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Open(Operand) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Literal { kind: Integer, suffix_len: 0, spacing: Alone } `2` Input(4) ([], Some(E2021)) ctx2
 Punct { char: '+', spacing: Alone } `` Input(5) ([], Some(E2021)) ctx2
 Literal { kind: Integer, suffix_len: 0, spacing: Alone } `3` Input(6) ([], Some(E2021)) ctx2
-Close(Paren) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Close(Operand) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Invisible) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: ';', spacing: Alone } `` Def(39) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Brace) `` Def(42) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
@@ -178,13 +178,13 @@ Ident { raw: No, spacing: Alone } `let` Def(34) ([Mark { of: This, transparency:
 Ident { raw: No, spacing: Alone } `_` Def(35) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: '=', spacing: Alone } `` Def(36) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Open(Invisible) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
-Open(Paren) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Open(Operand) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: JointHidden } `x` Input(13) ([], Some(E2021)) ctx2
 Punct { char: '.', spacing: JointHidden } `` Input(14) ([], Some(E2021)) ctx2
 Ident { raw: No, spacing: JointHidden } `y` Input(15) ([], Some(E2021)) ctx2
 Open(Paren) `` Input(16) ([], Some(E2021)) ctx2
 Close(Paren) `` Input(17) ([], Some(E2021)) ctx2
-Close(Paren) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Close(Operand) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Invisible) `` Def(38) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: ';', spacing: Alone } `` Def(39) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Brace) `` Def(42) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
@@ -196,11 +196,11 @@ contexts []
 arm None
 == m!(a + b) of ($e:expr) => { $e.len() } in E2021
 Open(Invisible) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
-Open(Paren) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Open(Operand) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: Alone } `a` Input(0) ([], Some(E2021)) ctx2
 Punct { char: '+', spacing: Alone } `` Input(1) ([], Some(E2021)) ctx2
 Ident { raw: No, spacing: Alone } `b` Input(2) ([], Some(E2021)) ctx2
-Close(Paren) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Close(Operand) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Invisible) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: '.', spacing: Alone } `` Def(11) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: Alone } `len` Def(12) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
@@ -237,10 +237,10 @@ contexts [CtxNode { parent: Ctx(2), mark: Mark { of: This, transparency: SemiOpa
 arm Some(0)
 == m!(-1) of ($e:expr) => { $e.len() } in E2021
 Open(Invisible) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
-Open(Paren) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Open(Operand) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: '-', spacing: JointHidden } `` Input(0) ([], Some(E2021)) ctx2
 Literal { kind: Integer, suffix_len: 0, spacing: Alone } `1` Input(1) ([], Some(E2021)) ctx2
-Close(Paren) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
+Close(Operand) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Close(Invisible) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Punct { char: '.', spacing: Alone } `` Def(11) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
 Ident { raw: No, spacing: Alone } `len` Def(12) ([Mark { of: This, transparency: SemiOpaque, edition: E2021, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2021)) ctx4
@@ -332,12 +332,12 @@ contexts []
 arm Some(0)
 == m!(const { 1 }) of ($e:expr) => { $e } in E2024
 Open(Invisible) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2024, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2024)) ctx4
-Open(Paren) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2024, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2024)) ctx4
+Open(Operand) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2024, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2024)) ctx4
 Ident { raw: No, spacing: Alone } `const` Input(0) ([], Some(E2024)) ctx3
 Open(Brace) `` Input(1) ([], Some(E2024)) ctx3
 Literal { kind: Integer, suffix_len: 0, spacing: Alone } `1` Input(2) ([], Some(E2024)) ctx3
 Close(Brace) `` Input(3) ([], Some(E2024)) ctx3
-Close(Paren) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2024, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2024)) ctx4
+Close(Operand) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2024, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2024)) ctx4
 Close(Invisible) `` Def(10) ([Mark { of: This, transparency: SemiOpaque, edition: E2024, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false }], Some(E2024)) ctx4
 contexts [CtxNode { parent: Ctx(3), mark: Mark { of: This, transparency: SemiOpaque, edition: E2024, site: DefSite { krate: CrateItemKey(070707070707), module: None }, local_inner: false } }]
 arm Some(0)

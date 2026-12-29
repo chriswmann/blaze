@@ -81,6 +81,13 @@ folder opened at a numbered slot; a function a macro's module cannot have stops 
 that calls it; a script run as a module may start `python3`. Stubs in a release build:
 `strings <exe> | grep 'called unbuilt function'` gives each one's reason.
 
+Built 2026-12-29 (D241 to D243): `OUT_DIR` is `<profile>/build/<unit>/out` in a private profile
+folder of the run; `find` is a host tool and `libclang.so` is on the Linux clang shelf (bindgen in
+a script), so a shelf cut before then lacks members of `SHELF_MEMBERS_LINUX`; a macro module's
+identity holds the code builder that made it; the parentheses round a forwarded `$e:expr` are
+`Delim::Operand`, a `None` group to a proc macro and nothing to `stringify!`. After any change
+under `library/`, run `uv run --frozen python harness/library.py digest '{}'` and re-cut the shelf.
+
 `harness/programs/` holds small programs, each with the output it must print, for shapes that
 once built wrongly on x86-64. Run them with a release blaze:
 `target/debug/programs '{"blaze": "<blaze>", "work": "<empty folder>"}'`
@@ -102,7 +109,7 @@ but several times slower than cargo's build of it, and `blaze test .` has not pa
 store: 5,655 s on 4 cores, a store of about 40 GB, a 767 MB executable with no unbuilt function.
 `blaze-launcher` (168 s) and `blaze-fact-shim` (291 s) build after it. With those three alone,
 hello-world checks, builds, runs and tests, `blaze test crates/blaze-hex` passes its 10 tests, and
-all 50 programs of `harness/programs/` pass, built and by `blaze run` (raise its time limits: 55
+all 50 programs `harness/programs/` then held passed, built and by `blaze run` (raise its time limits: 55
 minutes). Until 2026-12-29 a launcher built by blaze could not run or test a program.
 `blaze check .` of blaze from an empty store (2026-12-28): 970–1,251 s, 12.3 GB anonymous at its
 peak (the kernel kills at about 13.8), no errors, one item not checked (`pattern_type!(..)` as a

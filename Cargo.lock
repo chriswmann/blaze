@@ -1981,6 +1981,7 @@ dependencies = [
  "blaze-file-items",
  "blaze-hex",
  "blaze-id",
+ "blaze-ids",
  "blaze-ladder",
  "blaze-lex",
  "blaze-lint",

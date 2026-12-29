@@ -2089,6 +2089,7 @@ impl<'f> ScriptsStage<'f> {
                 &side.place,
                 Some(handles.probes),
                 Some(self.planned_macro_probes.as_slice()),
+                &crate::script_modules::made_by(&handles.producers),
                 erased.handle(),
             ) {
                 Ok(listed) => self.macros = Some(std::sync::Arc::new(listed)),

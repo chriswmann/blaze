@@ -192,11 +192,9 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
         let starts = quote || (!name_of_lifetime && parser.word_at[at + 1] > parser.word_at[at]);
         if starts {
             let start = crate::tokens::index(text.len());
-            let ctx = match quote {
-                true => tokens[at + 1].ctx,
-                false => token.ctx,
-            };
-            let mark = stream.text_mark_of(ctx, this);
+            let owner = if quote { &tokens[at + 1] } else { token };
+            let ctx = owner.ctx;
+            let mark = stream.token_mark_of(owner, this);
             words.push(BodyWord {
                 text: (start, start),
                 token: crate::tokens::index(at),
@@ -308,13 +306,13 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
         }
         TokenKind::Punct { char, .. } => put(char.encode_utf8(&mut [0; 4])),
         TokenKind::Open(delim) => put(match delim {
-            Delim::Paren => "(",
+            Delim::Paren | Delim::Operand => "(",
             Delim::Brace => "{",
             Delim::Bracket => "[",
             Delim::Invisible => "",
         }),
         TokenKind::Close(delim) => put(match delim {
-            Delim::Paren => ")",
+            Delim::Paren | Delim::Operand => ")",
             Delim::Brace => "}",
             Delim::Bracket => "]",
             Delim::Invisible => "",

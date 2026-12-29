@@ -1,7 +1,8 @@
 //! The `macro_rules!` engine on the cases Rust's macro rules define, each call's expansion
 //! compared token for token (kind, spacing, text, origin, the context's marks), with its
 //! diagnostics' words and the arm, against the one mbe's engine gave while it was beside this
-//! one (`rules_diff.expected`; the two agreed on every case). The standard library's every call
+//! one (`rules_diff.expected`; the two agreed on every case, and since then blaze names the
+//! parentheses it puts round a fragment `Operand`, where mbe wrote `Paren`). The standard library's every call
 //! is the `rules_core` example's run against its baseline; here are the cases it may not reach
 //! (local ambiguity, no rule matched, a binding at the wrong depth, `$crate`, nested
 //! repetitions, the metavariable expressions, the 2021 `expr` rules), the engine's own bound,

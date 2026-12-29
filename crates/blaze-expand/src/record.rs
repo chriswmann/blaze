@@ -185,6 +185,7 @@ fn delim_bits(delim: Delim) -> u32 {
         Delim::Brace => 1,
         Delim::Bracket => 2,
         Delim::Invisible => 3,
+        Delim::Operand => 4,
     }
 }
 
@@ -207,7 +208,7 @@ fn lit_bits(kind: LitKind) -> (u32, u8) {
 
 /// A token's kind as its 4-byte entry: bits 0..3 the kind, 3..5 the spacing, then an
 /// identifier's `r#` at bit 5, a punct's character at bits 8..29, a literal's kind at 5..9 and
-/// its `#`s at 9..17, a delimiter at 5..7. A literal's suffix length is in its own column.
+/// its `#`s at 9..17, a delimiter at 5..8. A literal's suffix length is in its own column.
 pub fn token_word(kind: TokenKind) -> u32 {
     match kind {
         TokenKind::Ident { raw, spacing } => {
@@ -700,7 +701,7 @@ fn spacing_of(bits: u32) -> Option<Spacing> {
 }
 
 fn delim_of(bits: u32) -> Option<Delim> {
-    [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible].get(bits as usize).copied()
+    [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible, Delim::Operand].get(bits as usize).copied()
 }
 
 fn lit_of(tag: u32, hashes: u8) -> Option<LitKind> {
@@ -735,8 +736,8 @@ pub fn token_of(word: u32) -> Option<TokenKind> {
             let hashes = u8::try_from(word >> 9 & 0xff).ok()?;
             TokenKind::Literal { kind: lit_of(word >> 5 & 0b1111, hashes)?, suffix_len: 0, spacing }
         }
-        3 => TokenKind::Open(delim_of(word >> 5 & 0b11)?),
-        4 => TokenKind::Close(delim_of(word >> 5 & 0b11)?),
+        3 => TokenKind::Open(delim_of(word >> 5 & 0b111)?),
+        4 => TokenKind::Close(delim_of(word >> 5 & 0b111)?),
         _ => return None,
     };
     (token_word(kind) == word).then_some(kind)

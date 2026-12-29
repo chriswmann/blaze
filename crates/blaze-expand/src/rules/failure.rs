@@ -243,7 +243,7 @@ fn delimiter_descr(delim: Delim, closing: bool) -> &'static str {
         (Delim::Brace, true) => "`}`",
         (Delim::Bracket, false) => "`[`",
         (Delim::Bracket, true) => "`]`",
-        (Delim::Invisible, _) => "metavariable",
+        (Delim::Invisible | Delim::Operand, _) => "metavariable",
     }
 }
 

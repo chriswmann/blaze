@@ -9714,6 +9714,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     result = Some((ty, sl, false));
                                     break;
                                 }
+                                if let Some((ty, sl)) = self.callable_of_selected_assoc(cur, heads, want, e)? {
+                                    result = Some((ty, sl, false));
+                                    break;
+                                }
                                 // Desugared `for pat in head`:
                                 //   match IntoIterator::into_iter(head) { mut iter => loop { match Iterator::next(&mut iter) { ... } } }
                                 // Trace `Iterator::next(&mut iter)` -> `IntoIterator::into_iter(head)` -> `head`
@@ -9745,6 +9749,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     result = Some((ty, sl, false));
                                     break;
                                 }
+                                if let Some((ty, sl)) = self.callable_of_selected_assoc(cur, heads, want, e)? {
+                                    result = Some((ty, sl, false));
+                                    break;
+                                }
                                 // Try tracing through the receiver first; if that yields no callable root
                                 // (e.g. `["hash", ...].into_iter().zip(entries)` where the callable array is
                                 // in `args[0]`), try each argument and accept only when a unique one matches.
@@ -9754,6 +9762,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 break;
                             }
                             Expr::Index { base, .. } => cur = base,
+                            // A closure given to a method (`.map(|t| T::processor(t))`): the callable is
+                            // in what it returns, when no written return type could have coerced it.
+                            Expr::Closure { ret: None, body, .. } => cur = body,
                             Expr::Path(_) => match self.expr_def(cur) {
                                 Some(Def::Static(item, _) | Def::Const(item)) => {
                                     if let Ok(sig) = facts.sig(item)
@@ -10027,6 +10038,60 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(found)
     }
 
+    /// Whether a written type names a nominal type over `_` alone (`Vec<_>`, `Vec<Option<_>>`):
+    /// it writes no callable and no lifetime, and no coercion reaches inside a nominal type's
+    /// arguments, so the binding holds its initializer's own regions. `t` is a type of the
+    /// body's written table (`BodyView::types`), not of the checked record's.
+    fn writes_only_a_container(&self, t: PTy) -> Result<bool, Refusal> {
+        let Some(PNode::Adt(..)) = self.body.types.node(t).ok() else { return Ok(false) };
+        let mut todo: Vec<PTy, A> = Vec::new_in(self.alloc);
+        todo.push(t);
+        let mut steps = 0u32;
+        while let Some(t) = todo.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return Ok(false);
+            }
+            match self.body.types.node(t) {
+                Ok(PNode::Infer) => {}
+                Ok(PNode::Adt(k, args)) if self.facts.adt(k).is_some_and(|a| a.lifetimes == 0) => {
+                    let Ok(args) = self.body.types.list(args) else { return Ok(false) };
+                    for &a in args {
+                        todo.push(a);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// The callable matching `want` in the value of an associated type that `call`'s signature
+    /// names (`fn realize(self) -> Result<F::Function>`), read from the impl the type checker
+    /// selected there (`type Function = fn(&str) -> usize;`). `None` when two selected impls
+    /// give callables that differ, or none gives one.
+    fn callable_of_selected_assoc(
+        &self,
+        call: ExprId,
+        heads: &blaze_borrow::Columns<'_>,
+        want: WantCallable,
+        e: ExprId,
+    ) -> Result<Option<(PTy, &'b [Region])>, Refusal> {
+        let facts: &'b F = self.facts;
+        let mut found: Option<(PTy, &'b [Region])> = None;
+        for row in self.ck.selected_at(call) {
+            let (Some(name), blaze_typeck::Selected::Impl { imp, .. }) = (row.name, row.selected) else { continue };
+            let Ok(col) = facts.regions().impl_assoc(imp, name) else { continue };
+            let Some(cand) = self.extract_callable_from_head(col.ty(), col.as_slice(), heads, want, e)? else { continue };
+            match found {
+                None => found = Some(cand),
+                Some((_, slots)) if fn_ptr_slots_alpha_eq(slots, cand.1, self.alloc) => {}
+                Some(_) => return Ok(None),
+            }
+        }
+        Ok(found)
+    }
+
     /// Returns the unique initializer/scrutinee expression that introduces binding `p` (via
     /// `let`, `let ... else`, `if let`, `while let`, or `match`), refusing if `p` is ever
     /// reassigned, mutably borrowed via `&mut p`, or given an explicit `let` type annotation
@@ -10040,7 +10105,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             if let blaze_typeck::Stmt::Let { pat, ty, init: Some(i), .. } = *stmt
                 && self.pat_contains(pat, p)?
             {
-                if ty.is_some() || found.is_some() {
+                let coerces = match ty {
+                    Some(t) => !self.writes_only_a_container(t)?,
+                    None => false,
+                };
+                if coerces || found.is_some() {
                     return Ok(None);
                 }
                 found = Some(i);

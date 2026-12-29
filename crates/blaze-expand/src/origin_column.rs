@@ -50,6 +50,8 @@ const HEAD: usize = 8;
 /// Flag bit packed into the 4-byte transparency word (`bytes[68..72]`) for
 /// `#[macro_export(local_inner_macros)]` token hygiene.
 const LOCAL_INNER_BIT: u32 = 1 << 8;
+/// Flag bit of the same word for [`TextMark::operand`].
+const OPERAND_BIT: u32 = 1 << 9;
 
 /// A token's mark as the column keeps it: the innermost mark of its context (blaze-expand
 /// `TokenStream::hygiene`): where the macro is defined, how it resolves names, the edition
@@ -63,6 +65,9 @@ pub struct TextMark {
     pub edition: Edition,
     pub local_inner: bool,
     pub hygiene: u64,
+    /// The token is a parenthesis blaze put round a fragment ([`crate::Delim::Operand`]): the
+    /// parser reads it, and a macro given the text again does not see it.
+    pub operand: bool,
 }
 
 impl TextMark {
@@ -74,6 +79,7 @@ impl TextMark {
             edition: mark.edition,
             local_inner: mark.local_inner,
             hygiene: 0,
+            operand: false,
         }
     }
 
@@ -141,7 +147,7 @@ impl TextMark {
 
     /// The mark's [`MARK`] bytes, little-endian: the crate key (32), the module flag u32 (0 none,
     /// 1 some), the module key (32, zero for none), the transparency byte plus `LOCAL_INNER_BIT`
-    /// as u32, the edition byte as u32, and the local hygiene hash as u64. One mark has one form:
+    /// and `OPERAND_BIT` as u32, the edition byte as u32, and the local hygiene hash as u64. One mark has one form:
     /// the column's table and the lowered body's marks (blaze-lower) both keep these bytes.
     pub fn to_bytes(self) -> [u8; MARK] {
         let mut out = [0u8; MARK];
@@ -150,7 +156,9 @@ impl TextMark {
             out[32..36].copy_from_slice(&1u32.to_le_bytes());
             out[36..68].copy_from_slice(&module.0.0);
         }
-        let flags = u32::from(self.transparency.byte()) | if self.local_inner { LOCAL_INNER_BIT } else { 0 };
+        let flags = u32::from(self.transparency.byte()) 
+            | if self.local_inner { LOCAL_INNER_BIT } else { 0 }
+            | if self.operand { OPERAND_BIT } else { 0 };
         out[68..72].copy_from_slice(&flags.to_le_bytes());
         out[72..76].copy_from_slice(&u32::from(self.edition.byte()).to_le_bytes());
         out[76..84].copy_from_slice(&self.hygiene.to_le_bytes());
@@ -177,11 +185,12 @@ impl TextMark {
             _ => return None,
         };
         let flags = u32_at(bytes, 68);
-        if (flags & !(0xff | LOCAL_INNER_BIT)) != 0 {
+        if (flags & !(0xff | LOCAL_INNER_BIT | OPERAND_BIT)) != 0 {
             return None;
         }
         let transparency = Transparency::from_byte(u8::try_from(flags & 0xff).ok()?)?;
         let local_inner = (flags & LOCAL_INNER_BIT) != 0;
+        let operand = (flags & OPERAND_BIT) != 0;
         let edition = Edition::from_byte(u8::try_from(u32_at(bytes, 72)).ok()?)?;
         let mut hygiene_bytes = [0u8; 8];
         hygiene_bytes.copy_from_slice(&bytes[76..84]);
@@ -192,7 +201,7 @@ impl TextMark {
         if hygiene != 0 && (hygiene & 1) == 0 {
             return None;
         }
-        Some(TextMark { site: DefSite { krate: CrateItemKey(key(0)), module }, transparency, edition, local_inner, hygiene })
+        Some(TextMark { site: DefSite { krate: CrateItemKey(key(0)), module }, transparency, edition, local_inner, hygiene, operand })
     }
 }
 

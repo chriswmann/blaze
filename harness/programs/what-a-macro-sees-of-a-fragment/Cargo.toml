@@ -1,0 +1,9 @@
+[package]
+name = "what-a-macro-sees-of-a-fragment"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+seen = { path = "seen" }
+
+[workspace]

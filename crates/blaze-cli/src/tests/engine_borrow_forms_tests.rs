@@ -305,7 +305,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
                         out.push(' ');
                     }
                     out.push(match d {
-                        Delim::Paren => '(',
+                        Delim::Paren | blaze_expand::Delim::Operand => '(',
                         Delim::Bracket => '[',
                         Delim::Brace => '{',
                         Delim::Invisible => ' ',
@@ -314,7 +314,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
                 }
                 TokenKind::Close(d) => {
                     out.push(match d {
-                        Delim::Paren => ')',
+                        Delim::Paren | blaze_expand::Delim::Operand => ')',
                         Delim::Bracket => ']',
                         Delim::Brace => '}',
                         Delim::Invisible => ' ',

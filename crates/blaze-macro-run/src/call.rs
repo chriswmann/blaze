@@ -333,13 +333,15 @@ pub(crate) fn read_origin(r: &mut Reader<'_>) -> Result<TokenOrigin, Malformed> 
     })
 }
 
-/// The bridge's `Delimiter` tags: `Parenthesis`, `Brace`, `Bracket`, `None`.
+/// The bridge's `Delimiter` tags: `Parenthesis`, `Brace`, `Bracket`, `None`; then the one the
+/// host alone reads, an operand's parentheses (`import` leaves them out).
 pub(crate) fn delim_tag(delim: Delim) -> u8 {
     match delim {
         Delim::Paren => 0,
         Delim::Brace => 1,
         Delim::Bracket => 2,
         Delim::Invisible => 3,
+        Delim::Operand => 4,
     }
 }
 
@@ -349,6 +351,7 @@ pub(crate) fn delim_of(tag: u8) -> Result<Delim, Malformed> {
         1 => Delim::Brace,
         2 => Delim::Bracket,
         3 => Delim::Invisible,
+        4 => Delim::Operand,
         other => return Err(Malformed::Tag(Field::Delimiter, other)),
     })
 }

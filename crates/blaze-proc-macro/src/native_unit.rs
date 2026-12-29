@@ -352,6 +352,22 @@ fn changed_at(path: &str) -> std::io::Result<(i64, i64)> {
     Ok((meta.ctime(), meta.ctime_nsec()))
 }
 
+/// The folder of a profile folder that holds each unit's `OUT_DIR`, as cargo names it.
+const BUILDS_FOLDER: &str = "build";
+
+/// What a run left directly in its private profile folder beside [`BUILDS_FOLDER`], by name.
+fn left_in_profile(profile: &str) -> std::io::Result<std::vec::Vec<String>> {
+    let mut left = std::vec::Vec::new();
+    for entry in std::fs::read_dir(profile)? {
+        let name = entry?.file_name();
+        if name != BUILDS_FOLDER {
+            left.push(name.to_string_lossy().into_owned());
+        }
+    }
+    left.sort_unstable();
+    Ok(left)
+}
+
 /// Why a run's private copy of a fetched package (`files`, laid under `folder` before `laid_at`)
 /// cannot be thrown away (D236): the script changed or removed a file the package came with.
 /// The crate is compiled from the package's own text, so the change would be lost without a
@@ -582,9 +598,15 @@ pub fn native_outputs<'a>(
             }
         }
     };
-    let out_rel = blaze_own::format_in!(alloc, "out/{}", run_key.as_str());
+    // D241: `OUT_DIR` as cargo lays it, `<profile>/build/<unit>/out`, in a profile folder of this
+    // run's own. A script may write there too, as j4rs does (`OUT_DIR/../../../jassets`): it is
+    // thrown away after the run, and what was left is named in the record's warnings.
+    let profile_rel = blaze_own::format_in!(alloc, "out/{}", run_key.as_str());
+    let profile_dir = fresh_folder(native.work, profile_rel.as_str(), &[], &pkg(), alloc)?;
+    let unit_folder = env.get("OUT_DIR").and_then(|seen| seen.rsplit('/').nth(1)).filter(|unit| !unit.is_empty()).unwrap_or(name);
+    let out_rel = blaze_own::format_in!(alloc, "{}/{BUILDS_FOLDER}/{unit_folder}/out", profile_rel.as_str());
     let out_dir = fresh_folder(native.work, out_rel.as_str(), &[], &pkg(), alloc)?;
-    work_guard.push_dir(out_rel);
+    work_guard.push_dir(profile_rel);
     let clang_major = toolchain::clang_major(CLANG_JSON).map_err(|e| pin(e.to_string()))?;
     let c = CInputs { shelf: Shelf { dir: native.shelf, clang_major }, sysroot: native.sdk, out_dir: &out_dir, package: &package_dir, seen: root.seen(), macos_min: MACOS_MIN };
     // N7: the fact shim the command placed in its work folder, and this run's facts folder.
@@ -632,6 +654,7 @@ pub fn native_outputs<'a>(
         dep_reads.push(written);
     }
     dep_reads.extend_from_slice(&laid_folders);
+    dep_reads.push(&profile_dir);
     let mut dep_shown: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
     for (real, shown) in laid.shown.iter() {
         dep_shown.push((real.as_str(), shown.as_str()));
@@ -643,6 +666,7 @@ pub fn native_outputs<'a>(
         Tree::Dir(_) => None,
     };
     let mut copies: AVec<'a, &str> = Vec::new_in(alloc);
+    copies.push(&profile_dir);
     if let Some((folder, _)) = copied {
         copies.push(folder);
         if folder != package_dir.as_str() {
@@ -706,7 +730,7 @@ pub fn native_outputs<'a>(
         return Err(NativeUnitError::Files { package: pkg(), folder: folder.to_owned(), why });
     }
     let asked = native_facts::reads(&facts, pins, alloc).map_err(facts_error)?;
-    let ran = match ran {
+    let mut ran = match ran {
         Ok(ran) => ran,
         Err(run) if !asked.refused.is_empty() => return Err(NativeUnitError::FactRefused { package: pkg(), refused: asked.refused, run }),
         Err(run) => return Err(NativeUnitError::Run(run)),
@@ -715,6 +739,10 @@ pub fn native_outputs<'a>(
     // refused reads as "not supported" to autocfg, so its outputs would be a guess.
     if !asked.refused.is_empty() {
         return Err(NativeUnitError::AskedRefused { package: pkg(), asked });
+    }
+    let left = left_in_profile(&profile_dir).map_err(|e| NativeUnitError::Files { package: pkg(), folder: profile_dir.clone(), why: e.to_string() })?;
+    for left in left {
+        ran.outputs.warnings.push(blaze_own::format_in!(alloc, "the script left `{left}` in the target folder, outside OUT_DIR: blaze does not keep it (D241)"));
     }
 
     // Prefer a kernel-confined certified read set for workspace members: proves that the script

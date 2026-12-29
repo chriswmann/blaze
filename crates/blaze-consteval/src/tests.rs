@@ -277,6 +277,44 @@ fn aggregates_built_and_read() {
     assert_eq!(ps.data.allocs[0].bytes.as_slice(), &[0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0], "a struct's record is its bytes in layout order");
 }
 
+/// The Reference, "Patterns", "Constant patterns": a constant of an aggregate type used as a
+/// pattern matches by structure, through structs, enums, arrays, slices and references.
+#[test]
+fn aggregate_constants_as_patterns() {
+    // A path of two segments: the fixture reads one name as a binding.
+    let mut w = world();
+    w.strukt("Status", &[("bits", "u8")]);
+    w.strukt("Padded", &[("a", "u8"), ("b", "u32")]);
+    w.enum_("Shape", None, &[("Circle", &["u32"], None), ("Rect", &["u32", "Status"], None), ("Empty", &[], None)]);
+    w.konst("OK", "Status", "Status { bits: 0 }");
+    w.konst("BAD", "Status", "Status { bits: 1 }");
+    w.konst("PAD", "Padded", "Padded { a: 1, b: 2 }");
+    w.konst("ONE", "Shape", "Shape::Rect(3, Status { bits: 1 })");
+    w.konst("NONE", "Shape", "Shape::Empty");
+    w.konst("WORDS", "[u16; 3]", "[1, 2, 600]");
+    w.konst("SLICE", "&[u16]", "&[1u16, 2, 600]");
+    w.konst("REF", "&Status", "&BAD");
+    w.konst("S1", "u32", "match (Status { bits: 1 }) { k::OK => 1, k::BAD => 2, _ => 3 }");
+    w.konst("S2", "u32", "match (7u32, Status { bits: 0 }) { (n, k::BAD) => n, (n, k::OK) => n + 1, _ => 0 }");
+    w.konst("P1", "u32", "match (Padded { a: 1, b: 2 }) { k::PAD => 1, _ => 2 }");
+    w.konst("P2", "u32", "match (Padded { a: 1, b: 3 }) { k::PAD => 1, _ => 2 }");
+    w.konst("E1", "u32", "match (Shape::Rect(3, Status { bits: 1 })) { k::NONE => 1, k::ONE => 2, _ => 3 }");
+    w.konst("E2", "u32", "match (Shape::Rect(3, Status { bits: 0 })) { k::NONE => 1, k::ONE => 2, _ => 3 }");
+    w.konst("E3", "u32", "match Shape::Circle(3) { k::ONE => 1, k::NONE => 2, _ => 3 }");
+    w.konst("E4", "u32", "match Shape::Empty { k::ONE => 1, k::NONE => 2, _ => 3 }");
+    w.konst("A1", "u32", "match [1u16, 2, 600] { k::WORDS => 1, _ => 2 }");
+    w.konst("A2", "u32", "match [1u16, 2, 601] { k::WORDS => 1, _ => 2 }");
+    w.konst("L1", "u32", "{ let s: &[u16] = &[1u16, 2, 600]; match s { k::SLICE => 1, _ => 2 } }");
+    w.konst("L2", "u32", "{ let s: &[u16] = &[1u16, 2, 601]; match s { k::SLICE => 1, _ => 2 } }");
+    w.konst("L3", "u32", "{ let s: &[u16] = &[1u16, 2]; match s { k::SLICE => 1, _ => 2 } }");
+    w.konst("R1", "u32", "match (&Status { bits: 1 }) { k::REF => 1, _ => 2 }");
+    w.konst("R2", "u32", "match (&Status { bits: 0 }) { k::REF => 1, _ => 2 }");
+    w.build();
+    for (name, value) in [("S1", 2), ("S2", 8), ("P1", 1), ("P2", 2), ("E1", 2), ("E2", 3), ("E3", 3), ("E4", 2), ("A1", 1), ("A2", 2), ("L1", 1), ("L2", 2), ("L3", 2), ("R1", 1), ("R2", 2)] {
+        assert_eq!(eval_int(&mut w, name), Ok(value), "{name}");
+    }
+}
+
 /// The Reference, "Constant items": a constant's value is copied where it is used; a
 /// reference to a constant's value points into its record ("constant promotion"), and a read
 /// through it gives the value.

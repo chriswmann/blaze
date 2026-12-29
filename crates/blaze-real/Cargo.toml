@@ -34,6 +34,7 @@ blaze-lint.workspace = true
 blaze-expand.workspace = true
 # `ContentId`, `CrateItemKey`: a definition's crate, as the expander names it.
 blaze-id.workspace = true
+blaze-ids.workspace = true
 # `Edition`: a manifest's edition, mapped to the front end's.
 edition.workspace = true
 # `lower_body`, `typeck::to_typeck`: every body lowered and converted, as the ladder does.

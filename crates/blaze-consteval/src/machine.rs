@@ -196,6 +196,9 @@ fn discriminant_planted<'a, W: ConstWorld>(
     discriminant_fits(base + i128::from(variant - from), variant, repr)
 }
 
+/// Pairs of places still to be compared, each with their type ([`Machine::same_parts`]).
+type Parts<'a> = Vec<(Pointer, Pointer, PTy), Alloc<'a>>;
+
 /// Every discriminant of enum `adt` (`n` variants), in one pass from the first, pushed on
 /// `out`: what `discriminant_planted` gives each variant, without walking back per variant.
 pub(crate) fn discriminants_planted<'a, W: ConstWorld, T: Allocator>(
@@ -1330,9 +1333,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Op::IfSame { k, fail } => {
                 let s = code.if_sames[k as usize];
                 let (want, have) = (try_step!(self.val(b, s.a)), try_step!(self.val(b, s.b)));
-                if s.konst && matches!(want, Val::Mem(_)) {
-                    return self.fail(unsupported("a constant pattern of an aggregate type"));
-                }
                 if !try_step!(self.same(want, have, s.ty)) {
                     return Flow::Goto(fail);
                 }
@@ -3348,52 +3348,171 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 _ => x == y,
             });
         }
-        Ok(match (a, b) {
-            (Val::Pair(p), Val::Pair(q)) => {
-                let (Scalar::Int(n), Scalar::Int(m)) = (p.second(), q.second()) else {
-                    return Err(unsupported("a pattern compared with a value of this shape"));
-                };
-                if n != m {
-                    return Ok(false);
-                }
-                if n == 0 {
-                    return Ok(true);
-                }
-                let (pa, pb) = (self.deref(Val::Pair(p))?.ptr()?, self.deref(Val::Pair(q))?.ptr()?);
-                self.ensure_loaded(pa.alloc)?;
-                self.ensure_loaded(pb.alloc)?;
-                let left = self.work.mem.read_bytes(pa, n as u64)?;
-                let right = self.work.mem.read_bytes(pb, m as u64)?;
-                left == right
+        match (a, b) {
+            (Val::Zst, Val::Zst) => Ok(true),
+            (Val::Mem(p), Val::Mem(q)) => self.same_parts(p, q, t),
+            (Val::Ptr(_) | Val::Pair(_), Val::Ptr(_) | Val::Pair(_)) => {
+                let mut parts = Vec::new_in(self.alloc);
+                Ok(self.same_pointees(a, b, t, &mut parts)? && self.same_all(parts)?)
             }
-            (Val::Ptr(pa), Val::Ptr(pb)) => {
-                let PNode::Ref(_, inner) = self.node(t)? else {
-                    return Err(unsupported("a pattern compared with a value of this shape"));
-                };
-                self.same_byte_array(pa, pb, inner)?
-            }
-            (Val::Mem(pa), Val::Mem(pb)) => self.same_byte_array(pa, pb, t)?,
-            (Val::Zst, Val::Zst) => true,
-            _ => return Err(unsupported("a pattern compared with a value of this shape")),
-        })
+            _ => Err(unsupported("a pattern compared with a value of this shape")),
+        }
     }
 
-    /// Two `[u8; N]` byte arrays at `pa` and `pb` compare equal.
-    fn same_byte_array(&mut self, pa: Pointer, pb: Pointer, arr: PTy) -> R<'a, bool> {
-        let PNode::Array(elem, len) = self.node(arr)? else {
-            return Err(unsupported("a pattern compared with a value of this shape"));
-        };
-        if self.node(elem)? != PNode::Uint(UintTy::U8) {
-            return Err(unsupported("a pattern compared with a value of this shape"));
+    /// The values of type `t` at `a` and `b` are structurally equal: what a constant pattern
+    /// tests (the Reference, "Patterns", "Constant patterns"; blaze-build's `const_test` makes the
+    /// same test at run time). A scalar compares by `==`, an enum by its variant and then that
+    /// variant's fields, a struct, tuple or array by every part, a reference by its pointee, a
+    /// slice or `str` by its length first. Padding is never read. A raw or function pointer is
+    /// refused by name.
+    fn same_parts(&mut self, a: Pointer, b: Pointer, t: PTy) -> R<'a, bool> {
+        let mut parts = Vec::new_in(self.alloc);
+        parts.push((a, b, t));
+        self.same_all(parts)
+    }
+
+    /// Every pair of `parts` is structurally equal ([`Machine::same_parts`]). Each part counts
+    /// as a step of the evaluation (rule 18).
+    fn same_all(&mut self, mut parts: Parts<'a>) -> R<'a, bool> {
+        while let Some((a, b, t)) = parts.pop() {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps > self.limits.steps {
+                return Err(Stop::Refused(Refusal::StepLimit { limit: self.limits.steps }));
+            }
+            let variant = match self.node(t)? {
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => {
+                    let (x, y) = (self.load(Place::of(a), t)?, self.load(Place::of(b), t)?);
+                    let (Some(_), Some(_)) = (x.as_int(), y.as_int()) else { return Err(Stop::Refused(Refusal::PointerAsInt)) };
+                    if !self.same(x, y, t)? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                PNode::Never | PNode::FnDef(..) => continue,
+                PNode::Ref(..) => {
+                    let (x, y) = (self.load(Place::of(a), t)?, self.load(Place::of(b), t)?);
+                    if !self.same_pointees(x, y, t, &mut parts)? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                PNode::Array(elem, len) => {
+                    let n = self.len(len)?;
+                    if !self.same_elements(a, b, elem, n, &mut parts)? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                PNode::Tuple(l) | PNode::Record(_, l) => {
+                    self.same_fields(a, b, t, 0, l.len, &mut parts)?;
+                    continue;
+                }
+                PNode::Adt(key, _) => {
+                    let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+                    match adt.kind {
+                        AdtKind::Struct => 0,
+                        AdtKind::Enum => {
+                            let (mut discrs, mut reads) = (Vec::new_in(self.alloc), Vec::new_in(self.alloc));
+                            let facts = self.enum_facts_in(t, &mut discrs, &mut reads)?;
+                            for &id in reads.iter() {
+                                self.read_add(id);
+                            }
+                            let v = self.variant_of(Place::of(a), &facts, &discrs)?;
+                            if self.variant_of(Place::of(b), &facts, &discrs)? != v {
+                                return Ok(false);
+                            }
+                            v
+                        }
+                        AdtKind::Union => return Err(malformed("a constant pattern of a union type (E0158 refuses it)")),
+                    }
+                }
+                _ => return Err(unsupported("a constant pattern holding a value of this type")),
+            };
+            let count = self.variant_fields(t, variant)?;
+            self.same_fields(a, b, t, variant, count, &mut parts)?;
         }
-        let n = self.len(len)?;
+        Ok(true)
+    }
+
+    /// Adds the first `count` fields of variant `variant` of `t`, at `a` and `b`, to `parts`.
+    fn same_fields(&mut self, a: Pointer, b: Pointer, t: PTy, variant: u32, count: u32, parts: &mut Parts<'a>) -> R<'a, ()> {
+        for field in 0..count {
+            let (ft, off) = (self.field_ty(t, variant, field)?, self.field_offset(t, variant, field)?);
+            parts.push((a.at(off), b.at(off), ft));
+        }
+        Ok(())
+    }
+
+    /// What the references `a` and `b`, of type `t`, point to: `false` when their lengths
+    /// differ, else what is left to compare is added to `parts`.
+    fn same_pointees(&mut self, a: Val, b: Val, t: PTy, parts: &mut Parts<'a>) -> R<'a, bool> {
+        let PNode::Ref(_, inner) = self.node(t)? else {
+            return Err(unsupported("a constant pattern holding a raw or function pointer"));
+        };
+        let (wide_a, wide_b) = (self.deref(a)?, self.deref(b)?);
+        let (mut pa, mut pb, mut inner) = (wide_a.ptr()?, wide_b.ptr()?, inner);
+        let (len_a, len_b) = (wide_a.len_meta(), wide_b.len_meta());
+        // A struct whose last field is unsized (`CStr`): the fields before it, then that field.
+        let elem = loop {
+            match self.node(inner)? {
+                PNode::Str => break None,
+                PNode::Slice(elem) => break Some(elem),
+                PNode::Dynamic(_) => return Err(malformed("a constant pattern of a trait object (rustc refuses it)")),
+                PNode::Adt(..) if len_a.is_some() && len_b.is_some() => {
+                    let last = self.variant_fields(inner, 0)?.checked_sub(1).ok_or(malformed("a wide reference to a struct with no field"))?;
+                    self.same_fields(pa, pb, inner, 0, last, parts)?;
+                    let (ft, off) = (self.field_ty(inner, 0, last)?, self.field_offset(inner, 0, last)?);
+                    (pa, pb, inner) = (pa.at(off), pb.at(off), ft);
+                }
+                _ => {
+                    parts.push((pa, pb, inner));
+                    return Ok(true);
+                }
+            }
+        };
+        let (Some(n), Some(m)) = (len_a, len_b) else { return Err(malformed("a slice reference with no length")) };
+        if n != m {
+            return Ok(false);
+        }
         if n == 0 {
             return Ok(true);
         }
-        self.ensure_loaded(pa.alloc)?;
-        self.ensure_loaded(pb.alloc)?;
-        let left = self.work.mem.read_bytes(pa, n)?;
-        let right = self.work.mem.read_bytes(pb, n)?;
+        match elem {
+            Some(elem) => self.same_elements(pa, pb, elem, n, parts),
+            None => self.same_bytes(pa, pb, n),
+        }
+    }
+
+    /// The `n` elements of type `elem` at `a` and `b`: bytes are compared at once (`false` when
+    /// they differ), others are added to `parts`.
+    fn same_elements(&mut self, a: Pointer, b: Pointer, elem: PTy, n: u64, parts: &mut Parts<'a>) -> R<'a, bool> {
+        if self.node(elem)? == PNode::Uint(UintTy::U8) {
+            return self.same_bytes(a, b, n);
+        }
+        let size = self.size_align(elem)?.0;
+        if size == 0 {
+            return Ok(true);
+        }
+        self.steps = self.steps.saturating_add(n);
+        if self.steps > self.limits.steps {
+            return Err(Stop::Refused(Refusal::StepLimit { limit: self.limits.steps }));
+        }
+        // The last pushed is compared first: from the first element on.
+        for k in (0..n).rev() {
+            parts.push((a.at(size * k), b.at(size * k), elem));
+        }
+        Ok(true)
+    }
+
+    /// The `n` bytes at `a` and `b` are the same.
+    fn same_bytes(&mut self, a: Pointer, b: Pointer, n: u64) -> R<'a, bool> {
+        if n == 0 {
+            return Ok(true);
+        }
+        self.ensure_loaded(a.alloc)?;
+        self.ensure_loaded(b.alloc)?;
+        let left = self.work.mem.read_bytes(a, n)?;
+        let right = self.work.mem.read_bytes(b, n)?;
         Ok(left == right)
     }
 

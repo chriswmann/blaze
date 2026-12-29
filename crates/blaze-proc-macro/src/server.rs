@@ -258,7 +258,8 @@ fn delim_tag(delim: Delim) -> u8 {
         Delim::Paren => 0,
         Delim::Brace => 1,
         Delim::Bracket => 2,
-        Delim::Invisible => 3,
+        // An operand's parentheses are a `None` group (`ShownGroups`): no macro is given them.
+        Delim::Invisible | Delim::Operand => 3,
     }
 }
 
@@ -506,10 +507,12 @@ impl Server {
     fn import(&mut self, stream: &TokenStream<'_>, span_of: impl Fn(u32) -> SpanData) -> Result<Vec<Tok, Global>, ServerError> {
         let tokens = stream.tokens();
         let mut out = Vec::with_capacity_in(tokens.len(), Global);
+        let mut groups = blaze_expand::ShownGroups::new_in(self.scratch);
         for (i, token) in tokens.iter().enumerate() {
             let i = i as u32;
+            let Some(kind) = groups.next(token.kind) else { continue };
             let text = stream.text_of(token);
-            let tok = match token.kind {
+            let tok = match kind {
                 TokenKind::Open(delim) => {
                     let close = stream.close_of(i as usize).map_or(i, |it| it as u32);
                     let open = self.span(span_of(i))?;
@@ -1009,7 +1012,7 @@ impl Server {
                         Delim::Paren => "(",
                         Delim::Brace => "{",
                         Delim::Bracket => "[",
-                        Delim::Invisible => "",
+                        Delim::Invisible | Delim::Operand => "",
                     });
                     glue = true;
                 }
@@ -1017,7 +1020,7 @@ impl Server {
                     Delim::Paren => ")",
                     Delim::Brace => "}",
                     Delim::Bracket => "]",
-                    Delim::Invisible => "",
+                    Delim::Invisible | Delim::Operand => "",
                 }),
                 Tok::Ident { sym, raw, .. } => {
                     if raw {

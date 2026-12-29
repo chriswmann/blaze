@@ -1,0 +1,6 @@
+[package]
+name = "scripts-writing-beside-out-dir"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]

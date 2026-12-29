@@ -960,6 +960,7 @@ mod tests {
                     edition: Edition::E2021,
                     local_inner: false,
                     hygiene: 0,
+                    operand: false,
                 },
             ));
             ask.clone().carry_marks(marks).need
@@ -1002,6 +1003,7 @@ mod tests {
             edition: Edition::E2021,
             local_inner: false,
             hygiene: 0,
+            operand: false,
         };
         let mut marks_a = blaze_own::AVec::new_in(alloc);
         marks_a.push((0, mark));

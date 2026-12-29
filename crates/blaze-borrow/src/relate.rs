@@ -36,7 +36,7 @@ use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, PNode, PTy};
 
 use crate::inst::{Arg, Ask, AskArgs, Clause, EnvId, Envs, ImplValue, Inst, Keyed, RegAt, RpititTarget, Selected, Selection, Side, Slots, TypeAt, Typed};
-use crate::types::{Kids, Pos, RegionTypes, SlotCount, Unknown};
+use crate::types::{Kids, Pos, RegionTypes, SlotCount, SlotRange, Unknown};
 use crate::{Bad, Head, NotSelected, Refused, Reg, ShapeWhy, Variance};
 
 /// Bounds for supertrait elaboration in `elaborate_outlives_from_trait`, `elaborate_for_trait`,
@@ -129,6 +129,19 @@ pub trait Owner {
     /// slot, so `body: 'r` asks `ρ_P: 'r` through this (rustc: a closure's outlives
     /// components are its upvar types).
     fn body_params(&self, body: PTy) -> Option<&[u32]>;
+    /// The outlives components `body` holds by its captures, beside its own slots: what
+    /// `body: 'r` asks. As [`Owner::body_params`], but a parameter held only inside a
+    /// projection is asked through the projection, which may outlive `'r` where it does not.
+    fn body_components(&self, body: PTy) -> Option<BodyComponents<'_>>;
+}
+
+/// [`Owner::body_components`]'s answer.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyComponents<'a> {
+    /// The caller's type parameters.
+    pub params: &'a [u32],
+    /// Projections of the caller's own table that name no region (`S::Part`).
+    pub projections: &'a [PTy],
 }
 
 /// What the call rule reads and where it writes.
@@ -1884,6 +1897,78 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             })
     }
 
+    /// What the `where` clauses declared by the ADT or associated type of `of` (a node of the
+    /// owner's signature, `n`) say `cur` outlives: `Some` when one proves `cur: region` at once
+    /// (`'static`, or `region` itself), any other recorded in `unique_rhs`.
+    fn where_clause_outlives(&mut self, of: Side<'c>, n: PNode, cur: Side<'c>, region: Reg, unique_rhs: &mut Option<Option<Reg>>) -> Result<Option<Reg>, Refused> {
+        let selected: &'c dyn Selected = self.selected;
+        let source = match n {
+            PNode::Adt(k, _) => selected.adt_clauses(k)??,
+            PNode::Alias { trait_, name, .. } => selected.assoc_clauses(trait_, name)??,
+            _ => return Ok(None),
+        };
+        let Some((lifetimes, views)) = source else { return Ok(None) };
+        if !views.iter().any(|cv| cv.outlives.is_some() && cv.binders == 0) || self.fits(of).is_err() {
+            return Ok(None);
+        }
+        let own = self.own(of)?;
+        let kids = self.kids_of(of)?;
+        let mark = self.envs.len();
+        let Some(env) = self.envs.impl_env(lifetimes.max(own.get()), kids.len()) else { return Ok(None) };
+        let mut hit = None;
+        if self.bind_arguments(env, of)? {
+            for cv in views {
+                let Some(rhs) = cv.outlives else { continue };
+                if cv.binders != 0 {
+                    continue;
+                }
+                let subject = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env } };
+                let subject = match self.resolve(subject) {
+                    Ok(Resolved::Side(s)) => s,
+                    _ => continue,
+                };
+                if !self.alias_side_eq(subject, cur) {
+                    continue;
+                }
+                // A region a binder inside the signature binds is none the body can name.
+                let Ok(RegAt::Known(to @ (Reg::Static | Reg::Owner(_)))) = self.envs.reg(env, rhs) else { continue };
+                if to == Reg::Static || to == region {
+                    hit = Some(to);
+                    break;
+                }
+                match *unique_rhs {
+                    None => *unique_rhs = Some(Some(to)),
+                    Some(Some(prev)) if prev == to => {}
+                    _ => *unique_rhs = Some(None),
+                }
+            }
+        }
+        self.truncate_envs(mark);
+        Ok(hit)
+    }
+
+    /// `env`'s lifetimes and types bound to the ones `of` gives its item. `false`: one is not
+    /// known here, and nothing is read through `env`.
+    fn bind_arguments(&mut self, env: EnvId, of: Side<'c>) -> Result<bool, Refused> {
+        let own = self.own(of)?;
+        for k in 0..own.get() {
+            match self.slot(of, k)? {
+                RegAt::Known(r) if self.envs.bind_reg(env, k, r).is_ok() => {}
+                _ => return Ok(false),
+            }
+        }
+        let kids = self.kids_of(of)?;
+        let Some((_, mut rest)) = of.slots.split(own) else { return Ok(false) };
+        for k in 0..kids.len() {
+            let Ok((c, r)) = self.kid(of, &kids, rest, k) else { return Ok(false) };
+            rest = r;
+            if self.envs.bind_type(env, k, c).is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether `cur` (an unselected alias) is already assumed to outlive some region `rhs_reg`
     /// — from the associated type's own item bounds (`type Error: 'static`), the trait's clauses,
     /// an explicit caller `where <Alias>: 'rhs` clause (`owner.clauses()`), or an RFC 1214 implied
@@ -2035,7 +2120,29 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         }
                         let Some((s, under)) = stack.get(top_idx).copied().flatten() else { continue };
                         let Ok(n) = self.node(s) else { continue };
+                        // The type is well formed (RFC 1214), so the `where` clauses its ADT or
+                        // its associated type declares hold: `S::Partition: 'static` of `struct
+                        // Batches<S: Source> where S::Partition: 'static`, `Self: 'a` of `type
+                        // Parser<'a> where Self: 'a`.
+                        if let Some(rhs_reg) = self.where_clause_outlives(s, n, cur, region, &mut unique_rhs)? {
+                            direct_hit = Some(rhs_reg);
+                            break;
+                        }
                         if matches!(n, PNode::Alias { .. }) {
+                            // Its arguments are well formed too, and outlive nothing by it.
+                            if self.fits(s).is_ok()
+                                && let (Ok(own), Ok(kids)) = (self.own(s), self.kids_of(s))
+                                && let Some((_, mut rest)) = s.slots.split(own)
+                            {
+                                for k in 0..kids.len() {
+                                    let Ok((child, rem)) = self.kid(s, &kids, rest, k) else { break };
+                                    rest = rem;
+                                    if let Some(slot) = stack.get_mut(sp) {
+                                        *slot = Some((child, None));
+                                        sp += 1;
+                                    }
+                                }
+                            }
                             if let Some(rhs_reg) = under {
                                 if self.alias_side_eq(s, cur) {
                                     if rhs_reg == Reg::Static || rhs_reg == region {
@@ -2376,8 +2483,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         // asks `P: 'static`, E0310 where the caller has no such bound). Its own slots
                         // below. Census wave-1119 (b): `(Param(1), Uni(Static))` at `spawn_blocking`.
                         let owner: &'c dyn Owner = self.owner;
-                        let params = owner.body_params(cur.ty).ok_or(self.malformed(cur.ty, Bad::BodyParamsUnread))?;
-                        for &p in params {
+                        let held = owner.body_components(cur.ty).ok_or(self.malformed(cur.ty, Bad::BodyParamsUnread))?;
+                        for &ty in held.projections {
+                            self.components(Side { ty, slots: Slots::Caller(SlotRange::EMPTY) }, region, d + 1)?;
+                        }
+                        for &p in held.params {
                             let rho = owner.param(p).ok_or(self.malformed(cur.ty, Bad::NoParamOrigin { param: p }))?;
                             self.outlives(cur.ty, Reg::Origin(rho), region)?;
                         }

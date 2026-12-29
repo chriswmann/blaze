@@ -1,7 +1,7 @@
 //! A NATIVE build script is told the command's parallelism and shares it through the command's
 //! jobserver: `NUM_JOBS` the workers and `CARGO_MAKEFLAGS` exactly as cargo writes it
-//! (`-j --jobserver-fds=fifo:P --jobserver-auth=fifo:P`), and inside its sandbox it can open the
-//! fifo as the `jobserver` crate does (read and write) and take a token. It exits keeping that
+//! (`-j --jobserver-fds=R,W --jobserver-auth=R,W`, two open descriptors), and inside its sandbox
+//! it can read a token from them as the `jobserver` crate and GNU make do. It exits keeping that
 //! token: the command gets it back by count when the run ends (jobserver.rs).
 //!
 //! This test binary (harness = false) plays two parts by how it is started, as native_fact_shim
@@ -9,14 +9,14 @@
 //! token and writes what it saw to `OUT_DIR/jobs`; run plainly it is the test, which runs itself
 //! confined through `native_script::run_script` with a jobserver of 6 workers.
 //! Control: the same run with no jobserver is told `NUM_JOBS=1` and no `CARGO_MAKEFLAGS`.
-//! Prints "native jobs: NUM_JOBS=6, CARGO_MAKEFLAGS=-j --jobserver-fds=fifo:<fifo>
-//! --jobserver-auth=fifo:<fifo>, a token taken in the sandbox and returned by count; without a
+//! Prints "native jobs: NUM_JOBS=6, CARGO_MAKEFLAGS=-j --jobserver-fds=<r>,<w>
+//! --jobserver-auth=<r>,<w>, a token taken in the sandbox and returned by count; without a
 //! jobserver NUM_JOBS=1".
 
 use std::{
     env, fs,
-    io::{ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
+    io::Read,
+    os::fd::FromRawFd,
     path::{Path, PathBuf},
     process,
     time::Duration,
@@ -53,26 +53,25 @@ fn main() {
 }
 
 /// The build script: what `cc`'s `parallel` reads, and one token taken as the `jobserver` crate
-/// takes it (`fifo:` opened read and write, read without blocking).
+/// takes it (one byte read from the first descriptor).
 fn child() {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let jobs = std::env::var("NUM_JOBS").unwrap_or_else(|_| "unset".to_owned());
     let flags = std::env::var("CARGO_MAKEFLAGS").unwrap_or_else(|_| "unset".to_owned());
-    let token = match flags.rsplit_once("--jobserver-auth=fifo:") {
+    let token = match flags.rsplit_once("--jobserver-auth=").and_then(|(_, fds)| fds.split_once(',')) {
         None => "no jobserver".to_owned(),
-        Some((_, path)) => match std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(path) {
-            Err(error) => format!("open refused: {error}"),
-            Ok(mut fifo) => {
-                let mut byte = [0u8; 1];
-                match fifo.read(&mut byte) {
-                    Ok(1) => format!("took {}", byte[0] as char),
-                    Ok(_) => "empty".to_owned(),
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => "no token".to_owned(),
-                    Err(error) => format!("read refused: {error}"),
-                }
-                // Exits keeping it, as a killed child would.
+        Some((read, _)) => {
+            let mut byte = [0u8; 1];
+            // SAFETY: the parent passed this descriptor for the script's own use, and nothing
+            // else in the child owns it.
+            let mut pipe = unsafe { std::fs::File::from_raw_fd(read.parse().expect("a descriptor")) };
+            match pipe.read(&mut byte) {
+                Ok(1) => format!("took {}", byte[0] as char),
+                Ok(_) => "empty".to_owned(),
+                Err(error) => format!("read refused: {error}"),
             }
-        },
+            // Exits keeping it, as a killed child would.
+        }
     };
     let said = format!("NUM_JOBS={jobs}\nCARGO_MAKEFLAGS={flags}\ntoken={token}");
     std::fs::write(format!("{out_dir}/jobs"), said).expect("OUT_DIR/jobs");
@@ -151,8 +150,9 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
 
 fn a_native_script_shares_the_commands_workers() {
     let (said, served) = run_once("shared", Some(6));
-    let (fifo, restored) = served.expect("a jobserver");
-    let flags = format!("-j --jobserver-fds=fifo:{fifo} --jobserver-auth=fifo:{fifo}");
+    let (_, restored) = served.expect("a jobserver");
+    let fds = said.rsplit_once("--jobserver-auth=").and_then(|(_, rest)| rest.lines().next()).expect("the descriptors");
+    let flags = format!("-j --jobserver-fds={fds} --jobserver-auth={fds}");
     assert_eq!(said, format!("NUM_JOBS=6\nCARGO_MAKEFLAGS={flags}\ntoken=took +"), "what the native script was told and could do");
     assert_eq!(restored, 1, "the token the script exited holding came back by count");
 

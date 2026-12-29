@@ -2039,7 +2039,7 @@ fn ensure_proc_macro_unit(
         let digest = blaze_proc_macro::module::package_files_digest_in(&pkg_dir, heap.alloc())
             .map_err(|e| blaze_world::procs::ProcsError::Files { at: pkg_dir, error: e })?;
         Ok(Some(digest))
-    }, heap.alloc())
+    }, &crate::script_modules::made_by(producers), heap.alloc())
     .map_err(|e| std::format!("identifying proc-macro dep {} {}: {e}", unit.name.as_str(), unit.version.as_str()))?
     .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?;
     // A path dependency whose files digest cannot be made stops the identity (the first named),
@@ -6338,6 +6338,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             &pm_graph,
             &pm_graph.units[0],
             |_| Ok(None::<&str>),
+            &crate::script_modules::made_by(&Producers::for_tests(b"wasm64-compile-test")),
             a,
         )
         .expect("identify io")
@@ -6877,6 +6878,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             &place,
             Some(probes),
             Some(&planned_failed),
+            &crate::script_modules::made_by(&Producers::for_tests(b"wasm64-compile-test")),
             a,
         )
         .expect("list must isolate per-macro probe failures");
@@ -6907,6 +6909,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             &place,
             Some(probes),
             Some(&planned_stale),
+            &crate::script_modules::made_by(&Producers::for_tests(b"wasm64-compile-test")),
             a,
         )
         .expect("list must isolate planned-drift refusal");
@@ -7045,6 +7048,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 &place,
                 Some(probes),
                 Some(planned.proc_macro_units.as_slice()),
+                &crate::script_modules::made_by(&Producers::for_tests(b"wasm64-compile-test")),
                 a,
             )
             .expect("macros::list must succeed for duplicate subjects");
@@ -8062,6 +8066,7 @@ dependencies = [
             &graph,
             &graph.units[2],
             |_| Ok(None::<&str>),
+            &crate::script_modules::made_by(&Producers::for_tests(b"wasm64-compile-test")),
             heap.alloc(),
         )
         .expect("identify")

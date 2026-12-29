@@ -704,7 +704,9 @@ impl CompileStatus<'_> {
     }
 }
 
-/// Top-level `blaze build` command entry point, dispatched from `main.rs`.
+/// Top-level `blaze build` command entry point, dispatched from `main.rs`: the program `--bin`
+/// names, or with none every program of the packages chosen (run_package.rs `choose_all`). A
+/// package with no program is a library: it is checked whole, and nothing is written.
 #[expect(clippy::too_many_arguments, reason = "top-level command entry: each argument one capability extracted at main")]
 pub(crate) fn command(
     cx: &Cx,
@@ -724,8 +726,71 @@ pub(crate) fn command(
     let flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
     let target = parse_build_target(flags.target)?;
-    let mode = select_build_mode(target, flags.release, flags.standalone);
     let select = run_package::Select { test_packages: packages.as_slice(), ..flags.select };
+    if select.bin.is_some() {
+        return build_one(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target);
+    }
+    let frame = cx.frame();
+    let checkout = crate::checkout::checkout(flags.dir, frame)?;
+    let programs = {
+        let located = run_package::locate(cx, fs, &checkout, frame)?;
+        run_package::programs(cx, &located.root, run_package::Select { member: located.member, ..select }, frame)?
+    };
+    match programs.as_slice() {
+        [] => {
+            if flags.output.is_some() {
+                return Err(CliError::Usage("-o / --output names the program `blaze build` writes, and the packages chosen have none: each is a library"));
+            }
+            let status = crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)?;
+            if status == Status::OK {
+                out.line(cx, format_args!("a library: checked, and no program to write; its code is compiled in each program and test that uses it"))?;
+            }
+            Ok(status)
+        }
+        [_] => build_one(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target),
+        several => {
+            if flags.output.is_some() {
+                return Err(CliError::Usage("-o / --output names one program, and the packages chosen have several: say which with --bin <name>"));
+            }
+            // Each is written under its own name in one folder: two of one name would leave one.
+            for (at, &(first, bin)) in several.iter().enumerate() {
+                if let Some(&(second, _)) = several.iter().skip(at + 1).find(|other| other.1 == bin) {
+                    return Err(CliError::RunPackage(run_package::PickError::BinInSeveral { asked: bin.into(), packages: std::vec::Vec::from([first.into(), second.into()]) }));
+                }
+            }
+            for &(package, bin) in several {
+                let one = [package];
+                let select = run_package::Select { package: Some(package), bin: Some(bin), test_packages: &one, member: "" };
+                let status = build_one(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target)?;
+                if status != Status::OK {
+                    return Ok(status);
+                }
+            }
+            Ok(Status::OK)
+        }
+    }
+}
+
+/// `blaze build` of the one program `select` picks.
+#[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
+fn build_one(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    flags: &crate::Flags<'_>,
+    select: run_package::Select<'_>,
+    target: BuildTarget,
+) -> Result<Status, CliError> {
+    let mode = select_build_mode(target, flags.release, flags.standalone);
     let started_ns = phases.now();
     let stats = flags.stats;
     let output_flag = flags.output;
@@ -735,7 +800,7 @@ pub(crate) fn command(
     let line = crate::run_line::LineOpts { live: false, ..line };
     let lined = crate::run_line::watched(cx, err, clock, line, |watch, _bg| {
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
-        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, &flags, true, crate::engine_check::StartScope::Bin(select), None, |standing, phases, _rng| {
+        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, flags, true, crate::engine_check::StartScope::Bin(select), None, |standing, phases, _rng| {
             let (root, frame) = (standing.checkout, standing.frame);
             let select = run_package::Select { member: standing.member, ..select };
             let picked = match standing.picked {
@@ -3886,7 +3951,7 @@ fn export_program<'f>(
     let env = &facts.fetch_env;
     let sdk = standing.sdk_for_procs();
     let probes = standing.probes_for_procs();
-    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, frame };
+    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, made: crate::script_modules::made_by(&standing.producers), frame };
     let maker_procs = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker_procs);
 

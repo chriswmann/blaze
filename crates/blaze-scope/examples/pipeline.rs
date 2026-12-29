@@ -2182,10 +2182,10 @@ fn render(stream: &TokenStream<'_>) -> String {
                     LitKind::Integer | LitKind::Float | LitKind::Err => text.to_string(),
                 }
             }
-            TokenKind::Open(Delim::Paren) => "(".to_string(),
+            TokenKind::Open(Delim::Paren | Delim::Operand) => "(".to_string(),
             TokenKind::Open(Delim::Brace) => "{".to_string(),
             TokenKind::Open(Delim::Bracket) => "[".to_string(),
-            TokenKind::Close(Delim::Paren) => ")".to_string(),
+            TokenKind::Close(Delim::Paren | Delim::Operand) => ")".to_string(),
             TokenKind::Close(Delim::Brace) => "}".to_string(),
             TokenKind::Close(Delim::Bracket) => "]".to_string(),
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => {

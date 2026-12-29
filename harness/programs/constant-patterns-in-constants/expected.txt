@@ -1,0 +1,7 @@
+parsed [7, 1007, 1, 2] true
+shape [1, 30, 3, 4] true
+words [1, 2] true
+padded [1, 2] true
+names [1, 2, 2] true
+maybe [1, 2, 3] true
+named [1, 2, 3] true

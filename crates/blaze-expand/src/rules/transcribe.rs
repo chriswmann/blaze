@@ -708,8 +708,8 @@ fn var<B: Copying>(
         let kind = if open { TokenKind::Open(Delim::Invisible) } else { TokenKind::Close(Delim::Invisible) };
         push(scratch, out, kind, WholeText::of(""), id)
     };
-    let paren = |scratch: &mut Scratch<'_>, out: &mut Out<'_, '_>, open: bool| {
-        let kind = if open { TokenKind::Open(Delim::Paren) } else { TokenKind::Close(Delim::Paren) };
+    let operand = |scratch: &mut Scratch<'_>, out: &mut Out<'_, '_>, open: bool| {
+        let kind = if open { TokenKind::Open(Delim::Operand) } else { TokenKind::Close(Delim::Operand) };
         push(scratch, out, kind, WholeText::of(""), id)
     };
     match value {
@@ -749,9 +749,9 @@ fn var<B: Copying>(
         // expression is below.
         Value::Fragment(Fragment::Tokens { toks, origin: Origin::Parenthesized }) => {
             invisible(scratch, out, true)?;
-            paren(scratch, out, true)?;
+            operand(scratch, out, true)?;
             push_view(scratch, out, view, strip_invisible(view, toks), true, B::RANGES)?;
-            paren(scratch, out, false)?;
+            operand(scratch, out, false)?;
             invisible(scratch, out, false)?;
         }
         Value::Fragment(Fragment::Expr(toks)) => {
@@ -772,11 +772,11 @@ fn var<B: Copying>(
                 push_view(scratch, out, view, attrs, true, B::RANGES)?;
             }
             if parenthesized {
-                paren(scratch, out, true)?;
+                operand(scratch, out, true)?;
             }
             push_view(scratch, out, view, body, true, B::RANGES)?;
             if parenthesized {
-                paren(scratch, out, false)?;
+                operand(scratch, out, false)?;
             }
             if !whole {
                 invisible(scratch, out, false)?;
@@ -799,9 +799,11 @@ fn var<B: Copying>(
             invisible(scratch, out, false)?;
         }
         Value::Fragment(Fragment::Ty(toks)) if follower == Follower::Angle => {
-            paren(scratch, out, true)?;
+            invisible(scratch, out, true)?;
+            operand(scratch, out, true)?;
             push_view(scratch, out, view, toks, true, B::RANGES)?;
-            paren(scratch, out, false)?;
+            operand(scratch, out, false)?;
+            invisible(scratch, out, false)?;
         }
         Value::Fragment(Fragment::Ty(toks)) => {
             invisible(scratch, out, true)?;

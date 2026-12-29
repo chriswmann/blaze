@@ -1396,6 +1396,17 @@ impl<A: Allocator + Clone> Layouts<A> {
         }
     }
 
+    /// The variant whose tag slot holds a pointer into an allocation: a constant's record holds
+    /// such a word as a relocation, whose bytes are the addend and never the address. `None`
+    /// when the address decides the variant: any tag but the null niche of one variant.
+    pub fn variant_of_pointer_tag(&self, id: LayoutId) -> Option<u32> {
+        match self.rows.get(id.0 as usize)?.variants {
+            Variants::Single { index } => Some(index),
+            Variants::Multiple { encoding: TagEncoding::Niche { untagged, first, last, start: 0 }, .. } if first == last => Some(untagged),
+            Variants::Multiple { .. } => None,
+        }
+    }
+
     /// The size of a value of layout `id` whose metadata (an unsized tail's length) is `len`.
     /// `None` for a trait object: its size is its vtable's word 1, read at run time. A slice or
     /// `str` tail: rustc's `size_and_align_of_dst`, `round_up(tail_at + len * stride, align)`,

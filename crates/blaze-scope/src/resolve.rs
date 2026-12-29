@@ -4818,10 +4818,10 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
                     LitKind::Integer | LitKind::Float | LitKind::Err => out.push_str(text),
                 }
             }
-            TokenKind::Open(Delim::Paren) => out.push('('),
+            TokenKind::Open(Delim::Paren | Delim::Operand) => out.push('('),
             TokenKind::Open(Delim::Brace) => out.push('{'),
             TokenKind::Open(Delim::Bracket) => out.push('['),
-            TokenKind::Close(Delim::Paren) => out.push(')'),
+            TokenKind::Close(Delim::Paren | Delim::Operand) => out.push(')'),
             TokenKind::Close(Delim::Brace) => out.push('}'),
             TokenKind::Close(Delim::Bracket) => out.push(']'),
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => {}

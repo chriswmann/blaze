@@ -577,7 +577,7 @@ fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) -> String {
                     out.push(' ');
                 }
                 out.push(match d {
-                    Delim::Paren => '(',
+                    Delim::Paren | Delim::Operand => '(',
                     Delim::Bracket => '[',
                     Delim::Brace => '{',
                     Delim::Invisible => ' ',
@@ -587,7 +587,7 @@ fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) -> String {
             }
             TokenKind::Close(d) => {
                 out.push(match d {
-                    Delim::Paren => ')',
+                    Delim::Paren | Delim::Operand => ')',
                     Delim::Bracket => ']',
                     Delim::Brace => '}',
                     Delim::Invisible => ' ',
@@ -3581,7 +3581,7 @@ fn expand_paste_range(stream: &TokenStream<'_>, start: usize, end: usize, out: &
             TokenKind::Open(d) => {
                 let close = stream.close_of(i)?;
                 let (o, c) = match d {
-                    Delim::Paren => ('(', ')'),
+                    Delim::Paren | Delim::Operand => ('(', ')'),
                     Delim::Brace => ('{', '}'),
                     Delim::Bracket => ('[', ']'),
                     Delim::Invisible => return None,

@@ -538,10 +538,21 @@ pub const SHELF_MEMBERS: [&str; 9] =
     ["bin/clang", "bin/clang++", "bin/clang-23", "bin/ld64.lld", "bin/lld", "bin/llvm-ar", "bin/llvm-nm", "lib/clang", "lib/libclang.dylib"];
 
 /// What a Linux shelf holds of the pinned archive (`LLVM-23.1.4-Linux-ARM64/`), sorted: the
-/// compilers, `lld`, `llvm-ar`, `llvm-nm`, and clang's builtin headers (`lib/clang`). Linux
-/// shelves carry no macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
-pub const SHELF_MEMBERS_LINUX: [&str; 7] =
-    ["bin/clang", "bin/clang++", "bin/clang-23", "bin/lld", "bin/llvm-ar", "bin/llvm-nm", "lib/clang"];
+/// compilers, `lld`, `llvm-ar`, `llvm-nm`, clang's builtin headers (`lib/clang`) and libclang,
+/// which bindgen loads from `LIBCLANG_PATH` ([`c_env`]): the library and the two links to it.
+/// Linux shelves carry no macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
+pub const SHELF_MEMBERS_LINUX: [&str; 10] = [
+    "bin/clang",
+    "bin/clang++",
+    "bin/clang-23",
+    "bin/lld",
+    "bin/llvm-ar",
+    "bin/llvm-nm",
+    "lib/clang",
+    "lib/libclang.so",
+    "lib/libclang.so.23.1",
+    "lib/libclang.so.23.1.4",
+];
 
 /// The shelf members required for `sysroot`.
 pub const fn shelf_members_for(sysroot: Sysroot) -> &'static [&'static str] {

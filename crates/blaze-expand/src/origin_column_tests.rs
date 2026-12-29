@@ -227,8 +227,8 @@ fn marks_ride_in_the_same_column() {
     use blaze_id::{ContentId, CrateItemKey, ItemKey};
     let alloc = blaze_own::testing::heap().alloc();
     let site = DefSite { krate: CrateItemKey(ContentId([7; 32])), module: Some(ItemKey(ContentId([9; 32]))) };
-    let opaque = TextMark { site, transparency: Transparency::Opaque, edition: Edition::E2021, local_inner: false, hygiene: 0x1111_2222_3333_4445 };
-    let other = TextMark { site: DefSite { krate: CrateItemKey(ContentId([3; 32])), module: None }, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: true, hygiene: 0x5555_6666_7777_8889 };
+    let opaque = TextMark { site, transparency: Transparency::Opaque, edition: Edition::E2021, local_inner: false, hygiene: 0x1111_2222_3333_4445, operand: false };
+    let other = TextMark { site: DefSite { krate: CrateItemKey(ContentId([3; 32])), module: None }, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: true, hygiene: 0x5555_6666_7777_8889, operand: false };
     let bytes_of = |marks: [Option<TextMark>; 3]| {
         let mut column = OriginColumn::new_in(alloc);
         column.push(0, 2, TextOrigin::Def(0), marks[0]).expect("in order");
@@ -252,6 +252,8 @@ fn marks_ride_in_the_same_column() {
     assert!(!opaque.as_outer_mark().local_inner, "as_outer_mark preserves local_inner = false");
     // Same `(site, transparency, edition, local_inner)` with distinct `hygiene` produces distinct
     // `as_outer_mark().of` and `local_hygiene()`, and occupies distinct entries in the column.
+    let operand = TextMark { operand: true, ..other };
+    assert_eq!(TextMark::from_bytes(&operand.to_bytes()), Some(operand));
     let other_arm2 = TextMark { hygiene: 0x9999_AAAA_BBBB_CCCD, ..other };
     assert_ne!(other.as_outer_mark().of, other_arm2.as_outer_mark().of);
     assert_ne!(other.local_hygiene(), other_arm2.local_hygiene());
@@ -261,12 +263,12 @@ fn marks_ride_in_the_same_column() {
     assert_eq!(rec_bytes.len(), 8 + 2 * crate::origin_column::MARK + 3 * crate::origin_column::ROW);
     // Negative controls: corrupt flag bits, even non-zero hygiene, or non-zero hygiene on Transparent.
     let mut bad_flags = other.to_bytes();
-    bad_flags[69] |= 0x02; // unknown flag bit above LOCAL_INNER_BIT
+    bad_flags[69] |= 0x04; // unknown flag bit above OPERAND_BIT
     assert_eq!(TextMark::from_bytes(&bad_flags), None, "unknown flag bits are refused");
     let mut even_hygiene = other.to_bytes();
     even_hygiene[76..84].copy_from_slice(&0x1234_5678u64.to_le_bytes());
     assert_eq!(TextMark::from_bytes(&even_hygiene), None, "non-zero even hygiene is refused");
-    let trans_zero = TextMark { site, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false, hygiene: 0 };
+    let trans_zero = TextMark { site, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false, hygiene: 0, operand: false };
     assert_eq!(TextMark::from_bytes(&trans_zero.to_bytes()), Some(trans_zero));
     assert_eq!(trans_zero.local_hygiene(), 0);
     let mut trans_nonzero = trans_zero.to_bytes();

@@ -646,6 +646,7 @@ fn delim_byte(delim: Delim) -> u8 {
         Delim::Brace => 1,
         Delim::Bracket => 2,
         Delim::Invisible => 3,
+        Delim::Operand => 4,
     }
 }
 
@@ -655,6 +656,7 @@ fn delim_of(byte: u8) -> Option<Delim> {
         1 => Delim::Brace,
         2 => Delim::Bracket,
         3 => Delim::Invisible,
+        4 => Delim::Operand,
         _ => return None,
     })
 }

@@ -29,10 +29,10 @@ fn show(stream: &TokenStream<'_>) -> String {
     for token in stream.tokens() {
         out.push(match token.kind {
             TokenKind::Punct { char, .. } => char.to_string(),
-            TokenKind::Open(Delim::Paren) => "(".to_owned(),
+            TokenKind::Open(Delim::Paren | Delim::Operand) => "(".to_owned(),
             TokenKind::Open(Delim::Brace) => "{".to_owned(),
             TokenKind::Open(Delim::Bracket) => "[".to_owned(),
-            TokenKind::Close(Delim::Paren) => ")".to_owned(),
+            TokenKind::Close(Delim::Paren | Delim::Operand) => ")".to_owned(),
             TokenKind::Close(Delim::Brace) => "}".to_owned(),
             TokenKind::Close(Delim::Bracket) => "]".to_owned(),
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => "~".to_owned(),

@@ -236,8 +236,8 @@ fn show(stream: &TokenStream<'_>) -> AVec<'static, u8> {
             out.push(b' ');
         }
         let delim = |d: Delim, open: bool| match (d, open) {
-            (Delim::Paren, true) => b'(',
-            (Delim::Paren, false) => b')',
+            (Delim::Paren | Delim::Operand, true) => b'(',
+            (Delim::Paren | Delim::Operand, false) => b')',
             (Delim::Brace, true) => b'{',
             (Delim::Brace, false) => b'}',
             (Delim::Bracket, true) => b'[',

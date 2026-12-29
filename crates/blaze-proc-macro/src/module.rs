@@ -31,6 +31,32 @@ pub const TARGET_JSON: &[u8] = include_bytes!("../guest/wasm32-wasip1-macro.json
 /// The shim linked into each module.
 pub const SHIM: &[u8] = include_bytes!("../guest/shim.rs");
 
+/// What made a module record blaze's own builders compile (rule 21): the code builder's
+/// producer id (D105, blaze-ids `CodeBuilder`) and the pinned toolchain, as two identity lines.
+/// A module another code builder made is not this ask's: one compiled while the builder put an
+/// unbuilt stub in place of a function (an x86-64 `asm!`) would otherwise run again after the
+/// builder builds that function. The one home of the lines: a build script's builder writes
+/// [`MadeBy::lines`] into the identity it publishes and `script_unit::module_where` matches them; a
+/// proc macro's identity folds them into its `deps` (blaze-world `procs::identify`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeBy {
+    code_builder: String,
+    toolchain: String,
+}
+
+impl MadeBy {
+    /// The lines of the code builder `code_builder` (its producer id) over the pinned
+    /// toolchain `toolchain_hex` (blaze-toolchain `PINNED`'s hex).
+    pub fn new(code_builder: &blaze_ids::ContentId, toolchain_hex: &str) -> MadeBy {
+        MadeBy { code_builder: format!("code-builder {code_builder:x}"), toolchain: format!("toolchain {toolchain_hex}") }
+    }
+
+    /// The identity lines, each without its newline.
+    pub fn lines(&self) -> [&str; 2] {
+        [self.code_builder.as_str(), self.toolchain.as_str()]
+    }
+}
+
 /// A proc-macro crate as the lock and the unit graph name it.
 #[derive(Clone, Debug)]
 pub struct CrateId<'s> {

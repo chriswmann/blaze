@@ -11,7 +11,7 @@
 //!          word        u32  `token_word`: the kind (bits 0..3: ident 0, punct 1, literal 2,
 //!                           open 3, close 4), the SPACING (bits 3..5), then an identifier's
 //!                           `r#` (bit 5), a punct's character (bits 8..29), a literal's kind
-//!                           (5..9) and its `#`s (9..17), a delimiter (5..7)
+//!                           (5..9) and its `#`s (9..17), a delimiter (5..8)
 //!          text end    u32  where its text ends in the table's text section; it starts where
 //!                           the atom before ends (the first at 0). The text is what
 //!                           [`TokenKind`] says: a name without `r#`, a literal's inside then
@@ -507,7 +507,7 @@ mod tests {
     use crate::tokens::{Ctx, Delim, Edition, LitKind, Raw, Spacing, TokenKind, TokenStream};
 
     const SPACINGS: [Spacing; 3] = [Spacing::Alone, Spacing::Joint, Spacing::JointHidden];
-    const DELIMS: [Delim; 4] = [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible];
+    const DELIMS: [Delim; 5] = [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible, Delim::Operand];
     const LITS: [LitKind; 5] = [LitKind::Integer, LitKind::Str, LitKind::StrRaw(2), LitKind::Char, LitKind::Float];
     const NAMES: [&str; 5] = ["a", "self", "caf\u{e9}", "x1", "a_long_identifier_past_one_word"];
     /// A literal's text (its inside then its suffix) and its suffix's length: the same text

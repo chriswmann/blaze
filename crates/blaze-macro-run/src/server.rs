@@ -529,8 +529,10 @@ impl<'a> Server<'a> {
             return Err(ServerError::Call(Malformed::Short(Field::Delimiter)));
         }
         let mut out = Vec::with_capacity_in(count, self.alloc);
+        let mut groups = blaze_expand::ShownGroups::new_in(self.alloc);
         for (at, token) in tokens.iter().enumerate() {
             let (kind, text) = token.map_err(ServerError::Call)?;
+            let Some(kind) = groups.next(kind) else { continue };
             let i = index(at);
             let tok = match kind {
                 TokenKind::Open(delim) => {
@@ -1209,7 +1211,7 @@ fn open_text(delim: Delim) -> &'static str {
         Delim::Paren => "(",
         Delim::Brace => "{",
         Delim::Bracket => "[",
-        Delim::Invisible => "",
+        Delim::Invisible | Delim::Operand => "",
     }
 }
 
@@ -1218,7 +1220,7 @@ fn close_text(delim: Delim) -> &'static str {
         Delim::Paren => ")",
         Delim::Brace => "}",
         Delim::Bracket => "]",
-        Delim::Invisible => "",
+        Delim::Invisible | Delim::Operand => "",
     }
 }
 

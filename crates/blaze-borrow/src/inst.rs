@@ -1365,6 +1365,10 @@ pub trait Selected {
     /// `AssocTyDef::item`), along with its total lifetime parameter count (trait + GAT
     /// lifetimes). Absent: the trait has no such associated item.
     fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Clauses<'_>;
+    /// The declared `where` clauses of ADT `adt` in its own numbering, along with its lifetime
+    /// parameter count: what a well-formed `adt<..>` in the owner's signature lets the body
+    /// assume (RFC 1214). Absent: not known, and nothing is assumed (stricter, never looser).
+    fn adt_clauses(&self, adt: ItemKey) -> Clauses<'_>;
     /// The declared bound clauses of an opaque type `opaque` (`regions.clauses(opaque)`),
     /// along with its defining item's lifetime parameter count (`regions.lifetime_params(opaque).count()`).
     fn opaque_clauses(&self, opaque: ItemKey) -> Clauses<'_>;

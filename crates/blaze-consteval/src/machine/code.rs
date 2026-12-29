@@ -3519,19 +3519,27 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         if let Some(k) = code.enums.iter().position(|f| f.ty == t) {
             return Ok(k as u32);
         }
+        let mut reads = Vec::new_in(self.alloc);
+        let facts = self.enum_facts_in(t, &mut code.discrs, &mut reads)?;
+        code.reads.extend_from_slice(&reads);
+        code.enums.push(facts);
+        Ok(code.enums.len() as u32 - 1)
+    }
+
+    /// Type `t`'s facts, its discriminants pushed on `discrs` and the records they were read
+    /// from on `reads`.
+    pub(super) fn enum_facts_in<T: Allocator>(&mut self, t: PTy, discrs: &mut Vec<i128, T>, reads: &mut Vec<ContentId, Alloc<'a>>) -> R<'a, EnumFacts> {
         let tag = {
             let (mut cx, l) = self.cx();
             l.tag(t, &mut cx)?
         };
-        let at = code.discrs.len() as u32;
+        let at = discrs.len() as u32;
         let n = match self.node(t)? {
             PNode::Adt(adt, _) => {
                 let def = self.world.adt(adt).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt }))?;
                 if def.kind == AdtKind::Enum {
                     let n = def.variants.len() as u32;
-                    let mut reads = Vec::new_in(self.alloc);
-                    super::discriminants_planted(self.world, adt, n, &mut code.discrs, &mut reads, self.alloc, self.plant)?;
-                    code.reads.extend_from_slice(&reads);
+                    super::discriminants_planted(self.world, adt, n, discrs, reads, self.alloc, self.plant)?;
                     n
                 } else {
                     0
@@ -3539,14 +3547,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             PNode::Union(l) => {
                 for v in 0..l.len {
-                    code.discrs.push(i128::from(v));
+                    discrs.push(i128::from(v));
                 }
                 l.len
             }
             _ => 0,
         };
-        code.enums.push(EnumFacts { ty: t, tag, at, n });
-        Ok(code.enums.len() as u32 - 1)
+        Ok(EnumFacts { ty: t, tag, at, n })
     }
 
     /// The patterns of a row (a tuple's or a variant's fields) with an optional `..` at `rest`.

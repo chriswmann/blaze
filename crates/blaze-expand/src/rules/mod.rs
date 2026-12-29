@@ -778,7 +778,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 let Some(done) = stack.pop() else { break };
                 match done.close {
                     Some(Close::Group(delim)) => {
-                        if delim != Delim::Invisible {
+                        if delim.is_written() {
                             self.program.locs.push(Loc::Close(delim));
                         }
                     }
@@ -816,7 +816,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 }
                 Op::Group { delim, end, .. } => {
                     self.program.locs.push(Loc::Subtree(delim));
-                    let visible = delim != Delim::Invisible;
+                    let visible = delim.is_written();
                     if visible {
                         self.program.locs.push(Loc::Open(delim));
                     }
@@ -853,7 +853,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         match self.program.locs[locs as usize] {
             Loc::Literal(tok) | Loc::Ident(tok) | Loc::Punct { at: tok, .. } => First::Token(tok),
             Loc::Crate(_) => First::Crate,
-            Loc::Subtree(delim) if delim != Delim::Invisible => First::Group(delim),
+            Loc::Subtree(delim) if delim.is_written() => First::Group(delim),
             Loc::Eof => First::Empty,
             _ => First::Any,
         }

@@ -1938,6 +1938,30 @@
    "why": "The key of the outer compile is made before any script of it runs, so what the program reads must be known beforehand (rule 21); D235's traced reads come after the run.",
    "recommended": "One question a tool, asked once and answered again from the machine by each command.",
    "state": "built 2026-12-25 (blaze-proc-macro machine_tool.rs, spawn_route.rs, blaze-cli wasm64_compile.rs)"
+  },
+  {
+   "id": "D241",
+   "date": "2026-12-29",
+   "decision": "A native build script's `OUT_DIR` is `<profile>/build/<unit>/out` inside a private profile folder of its own run (`out/<run key>`), and the script may write anywhere in that folder.",
+   "why": "Scripts reach the profile folder by walking up from `OUT_DIR` (three `parent()`s) and write a library there for the executable to find. The old shape had no such folder, so they failed or wrote beside the store. The folder is one run's, so no two scripts see each other's files, which cargo does not promise.",
+   "recommended": "Certify every file of the profile folder that a later step reads, as `OUT_DIR`'s are.",
+   "state": "built 2026-12-29 (blaze-proc-macro native_unit.rs)"
+  },
+  {
+   "id": "D242",
+   "date": "2026-12-29",
+   "decision": "`find` is one of `pins/clang.json`'s `host_tools`, and `libclang.so` is a member of the Linux clang shelf.",
+   "why": "libgssapi-sys's script runs bindgen over the machine's headers: it looks for the library with `find`, and bindgen loads libclang. Both run in the script's sandbox over traced reads (D235), so what they read is in the run's key.",
+   "recommended": "Grant a host tool by name for a script that needs it, never a shell path.",
+   "state": "built 2026-12-29 (pins/clang.json, blaze-build-script shelf_pins.rs)"
+  },
+  {
+   "id": "D243",
+   "date": "2026-12-29",
+   "decision": "The parentheses blaze puts round a forwarded `$e:expr`, `$t:ty` or `$p:pat` are a delimiter of their own (`Delim::Operand`), kept through an item's text as a mark (`TextMark::operand`). The parser reads it as `(`; `stringify!` leaves it out, and a proc macro sees a `None` group.",
+   "why": "They were real parentheses, so `stringify!($e)` of `1 + 2` gave `(1 + 2)` and a proc macro met a `Parenthesis` group its input never held (io-enum's derive, given a `$t:ty`, stopped with \"expected identifier\"). rustc's are invisible groups.",
+   "recommended": "A new reader of tokens asks `Delim::is_written` before it prints one.",
+   "state": "built 2026-12-29 (blaze-expand tokens.rs, operand.rs, blaze-proc-macro server.rs, blaze-macro-run)"
   }
  ]
 }

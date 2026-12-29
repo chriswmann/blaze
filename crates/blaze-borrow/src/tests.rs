@@ -33,6 +33,11 @@ macro_rules! absent {
             Ok(blaze_query::Answer::absent())
         }
     };
+    (adt_clauses) => {
+        fn adt_clauses(&self, _: blaze_typeck::ItemKey) -> crate::inst::Clauses<'_> {
+            Ok(blaze_query::Answer::absent())
+        }
+    };
     (opaque_clauses) => {
         fn opaque_clauses(&self, _: blaze_typeck::ItemKey) -> crate::inst::Clauses<'_> {
             Ok(blaze_query::Answer::absent())
@@ -251,7 +256,7 @@ impl Selected for Sel<'_> {
             .find(|r| r.0 == ask.trait_ && r.1 == ask.name)
             .map_or(Selection::Not(NotSelected::Unanswered), |r| r.2)
     }
-    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
 }
 
 /// The caller.
@@ -280,6 +285,9 @@ impl Owner for Own<'_> {
     }
     fn bound(&self, p: u32, trait_: ItemKey) -> Option<Typed<'_>> {
         self.bounds.iter().find(|b| b.0 == p && b.1 == trait_).map(|b| b.2)
+    }
+    fn body_components(&self, body: PTy) -> Option<crate::BodyComponents<'_>> {
+        self.body_params(body).map(|params| crate::BodyComponents { params, projections: &[] })
     }
     fn body_params(&self, _: PTy) -> Option<&[u32]> {
         // No body type in these tables.
@@ -1274,7 +1282,7 @@ impl Selected for WhereSel<'_> {
     fn impl_where(&self, imp: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
         Ok(if imp == self.imp { self.wh } else { ImplWhere::NONE })
     }
-    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
 }
 
 /// THE IMPL'S PROOF (D190 step 2 (iv)): `impl<'x> Visitor<'x> for Plain where 'x: 'static`
@@ -1645,7 +1653,7 @@ fn assoc_item_bounds_prove_alias_trait_clauses() {
                 _ => blaze_query::Answer::absent(),
             })
         }
-        absent!(trait_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     // `fn run<'a, P: Pattern>(s: P::Searcher<'a>, x: &'a u8) where P::Searcher<'a>: Searcher<'a>`
@@ -1703,6 +1711,9 @@ fn higher_ranked_clause_instantiation_and_negative_control() {
         fn param(&self, p: u32) -> Option<Origin> { Some(Origin(20 + p)) }
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn clauses(&self) -> &[ClauseView<'_>] { &self.views }
+        fn body_components(&self, body: PTy) -> Option<crate::BodyComponents<'_>> {
+            self.body_params(body).map(|params| crate::BodyComponents { params, projections: &[] })
+        }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
     }
 
@@ -1841,6 +1852,9 @@ fn implied_alias_outlives_from_owner_signature() {
         fn param(&self, p: u32) -> Option<Origin> { Some(Origin(20 + p)) }
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn sig(&self) -> Option<Typed<'_>> { self.sig }
+        fn body_components(&self, body: PTy) -> Option<crate::BodyComponents<'_>> {
+            self.body_params(body).map(|params| crate::BodyComponents { params, projections: &[] })
+        }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
     }
 
@@ -2046,7 +2060,7 @@ fn assoc_type_item_outlives_bound_proves_alias_static() {
         fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
             clauses_if(trait_ == T_TR && name == ERR, 0, self.views)
         }
-        absent!(trait_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     let col_self = RegionCol::lay(t.t.view(), alias_err, &facts, NONE, alloc()).expect("empty column");
@@ -2060,6 +2074,83 @@ fn assoc_type_item_outlives_bound_proves_alias_static() {
     let (res, rec_neg) = run(&cols, &Sel::default(), &Own::default(), 0, Callee::Fn(sig), generics, &[], arg(unit, 0, 0));
     assert_eq!(res, Ok(()), "without item bound, falls back to components");
     assert!(rec_neg.statics.contains(&20), "NEGATIVE CONTROL: without `type Error: 'static`, `ρ_DB` (20) must outlive `'static`: {:?}", rec_neg.statics);
+}
+
+/// The `where` clause of a type the owner's signature holds is assumed (RFC 1214): a body given
+/// `Batches<S>`, `struct Batches<S: Tr> where S::Error: 'static`, proves `<S as Tr>::Error:
+/// 'static` for `fn need_static<T: 'static>()` with no `S: 'static`.
+/// NEGATIVE CONTROLS: the same call where the struct declares no clause, and where its clause is
+/// of another projection (`S::Output: 'static`), falls back to components and asks `ρ_S:
+/// 'static`.
+#[test]
+fn a_signature_types_where_clause_proves_its_projection() {
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+    use blaze_typeck::regions::RegionCol;
+
+    const BATCHES: ItemKey = ItemKey(0x0911);
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p0 = t.param(0);
+    let p0_err = t.alias(T_TR, ERR, &[p0]);
+    let p0_out = t.alias(T_TR, OUTPUT, &[p0]);
+    let batches = t.adt(BATCHES, &[p0]);
+    let facts = Facts::default().trait_(T_TR, 0).alias(T_TR, ERR, 0).alias(T_TR, OUTPUT, 0).adt(BATCHES, 0, &[Variance::In]);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let p = params(0, &[]);
+    let clauses = [ClauseIn::TypeOutlives { subject: ty(p0, NONE), region: Region::Static }];
+    let sig = Sig { item: F, params: ParamsView::of(&p), inputs: &[], output: ty(unit, NONE), clauses: &clauses };
+    let types = [arg(p0_err, 0, 0)];
+    let generics = GenericArgs { lifetimes: SlotRange::EMPTY, types: &types };
+
+    struct WithAdt<'a> {
+        views: &'a [ClauseView<'a>],
+    }
+    impl Selected for WithAdt<'_> {
+        fn select(&self, _: Ask) -> Selection<'_> {
+            Selection::Not(NotSelected::Unanswered)
+        }
+        fn adt_clauses(&self, adt: ItemKey) -> crate::inst::Clauses<'_> {
+            clauses_if(adt == BATCHES, 0, self.views)
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+    struct Takes<'s>(Own<'s>, Typed<'s>);
+    impl Owner for Takes<'_> {
+        fn item(&self) -> ItemKey {
+            self.0.item()
+        }
+        fn universal(&self, r: Region) -> Option<Origin> {
+            self.0.universal(r)
+        }
+        fn param(&self, p: u32) -> Option<Origin> {
+            self.0.param(p)
+        }
+        fn bound(&self, p: u32, trait_: ItemKey) -> Option<Typed<'_>> {
+            self.0.bound(p, trait_)
+        }
+        fn body_components(&self, body: PTy) -> Option<crate::BodyComponents<'_>> {
+            self.body_params(body).map(|params| crate::BodyComponents { params, projections: &[] })
+        }
+        fn body_params(&self, t: PTy) -> Option<&[u32]> {
+            self.0.body_params(t)
+        }
+        fn sig(&self) -> Option<Typed<'_>> {
+            Some(self.1)
+        }
+    }
+
+    let lay = |subject| RegionCol::lay(t.t.view(), subject, &facts, NONE, alloc()).expect("empty column");
+    let (col_err, col_out) = (lay(p0_err), lay(p0_out));
+    let view = |col| [ClauseView { nth: 0, binders: 0, col, outlives: Some(Region::Static) }];
+    let (of_err, of_out) = (view(ColView::of(&col_err)), view(ColView::of(&col_out)));
+    let owner = Takes(Own::default(), ty(batches, NONE));
+    for (views, proven) in [(&of_err[..], true), (&of_out[..], false), (&[][..], false)] {
+        let (res, rec) = run(&cols, &WithAdt { views }, &owner, 0, Callee::Fn(sig), generics, &[], arg(unit, 0, 0));
+        assert_eq!(res, Ok(()));
+        assert_eq!(!rec.statics.contains(&20), proven, "{} clause(s): {:?}", views.len(), rec.statics);
+    }
 }
 
 /// Opaque ancestor clause elaboration for `PNode::Alias` subjects (`test_tx_iterator_for_payload`
@@ -2118,7 +2209,7 @@ fn opaque_ancestor_clause_elaborates_for_alias_subject() {
         fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
             clauses_if(trait_ == T_SUB, 1, self.sub_views)
         }
-        absent!(assoc_clauses, rpitit_target);
+        absent!(assoc_clauses, rpitit_target, adt_clauses);
     }
 
     const P0_P0: &[Region] = &[Region::Param(0), Region::Param(0)];
@@ -2262,7 +2353,7 @@ fn opaque_supertrait_static_outlives_does_not_constrain_captures() {
                 blaze_query::Answer::absent()
             })
         }
-        absent!(assoc_clauses, rpitit_target);
+        absent!(assoc_clauses, rpitit_target, adt_clauses);
     }
 
     const P0_P1: &[Region] = &[Region::Param(0), Region::Param(1)];
@@ -2341,7 +2432,7 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
         fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
             clauses_if(trait_ == T_CONF, 0, self.0)
         }
-        absent!(assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
     struct HrGatOwn<'a>(&'a [ClauseView<'a>]);
     impl Owner for HrGatOwn<'_> {
@@ -2354,6 +2445,9 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
         }
         fn param(&self, _p: u32) -> Option<Origin> { None }
         fn bound(&self, _p: u32, _trait_: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_components(&self, body: PTy) -> Option<crate::BodyComponents<'_>> {
+            self.body_params(body).map(|params| crate::BodyComponents { params, projections: &[] })
+        }
         fn body_params(&self, _body: PTy) -> Option<&[u32]> { None }
         fn clauses(&self) -> &[ClauseView<'_>] {
             self.0
@@ -2522,7 +2616,7 @@ fn higher_ranked_impl_projection_propagates_bound_type_param() {
                 Ok(ImplWhere::NONE)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     let sel = WorldSel {
@@ -2634,7 +2728,7 @@ fn an_impls_projection_clause_waits_for_the_one_that_binds_its_subject() {
         fn impl_where(&self, _: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
             Ok(ImplWhere { params: &[], outlives: self.outlives, views: self.views })
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     let p = params(0, &[]);
@@ -2724,7 +2818,7 @@ fn impl_header_walks_non_alias_arg_before_alias_arg() {
                 Selection::Not(NotSelected::Unanswered)
             }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     let sel = StrictSel {
@@ -2802,7 +2896,7 @@ fn pointee_dyn_metadata_relates_dyn_object_lifetimes_soundly() {
         fn is_zero_slot_builtin_assoc(&self, trait_: ItemKey, name: Name) -> bool {
             trait_ == T_POINTEE && name == METADATA
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     let own = Own::default();
@@ -2903,7 +2997,7 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
     impl Selected for FnSel {
         fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
         fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_MUT || trait_ == T_FN_ONCE }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
     struct ClosureOwn {
         sig_ty: PTy,
@@ -2913,6 +3007,9 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
         fn universal(&self, _: Region) -> Option<Origin> { None }
         fn param(&self, _: u32) -> Option<Origin> { None }
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_components(&self, body: PTy) -> Option<crate::BodyComponents<'_>> {
+            self.body_params(body).map(|params| crate::BodyComponents { params, projections: &[] })
+        }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { Some(&[]) }
         fn closure_sig(&self, ordinal: u32) -> Option<crate::ClosureSig<'_>> {
             (ordinal == 0).then_some(crate::ClosureSig { sig_ty: self.sig_ty, ncap: 0, nsig: 1, col: P00 })
@@ -3056,7 +3153,7 @@ fn assoc_from_bound_does_not_shadow_reflexive_from_impl() {
         fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
             clauses_if(trait_ == T_SRC && name == ERROR, 0, self.assoc_cv)
         }
-        absent!(trait_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     let from_head = ImplHead { imp: IMP_FROM_REFL, lifetimes: 0, types: 1, trait_ref: ty(from_refl_header, NONE) };
@@ -3118,6 +3215,9 @@ fn assoc_from_bound_does_not_shadow_reflexive_from_impl() {
         fn param(&self, _: u32) -> Option<Origin> { None }
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn clauses(&self) -> &[ClauseView<'_>] { self.clauses }
+        fn body_components(&self, body: PTy) -> Option<crate::BodyComponents<'_>> {
+            self.body_params(body).map(|params| crate::BodyComponents { params, projections: &[] })
+        }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
     }
     let multi_cv = [
@@ -3190,7 +3290,7 @@ fn try_as_dyn_compatible_ties_object_lifetime_invariantly() {
         fn is_try_as_dyn_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_TRY_AS_DYN
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     // Positive 1: `fn trait_info_of<'a, T: TryAsDynCompatible<'a> + ?Sized>() -> ()`
@@ -3334,7 +3434,7 @@ fn impl_header_alias_enforces_assoc_impl_where_clauses() {
         fn impl_where(&self, imp: ItemKey) -> Result<crate::inst::ImplWhere<'_>, NotSelected> {
             if imp == IMP_ASCX { Ok(self.ascx_where) } else { Ok(crate::inst::ImplWhere::NONE) }
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     let from_head = ImplHead { imp: IMP_FROM, lifetimes: 1, types: 1, trait_ref: ty(from_header, P00) };
@@ -3424,7 +3524,7 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
         fn is_future_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_FUT
         }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target, adt_clauses);
     }
 
     // 1. `fn block_on<F: Future>(f: F) -> F::Output`:

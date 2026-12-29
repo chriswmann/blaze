@@ -1014,6 +1014,8 @@ pub(crate) fn stringified(
     let mut prev_joint_dot = false;
     for (at, token) in tokens.iter().enumerate() {
         let next = match token.kind {
+            // Blaze's own, for the parser: rustc prints the fragment without them.
+            TokenKind::Open(Delim::Operand) | TokenKind::Close(Delim::Operand) => continue,
             TokenKind::Close(delim) => {
                 let spaced = levels.pop().expect("the stream was checked balanced");
                 into.push_str(match (delim, spaced) {
@@ -1021,7 +1023,7 @@ pub(crate) fn stringified(
                     (Delim::Brace, false) => "}",
                     (Delim::Bracket, _) => "]",
                     (Delim::Paren, _) => ")",
-                    (Delim::Invisible, _) => "",
+                    (Delim::Invisible | Delim::Operand, _) => "",
                 });
                 prev = Some(Printed::Group { delim, joint: token.kind.spacing() != Spacing::Alone });
                 prev_joint_dot = false;
@@ -1069,7 +1071,7 @@ pub(crate) fn stringified(
                     (Delim::Brace, false) => "{",
                     (Delim::Bracket, _) => "[",
                     (Delim::Paren, _) => "(",
-                    (Delim::Invisible, _) => "",
+                    (Delim::Invisible | Delim::Operand, _) => "",
                 });
                 levels.push(spaced);
                 prev = None;

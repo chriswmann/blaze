@@ -613,11 +613,11 @@ fn words_range<'s, A: core::alloc::Allocator>(
                 }
                 words.push(word);
             }
-            TokenKind::Open(Delim::Paren) => words.push(plain(T!['('])),
+            TokenKind::Open(Delim::Paren | Delim::Operand) => words.push(plain(T!['('])),
             TokenKind::Open(Delim::Brace) => words.push(plain(T!['{'])),
             TokenKind::Open(Delim::Bracket) => words.push(plain(T!['['])),
             TokenKind::Open(Delim::Invisible) => fragment_at = Some(words.len()),
-            TokenKind::Close(Delim::Paren) => words.push(plain(T![')'])),
+            TokenKind::Close(Delim::Paren | Delim::Operand) => words.push(plain(T![')'])),
             TokenKind::Close(Delim::Brace) => words.push(plain(T!['}'])),
             TokenKind::Close(Delim::Bracket) => words.push(plain(T![']'])),
             TokenKind::Close(Delim::Invisible) => {}

@@ -1,0 +1,18 @@
+1 + 2 / a 1 + 2 b
+(1 + 2) / a (1 + 2) b
+1 + 2 / a 1 + 2 b
+::std::io::Read / a ::std::io::Read b
+-1 / a -1 b
+1 + 2;x;
+(1 + 2);x;
+dyn Fn() + Send / &dyn Fn() + Send / dyn Fn() + Send < 1
+Some(1) | None
+None[1 + 2]
+None[Parenthesis[1 + 2]]
+None[: : std : : io : : Read]
+None[dyn Fn Parenthesis[] + Send]
+None[Some Parenthesis[1] | None]
+("1 + 2", "None[1 + 2] , None[dyn Fn Parenthesis[] + Send]", 6)
+("5 - 1 + 2", "None[5 - None[1 + 2]] , None[dyn Fn Parenthesis[] + Send]", 4)
+# Bracket[allow Parenthesis[dead_code]] struct Of Parenthesis[Bracket[& ' static None[dyn Fn Parenthesis[] + Send] ; None[1 + 2]]] ;
+6 false

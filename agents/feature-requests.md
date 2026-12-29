@@ -479,10 +479,9 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
     `script_unit::MadeBy` (the `CodeBuilder` producer id and the pinned toolchain), written by
     both builders (blaze-native, blaze-wasm64) and required by `module_where` of any record a
     blaze builder made (`script_modules::made_by`, one home). Test:
-    `a_module_another_code_builder_made_is_not_found`. **Same class, not yet fixed:**
-    proc-macro modules (blaze-proc-macro `module.rs` `identity`) are invalidated by bumping a
-    hand-kept "form N" header after each code-generator fix; the `CodeBuilder` line belongs in
-    that identity too, and then the form bumps stop.
+    `a_module_another_code_builder_made_is_not_found`. **Same class, fixed
+    2026-12-29:** a proc-macro module's identity (blaze-proc-macro `module.rs`) now holds the
+    same `MadeBy`, so its hand-kept "form N" header needs no bump after a code-generator fix.
   - **Cause 2, reads O(members) per refused task:** an unread member's refusal read every
     member's `file_not_held_cell` (about 900 cells) for each of about 45,000 head tasks. That
     refusal is now owed with no reads (`Stands::OwedNextRequest`, blaze-engine invariant 13: a
@@ -2090,3 +2089,37 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
 - **Open: borrows unchecked, each named by the check:** a trait method on an opaque type whose own
   bounds prove it (`names.clone()` where `N::IntoIter: Clone`, `OneRule` ... `GenericSelf(Opaque)`),
   and a call through `&mut Box<dyn FnMut(&T<'_>)>` cast from a raw pointer (`CalleeValueUnknown`).
+
+### 2026-12-29 — A second pass over ordinary crates' macros, scripts and borrows
+
+- **Mistake (mine): a failing check was put down to the project without reading each of its notes.**
+  connector-x's was blamed on its Java and Kerberos parts; seven faults of blaze's were behind it.
+  A check that names a failed crate should say, at its end, which failures are blaze's own gaps
+  and which the project's errors. **Request:** those two counts in the summary line.
+- **Fixed: a constant pattern `Some(&x)` was compiled wrongly.** The variant of a constant holding a
+  pointer was read from the wrong tag (blaze-build `variant_of_pointer_tag`). Program:
+  `constant-patterns-in-constants`.
+- **Fixed: `f64` maths in a proc macro called a function its module lacked** (`compiler-builtins`'
+  `math` on wasm64). Program: `maths-in-a-proc-macro`.
+- **Fixed: a forwarded fragment carried real parentheses** (D243). Program:
+  `what-a-macro-sees-of-a-fragment`.
+- **Open: a fragment of one token loses its `None` group in an item's text:** `$t:ty` given `i32` and
+  forwarded inside a macro-written item is a bare `i32` to a proc macro there.
+- **Open: a proc macro's `TokenStream::to_string` writes `:: std :: io` and `Fn ()`** where rustc's
+  writes `::std::io` and `Fn()`: the server's tokens have no `JointHidden` spacing. A macro that
+  compares or parses the text sees the difference.
+- **Fixed: three shapes of borrows left unchecked, so `blaze run` refused the function holding one:**
+  a call of a fn pointer that a selected impl's associated type gives; one of an element of `let f:
+  Vec<_> = it.map(|x| make(x)).collect()`; and a projection that outlives a region by a `where`
+  clause the signature implies (`struct B<S: Tr> where S::P: 'static`, `type Q<'a> where Self:
+  'a`), alone or among a closure's captures. Program: `callables-from-associated-types`.
+- **Open: `blaze build` runs what `blaze run` refuses.** A body whose borrows blaze could not check is
+  built by `build` and stops `run` and `test` at its first call (D151). The refusal names a
+  function by its key: it should give the name and the note `check` prints.
+- **Open: `todo!()` where a type is due is reported as "parenthesized generic arguments (`Fn(A) ->
+  B`)".** The words should say that a macro call is no type here, or name the macro.
+- **Open: a script's `cargo:warning=` lines are not shown** when the script succeeds.
+- **Fixed: `blaze build` built one program or none.** With several binaries it asked which, and for a
+  library it stopped with `blaze run`'s words. With no `--bin` it now writes every program of the
+  packages chosen, by `cargo build`'s rule, and checks a library. **Open:** no `cdylib` or
+  `staticlib` is written; a library's code is compiled only in what uses it.

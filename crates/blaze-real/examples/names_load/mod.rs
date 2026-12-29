@@ -428,7 +428,9 @@ fn procs_of(
         }
     }
     let path_dir = |id: blaze_manifest::lock::LockId| member_dirs.get(&id.0).cloned();
-    let made = blaze_world::procs::register_macro_crates(&mut procs, modules, lock, graph, macro_units, path_dir, heap.alloc()).map_err(|e| LoadError::Procs(e.to_string()))?;
+    let own_bytes = std::env::current_exe().and_then(std::fs::read).map_err(|e| LoadError::Procs(format!("the example's own bytes: {e}")))?;
+    let made_by = &blaze_proc_macro::module::MadeBy::new(blaze_ids::producer::Producers::of_build(&own_bytes).get::<blaze_ids::producer::CodeBuilder>().id(), blaze_toolchain::PINNED.hex().as_str());
+    let made = blaze_world::procs::register_macro_crates(&mut procs, modules, lock, graph, macro_units, path_dir, made_by, heap.alloc()).map_err(|e| LoadError::Procs(e.to_string()))?;
     for (i, why) in &made.unregistered {
         println!("  procs: crate {}: not registered: {why:?}", crates.crates[*i].name);
     }

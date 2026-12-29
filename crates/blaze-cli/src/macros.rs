@@ -230,7 +230,8 @@ impl core::fmt::Display for MacrosError {
 /// store `modules` (its git folders) and `place` (a member's folder). When `sections.wasm_graph`
 /// is present, folds each proc-macro's resolved `wasm64-blaze-wasip1` dependency closure features
 /// into its module identity (rule 21), and when its closure runs dependency build scripts folds
-/// `probes`'s deterministic probe/pin identity digest as well. The decoded graph is the task's
+/// `probes`'s deterministic probe/pin identity digest as well. `made` is this command's code
+/// builder, which every identity holds. The decoded graph is the task's
 /// scratch, made over `scratch`.
 pub(crate) fn list(
     cx: &Cx,
@@ -240,6 +241,7 @@ pub(crate) fn list(
     place: &Place<'_, '_>,
     probes: Option<crate::scripts::CommandProbes<'_>>,
     planned_probes: Option<&[(blaze_unit_graph::UnitId, crate::engine_scripts::PlannedProbe)]>,
+    made: &blaze_proc_macro::module::MadeBy,
     scratch: Alloc<'_>,
 ) -> Result<MacroCrates, MacrosError> {
     let decoded = blaze_unit_graph::record::decode(sections.graph, scratch).map_err(MacrosError::Graph)?;
@@ -259,7 +261,7 @@ pub(crate) fn list(
         let subj = subject(unit);
         // A member macro crate's identity is its files' digest, read from its folder; a path
         // package that is no member has no folder here and is named as not identified.
-        let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, |id| Ok(place.member_files(id)), scratch).map_err(MacrosError::Procs)?;
+        let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, |id| Ok(place.member_files(id)), made, scratch).map_err(MacrosError::Procs)?;
         let identity = match (wasm_graph, identity) {
             (Some(wg), Ok(id)) => id.with_wasm_features(lock.lock, wg, unit.package, |dep_id| place.member_files(dep_id), scratch),
             (_, other) => other,
@@ -385,8 +387,12 @@ pub(crate) fn run<'b>(
         let read = crate::work::payload(&cx, store, graph, frame)?;
         // The task's frame carries no header: erased here, for this task's scratch.
         let scratch = blaze_own::Erased::new(frame);
+        let Some(inputs) = compile else {
+            return Ok(Did::Hole(refused("a macro crate's module with no compile inputs"), "the macro crates are listed by this command's code builder, and it was handed none"));
+        };
+        let made = crate::script_modules::made_by(&inputs.producers);
         let listed = match lock {
-            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, compile.and_then(|c| c.probes), None, scratch.handle()),
+            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, inputs.probes, None, &made, scratch.handle()),
             None => Err(MacrosError::NoLock),
         };
         match listed {

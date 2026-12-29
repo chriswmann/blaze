@@ -59,6 +59,13 @@ fn const_word(record: &dyn DataRead, alloc: usize, off: u32, n: u32) -> Result<u
     Ok(part.iter().enumerate().fold(0u128, |v, (i, &byte)| v | (u128::from(byte) << (8 * i))))
 }
 
+/// Whether the word at `off` of allocation `alloc` of `record` is a pointer: its bytes are then
+/// the addend, not the address.
+fn holds_pointer(record: &dyn DataRead, alloc: usize, off: u32) -> Result<bool, BuildError> {
+    let entry = record.alloc(alloc).ok_or(malformed("a const's allocation index past its record"))?;
+    Ok(entry.relocs.iter().any(|r| r.offset == off))
+}
+
 /// The local target allocation index of the pointer relocation at `off` in `record.allocs[alloc]`.
 /// A pointer targeting a static, function, or vtable outside the constant's own record is refused
 /// by name: no record here holds its pointee bytes.
@@ -327,8 +334,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                 None => self.ls.variant_of_tag(id, 0),
                                 Some((tag_at, tag)) => {
                                     let tag_at = u32::try_from(tag_at).map_err(|_| malformed("an enum's tag past a u32 offset"))?;
-                                    let bits = const_word(record, alloc, const_off + tag_at, tag.prim.bits() / 8)?;
-                                    self.ls.variant_of_tag(id, bits)
+                                    let tag_at = const_off.checked_add(tag_at).ok_or(malformed("an enum's tag past a u32 offset"))?;
+                                    if holds_pointer(record, alloc, tag_at)? {
+                                        self.ls.variant_of_pointer_tag(id)
+                                    } else {
+                                        let bits = const_word(record, alloc, tag_at, tag.prim.bits() / 8)?;
+                                        self.ls.variant_of_tag(id, bits)
+                                    }
                                 }
                             }
                             .ok_or(malformed("a constant whose tag names no variant of its enum"))?;

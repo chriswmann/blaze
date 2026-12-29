@@ -50,6 +50,8 @@ fn linux_shelf_members_do_not_require_macos_only_files() {
     assert!(SHELF_MEMBERS_LINUX.is_sorted());
     assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "lib/libclang.dylib" && m != "bin/ld64.lld"), None);
     assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "bin/clang-23"), Some("bin/clang-23"));
+    // bindgen's library, without which `LIBCLANG_PATH` names a folder that has none.
+    assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "lib/libclang.so"), Some("lib/libclang.so"));
     assert_eq!(shelf_missing_for(Sysroot::MacosSdk, |m| m != "lib/libclang.dylib"), Some("lib/libclang.dylib"));
 }
 

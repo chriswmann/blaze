@@ -37,15 +37,26 @@ pub enum Delim {
     Bracket,
     /// A group no text writes: what a `macro_rules!` fragment is passed on in.
     Invisible,
+    /// The parentheses a `macro_rules!` fragment of more than one operand is put back in, inside
+    /// its [`Delim::Invisible`] group: `2 * $e` of `1 + 2` is `2 * (1 + 2)`. The parser reads
+    /// them as `(` and `)`; no macro sees them (rustc has the invisible group alone):
+    /// `stringify!($e)` is `1 + 2`, and a proc macro is given a `None` group of `1 + 2`.
+    Operand,
 }
 
 impl Delim {
+    /// Whether a macro sees the group: a delimiter some text writes.
+    pub fn is_written(self) -> bool {
+        !matches!(self, Delim::Invisible | Delim::Operand)
+    }
+
     fn byte(self) -> u8 {
         match self {
             Delim::Paren => 0,
             Delim::Brace => 1,
             Delim::Bracket => 2,
             Delim::Invisible => 3,
+            Delim::Operand => 4,
         }
     }
 }
@@ -548,6 +559,12 @@ impl<'a> TokenStream<'a> {
     /// (so tokens from distinct recursive invocations of the same macro stay hygienically
     /// distinct). Returns `None` at a root context (tokens written in a file or included via
     /// `include!`).
+    pub fn token_mark_of(&self, token: &Token, this: ContentId) -> Option<crate::origin_column::TextMark> {
+        let operand = matches!(token.kind, TokenKind::Open(Delim::Operand) | TokenKind::Close(Delim::Operand));
+        self.text_mark_of(token.ctx, this).map(|mark| crate::origin_column::TextMark { operand, ..mark })
+    }
+
+    /// The mark of a context ([`TokenStream::token_mark_of`] is a token's own).
     pub fn text_mark_of(&self, ctx: Ctx, this: ContentId) -> Option<crate::origin_column::TextMark> {
         let innermost = self.node(ctx)?.mark;
         let hygiene_mark = self.non_transparent_mark(ctx).unwrap_or(innermost);
@@ -557,6 +574,7 @@ impl<'a> TokenStream<'a> {
             edition: innermost.edition,
             local_inner: hygiene_mark.local_inner,
             hygiene: crate::body::local_hygiene(self, ctx, this),
+            operand: false,
         })
     }
 
@@ -1285,7 +1303,12 @@ pub fn lex_marked<'a>(
                 i += step;
             }
             None => {
-                out.push_whole(token.kind, lexed.whole_at(i), ctx)?;
+                let kind = match token.kind {
+                    TokenKind::Open(Delim::Paren) if mark.is_some_and(|m| m.operand) => TokenKind::Open(Delim::Operand),
+                    TokenKind::Close(Delim::Paren) if mark.is_some_and(|m| m.operand) => TokenKind::Close(Delim::Operand),
+                    kind => kind,
+                };
+                out.push_whole(kind, lexed.whole_at(i), ctx)?;
                 // A lifetime `'name` is one parser word whose mark is stored at the `'`, while
                 // `body_words` reads the lifetime's hygiene and mark from its name token.
                 if mark.is_some()

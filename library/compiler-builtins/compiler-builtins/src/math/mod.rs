@@ -130,7 +130,8 @@ pub mod full_availability {
 ///   - but exclude UEFI since it is a soft-float target
 ///     - <https://github.com/rust-lang/rust/issues/128533>
 /// - All unix targets (linux, macos, freebsd, android, etc)
-/// - wasm with known target_os
+/// - wasm with known target_os, but for wasm64 (blaze: its WASI libc is `library/wasi_rt`, which
+///   leaves these to here; a proc macro that calls `f64::log2` found no `log2`)
 #[cfg(not(any(
     all(
         target_arch = "x86",
@@ -138,7 +139,7 @@ pub mod full_availability {
         not(target_os = "uefi"),
     ),
     unix,
-    all(target_family = "wasm", not(target_os = "unknown"))
+    all(target_family = "wasm", not(target_os = "unknown"), not(target_arch = "wasm64"))
 )))]
 pub mod partial_availability {
     #[cfg(not(windows))]
