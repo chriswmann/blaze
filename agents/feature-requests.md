@@ -2135,3 +2135,12 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   a gate that builds one program twice from empty stores and compares every record.
 - **Open:** one project's cached LIR shares no key with any other project's, though 11,658 code keys
   are common: something in a body's reads is the project's own. Costs time, not correctness.
+- **Fixed: a struct holding an `Arc<T>` by value could be dropped as if `T` were another type
+  (2026-12-30).** `fn f<T>(_: Shared<T>) {}` with `struct Shared<T> { held: Arc<T> }` was shared
+  between every `T` under the opaque placeholder: the drop walk read `T` as "only behind a pointer"
+  and never asked whether a field's own `Drop` impl is given it. The program stopped in an unbuilt
+  function (`drop_glue`, or `size_of_val_raw`: "an extern type held by value"). An ADT's summary
+  holds that per parameter now (`AdtSummary::field_drops`); harness program
+  `drops-behind-a-plain-struct`. It was there before the ADT fix above, which only let more
+  functions reach it: found by the survey's stub count, which an exit code of 0 does not show.
+  **Wanted:** a release build with an unbuilt function in reach says so on its last line and why.

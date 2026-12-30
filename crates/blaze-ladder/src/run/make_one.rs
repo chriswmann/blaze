@@ -3677,7 +3677,7 @@ impl<P: FrontEnd> crate::front2::poly_canon::AnalysisFacts for FrontPolyFacts<'_
         self.own_box
     }
 
-    fn adt_summary(&self, adt: ItemKey) -> Option<(&[crate::front2::poly_canon::AdtParamUse], bool)> {
+    fn adt_summary(&self, adt: ItemKey) -> Option<crate::front2::poly_canon::AdtSummary<'_>> {
         self.adt_graph.get(adt)
     }
 

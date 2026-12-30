@@ -696,7 +696,7 @@ pub const fn const_arr3_tag(bytes: &[u8; 3]) -> usize {
     }
 }
 pub const U32_ONE: &u32 = &1u32;
-pub const fn ptr_refused() -> usize {
+pub const fn ref_tag() -> usize {
     let x = 1u32;
     match &x {
         U32_ONE => 1,
@@ -714,7 +714,7 @@ pub fn expr_coerce_ok() -> [u8; 10] { [0u8; expr_coerce()] }
 pub fn const_arr3_hit_ok() -> [u8; 12] { [0u8; const_arr3_tag(&[b'a', b'b', b'c'])] }
 pub fn const_arr3_miss_ok() -> [u8; 13] { [0u8; const_arr3_tag(&[b'a', b'b', b'd'])] }
 pub fn slice_match_wrong() -> [u8; 99] { [0u8; slot_tag(b"newfunc")] }
-pub fn ptr_refused_check() -> [u8; 1] { [0u8; ptr_refused()] }
+pub fn ref_match_ok() -> [u8; 1] { [0u8; ref_tag()] }
 "#;
         for ok in [
             "slice_match_ok",
@@ -727,13 +727,12 @@ pub fn ptr_refused_check() -> [u8; 1] { [0u8; ptr_refused()] }
             "expr_coerce_ok",
             "const_arr3_hit_ok",
             "const_arr3_miss_ok",
+            "ref_match_ok",
         ] {
             let diags = check_fn(BYTESTR_APP, ok).unwrap_or_else(|e| panic!("`{ok}` was refused: {e}"));
             assert!(diags.is_empty(), "`{ok}` had unexpected diagnostics: {diags:?}");
         }
         let wrong = check_fn(BYTESTR_APP, "slice_match_wrong").expect("slice_match_wrong should typecheck with E0308");
         assert!(wrong.contains(&"E0308"), "expected E0308, got {wrong:?}");
-        let refused = check_fn(BYTESTR_APP, "ptr_refused_check").expect_err("non-byte-array `&u32` pattern must be refused");
-        assert!(refused.contains("value of this shape"), "expected shape refusal, got: {refused}");
     }
 }

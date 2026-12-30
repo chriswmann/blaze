@@ -6,7 +6,7 @@
 //!
 //! # Architecture (sans-IO, `#![no_std]`-clean, explicit `Alloc`)
 //!
-//! 1. **ADT parameter usage analysis ([`analyze_adt_fields`], [`analyze_adt_graph`])**:
+//! 1. **ADT parameter usage analysis ([`analyze_adt_graph`])**:
 //!    Determines whether an ADT `S<T>` ignores `T` (`PhantomData<T>` -> [`AdtParamUse::Unused`]),
 //!    only stores `T` behind thin pointers (`NonNull<T>`, `Unique<T>`, `RawVec<T>`, `Vec<T>` ->
 //!    [`AdtParamUse::OpaquePtr`]), embeds `T` by value (`Option<T>`, `Result<T, E>` ->
@@ -811,6 +811,28 @@ impl AdtParamUse {
     }
 }
 
+/// What one ADT does with its generic parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdtSummary<'a> {
+    /// How its layout holds each parameter.
+    pub uses: &'a [AdtParamUse],
+    /// Whether dropping one of its fields runs a `Drop` impl that is given the parameter: `T` of
+    /// `struct S<T> { held: Arc<T> }`, which `uses` alone says is only behind a pointer, though
+    /// `Arc`'s `drop` needs its size and its own drop. The ADT's own impl is `has_drop_impl`.
+    pub field_drops: &'a [bool],
+    /// Whether it has a `Drop` impl of its own.
+    pub has_drop_impl: bool,
+}
+
+impl AdtSummary<'_> {
+    /// Whether dropping the ADT gives parameter `i` to a `Drop` impl, its own or a field's. A
+    /// parameter past the summary is given to one: the callers' argument counts are checked
+    /// against `uses`.
+    fn drop_needs(&self, i: usize) -> bool {
+        self.has_drop_impl || self.field_drops.get(i).copied().unwrap_or(true)
+    }
+}
+
 /// Read-only facts supplied to the sans-IO polymorphization analyzer (Rule 14, Rule 75).
 pub trait AnalysisFacts {
     /// Well-known `core::marker::PhantomData` ADT key, if present.
@@ -834,11 +856,11 @@ pub trait AnalysisFacts {
         None
     }
 
-    /// Returns `(param_layout_uses, has_drop_impl)` for ADT `adt`, if known.
+    /// The [`AdtSummary`] of `adt`, if known.
     ///
     /// Returning `None` is always sound: unknown ADTs are conservatively treated as
     /// `AdtParamUse::Concrete` with `has_drop_impl = true`.
-    fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+    fn adt_summary(&self, adt: ItemKey) -> Option<AdtSummary<'_>> {
         let _ = adt;
         None
     }
@@ -876,7 +898,7 @@ pub struct NoFacts;
 
 impl AnalysisFacts for NoFacts {}
 
-/// Input describing one ADT's fields for [`analyze_adt_fields`] / [`analyze_adt_graph`].
+/// Input describing one ADT's fields for [`analyze_adt_graph`].
 #[derive(Clone, Copy)]
 pub struct AdtDefInput<'a> {
     pub key: ItemKey,
@@ -890,51 +912,18 @@ pub struct AdtDefInput<'a> {
 pub struct AdtGraphSummary<'a> {
     keys: AVec<'a, (ItemKey, u32, u32, bool)>,
     uses: AVec<'a, AdtParamUse>,
+    field_drops: AVec<'a, bool>,
 }
 
 impl<'a> AdtGraphSummary<'a> {
-    /// Looks up `(param_uses, has_drop_impl)` for `adt` in `O(log N)`.
-    pub fn get(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
-        let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
-        let (_, start, len, has_drop) = self.keys[idx];
-        Some((&self.uses[start as usize..(start + len) as usize], has_drop))
+    /// `adt`'s [`AdtSummary`] in `O(log N)`.
+    pub fn get(&self, adt: ItemKey) -> Option<AdtSummary<'_>> {
+        self.view().get(adt)
     }
-}
 
-/// Analyzes one ADT's field types to determine its [`AdtParamUse`] per generic parameter, using
-/// `facts` for nested ADTs.
-pub fn analyze_adt_fields<'a>(
-    input: AdtDefInput<'_>,
-    facts: &dyn AnalysisFacts,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, AdtParamUse>, PolyError> {
-    if input.param_count > MAX_GENERIC_PARAMS {
-        return Err(PolyError::TooManyParams { count: input.param_count });
+    fn view(&self) -> AdtGraphView<'_> {
+        AdtGraphView { keys: &self.keys, uses: &self.uses, field_drops: &self.field_drops }
     }
-    let mut out: AVec<'a, AdtParamUse> = Vec::with_capacity_in(input.param_count as usize, alloc);
-    out.resize(input.param_count as usize, AdtParamUse::Unused);
-    if facts.phantom_data() == Some(input.key) {
-        return Ok(out);
-    }
-    if facts.non_null() == Some(input.key) {
-        if let Some(slot) = out.first_mut() {
-            *slot = AdtParamUse::OpaquePtr;
-        }
-        return Ok(out);
-    }
-    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
-    for &field_ty in input.field_tys {
-        walk_adt_field_ty(
-            field_ty,
-            WalkCtx::ByValue,
-            input.tys,
-            facts,
-            None,
-            &mut out,
-            &mut stack,
-        )?;
-    }
-    Ok(out)
 }
 
 /// Computes the fixed-point [`AdtGraphSummary`] for a set of mutually referencing ADTs
@@ -954,6 +943,8 @@ pub fn analyze_adt_graph<'a>(
     }
     let mut uses: AVec<'a, AdtParamUse> = Vec::with_capacity_in(total_params, alloc);
     uses.resize(total_params, AdtParamUse::Unused);
+    let mut field_drops: AVec<'a, bool> = Vec::with_capacity_in(total_params, alloc);
+    field_drops.resize(total_params, false);
 
     // Build deterministic index sorted by ItemKey so lookups are O(log N) and order-independent.
     let mut sorted_order: AVec<'_, (ItemKey, usize)> = Vec::with_capacity_in(adts.len(), alloc);
@@ -974,6 +965,8 @@ pub fn analyze_adt_graph<'a>(
 
     let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
     let mut scratch_out: AVec<'_, AdtParamUse> = Vec::new_in(alloc);
+    let mut scratch_drops: AVec<'_, bool> = Vec::new_in(alloc);
+    let mut drop_stack: AVec<'_, (PTy, DropPart)> = Vec::new_in(alloc);
 
     for _iter in 0..MAX_FIXED_POINT_ITERS {
         let mut changed = false;
@@ -987,42 +980,127 @@ pub fn analyze_adt_graph<'a>(
             let len = len as usize;
             scratch_out.clear();
             scratch_out.extend_from_slice(&uses[start..start + len]);
-            let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice() };
+            scratch_drops.clear();
+            scratch_drops.extend_from_slice(&field_drops[start..start + len]);
+            let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice(), field_drops: field_drops.as_slice() };
             for &field_ty in a.field_tys {
                 walk_adt_field_ty(
                     field_ty,
                     WalkCtx::ByValue,
                     a.tys,
                     external_facts,
-                    Some(&graph_lookup),
+                    &graph_lookup,
                     &mut scratch_out,
                     &mut stack,
                 )?;
+                walk_adt_field_drops(field_ty, a.tys, external_facts, &graph_lookup, &mut scratch_drops, &mut drop_stack)?;
             }
             for i in 0..len {
                 if uses[start + i].join_assign(scratch_out[i]) {
                     changed = true;
                 }
+                if scratch_drops[i] && !field_drops[start + i] {
+                    field_drops[start + i] = true;
+                    changed = true;
+                }
             }
         }
         if !changed {
-            return Ok(AdtGraphSummary { keys, uses });
+            return Ok(AdtGraphSummary { keys, uses, field_drops });
         }
     }
     Err(PolyError::IterationCap { cap: MAX_FIXED_POINT_ITERS })
 }
 
+#[derive(Clone, Copy)]
 struct AdtGraphView<'a> {
     keys: &'a [(ItemKey, u32, u32, bool)],
     uses: &'a [AdtParamUse],
+    field_drops: &'a [bool],
 }
 
-impl AdtGraphView<'_> {
-    fn get(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+impl<'a> AdtGraphView<'a> {
+    fn get(&self, adt: ItemKey) -> Option<AdtSummary<'a>> {
         let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
-        let (_, start, len, has_drop) = self.keys[idx];
-        Some((&self.uses[start as usize..(start + len) as usize], has_drop))
+        let (_, start, len, has_drop_impl) = self.keys[idx];
+        let of = start as usize..(start + len) as usize;
+        Some(AdtSummary { uses: &self.uses[of.clone()], field_drops: &self.field_drops[of], has_drop_impl })
     }
+}
+
+/// Where a type stands in a field's drop glue ([`walk_adt_field_drops`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropPart {
+    /// The glue drops a value of it.
+    Dropped,
+    /// A `Drop` impl, or glue nothing here reads, is given it: every parameter in it is needed.
+    Given,
+}
+
+/// Sets in `out` each parameter that dropping a field of type `root` gives to a `Drop` impl
+/// ([`AdtSummary::field_drops`]). A parameter the glue drops as itself is not one: `uses` says it
+/// is held by value, and the reader asks whether the argument needs dropping.
+fn walk_adt_field_drops(
+    root: PTy,
+    tys: PTys<'_>,
+    facts: &dyn AnalysisFacts,
+    graph: &AdtGraphView<'_>,
+    out: &mut [bool],
+    stack: &mut AVec<'_, (PTy, DropPart)>,
+) -> Result<(), PolyError> {
+    let bad_list = |l| move |_| PolyError::Ty(TyError::ListNotInRecord(l));
+    stack.clear();
+    stack.push((root, DropPart::Dropped));
+    let mut children: AVec<'_, PTy> = Vec::new_in(*stack.allocator());
+    let mut visited: usize = 0;
+    while let Some((ty, part)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_TYPE_WALK_NODES {
+            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+        }
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        if part == DropPart::Given {
+            if let PNode::Param(i) | PNode::ConstParam(i) = node {
+                let count = out.len() as u32;
+                *out.get_mut(i as usize).ok_or(PolyError::ParamOutOfRange { index: i, param_count: count })? = true;
+            }
+            children.clear();
+            tys.children_of(node, &mut children).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+            stack.extend(children.iter().map(|&child| (child, DropPart::Given)));
+            continue;
+        }
+        match node {
+            // Nothing to drop, or (a parameter) dropped as itself.
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
+            | PNode::Foreign(_) | PNode::ExAuto(_) | PNode::Ref(..) | PNode::Ptr(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+            | PNode::Union(_) | PNode::ConstValue { .. } | PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error => {}
+            PNode::Tuple(l) | PNode::Record(_, l) => {
+                stack.extend(tys.list(l).map_err(bad_list(l))?.iter().map(|&child| (child, DropPart::Dropped)));
+            }
+            PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => stack.push((elem, DropPart::Dropped)),
+            PNode::Adt(k, l) => {
+                if [facts.phantom_data(), facts.manually_drop(), facts.non_null()].contains(&Some(k)) {
+                    continue;
+                }
+                let args = tys.list(l).map_err(bad_list(l))?;
+                match graph.get(k).or_else(|| facts.adt_summary(k)) {
+                    Some(held) if held.uses.len() == args.len() => {
+                        for (i, (&arg, &held_as)) in args.iter().zip(held.uses).enumerate() {
+                            if held.drop_needs(i) || held_as == AdtParamUse::Concrete {
+                                stack.push((arg, DropPart::Given));
+                            } else if held_as == AdtParamUse::ByValue {
+                                stack.push((arg, DropPart::Dropped));
+                            }
+                        }
+                    }
+                    _ => stack.extend(args.iter().map(|&arg| (arg, DropPart::Given))),
+                }
+            }
+            PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Closure { .. }
+            | PNode::Coroutine { .. } | PNode::ExProj { .. } | PNode::Future(..) => stack.push((ty, DropPart::Given)),
+        }
+    }
+    Ok(())
 }
 
 fn walk_adt_field_ty(
@@ -1030,7 +1108,7 @@ fn walk_adt_field_ty(
     root_ctx: WalkCtx,
     tys: PTys<'_>,
     facts: &dyn AnalysisFacts,
-    graph: Option<&AdtGraphView<'_>>,
+    graph: &AdtGraphView<'_>,
     out: &mut [AdtParamUse],
     stack: &mut AVec<'_, (PTy, WalkCtx)>,
 ) -> Result<(), PolyError> {
@@ -1136,7 +1214,7 @@ fn walk_adt_field_ty(
                     for &arg in args {
                         stack.push((arg, WalkCtx::BehindThinPtr));
                     }
-                } else if let Some((param_uses, _)) = graph.and_then(|g| g.get(k)).or_else(|| facts.adt_summary(k)) {
+                } else if let Some(AdtSummary { uses: param_uses, .. }) = graph.get(k).or_else(|| facts.adt_summary(k)) {
                     if param_uses.len() == args.len() {
                         for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
                             stack.push((arg, combine_adt_ctx(ctx, pu)));
@@ -1738,7 +1816,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
                         for arg in args.iter() {
                             self.stack.push((arg, WalkCtx::BehindThinPtr));
                         }
-                    } else if let Some((param_uses, _has_drop)) = self.facts.adt_summary(k) {
+                    } else if let Some(AdtSummary { uses: param_uses, .. }) = self.facts.adt_summary(k) {
                         if param_uses.len() == args.len() {
                             for (i, arg) in args.iter().enumerate() {
                                 self.stack.push((arg, combine_adt_ctx(ctx, param_uses[i])));
@@ -1907,7 +1985,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
                     {
                         continue;
                     }
-                    if let Some((param_uses, has_drop_impl)) = self.facts.adt_summary(k) {
+                    if let Some(AdtSummary { uses: param_uses, field_drops, has_drop_impl }) = self.facts.adt_summary(k) {
                         if has_drop_impl {
                             if let Some(drop_fn) = self.facts.adt_drop_fn(k) {
                                 // Copy args into a small stack/heap slice via edge_args directly.
@@ -1933,6 +2011,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
                         if param_uses.len() == args.len() {
                             for (i, arg) in args.iter().enumerate() {
                                 match param_uses[i] {
+                                    _ if field_drops[i] => self.stack.push((arg, WalkCtx::Concrete)),
                                     AdtParamUse::Unused | AdtParamUse::OpaquePtr => {}
                                     AdtParamUse::ByValue => self.stack.push((arg, ctx)),
                                     AdtParamUse::Concrete => self.stack.push((arg, WalkCtx::Concrete)),
@@ -2588,7 +2667,7 @@ fn propagate_arg_ty(
                     for &arg in args {
                         stack.push((arg, ctx, false));
                     }
-                } else if let Some((param_uses, has_drop_impl)) = facts.adt_summary(k) {
+                } else if let Some(AdtSummary { uses: param_uses, field_drops, has_drop_impl }) = facts.adt_summary(k) {
                     if check_drop && has_drop_impl {
                         // Passing a Drop-implementing ADT (e.g. `Vec<T>`, `Box<T>`) by value to a
                         // `LayoutOnly` callee keeps the callee concrete (`needs_drop == true`).
@@ -2596,7 +2675,12 @@ fn propagate_arg_ty(
                             stack.push((arg, WalkCtx::Concrete, false));
                         }
                     } else if param_uses.len() == args.len() {
-                        for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
+                        for ((&arg, &pu), &field_drop) in args.iter().zip(param_uses).zip(field_drops) {
+                            // As a `Drop` impl of the ADT's own: a field's is given the argument.
+                            if check_drop && field_drop {
+                                stack.push((arg, WalkCtx::Concrete, false));
+                                continue;
+                            }
                             let child_drop = check_drop && pu == AdtParamUse::ByValue;
                             stack.push((arg, combine_adt_ctx(ctx, pu), child_drop));
                         }
@@ -3615,7 +3699,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                         for &arg in args {
                             self.stack.push((arg, WalkCtx::BehindThinPtr));
                         }
-                    } else if let Some((param_uses, _has_drop)) = self.facts.adt_summary(k) {
+                    } else if let Some(AdtSummary { uses: param_uses, .. }) = self.facts.adt_summary(k) {
                         if param_uses.len() == args.len() {
                             for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
                                 self.stack.push((arg, combine_adt_ctx(ctx, pu)));
@@ -3799,7 +3883,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     {
                         continue;
                     }
-                    if let Some((param_uses, has_drop_impl)) = self.facts.adt_summary(k) {
+                    if let Some(AdtSummary { uses: param_uses, field_drops, has_drop_impl }) = self.facts.adt_summary(k) {
                         if has_drop_impl {
                             if self.record_edges
                                 && let Some(drop_fn) = self.facts.adt_drop_fn(k)
@@ -3812,8 +3896,9 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                             }
                         }
                         if param_uses.len() == args.len() {
-                            for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
+                            for ((&arg, &pu), &field_drop) in args.iter().zip(param_uses).zip(field_drops) {
                                 match pu {
+                                    _ if field_drop => self.stack.push((arg, WalkCtx::Concrete)),
                                     AdtParamUse::Unused | AdtParamUse::OpaquePtr => {}
                                     AdtParamUse::ByValue => self.stack.push((arg, ctx)),
                                     AdtParamUse::Concrete => self.stack.push((arg, WalkCtx::Concrete)),
@@ -4319,22 +4404,22 @@ mod tests {
         fn manually_drop(&self) -> Option<ItemKey> {
             Some(MANUALLY_DROP)
         }
-        fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+        fn adt_summary(&self, adt: ItemKey) -> Option<AdtSummary<'_>> {
             if let Some(g) = self.adt_graph {
                 if let Some(res) = g.get(adt) {
                     return Some(res);
                 }
             }
             match adt {
-                PHANTOM_DATA => Some((&[AdtParamUse::Unused], false)),
-                NON_NULL => Some((&[AdtParamUse::OpaquePtr], false)),
-                OPTION => Some((&[AdtParamUse::ByValue], false)),
-                MANUALLY_DROP => Some((&[AdtParamUse::ByValue], false)),
-                VEC => Some((&[AdtParamUse::OpaquePtr], true)),
-                LOG_ON_DROP => Some((&[AdtParamUse::ByValue], true)),
-                WITH_ASSOC => Some((&[AdtParamUse::Concrete], false)),
-                FOO | BAR | BAZ => Some((&[], false)),
-                STRING_ADT => Some((&[], true)),
+                PHANTOM_DATA => Some(AdtSummary { uses: &[AdtParamUse::Unused], field_drops: &[false], has_drop_impl: false }),
+                NON_NULL => Some(AdtSummary { uses: &[AdtParamUse::OpaquePtr], field_drops: &[false], has_drop_impl: false }),
+                OPTION => Some(AdtSummary { uses: &[AdtParamUse::ByValue], field_drops: &[false], has_drop_impl: false }),
+                MANUALLY_DROP => Some(AdtSummary { uses: &[AdtParamUse::ByValue], field_drops: &[false], has_drop_impl: false }),
+                VEC => Some(AdtSummary { uses: &[AdtParamUse::OpaquePtr], field_drops: &[false], has_drop_impl: true }),
+                LOG_ON_DROP => Some(AdtSummary { uses: &[AdtParamUse::ByValue], field_drops: &[false], has_drop_impl: true }),
+                WITH_ASSOC => Some(AdtSummary { uses: &[AdtParamUse::Concrete], field_drops: &[false], has_drop_impl: false }),
+                FOO | BAR | BAZ => Some(AdtSummary { uses: &[], field_drops: &[], has_drop_impl: false }),
+                STRING_ADT => Some(AdtSummary { uses: &[], field_drops: &[], has_drop_impl: true }),
                 _ => None,
             }
         }
@@ -4423,13 +4508,50 @@ mod tests {
         let facts = TestFacts { adt_graph: None };
         let summary = analyze_adt_graph(&defs, &facts, alloc).unwrap();
 
-        assert_eq!(summary.get(PHANTOM_DATA), Some((&[AdtParamUse::Unused][..], false)));
-        assert_eq!(summary.get(NON_NULL), Some((&[AdtParamUse::OpaquePtr][..], false)));
-        assert_eq!(summary.get(UNIQUE), Some((&[AdtParamUse::OpaquePtr][..], false)));
-        assert_eq!(summary.get(RAW_VEC), Some((&[AdtParamUse::OpaquePtr][..], true)));
-        assert_eq!(summary.get(VEC), Some((&[AdtParamUse::OpaquePtr][..], true)));
-        assert_eq!(summary.get(OPTION), Some((&[AdtParamUse::ByValue][..], false)));
-        assert_eq!(summary.get(WITH_ASSOC), Some((&[AdtParamUse::Concrete][..], false)));
+        assert_eq!(summary.get(PHANTOM_DATA), Some(AdtSummary { uses: &[AdtParamUse::Unused], field_drops: &[false], has_drop_impl: false }));
+        assert_eq!(summary.get(NON_NULL), Some(AdtSummary { uses: &[AdtParamUse::OpaquePtr], field_drops: &[false], has_drop_impl: false }));
+        assert_eq!(summary.get(UNIQUE), Some(AdtSummary { uses: &[AdtParamUse::OpaquePtr], field_drops: &[false], has_drop_impl: false }));
+        assert_eq!(summary.get(RAW_VEC), Some(AdtSummary { uses: &[AdtParamUse::OpaquePtr], field_drops: &[false], has_drop_impl: true }));
+        assert_eq!(summary.get(VEC), Some(AdtSummary { uses: &[AdtParamUse::OpaquePtr], field_drops: &[true], has_drop_impl: true }));
+        assert_eq!(summary.get(OPTION), Some(AdtSummary { uses: &[AdtParamUse::ByValue], field_drops: &[false], has_drop_impl: false }));
+        assert_eq!(summary.get(WITH_ASSOC), Some(AdtSummary { uses: &[AdtParamUse::Concrete], field_drops: &[true], has_drop_impl: false }));
+    }
+
+    /// A struct with no `Drop` of its own gives a parameter to its field's `Drop` impl, however
+    /// deep; `uses` says only that it is behind a pointer. A parameter no impl is given, and one
+    /// behind a reference or in a `ManuallyDrop`, is not named.
+    #[test]
+    fn a_fields_drop_impl_is_given_its_arguments() {
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let (plain, nested, never) = (ItemKey(0x77_0001), ItemKey(0x77_0002), ItemKey(0x77_0003));
+        let mut tys = PortableTys::new_in(alloc);
+        let t0 = tys.intern(PNode::Param(0)).unwrap();
+        let t1 = tys.intern(PNode::Param(1)).unwrap();
+        let one = tys.intern_list(&[t0]).unwrap();
+        let vec_t = tys.intern(PNode::Adt(VEC, one)).unwrap();
+        let swapped = tys.intern_list(&[t1, t0]).unwrap();
+        let plain_swapped = tys.intern(PNode::Adt(plain, swapped)).unwrap();
+        let ref_vec = tys.intern(PNode::Ref(Mutbl::Not, vec_t)).unwrap();
+        let vec_list = tys.intern_list(&[vec_t]).unwrap();
+        let manual_vec = tys.intern(PNode::Adt(MANUALLY_DROP, vec_list)).unwrap();
+        let view = tys.view();
+        let defs = [
+            // struct Plain<T, U> { held: Vec<T>, other: U }
+            AdtDefInput { key: plain, param_count: 2, field_tys: &[vec_t, t1], has_drop_impl: false, tys: view },
+            // struct Nested<T, U> { plain: Plain<U, T> }
+            AdtDefInput { key: nested, param_count: 2, field_tys: &[plain_swapped], has_drop_impl: false, tys: view },
+            // struct Never<'a, T> { seen: &'a Vec<T>, kept: ManuallyDrop<Vec<T>> }
+            AdtDefInput { key: never, param_count: 1, field_tys: &[ref_vec, manual_vec], has_drop_impl: false, tys: view },
+        ];
+        let facts = TestFacts { adt_graph: None };
+        let summary = analyze_adt_graph(&defs, &facts, alloc).unwrap();
+        let drops = |key| summary.get(key).unwrap().field_drops;
+        assert_eq!(drops(plain), [true, false]);
+        assert_eq!(drops(nested), [false, true]);
+        assert_eq!(drops(never), [false]);
+        assert_eq!(summary.get(plain).unwrap().uses, [AdtParamUse::OpaquePtr, AdtParamUse::ByValue]);
     }
 
     /// Positive control 1: `PhantomData<T>` unused marker param collapses to `CanonTy::Unused`
@@ -5794,7 +5916,7 @@ mod tests {
             graph: &'a AdtGraphSummary<'a>,
         }
         impl AnalysisFacts for WeakFacts<'_> {
-            fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+            fn adt_summary(&self, adt: ItemKey) -> Option<AdtSummary<'_>> {
                 self.graph.get(adt)
             }
         }
