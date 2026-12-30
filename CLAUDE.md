@@ -88,6 +88,12 @@ identity holds the code builder that made it; the parentheses round a forwarded 
 `Delim::Operand`, a `None` group to a proc macro and nothing to `stringify!`. After any change
 under `library/`, run `uv run --frozen python harness/library.py digest '{}'` and re-cut the shelf.
 
+Built 2026-12-30: `blaze build` with no `--bin` writes every program of the packages chosen, and
+checks a library (no `cdylib` or `staticlib` is written). Which generic instances share code is
+read from the types a function names (`TypesNamed`, `AdtSummary::field_drops` in blaze-ladder), so
+two builds from empty stores agree on every function. An exit code of 0 does not show an unbuilt
+function: look for the count of stubs on the `built` line.
+
 `harness/programs/` holds small programs, each with the output it must print, for shapes that
 once built wrongly on x86-64. Run them with a release blaze:
 `target/debug/programs '{"blaze": "<blaze>", "work": "<empty folder>"}'`
