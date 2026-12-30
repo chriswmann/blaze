@@ -2123,3 +2123,15 @@ stopped in export LTO: `slp_vectorize` made a function that is not LIR.
   library it stopped with `blaze run`'s words. With no `--bin` it now writes every program of the
   packages chosen, by `cargo build`'s rule, and checks a library. **Open:** no `cdylib` or
   `staticlib` is written; a library's code is compiled only in what uses it.
+- **Fixed: a release build could stop with "two values under one key" (2026-12-30).** Two builds of
+  one project (57,000 functions) from empty stores gave 3,391 functions another code key and 604
+  other LIR. The summary of which type arguments a generic fn's code depends on
+  (`compute_poly_summary`) gathered ADTs by scanning a head's whole type table, which is the
+  store's one table for every head the worker had made; past 64 ADTs the ones that mattered fell
+  out. It walks from the types meant now (`TypesNamed`): two builds agree on every function. Seen
+  only after the gc drops a function's code and keeps its LIR, so the fn is made again. My first
+  cause (a callee's intrinsic row not yet tabled) was also a hole, and is closed, but removing it
+  alone changed nothing. **Stricter check wanted:** a view of a shared table with no `nodes()`, and
+  a gate that builds one program twice from empty stores and compares every record.
+- **Open:** one project's cached LIR shares no key with any other project's, though 11,658 code keys
+  are common: something in a body's reads is the project's own. Costs time, not correctness.

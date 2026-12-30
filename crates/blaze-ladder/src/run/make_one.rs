@@ -3693,6 +3693,47 @@ impl<P: FrontEnd> crate::front2::poly_canon::AnalysisFacts for FrontPolyFacts<'_
     }
 }
 
+/// A walk of the types some roots name, by [`PTys::children_of`]: its worklist and the types it
+/// has met, kept between walks for their room.
+struct TypesNamed<'f> {
+    todo: AVec<'f, PTy>,
+    met: blaze_hash::HashSet<PTy, Alloc<'f>>,
+}
+
+impl<'f> TypesNamed<'f> {
+    fn new_in(alloc: Alloc<'f>) -> Self {
+        Self { todo: AVec::new_in(alloc), met: blaze_hash::HashSet::new_in(alloc) }
+    }
+
+    /// Each ADT `roots` name in `types`, pushed once on `out`, in the order the walk meets it
+    /// (the roots' and the types' own order: nothing of the table's other rows), while `out`
+    /// holds fewer than [`MAX_POLY_ADTS`].
+    fn adts(&mut self, types: PTys<'_>, roots: impl IntoIterator<Item = PTy>, out: &mut AVec<'_, ItemKey>) -> Result<(), BuildError> {
+        let malformed = || BuildError::Malformed { what: "a head's type outside its table (make_one.rs `TypesNamed`)" };
+        self.met.clear();
+        for root in roots {
+            self.todo.clear();
+            self.todo.push(root);
+            while let Some(ty) = self.todo.pop() {
+                if out.len() >= MAX_POLY_ADTS {
+                    return Ok(());
+                }
+                if !self.met.insert(ty) {
+                    continue;
+                }
+                let node = types.node(ty).map_err(|_| malformed())?;
+                if let PNode::Adt(key, _) = node
+                    && out.scan_for(&key).is_none()
+                {
+                    out.push(key);
+                }
+                types.children_of(node, &mut self.todo).map_err(|_| malformed())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Computes and caches the propagated polymorphization parameter-usage summary for `root_key`
 /// over a bounded interprocedural BFS closure, sharing converged summaries across workers via
 /// [`FrontEnd::shared_front`] when available.
@@ -3752,6 +3793,8 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
     let mut visited: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
     let mut analyzed_rows: AVec<'_, (ItemKey, usize)> = AVec::new_in(fn_alloc);
     let mut had_ensure_err = false;
+    // The fns the body at hand names.
+    let mut named: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
     queue.push((root_key, 0));
     let mut qhead = 0usize;
     while qhead < queue.len() && analyzed_rows.len() < MAX_POLY_CALLEES {
@@ -3788,28 +3831,37 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
         };
         analyzed_rows.push((key, row));
 
-        if depth < MAX_POLY_DEPTH {
-            let next_depth = depth + 1;
-            let view = done.types.view();
-            for node in view.nodes() {
-                if let PNode::FnDef(callee_key, arg_list) = *node
-                    && arg_list != List::EMPTY
-                    && visited.scan_for(&callee_key).is_none()
-                {
-                    let is_trait = program.fn_index(callee_key).is_some_and(|c| matches!(program.function(c).kind, FnKind::Trait(_)));
-                    if !is_trait && program.intrinsic(callee_key).is_none() && program.ctor_of(callee_key).is_none() {
-                        queue.push((callee_key, next_depth));
-                    }
-                }
+        // Every fn this body names, with a row before anything asks of it: whether it is an
+        // intrinsic or a trait's method is read from its row (here and in the analysis below),
+        // and one with none answers "neither". Without this a callee past the closure's caps was
+        // an intrinsic only on a worker that had tabled it for another body, and the summary, so
+        // the caller's LIR, differed by worker under one key (rule 21).
+        named.clear();
+        for node in done.types.view().nodes() {
+            if let PNode::FnDef(callee_key, arg_list) = *node
+                && arg_list != List::EMPTY
+            {
+                named.push(callee_key);
             }
-            let callee_items = done.callees.column::<1>();
-            let callee_args = done.callees.column::<2>();
-            for idx in 0..done.callees.len() {
-                let callee_key = callee_items[idx];
-                if callee_args[idx] != List::EMPTY && visited.scan_for(&callee_key).is_none() {
+        }
+        for (&callee_key, &arg_list) in done.callees.column::<1>().iter().zip(done.callees.column::<2>()) {
+            if arg_list != List::EMPTY {
+                named.push(callee_key);
+            }
+        }
+        for &callee_key in named.iter() {
+            // A head that is refused stays refused: the callee is an unknown fn to every worker,
+            // and its refusal is said by the walk if it is reached.
+            if program.fn_index(callee_key).is_none() && program.head_row(callee_key).is_err() {
+                had_ensure_err = true;
+            }
+        }
+        if depth < MAX_POLY_DEPTH {
+            for &callee_key in named.iter() {
+                if visited.scan_for(&callee_key).is_none() {
                     let is_trait = program.fn_index(callee_key).is_some_and(|c| matches!(program.function(c).kind, FnKind::Trait(_)));
                     if !is_trait && program.intrinsic(callee_key).is_none() && program.ctor_of(callee_key).is_none() {
-                        queue.push((callee_key, next_depth));
+                        queue.push((callee_key, depth + 1));
                     }
                 }
             }
@@ -3824,16 +3876,15 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
     // 2. Collect ADTs referenced in all analyzed functions (and transitively their fields),
     //    materializing lazy ADT heads and Drop impls deterministically up to `MAX_POLY_ADTS`.
     let mut adt_keys: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
+    // A type table is walked from the types that are meant, never whole: a signature's and an
+    // ADT's is the head store's one table, which holds every head this worker made, so its rows
+    // filled the list to `MAX_POLY_ADTS` with ADTs of other bodies and the summary differed by
+    // worker (rule 21). A checked body's table is its own.
+    let mut walk = TypesNamed::new_in(fn_alloc);
     for &(_, row) in analyzed_rows.iter() {
         let sig = program.sig(row);
-        for node in sig.types.nodes() {
-            if let PNode::Adt(k, _) = *node
-                && adt_keys.len() < MAX_POLY_ADTS
-                && adt_keys.scan_for(&k).is_none()
-            {
-                adt_keys.push(k);
-            }
-        }
+        walk.adts(sig.types, sig.inputs.iter().copied().chain([sig.output]), &mut adt_keys)
+            .map_err(|error| RunError::Build { function: program.function(row).named(), error, range: None })?;
         if let Some(done) = core.checked.get(row).and_then(Option::as_ref) {
             for node in done.types.view().nodes() {
                 if let PNode::Adt(k, _) = *node
@@ -3863,16 +3914,9 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
             let k = adt_keys[cursor];
             cursor += 1;
             match program.adt(k) {
-                Some(adt) => {
-                    for node in adt.types.nodes() {
-                        if let PNode::Adt(inner, _) = *node
-                            && adt_keys.len() < MAX_POLY_ADTS
-                            && adt_keys.scan_for(&inner).is_none()
-                        {
-                            adt_keys.push(inner);
-                        }
-                    }
-                }
+                Some(adt) => walk
+                    .adts(adt.types, adt.fields.iter().map(|field| field.ty), &mut adt_keys)
+                    .map_err(|error| RunError::Build { function: program.function(root_row).named(), error, range: None })?,
                 None if unmade.is_none() => {
                     unmade = Some(RunError::NoAdt { function: program.function(root_row).named(), adt: k, path: program.item_named(k) });
                 }
@@ -5386,6 +5430,37 @@ pub fn walk_records<M: Make<Error = RunError, Grant = Fixture>>(
     walk.run((entry, &name), ids, store, builder, producer, maker, &EntryForm, MOST_WALKED).map_err(RecordWalkError::Walk)?;
     let counts = walk.counts();
     Ok((walk, counts))
+}
+
+#[cfg(test)]
+mod types_named_tests {
+    use super::{AVec, MAX_POLY_ADTS, TypesNamed};
+    use blaze_typeck::{ItemKey, List, PNode, PortableTys};
+
+    /// A walk gives what its roots name, whatever else the table holds: the head store's one
+    /// table has every head a worker made, and its order is that worker's.
+    #[test]
+    fn a_walk_reads_nothing_of_the_tables_other_rows() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let gathered = |others: u128| {
+            let mut tys = PortableTys::new_in(alloc);
+            // More of other bodies' ADTs, made first, than the list has room for.
+            for other in 0..others {
+                tys.intern(PNode::Adt(ItemKey(1000 + other), List::EMPTY)).unwrap();
+            }
+            let inner = tys.intern(PNode::Adt(ItemKey(2), List::EMPTY)).unwrap();
+            let args = tys.intern_list(&[inner]).unwrap();
+            let outer = tys.intern(PNode::Adt(ItemKey(1), args)).unwrap();
+            let last = tys.intern(PNode::Slice(inner)).unwrap();
+            let mut out: AVec<'_, ItemKey> = AVec::new_in(alloc);
+            TypesNamed::new_in(alloc).adts(tys.view(), [outer, last], &mut out).unwrap();
+            // The control: a scan of the whole table fills the list before it meets them.
+            let scanned = tys.view().nodes().take(MAX_POLY_ADTS).any(|node| matches!(node, PNode::Adt(ItemKey(1), _)));
+            (out.iter().map(|key| key.0).collect::<std::vec::Vec<_>>(), scanned)
+        };
+        assert_eq!(gathered(0), (std::vec![1, 2], true));
+        assert_eq!(gathered(MAX_POLY_ADTS as u128 + 1), (std::vec![1, 2], false));
+    }
 }
 
 #[cfg(test)]
